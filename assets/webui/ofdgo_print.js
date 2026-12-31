@@ -28,6 +28,7 @@ export class PrintDialog {
 		this.pendingDiscardContexts = [];
 		this.nativePrintSubmitted = false;
 		this.nativePrintWait = null;
+		this.workersPromise = null;
 		this.aborting = false;
 		this.el.Settings.addEventListener("input", event => { if (event.target === this.el.Printer) this.choosePrinter(); else if (event.target !== this.el.Format) this.schedule(); });
 		this.el.Properties.addEventListener("click", () => this.properties());
@@ -331,12 +332,16 @@ export class PrintDialog {
 				if (profile.customPaper) this.el.Paper.add(new Option("自定尺寸", "custom"));
 				if (!this.selectPaper(profile.options, profile.customPaper)) throw new Error("设备默认纸张不在支持列表中");
 				this.el.Orientation.value = profile.options.orientation;
-				this.el.Copies.max = Math.min(999, profile.maxCopies || 999);
+				if (Number(profile.maxCopies) > 0) this.el.Copies.max = String(Math.trunc(Number(profile.maxCopies)));
+				else this.el.Copies.removeAttribute("max");
 				this.el.Copies.value = 1;
 				this.el.Grayscale.checked = profile.options.color === "grayscale";
 				this.el.Grayscale.disabled = !profile.color;
 				this.el.Properties.hidden = !profile.properties;
-			} else this.el.Grayscale.disabled = false;
+			} else {
+				this.el.Copies.removeAttribute("max");
+				this.el.Grayscale.disabled = false;
+			}
 		} catch (error) { if (this.current(sequence)) { this.status(error.message); return; } }
 		finally { if (this.current(sequence)) { this.loading = false; this.controls(); } }
 		if (this.current(sequence)) {
@@ -407,11 +412,12 @@ export class PrintDialog {
 		if (before && after.options.duplex && after.options.duplex !== before.options.duplex) {
 			if ([...el.Duplex.options].some(option => option.value === after.options.duplex)) el.Duplex.value = after.options.duplex;
 		}
-		const maxCopies = Math.min(999, after.maxCopies || 999);
-		el.Copies.max = maxCopies;
+		const maxCopies = Number(after.maxCopies) > 0 ? Math.trunc(Number(after.maxCopies)) : 0;
+		if (maxCopies > 0) el.Copies.max = String(maxCopies);
+		else el.Copies.removeAttribute("max");
 		if (before && after.options.copies > 0 && after.options.copies !== before.options.copies) {
-			el.Copies.value = Math.min(maxCopies, after.options.copies);
-		} else if (Number(el.Copies.value) > maxCopies) {
+			el.Copies.value = maxCopies > 0 ? Math.min(maxCopies, after.options.copies) : after.options.copies;
+		} else if (maxCopies > 0 && Number(el.Copies.value) > maxCopies) {
 			el.Copies.value = maxCopies;
 		}
 		el.Grayscale.disabled = !after.color;
@@ -548,7 +554,11 @@ export class PrintDialog {
 			this.prepared = true;
 			this.preparedExcelKey = excelKey;
 			this.layout = layout;
-			if (this.isDevice()) this.el.Copies.max = Math.min(999, this.profile.maxCopies || 999);
+			if (this.isDevice()) {
+				const maxCopies = Number(this.profile?.maxCopies) > 0 ? Math.trunc(Number(this.profile.maxCopies)) : 0;
+				if (maxCopies > 0) this.el.Copies.max = String(maxCopies);
+				else this.el.Copies.removeAttribute("max");
+			}
 			await this.preview(Math.min(this.side, layout.sides.length - 1));
 			if (!this.current(sequence) || this.layout !== layout) return;
 			this.job = {deviceOptions, fingerprint:profile?.fingerprint, manual:this.manual(), sides:options.sides, backContent:layout.backContent};
@@ -799,10 +809,12 @@ export class PrintDialog {
 					const lru = this.previewLRULayout === layout ? this.previewLRU.get(i) : null;
 					let url, owned, bytes;
 					if (lru?.blob) {
+						if (firstError || !this.current(sequence)) throw new DOMException("打印已取消", "AbortError");
 						url = URL.createObjectURL(lru.blob);
 						owned = true;
 						bytes = lru.bytes || lru.blob.size;
 					} else if (lru?.external && lru.url) {
+						if (firstError || !this.current(sequence)) throw new DOMException("打印已取消", "AbortError");
 						this.previewLRU.delete(i);
 						if (this.previewURL === lru.url) {
 							this.previewURL = null;
@@ -829,6 +841,10 @@ export class PrintDialog {
 							bytes = blob.size;
 						}
 					}
+					if (firstError || !this.current(sequence)) {
+						this.releaseSideURL(url, owned);
+						throw new DOMException("打印已取消", "AbortError");
+					}
 					this.urls.push({url, owned});
 					totalBytes += bytes;
 					const deferDecode = raster && sides.length > 8 || totalBytes > 32 * 1024 * 1024;
@@ -853,9 +869,15 @@ export class PrintDialog {
 					if (this.current(sequence)) this.status("正在准备纸面", true, completed, sides.length);
 				}
 			};
-			await Promise.all(Array.from({ length: Math.max(1, concurrency) }, () => runWorker().catch(err => {
+			const workers = Promise.all(Array.from({ length: Math.max(1, concurrency) }, () => runWorker().catch(err => {
 				if (!firstError) firstError = err;
 			})));
+			this.workersPromise = workers;
+			try {
+				await workers;
+			} finally {
+				if (this.workersPromise === workers) this.workersPromise = null;
+			}
 			if (firstError) throw firstError;
 			flushBatch(true);
 			await document.fonts.ready;
@@ -872,7 +894,7 @@ export class PrintDialog {
 				this.nativePrintSubmitted = true;
 				const result = await this.nativeHost.call("print", {...job.deviceOptions, fingerprint:job.fingerprint}, this.nativePrintController.signal);
 				this.nativePrintSubmitted = false;
-				if (this.releasePrint === release) this.finishPrint(result?.submitted ? "打印已提交" : "打印作业未被接受");
+				if (this.releasePrint === release && !this.aborting) this.finishPrint(result?.submitted ? "打印已提交" : "打印作业未被接受");
 				if (this.current(sequence) && result?.submitted && job.manual && job.sides === "front") {
 					if (job.backContent) { this.el.Sides.value = "back"; this.schedule(); }
 					else this.status("背面为空白");
@@ -889,7 +911,7 @@ export class PrintDialog {
 				this.nativePrintSubmitted = true;
 				await this.nativeHost.call("print.dialog", {kind:"system"}, this.nativePrintController.signal);
 				this.nativePrintSubmitted = false;
-				if (capabilities.dialogCompletion && this.releasePrint === release) this.finishPrint("打印窗口已关闭");
+				if (capabilities.dialogCompletion && this.releasePrint === release && !this.aborting) this.finishPrint("打印窗口已关闭");
 			} else if (typeof window.print === "function") {
 				this.watchBrowserPrint();
 				window.print();
@@ -897,7 +919,7 @@ export class PrintDialog {
 			else throw new Error("当前浏览器不支持打印");
 		} catch (error) {
 			if (this.nativePrintSubmitted || this.nativePrintWait) await this.waitNativePrint();
-			if (this.releasePrint === release) this.finishPrint();
+			if (this.releasePrint === release && !this.aborting) this.finishPrint();
 			if (this.current(sequence)) {
 				this.status(error.name === "AbortError" ? "打印已取消" : error.message);
 			}
@@ -912,12 +934,13 @@ export class PrintDialog {
 	async abortPrint() {
 		if (this.aborting) return;
 		this.aborting = true;
+		this.el.Cancel.disabled = true;
 		const exporting = this.running === "pdf";
 		this.sequence++;
 		if (this.context) this.cancel(this.context.tab);
 		try {
+			if (this.workersPromise) await this.workersPromise.catch(() => {});
 			if (this.nativePrintSubmitted || this.nativePrintWait) {
-				this.el.Cancel.disabled = true;
 				this.nativePrintController?.abort();
 				await this.waitNativePrint();
 			}
@@ -1012,7 +1035,7 @@ export class PrintDialog {
 		if (context) this.cancel(context.tab);
 		this.el.Preview.replaceChildren();
 		this.context = null;
-		if (this.waiting) {
+		if (this.waiting || this.workersPromise || this.aborting) {
 			this.pendingPreviewCleanup = true;
 			if (context) this.pendingDiscardContexts.push(context);
 			return;

@@ -96,6 +96,9 @@ type renderWorkerQuotaKey struct{}
 // pngCompressionLevelKey 标识传递无损PNG压缩等级的上下文键
 type pngCompressionLevelKey struct{}
 
+// allowDecryptedRasterKey 标识允许加密OFD在纯图重封输出时脱密的包内上下文键
+type allowDecryptedRasterKey struct{}
+
 // renderWorkerQuota 定义单页渲染内部瓦片光栅化、PNG与JPEG条带编码的并发核数配额
 type renderWorkerQuota struct {
 	tileWorkers int
@@ -198,6 +201,70 @@ func batchVectorExportFromContext(ctx context.Context) bool {
 	}
 	v, _ := ctx.Value(batchVectorExportKey{}).(bool)
 	return v
+}
+
+// withAllowDecryptedRaster 附加允许加密OFD纯图导出脱密的包内上下文标记
+// 入参: ctx 基础上下文
+// 返回: context.Context 携带脱密标记的上下文
+func withAllowDecryptedRaster(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, allowDecryptedRasterKey{}, true)
+}
+
+// allowDecryptedRasterFromContext 判断当前纯图OFD导出上下文是否显式允许脱密写出
+// 入参: ctx 当前上下文
+// 返回: bool 是否允许脱密写出
+func allowDecryptedRasterFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(allowDecryptedRasterKey{}).(bool)
+	return v
+}
+
+// remapOFDOutlinesByPageID 按目标页标识映射表将源OFD目录树重映射为导出文档目录树
+// 入参: elems 源目录节点列表, dstPageByID 归一化源页标识到目标1基页码映射
+// 返回: []OutlineInfo 重映射后的有效目录树
+func remapOFDOutlinesByPageID(elems []OutlineElem, dstPageByID map[string]int) []OutlineInfo {
+	if len(elems) == 0 {
+		return nil
+	}
+	var out []OutlineInfo
+	for _, el := range elems {
+		children := remapOFDOutlinesByPageID(el.OutlineElem, dstPageByID)
+		title := strings.TrimSpace(el.Title)
+		if title == "" {
+			if len(children) > 0 {
+				out = append(out, children...)
+			}
+			continue
+		}
+		hasTarget := false
+		dstPage := 0
+		for _, act := range el.Actions {
+			if act.Goto != nil && act.Goto.Dest != nil {
+				hasTarget = true
+				if p, ok := dstPageByID[editorResourceID(act.Goto.Dest.PageID)]; ok {
+					dstPage = p
+					break
+				}
+			}
+		}
+		if hasTarget {
+			if dstPage > 0 {
+				out = append(out, OutlineInfo{Title: title, Expanded: el.Expanded, Page: dstPage, Children: children})
+			} else if len(children) > 0 {
+				out = append(out, OutlineInfo{Title: title, Expanded: el.Expanded, Page: 0, Children: children})
+			}
+			continue
+		}
+		if len(el.OutlineElem) == 0 || len(children) > 0 {
+			out = append(out, OutlineInfo{Title: title, Expanded: el.Expanded, Page: 0, Children: children})
+		}
+	}
+	return out
 }
 
 // WithRenderWorkerQuota 将瓦片光栅化与图像条带编码并发核数配额绑定至上下文
@@ -847,7 +914,7 @@ func encodeRasterPageImage(ctx context.Context, img image.Image, format string, 
 		}
 		if comp.Mode == CompressionLossy {
 			var buf bytes.Buffer
-			if err := jpeg.Encode(&buf, gray, &jpeg.Options{Quality: comp.ImageQuality()}); err != nil {
+			if err := gfxgo.EncodeJPEGContext(ctx, &buf, gray, gfxgo.JPEGEncodeOptions{Quality: comp.ImageQuality(), Workers: 1}); err != nil {
 				return nil, err
 			}
 			return buf.Bytes(), nil
@@ -859,7 +926,7 @@ func encodeRasterPageImage(ctx context.Context, img image.Image, format string, 
 		}
 		if comp.Mode == CompressionLossy {
 			var buf bytes.Buffer
-			if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: comp.ImageQuality()}); err != nil {
+			if err := gfxgo.EncodeJPEGContext(ctx, &buf, img, gfxgo.JPEGEncodeOptions{Quality: comp.ImageQuality(), Workers: 1}); err != nil {
 				return nil, err
 			}
 			return buf.Bytes(), nil
@@ -3564,6 +3631,11 @@ func (r *Renderer) RenderToMultiPageOFDContext(ctx context.Context, writer io.Wr
 		return err
 	}
 	if r.contentMode != ContentModeVector {
+		defer func() {
+			if r.reader != nil {
+				r.reader.exportTemplates = nil
+			}
+		}()
 		pages, err := r.collectExportPages(ctx, indices)
 		if err != nil {
 			return err
@@ -3575,19 +3647,8 @@ func (r *Renderer) RenderToMultiPageOFDContext(ctx context.Context, writer io.Wr
 		return err
 	}
 	defer ed.Close()
-	if len(r.outputPassword) > 0 {
-		if err := ed.SetEncryption(&EncryptionOptions{Password: r.outputPassword}); err != nil {
-			return err
-		}
-	}
-	if r.OnExportProgress != nil {
-		cb := r.OnExportProgress
-		ed.OnWriteProgress = func(phase string, completed, total int) error {
-			if total > 0 {
-				return cb(completed, total)
-			}
-			return ctx.Err()
-		}
+	if err := r.configureOFDExportEditor(ctx, ed, false); err != nil {
+		return err
 	}
 	writeOpts := WriteOptions{Compression: r.compression}
 	if len(indices) == 0 {
@@ -3606,6 +3667,192 @@ func (r *Renderer) RenderToMultiPageOFDContext(ctx context.Context, writer io.Wr
 	return err
 }
 
+// RenderPagesToOFD 按指定顺序将已解析页面列表导出为OFD文档，支持矢量与非矢量内容形态
+// 入参: contents 页面内容列表, writer 输出流
+// 返回: error 导出错误
+func (r *Renderer) RenderPagesToOFD(contents []*PageContent, writer io.Writer) error {
+	return r.RenderPagesToOFDContext(context.Background(), contents, writer)
+}
+
+// RenderPagesToOFDContext 按取消上下文将已解析页面列表导出为OFD文档，支持矢量与非矢量内容形态
+// 入参: ctx 取消上下文，nil使用后台上下文, contents 页面内容列表, writer 输出流
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderPagesToOFDContext(ctx context.Context, contents []*PageContent, writer io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pages, err := r.collectRenderPagesFromContents(ctx, contents, writer)
+	if err != nil {
+		return err
+	}
+	if err := r.compression.Validate(); err != nil {
+		return err
+	}
+	if err := r.compatibility.Validate(); err != nil {
+		return err
+	}
+	if r.contentMode != ContentModeVector {
+		defer func() {
+			if r.reader != nil {
+				r.reader.exportTemplates = nil
+			}
+		}()
+		return r.renderRasterDocumentPagesContext(ctx, FormatOFD, pages, writer, r.OnExportProgress)
+	}
+	if r.reader == nil {
+		return fmt.Errorf("reader is nil")
+	}
+	doc, err := r.reader.docStructureContext(ctx)
+	if err != nil {
+		return err
+	}
+	pageIdxByID := make(map[string]int, len(doc.Pages.Page))
+	for i, ref := range doc.Pages.Page {
+		if key := editorResourceID(ref.ID); key != "" {
+			pageIdxByID[key] = i
+		}
+	}
+	selected := make([]int, len(contents))
+	seen := make(map[int]bool, len(contents))
+	allMatched := true
+	hasDup := false
+	for i, page := range contents {
+		idx, ok := pageIdxByID[editorResourceID(page.ID)]
+		if !ok {
+			allMatched = false
+			break
+		}
+		if seen[idx] {
+			hasDup = true
+		}
+		seen[idx] = true
+		selected[i] = idx
+	}
+	if allMatched && !hasDup {
+		ed, err := r.reader.EditorContext(ctx)
+		if err != nil {
+			return err
+		}
+		defer ed.Close()
+		if err := r.configureOFDExportEditor(ctx, ed, false); err != nil {
+			return err
+		}
+		_, err = ed.WritePagesTo(ctx, writer, selected, WriteOptions{Compression: r.compression})
+		return err
+	}
+	outPwd, pwdErr := r.resolveOFDOutputPassword(ctx)
+	if pwdErr != nil {
+		return pwdErr
+	}
+	defer clear(outPwd)
+	ed := NewEditor()
+	defer ed.Close()
+	if r.reader.runtime != nil {
+		ed.SetRuntime(r.reader.runtime)
+	}
+	if info, infoErr := r.reader.DocInfoContext(ctx); infoErr == nil && info != nil {
+		ed.SetInfo(*info)
+	}
+	if err := r.configureOFDExportEditor(ctx, ed, true); err != nil {
+		return err
+	}
+	if len(outPwd) > 0 {
+		if err := ed.SetEncryption(&EncryptionOptions{Password: outPwd}); err != nil {
+			return err
+		}
+	}
+	dstPageByID := make(map[string]int, len(contents))
+	for i, page := range contents {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if idx, ok := pageIdxByID[editorResourceID(page.ID)]; ok {
+			if _, impErr := ed.ImportPagesContext(ctx, r.reader, []int{idx}, ed.PageCount(), PageImportOptions{AllowDecrypted: true}); impErr != nil {
+				return impErr
+			}
+		} else {
+			box := pages[i].Box
+			if !finite(box.W) || !finite(box.H) || box.W <= 0 || box.H <= 0 {
+				box.W, box.H = 210, 297
+			}
+			pIdx, addErr := ed.AddPage(box.W, box.H)
+			if addErr != nil {
+				return addErr
+			}
+			for _, layer := range page.Content.Layer {
+				for _, obj := range layer.Objects {
+					if _, oErr := ed.AddObject(pIdx, obj); oErr != nil {
+						return oErr
+					}
+				}
+			}
+		}
+		if key := editorResourceID(page.ID); key != "" {
+			if _, exists := dstPageByID[key]; !exists {
+				dstPageByID[key] = i + 1
+			}
+		}
+	}
+	if srcOutlines, oErr := r.reader.OutlinesContext(ctx); oErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	} else if len(srcOutlines) > 0 {
+		if mapped := remapOFDOutlinesByPageID(srcOutlines, dstPageByID); len(mapped) > 0 {
+			if err := ed.SetOutlines(mapped); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = ed.WriteToWithOptions(ctx, writer, WriteOptions{Compression: r.compression, AllowDecrypted: true})
+	return err
+}
+
+// configureOFDExportEditor 将渲染器的兼容性、后端、字体源、输出口令与导出进度回调透传至目标OFD编辑器
+// 入参: ctx 取消上下文, ed 目标编辑器, skipPassword 是否跳过输出口令设置
+// 返回: error 加密配置错误
+func (r *Renderer) configureOFDExportEditor(ctx context.Context, ed *Editor, skipPassword bool) error {
+	ed.SetCompatibility(r.compatibility)
+	ed.SetRenderBackends(r.Backends())
+	if len(r.fontDirs) > 0 {
+		ed.SetFontDirs(r.fontDirs...)
+	}
+	if len(r.fontFS) > 0 {
+		ed.SetFontFS(r.fontFS...)
+	}
+	if !skipPassword && len(r.outputPassword) > 0 {
+		if err := ed.SetEncryption(&EncryptionOptions{Password: r.outputPassword}); err != nil {
+			return err
+		}
+	}
+	if r.OnExportProgress != nil {
+		cb := r.OnExportProgress
+		ed.OnWriteProgress = func(phase string, completed, total int) error {
+			if total > 0 {
+				return cb(completed, total)
+			}
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// resolveOFDOutputPassword 解析纯图或重组OFD导出应使用的输出口令，防止加密源文档直调Renderer时静默脱密
+// 入参: ctx 当前导出上下文
+// 返回: []byte 需施加的输出口令副本, error 加密策略拒绝错误
+func (r *Renderer) resolveOFDOutputPassword(ctx context.Context) ([]byte, error) {
+	if len(r.outputPassword) > 0 {
+		return slices.Clone(r.outputPassword), nil
+	}
+	if r.reader == nil || r.reader.encryption == nil || allowDecryptedRasterFromContext(ctx) {
+		return nil, nil
+	}
+	if r.reader.encryption.options != nil && len(r.reader.encryption.options.Password) > 0 {
+		return slices.Clone(r.reader.encryption.options.Password), nil
+	}
+	return nil, fmt.Errorf("cannot export encrypted OFD without output password: %w", ErrEncryptionPolicyRequired)
+}
+
 // renderRasterDocumentPagesContext 将页面集合按内容形态并发光栅化并封装为OFD、PDF、XPS或OpenXPS
 // 入参: ctx 取消上下文, format 目标文档格式, pages 待导出页面列表, writer 输出流, progress 页面进度回调
 // 返回: error 渲染、封装或取消错误
@@ -3616,14 +3863,23 @@ func (r *Renderer) renderRasterDocumentPagesContext(ctx context.Context, format 
 	if !formatSupportsContentMode(format) {
 		return fmt.Errorf("content mode requires OFD, PDF, XPS or OXPS output")
 	}
+	var ofdOutPwd []byte
+	if format == FormatOFD {
+		var pwdErr error
+		ofdOutPwd, pwdErr = r.resolveOFDOutputPassword(ctx)
+		if pwdErr != nil {
+			return pwdErr
+		}
+		defer clear(ofdOutPwd)
+	}
 	ed, err := r.buildRasterDocumentEditorContext(ctx, format, pages, progress)
 	if err != nil {
 		return err
 	}
 	defer ed.Close()
 	if format == FormatOFD {
-		if len(r.outputPassword) > 0 {
-			if err := ed.SetEncryption(&EncryptionOptions{Password: r.outputPassword}); err != nil {
+		if len(ofdOutPwd) > 0 {
+			if err := ed.SetEncryption(&EncryptionOptions{Password: ofdOutPwd}); err != nil {
 				return err
 			}
 		}
@@ -3810,6 +4066,37 @@ func (r *Renderer) buildRasterDocumentEditorContext(ctx context.Context, format 
 			forked = append(forked, w)
 		}
 	}
+	applySourceOutlines := func() error {
+		if r.reader == nil {
+			return nil
+		}
+		srcOutlines, oErr := r.reader.OutlinesContext(ctx)
+		if oErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return nil
+		}
+		if len(srcOutlines) == 0 {
+			return nil
+		}
+		dstPageByID := make(map[string]int, len(pages))
+		for i, item := range pages {
+			pageID := item.Source.ID
+			if pageID == "" && item.Content != nil {
+				pageID = item.Content.ID
+			}
+			if key := editorResourceID(pageID); key != "" {
+				if _, exists := dstPageByID[key]; !exists {
+					dstPageByID[key] = i + 1
+				}
+			}
+		}
+		if mapped := remapOFDOutlinesByPageID(srcOutlines, dstPageByID); len(mapped) > 0 {
+			return ed.SetOutlines(mapped)
+		}
+		return nil
+	}
 	if len(forked) <= 1 {
 		seqWorker := newDerivedRenderer(r, r.reader, true, true)
 		defer seqWorker.Close()
@@ -3825,6 +4112,9 @@ func (r *Renderer) buildRasterDocumentEditorContext(ctx context.Context, format 
 			if err := appendPage(slot, i+1); err != nil {
 				return nil, err
 			}
+		}
+		if err := applySourceOutlines(); err != nil {
+			return nil, err
 		}
 		ok = true
 		return ed, nil
@@ -3885,6 +4175,9 @@ func (r *Renderer) buildRasterDocumentEditorContext(ctx context.Context, format 
 			}
 			slots[k].data = nil
 		}
+	}
+	if err := applySourceOutlines(); err != nil {
+		return nil, err
 	}
 	ok = true
 	return ed, nil

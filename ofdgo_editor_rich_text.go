@@ -2590,19 +2590,16 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 			loadedPages[pageKey] = true
 		}
 	}
-	activeTemplates := make(map[string]bool)
+	var sourceTemplates []TemplatePage
 	if e.source.document != nil {
-		for _, tpl := range e.source.document.CommonData.TemplatePage {
-			if key := editorResourceID(tpl.ID); key != "" {
-				activeTemplates[key] = true
-			}
-		}
+		sourceTemplates = e.source.document.CommonData.TemplatePage
+	} else if e.source.reader != nil {
+		sourceTemplates = e.source.reader.currentTemplates()
 	}
-	if e.source.reader != nil {
-		for _, tpl := range e.source.reader.currentTemplates() {
-			if key := editorResourceID(tpl.ID); key != "" {
-				activeTemplates[key] = true
-			}
+	activeTemplates := make(map[string]bool, len(sourceTemplates))
+	for _, tpl := range sourceTemplates {
+		if key := editorResourceID(tpl.ID); key != "" {
+			activeTemplates[key] = true
 		}
 	}
 	e.source.forEachPage(func(pageID string, _ *editorSourcePage) bool {
@@ -2792,7 +2789,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 							return pageID, nil, liveErr
 						}
 					} else {
-						for _, tpl := range e.source.reader.currentTemplates() {
+						for _, tpl := range sourceTemplates {
 							if editorResourceID(tpl.ID) == pKey {
 								var liveErr error
 								live, liveErr = structurePageObjectIDs(ctx, e.source.reader, Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
@@ -3337,7 +3334,7 @@ func (e *Editor) captureRichTextSnapshotMode(page int, object GraphicObject, inc
 				}
 				return &richTextSnapshot{barcode: &meta}, nil
 			}
-			if !errors.Is(err, errNotBarcode) {
+			if !errors.Is(err, ErrNotBarcode) {
 				return nil, err
 			}
 		}

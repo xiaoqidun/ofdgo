@@ -266,7 +266,7 @@
 }
 
 .print-preview-page img { display: block; max-width: none; background: white; box-shadow: var(--shadow-soft); }
-.print-preview-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 5px; }
+.print-preview-tools { display: flex; flex-wrap: nowrap; align-items: center; justify-content: center; gap: 5px; white-space: nowrap; }
 .print-preview-tools .icon-button { background: transparent; border-color: transparent; }
 .print-preview-tools .icon-button:not(:disabled):hover { background: var(--hover-fill); }
 .print-preview-tools .icon-button:not(:disabled):active { background: var(--btn-subtle-active); color: var(--btn-fg-active); }
@@ -2559,7 +2559,7 @@ button:not(:disabled):active {
 
 .splice-head {
 	display: flex;
-	flex-wrap: wrap;
+	flex-wrap: nowrap;
 	align-items: center;
 	gap: 14px;
 	padding-bottom: 8px;
@@ -2568,6 +2568,8 @@ button:not(:disabled):active {
 
 .splice-head .form-title {
 	margin: 0;
+	flex: none;
+	white-space: nowrap;
 }
 
 .splice-tabs {
@@ -2617,10 +2619,12 @@ button:not(:disabled):active {
 
 .splice-head-right {
 	margin-left: auto;
+	flex: none;
 	display: flex;
 	align-items: center;
 	min-height: 26px;
 	gap: 10px;
+	white-space: nowrap;
 }
 
 .splice-stat,
@@ -2629,6 +2633,7 @@ button:not(:disabled):active {
 	font-size: 12px;
 	color: var(--text-muted);
 	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
 }
 
 .splice-seg {
@@ -2693,7 +2698,7 @@ button:not(:disabled):active {
 .splice-subbar {
 	flex: none;
 	display: flex;
-	flex-wrap: wrap;
+	flex-wrap: nowrap;
 	align-items: center;
 	gap: 8px;
 	min-height: 44px;
@@ -2740,8 +2745,9 @@ button:not(:disabled):active {
 
 .splice-subbar-right {
 	margin-left: auto;
+	flex: none;
 	display: flex;
-	flex-wrap: wrap;
+	flex-wrap: nowrap;
 	align-items: center;
 	gap: 10px;
 }
@@ -2851,6 +2857,7 @@ button:not(:disabled):active {
 	border-bottom: 1px solid var(--line);
 	text-align: center;
 	vertical-align: middle;
+	white-space: nowrap;
 }
 
 .splice-table-merge .splice-cell-actions {
@@ -2985,12 +2992,22 @@ button:not(:disabled):active {
 
 .splice-chips {
 	margin-left: auto;
+	flex: 0 1 auto;
+	min-width: 0;
 	display: flex;
-	flex-wrap: wrap;
+	flex-wrap: nowrap;
+	align-items: center;
 	gap: 4px;
+	overflow-x: auto;
+	scrollbar-width: none;
+}
+
+.splice-chips::-webkit-scrollbar {
+	display: none;
 }
 
 .splice-chip {
+	flex: none;
 	height: 26px;
 	min-width: 50px;
 	padding: 0 8px;
@@ -3004,6 +3021,7 @@ button:not(:disabled):active {
 	align-items: center;
 	justify-content: center;
 	gap: 5px;
+	white-space: nowrap;
 	cursor: pointer;
 }
 
@@ -3130,9 +3148,17 @@ button:not(:disabled):active {
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
+	gap: 4px;
 	font-size: 12px;
 	color: var(--text-secondary);
 	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	overflow: hidden;
+}
+
+.splice-card-meta > span {
+	overflow: hidden;
+	text-overflow: ellipsis;
 }
 
 .splice-split-strip {
@@ -3237,29 +3263,50 @@ button:not(:disabled):active {
 .splice-plan-bar {
 	flex: none;
 	display: flex;
-	flex-wrap: wrap;
+	flex-wrap: nowrap;
 	align-items: center;
-	gap: 6px;
-	padding: 8px 10px;
+	gap: 8px;
+	min-height: 40px;
+	padding: 7px 10px;
 	border-top: 1px solid var(--line);
 	background: var(--well-fill);
 	font-size: 12px;
 }
 
+.splice-plan-tags {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	flex-wrap: nowrap;
+	align-items: center;
+	gap: 6px;
+	overflow-x: auto;
+	scrollbar-width: none;
+}
+
+.splice-plan-tags::-webkit-scrollbar {
+	display: none;
+}
+
 .splice-plan-bar .splice-mini {
-	margin-left: auto;
+	flex: none;
+	margin-left: 0;
 	padding: 0 10px;
+	white-space: nowrap;
 }
 
 .splice-plan-tag {
+	flex: none;
 	display: inline-flex;
 	align-items: center;
 	gap: 5px;
-	padding: 2px 8px;
+	height: 24px;
+	padding: 0 8px;
 	border: 1px solid var(--line);
 	border-radius: var(--radius-control);
 	background: var(--control-fill);
 	color: var(--text-secondary);
+	white-space: nowrap;
 }
 
 .splice-tile-stage {
@@ -3360,6 +3407,8 @@ button:not(:disabled):active {
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
+	gap: 8px;
+	white-space: nowrap;
 }
 
 .splice-stitch-canvas-box {
@@ -3433,6 +3482,53 @@ button:not(:disabled):active {
 	display: grid;
 	grid-template-columns: repeat(4, minmax(0, 1fr));
 	gap: 8px 12px;
+}
+
+.splice-options-grid[data-cols="5"] {
+	grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.splice-opt[hidden] {
+	display: none;
+}
+
+.splice-more-bar {
+	display: flex;
+	flex-wrap: nowrap;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+	padding: 12px 0 4px;
+	font-size: 12px;
+	color: var(--text-muted);
+	white-space: nowrap;
+}
+
+.splice-more-bar .splice-mini {
+	padding: 0 10px;
+	white-space: nowrap;
+}
+
+.page-select-group {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+	width: 100%;
+	flex: 1 1 auto;
+}
+
+.page-select-group > select {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.page-select-jump {
+	flex: 0 0 76px;
+	width: 76px;
+	min-width: 0;
+	text-align: center;
+	font-variant-numeric: tabular-nums;
 }
 
 .splice-foot {
@@ -3510,7 +3606,8 @@ button:not(:disabled):active {
 		max-height: 36dvh;
 		overflow-y: auto;
 	}
-	.splice-options-grid {
+	.splice-options-grid,
+	.splice-options-grid[data-cols="5"] {
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 		gap: 8px 10px;
 	}

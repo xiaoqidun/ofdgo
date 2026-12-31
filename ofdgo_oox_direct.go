@@ -128,6 +128,7 @@ type ooxDirectPDFSession struct {
 	fontSources    map[ooxFontKey]*codecpdf.FontSource
 	fontByPtr      map[ooxFontPtrKey]*codecpdf.FontSource
 	fontFlight     map[ooxFontPtrKey]*ooxDirectPDFFontCall
+	fontOTMeta     map[[32]byte]*ooxFontOTMeta
 	fontDataKeep   [][]byte
 	blendMu        sync.Mutex
 	blendGSMap     map[pdfgo.Name]ooxDirectPDFBlendGS
@@ -143,6 +144,8 @@ type ooxDirectPDFPageBuilder struct {
 	ctx        context.Context
 	session    *ooxDirectPDFSession
 	cb         *codecpdf.ContentBuilder
+	isForm     bool
+	sceneBg    gfxgo.Color
 	streamBuf  []byte
 	mergedRes  *codecpdf.ContentResources
 	usedBlend  bool
@@ -151,6 +154,7 @@ type ooxDirectPDFPageBuilder struct {
 	ptToPDFMM  gfxgo.Matrix
 	links      []ooxDirectPDFPageLink
 	localFonts map[ooxFontPtrKey]*codecpdf.FontSource
+	localOT    map[*codecpdf.FontSource]*ooxFontOTMeta
 	glyphBuf   []codecpdf.TextGlyph
 	clipMarks  []codecpdf.TextScopeMark
 }
@@ -183,7 +187,7 @@ func ooxDirectResolveRenderConfig(rt *Runtime, options ConvertOptions) (ooxDirec
 		dpi:                dpi,
 		transparentBG:      r.transparentBackground,
 		htmlOptions:        htmlOpts,
-		useDefaultBackends: rendererUsesDefaultBackends(r.backends),
+		useDefaultBackends: ooxBackendsAreDefault(r.backends) && !r.rasterDisabled,
 		hasOnPageText:      r.OnPageText != nil,
 		outPassword:        slices.Clone(r.outputPassword),
 	}, nil
@@ -327,9 +331,25 @@ func runOOXDirectPages[T any](
 		wg.Add(1)
 		go func(localR *ooxgo.Renderer) {
 			defer wg.Done()
+			var curJob pageJob
+			hasCur := false
+			defer func() {
+				if rv := recover(); rv != nil {
+					pErr := fmt.Errorf("panic: %v", rv)
+					if !hasCur {
+						pErr = fmt.Errorf("worker panic: %v", rv)
+					}
+					select {
+					case results <- pageRes{pos: curJob.pos, srcIdx: curJob.srcIdx, err: pErr}:
+					case <-runCtx.Done():
+					}
+				}
+			}()
 			process, cleanup := makeWorker()
 			defer cleanup()
 			for job := range jobs {
+				curJob = job
+				hasCur = true
 				if runCtx.Err() != nil {
 					select {
 					case results <- pageRes{pos: job.pos, srcIdx: job.srcIdx, err: runCtx.Err()}:
@@ -338,6 +358,7 @@ func runOOXDirectPages[T any](
 					continue
 				}
 				val, rErr := process(runCtx, localR, job.srcIdx)
+				hasCur = false
 				select {
 				case results <- pageRes{pos: job.pos, srcIdx: job.srcIdx, val: val, err: rErr}:
 				case <-runCtx.Done():
@@ -1595,6 +1616,14 @@ func ooxDirectToPDF(ctx context.Context, input *Input, size int64, writer io.Wri
 			return report, err
 		}
 		wPt, hPt, sErr := ooxRenderer.PageSize(ctx, srcIdx)
+		if sErr != nil {
+			if err := ctx.Err(); err != nil {
+				return report, err
+			}
+			if errors.Is(sErr, context.Canceled) || errors.Is(sErr, context.DeadlineExceeded) {
+				return report, sErr
+			}
+		}
 		if sErr != nil || !finite(wPt) || !finite(hPt) || wPt <= 0 || hPt <= 0 {
 			wPt, hPt = ooxDefaultWidthPt, ooxDefaultHeightPt
 		}
@@ -1858,7 +1887,14 @@ func ooxDirectToPDF(ctx context.Context, input *Input, size int64, writer io.Wri
 		return report, err
 	}
 	catalog := make(pdfgo.Dictionary)
-	if items, oErr := ooxDoc.Outlines(ctx); oErr == nil && len(items) > 0 {
+	if items, oErr := ooxDoc.Outlines(ctx); oErr != nil {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		if errors.Is(oErr, context.Canceled) || errors.Is(oErr, context.DeadlineExceeded) {
+			return report, oErr
+		}
+	} else if len(items) > 0 {
 		navOutlines := ooxDirectMapPDFOutlines(items, globalToLocal, pageRefs, pageHeightsPt)
 		if len(navOutlines) > 0 {
 			if outlineRef, ok, wErr := navWriter.WriteOutlines(ctx, navOutlines); wErr != nil {
@@ -1876,10 +1912,16 @@ func ooxDirectToPDF(ctx context.Context, input *Input, size int64, writer io.Wri
 	if err != nil {
 		return report, err
 	}
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
 	if err := sw.Finish(catalog, info); err != nil {
 		return report, err
 	}
 	if flushOut != nil {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		if err := flushOut(); err != nil {
 			return report, err
 		}
@@ -1966,6 +2008,19 @@ func ooxDirectMergePDFResources(dst, src *codecpdf.ContentResources) {
 			dst.Patterns[k] = v
 		}
 	}
+}
+
+// ooxDirectTextLinkRectPt 计算SceneText在页面pt坐标系下的超链接热区，水平显式盒保持精确边界，竖排/缺宽高/缩放走完整包围盒估算
+// 入参: t 场景文本图元, matPt 局部到页面pt矩阵
+// 返回: gfxgo.Rect 页面pt坐标热区矩形
+func ooxDirectTextLinkRectPt(t *ooxgo.SceneText, matPt gfxgo.Matrix) gfxgo.Rect {
+	if t == nil {
+		return gfxgo.Rect{}
+	}
+	if !t.Vertical && t.Width > 0 && t.Height > 0 && (t.CharScaleX == 0 || math.Abs(t.CharScaleX-1.0) <= 1e-4) && math.Abs(t.CharSpacing) <= 1e-4 {
+		return gfxgo.RectXYWH(t.X, t.Y, t.Width, t.Height).Transform(matPt)
+	}
+	return ooxDirectTextBoundsPt(t, matPt)
 }
 
 // ooxDirectTextBoundsPt 精确估算SceneText经竖排、字距、水平缩放、装饰线与描边外扩后的世界pt包围盒
@@ -2184,18 +2239,26 @@ func ooxDirectTextBoundsPt(t *ooxgo.SceneText, matPt gfxgo.Matrix) gfxgo.Rect {
 func ooxDirectEstimateSubBoundsPt(elems []ooxgo.SceneElement, baseMat gfxgo.Matrix) gfxgo.Rect {
 	var ub gfxgo.Rect
 	matStack := []gfxgo.Matrix{baseMat}
+	effStack := []*ooxgo.SceneEffects{nil}
 	for _, el := range elems {
 		cur := matStack[len(matStack)-1]
+		curEff := effStack[len(effStack)-1]
 		switch el.Kind {
 		case ooxgo.SceneElementGroupPush:
 			next := cur
+			nextEff := curEff
 			if el.Group != nil {
 				next = ooxCombineMatrix(cur, el.Group.Matrix)
+				if el.Group.Effects != nil {
+					nextEff = el.Group.Effects
+				}
 			}
 			matStack = append(matStack, next)
+			effStack = append(effStack, nextEff)
 		case ooxgo.SceneElementGroupPop:
 			if len(matStack) > 1 {
 				matStack = matStack[:len(matStack)-1]
+				effStack = effStack[:len(effStack)-1]
 			}
 		case ooxgo.SceneElementPath:
 			if el.Path != nil && !el.Path.Path.Empty() {
@@ -2205,22 +2268,56 @@ func ooxDirectEstimateSubBoundsPt(elems []ooxgo.SceneElement, baseMat gfxgo.Matr
 					pad := el.Path.Stroke.Width * ooxMatrixMaxScale(mp) * 2.5
 					pb = gfxgo.Rect{Min: gfxgo.Pt(pb.Min.X-pad, pb.Min.Y-pad), Max: gfxgo.Pt(pb.Max.X+pad, pb.Max.Y+pad)}
 				}
-				ub = ub.Union(ooxEstimateEffectBoundsPt(pb, el.Path.Effects, mp))
+				eff := el.Path.Effects
+				if eff == nil {
+					eff = curEff
+				}
+				ub = ub.Union(ooxEstimateEffectBoundsPt(pb, eff, mp))
 			}
 		case ooxgo.SceneElementImage:
 			if el.Image != nil && !el.Image.Bounds.Empty() {
 				mp := ooxCombineMatrix(cur, el.Image.Matrix)
-				ub = ub.Union(ooxEstimateEffectBoundsPt(el.Image.Bounds.Transform(mp), el.Image.Effects, mp))
+				eff := el.Image.Effects
+				if eff == nil {
+					eff = curEff
+				}
+				if ooxDirectImageHas3D(el.Image) {
+					ub = ub.Union(ooxImage3DBoundsPt(el.Image, mp, eff))
+				} else {
+					ub = ub.Union(ooxEstimateEffectBoundsPt(el.Image.Bounds.Transform(mp), eff, mp))
+				}
 			}
 		case ooxgo.SceneElementText:
 			if el.Text != nil && (el.Text.Text != "" || len(el.Text.Glyphs) > 0) {
 				mp := ooxCombineMatrix(cur, el.Text.Matrix)
 				tb := ooxDirectTextBoundsPt(el.Text, mp)
-				ub = ub.Union(ooxEstimateEffectBoundsPt(tb, el.Text.Effects, mp))
+				eff := el.Text.Effects
+				if eff == nil {
+					eff = curEff
+				}
+				ub = ub.Union(ooxEstimateEffectBoundsPt(tb, eff, mp))
 			}
 		}
 	}
 	return ub
+}
+
+// ooxDirectGlyphsText 提取场景文本或其字形序列的Unicode可读原文用于PDF不可见ActualText层
+// 入参: raw 原始文本字符串, glyphs 字形切片
+// 返回: string 合并后的文本内容
+func ooxDirectGlyphsText(raw string, glyphs []ooxgo.SceneGlyph) string {
+	if raw != "" {
+		return raw
+	}
+	var sb strings.Builder
+	for _, g := range glyphs {
+		if g.Cluster != "" {
+			sb.WriteString(g.Cluster)
+		} else if g.Rune != 0 {
+			sb.WriteRune(g.Rune)
+		}
+	}
+	return sb.String()
 }
 
 // ooxSFNTPhysicalStyle 从SFNT字体OS/2与head表提取字面真实物理粗体与斜体标志
@@ -2609,6 +2706,33 @@ func (s *ooxDirectPDFSession) resolveFontSource(data []byte, fontIdx int, family
 	return src
 }
 
+// resolveFontOTMeta 并发安全解析并缓存单套PDF字体源的OpenType排版元数据
+// 入参: src PDF字体来源
+// 返回: *ooxFontOTMeta OpenType排版元数据，无表数据时返回nil
+func (s *ooxDirectPDFSession) resolveFontOTMeta(src *codecpdf.FontSource) *ooxFontOTMeta {
+	if src == nil || src.SFNT == nil || len(src.SFNT.Tables) == 0 {
+		return nil
+	}
+	s.fontMu.RLock()
+	if meta, ok := s.fontOTMeta[src.Digest]; ok {
+		s.fontMu.RUnlock()
+		return meta
+	}
+	s.fontMu.RUnlock()
+	meta := ooxParseFontOTMeta(src.SFNT.Tables)
+	s.fontMu.Lock()
+	if s.fontOTMeta == nil {
+		s.fontOTMeta = make(map[[32]byte]*ooxFontOTMeta, 16)
+	}
+	if existing, ok := s.fontOTMeta[src.Digest]; ok {
+		s.fontMu.Unlock()
+		return existing
+	}
+	s.fontOTMeta[src.Digest] = meta
+	s.fontMu.Unlock()
+	return meta
+}
+
 // writeImageStream 线程安全编码、去重并流式写出PDF Image XObject及其可选软蒙版
 // 入参: ctx 取消上下文, raw 原始直通流（可为nil）, img 解码图像（raw为nil时使用）, key 去重键, target 目标降采样尺寸
 // 返回: ooxDirectPDFImageRef 图像引用信息, error 编码或写入错误
@@ -2697,6 +2821,7 @@ func (s *ooxDirectPDFSession) compilePage(ctx context.Context, r *ooxgo.Renderer
 			heightPt:   hPt,
 			ptToPDFMM:  gfxgo.Affine(ooxMMPerPt, 0, 0, -ooxMMPerPt, 0, hPt*ooxMMPerPt),
 			localFonts: make(map[ooxFontPtrKey]*codecpdf.FontSource, 8),
+			localOT:    make(map[*codecpdf.FontSource]*ooxFontOTMeta, 8),
 		}
 		if err := pb.renderScene(scene); err != nil {
 			return err
@@ -2729,6 +2854,7 @@ func (s *ooxDirectPDFSession) compilePage(ctx context.Context, r *ooxgo.Renderer
 // 入参: scene 只读页面场景视图
 // 返回: error 渲染或取消错误
 func (b *ooxDirectPDFPageBuilder) renderScene(scene *ooxgo.PageScene) error {
+	b.sceneBg = scene.Background
 	if scene.Background.A > 0 && !(scene.Background.R > 0.999 && scene.Background.G > 0.999 && scene.Background.B > 0.999 && scene.Background.A > 0.999) {
 		var bgPath gfxgo.PathBuilder
 		bgPath.AddRect(gfxgo.RectXYWH(0, 0, b.widthPt, b.heightPt))
@@ -2792,10 +2918,37 @@ func (b *ooxDirectPDFPageBuilder) renderPathWithClips(path gfxgo.Path, style cod
 	b.popClips(marks)
 }
 
-// renderOffscreenAndDraw 将需要特效、复杂混合或图案渐变的局部子场景以高精度离屏光栅化后贴入PDF
-// 入参: boundsPt 世界pt包围盒, opacity 累计不透明度, clips 当前裁剪栈, elems 子场景元素切片
+// newCB 按当前构建器是否属于Form XObject创建对应的PDF内容流构建器
+// 返回: *codecpdf.ContentBuilder 内容流构建器
+func (b *ooxDirectPDFPageBuilder) newCB() *codecpdf.ContentBuilder {
+	if b.isForm {
+		return codecpdf.NewFormContentBuilder(b.session)
+	}
+	return codecpdf.NewContentBuilder(b.session)
+}
+
+// resolveLocalFontOTMeta 在单页编译期间优先命中页内OpenType元数据快表再查询会话缓存
+// 入参: src PDF字体来源
+// 返回: *ooxFontOTMeta OpenType排版元数据
+func (b *ooxDirectPDFPageBuilder) resolveLocalFontOTMeta(src *codecpdf.FontSource) *ooxFontOTMeta {
+	if src == nil || src.SFNT == nil {
+		return nil
+	}
+	if b.localOT == nil {
+		b.localOT = make(map[*codecpdf.FontSource]*ooxFontOTMeta, 8)
+	}
+	if meta, ok := b.localOT[src]; ok {
+		return meta
+	}
+	meta := b.session.resolveFontOTMeta(src)
+	b.localOT[src] = meta
+	return meta
+}
+
+// renderOffscreenWithBg 将指定子场景按可选背景色以高精度离屏光栅化后贴入PDF
+// 入参: boundsPt 世界pt包围盒, opacity 累计不透明度, clips 当前裁剪栈, bg 可选离屏背景色（nil按透明底渲染）, elems 子场景元素切片
 // 返回: error 渲染或写入错误
-func (b *ooxDirectPDFPageBuilder) renderOffscreenAndDraw(boundsPt gfxgo.Rect, opacity float64, clips []ooxDirectPDFClip, elems []ooxgo.SceneElement) error {
+func (b *ooxDirectPDFPageBuilder) renderOffscreenWithBg(boundsPt gfxgo.Rect, opacity float64, clips []ooxDirectPDFClip, bg *gfxgo.Color, elems []ooxgo.SceneElement) error {
 	if boundsPt.Empty() || len(elems) == 0 {
 		return nil
 	}
@@ -2804,10 +2957,13 @@ func (b *ooxDirectPDFPageBuilder) renderOffscreenAndDraw(boundsPt gfxgo.Rect, op
 		return nil
 	}
 	dpi := effScale * 72.0
-	tr := gfxgo.Transparent
+	if bg == nil {
+		tr := gfxgo.Transparent
+		bg = &tr
+	}
 	opts := ooxgo.RenderOptions{
 		DPI:        dpi,
-		Background: &tr,
+		Background: bg,
 		FontCache:  b.session.fontCache,
 	}
 	if b.session != nil && b.session.warnings != nil {
@@ -2818,6 +2974,13 @@ func (b *ooxDirectPDFPageBuilder) renderOffscreenAndDraw(boundsPt gfxgo.Rect, op
 		return err
 	}
 	return b.drawDecodedImage(rgba, nil, boundsPt, gfxgo.Identity(), opacity, clips)
+}
+
+// renderOffscreenAndDraw 将需要特效、复杂混合或图案渐变的局部子场景以高精度离屏光栅化后贴入PDF
+// 入参: boundsPt 世界pt包围盒, opacity 累计不透明度, clips 当前裁剪栈, elems 子场景元素切片
+// 返回: error 渲染或写入错误
+func (b *ooxDirectPDFPageBuilder) renderOffscreenAndDraw(boundsPt gfxgo.Rect, opacity float64, clips []ooxDirectPDFClip, elems []ooxgo.SceneElement) error {
+	return b.renderOffscreenWithBg(boundsPt, opacity, clips, nil, elems)
 }
 
 // collectSubLinks 遍历即将走离屏光栅化通道的透明组子元素树并保留组内文本超链接热区
@@ -2842,13 +3005,15 @@ func (b *ooxDirectPDFPageBuilder) collectSubLinks(elems []ooxgo.SceneElement, ba
 			}
 		case ooxgo.SceneElementText:
 			if t := el.Text; t != nil {
-				if uri := strings.TrimSpace(t.LinkURI); uri != "" && t.Width > 0 && t.Height > 0 {
+				if uri := strings.TrimSpace(t.LinkURI); uri != "" {
 					matPt := ooxCombineMatrix(cur, t.Matrix)
-					b.links = append(b.links, ooxDirectPDFPageLink{
-						rectPt:     gfxgo.RectXYWH(t.X, t.Y, t.Width, t.Height).Transform(matPt),
-						uri:        uri,
-						targetPage: -1,
-					})
+					if linkRect := ooxDirectTextLinkRectPt(t, matPt); !linkRect.Empty() {
+						b.links = append(b.links, ooxDirectPDFPageLink{
+							rectPt:     linkRect,
+							uri:        uri,
+							targetPage: -1,
+						})
+					}
 				}
 			}
 		}
@@ -2929,7 +3094,7 @@ func (b *ooxDirectPDFPageBuilder) flushCurrentCB() {
 		}
 		ooxDirectMergePDFResources(b.mergedRes, b.cb.Resources())
 	}
-	b.cb = codecpdf.NewContentBuilder(b.session)
+	b.cb = b.newCB()
 }
 
 // finishStream 返回单页或子表单最终内容流字节与合并后的资源表
@@ -2956,11 +3121,14 @@ func (b *ooxDirectPDFPageBuilder) withBlendMode(mode gfxgo.BlendMode, fn func(su
 	sub := &ooxDirectPDFPageBuilder{
 		ctx:        b.ctx,
 		session:    b.session,
-		cb:         codecpdf.NewContentBuilder(b.session),
+		cb:         b.newCB(),
+		isForm:     b.isForm,
+		sceneBg:    b.sceneBg,
 		widthPt:    b.widthPt,
 		heightPt:   b.heightPt,
 		ptToPDFMM:  b.ptToPDFMM,
 		localFonts: b.localFonts,
+		localOT:    b.localOT,
 	}
 	if err := fn(sub); err != nil {
 		return err
@@ -3003,6 +3171,42 @@ func (b *ooxDirectPDFPageBuilder) drawFormWithClips(name pdfgo.Name, ref pdfgo.R
 	b.popClips(marks)
 }
 
+// emitIsolatedBlendForm 将带PDF原生非Normal混合模式的组或单图元封装入独立隔离Transparency Group Form XObject后贴回页面
+// 入参: mode PDF混合模式, opacity 整体不透明度, clips 外层裁剪栈, build 表单内部绘制回调
+// 返回: error 表单构建或写出错误
+func (b *ooxDirectPDFPageBuilder) emitIsolatedBlendForm(mode gfxgo.BlendMode, opacity float64, clips []ooxDirectPDFClip, build func(formPB *ooxDirectPDFPageBuilder) error) error {
+	formPB := &ooxDirectPDFPageBuilder{
+		ctx:        b.ctx,
+		session:    b.session,
+		cb:         codecpdf.NewFormContentBuilder(b.session),
+		isForm:     true,
+		sceneBg:    b.sceneBg,
+		widthPt:    b.widthPt,
+		heightPt:   b.heightPt,
+		ptToPDFMM:  b.ptToPDFMM,
+		localFonts: b.localFonts,
+		localOT:    b.localOT,
+	}
+	if err := build(formPB); err != nil {
+		return err
+	}
+	if len(formPB.links) > 0 {
+		b.links = append(b.links, formPB.links...)
+	}
+	formRaw, formRes := formPB.finishStream()
+	if len(formRaw) == 0 {
+		return nil
+	}
+	formName, formRef, fErr := b.session.writeFormStream(b.widthPt, b.heightPt, formRaw, formRes)
+	if fErr != nil {
+		return fErr
+	}
+	return b.withBlendMode(mode, func(drawPB *ooxDirectPDFPageBuilder) error {
+		drawPB.drawFormWithClips(formName, formRef, opacity, clips)
+		return nil
+	})
+}
+
 // emitElements 递归处理PageScene显示列表中的组、裁剪、路径、文本与图像图元
 // 入参: elems 场景元素切片, initState 初始累计状态, initClips 初始裁剪栈
 // 返回: error 渲染或取消错误
@@ -3010,6 +3214,61 @@ func (b *ooxDirectPDFPageBuilder) emitElements(elems []ooxgo.SceneElement, initS
 	groupStack := []ooxGroupFrame{initState}
 	clipStack := append([]ooxDirectPDFClip(nil), initClips...)
 	var clipDepth []int
+	compositeNonNativeBlend := func(endIdx int, targetBoundsPt gfxgo.Rect, curClips []ooxDirectPDFClip) error {
+		if targetBoundsPt.Empty() {
+			return nil
+		}
+		prefix := ooxCloseScenePrefix(elems, endIdx)
+		if len(prefix) == 0 {
+			return nil
+		}
+		if (!initState.matrix.IsZero() && !initState.matrix.IsIdentity()) || (initState.opacity > 0 && initState.opacity < 1-1e-4) || ooxHasActiveEffects(initState.effects) {
+			wrapped := make([]ooxgo.SceneElement, 0, len(prefix)+2)
+			wrapped = append(wrapped, ooxgo.SceneElement{
+				Kind: ooxgo.SceneElementGroupPush,
+				Group: &ooxgo.SceneGroup{
+					Matrix:  initState.matrix,
+					Opacity: ooxClampOpacity(initState.opacity),
+					Effects: initState.effects,
+				},
+			})
+			wrapped = append(wrapped, prefix...)
+			wrapped = append(wrapped, ooxgo.SceneElement{Kind: ooxgo.SceneElementGroupPop})
+			prefix = wrapped
+		}
+		if len(initClips) > 0 {
+			if invMM, okInv := b.ptToPDFMM.Invert(); okInv {
+				wrapped := make([]ooxgo.SceneElement, 0, len(prefix)+len(initClips)*2)
+				pushed := 0
+				for _, ic := range initClips {
+					if ic.path.Empty() {
+						continue
+					}
+					wrapped = append(wrapped, ooxgo.SceneElement{
+						Kind: ooxgo.SceneElementClipPush,
+						Clip: &ooxgo.SceneClip{
+							Path: ic.path.Transform(invMM),
+							Rule: ic.rule,
+						},
+					})
+					pushed++
+				}
+				if pushed > 0 {
+					wrapped = append(wrapped, prefix...)
+					for range pushed {
+						wrapped = append(wrapped, ooxgo.SceneElement{Kind: ooxgo.SceneElementClipPop})
+					}
+					prefix = wrapped
+				}
+			}
+		}
+		var bgPtr *gfxgo.Color
+		if b.sceneBg.A > 1e-6 {
+			bg := b.sceneBg
+			bgPtr = &bg
+		}
+		return b.renderOffscreenWithBg(targetBoundsPt, 1.0, curClips, bgPtr, prefix)
+	}
 	for i := 0; i < len(elems); i++ {
 		if err := b.ctx.Err(); err != nil {
 			return err
@@ -3019,17 +3278,18 @@ func (b *ooxDirectPDFPageBuilder) emitElements(elems []ooxgo.SceneElement, initS
 		switch el.Kind {
 		case ooxgo.SceneElementGroupPush:
 			grpBlend := el.BlendMode
-			if el.Group != nil && el.Group.BlendMode != gfxgo.BlendNormal && el.Group.BlendMode != 0 {
+			if el.Group != nil && ooxIsNonNormalBlend(el.Group.BlendMode) {
 				grpBlend = el.Group.BlendMode
 			}
-			_, hasBlend := ooxDirectPDFBlendName(grpBlend)
+			_, hasPDFBlend := ooxDirectPDFBlendName(grpBlend)
+			hasNonNativeBlend := ooxIsNonNormalBlend(grpBlend) && !hasPDFBlend
 			hasGroupOp := el.Group != nil && el.Group.Opacity > 0 && el.Group.Opacity < 1-1e-4
 			hasGroupEff := el.Group != nil && ooxHasActiveEffects(el.Group.Effects)
-			if hasGroupOp || hasGroupEff || hasBlend {
+			if hasGroupOp || hasGroupEff || hasPDFBlend || hasNonNativeBlend {
 				if popIdx := ooxFindMatchingGroupPop(elems, i); popIdx > i+1 {
 					sub := elems[i+1 : popIdx]
 					visCount, _ := ooxAnalyzeGroupContents(sub)
-					if (hasGroupOp && visCount > 1) || hasGroupEff || hasBlend {
+					if (hasGroupOp && visCount > 1) || hasGroupEff || hasPDFBlend || hasNonNativeBlend {
 						grpMat := cur.matrix
 						grpOp := 1.0
 						var grpEff *ooxgo.SceneEffects
@@ -3038,35 +3298,27 @@ func (b *ooxDirectPDFPageBuilder) emitElements(elems []ooxgo.SceneElement, initS
 							grpOp = ooxClampOpacity(el.Group.Opacity)
 							grpEff = el.Group.Effects
 						}
-						if hasBlend && !hasGroupEff {
-							formPB := &ooxDirectPDFPageBuilder{
-								ctx:        b.ctx,
-								session:    b.session,
-								cb:         codecpdf.NewFormContentBuilder(b.session),
-								widthPt:    b.widthPt,
-								heightPt:   b.heightPt,
-								ptToPDFMM:  b.ptToPDFMM,
-								localFonts: b.localFonts,
-							}
-							if err := formPB.emitElements(sub, ooxGroupFrame{matrix: grpMat, opacity: 1.0, effects: cur.effects}, nil); err != nil {
-								return err
-							}
-							if len(formPB.links) > 0 {
-								b.links = append(b.links, formPB.links...)
-							}
-							formRaw, formRes := formPB.finishStream()
-							if len(formRaw) > 0 {
-								formName, formRef, fErr := b.session.writeFormStream(b.widthPt, b.heightPt, formRaw, formRes)
-								if fErr != nil {
-									return fErr
+						if hasNonNativeBlend {
+							ub := ooxDirectEstimateSubBoundsPt(sub, grpMat)
+							if !ub.Empty() {
+								eff := grpEff
+								if eff == nil {
+									eff = cur.effects
 								}
-								effOp := cur.opacity * grpOp
-								if err := b.withBlendMode(grpBlend, func(drawPB *ooxDirectPDFPageBuilder) error {
-									drawPB.drawFormWithClips(formName, formRef, effOp, clipStack)
-									return nil
-								}); err != nil {
+								rb := ooxEstimateEffectBoundsPt(ub, eff, grpMat)
+								if err := compositeNonNativeBlend(popIdx, rb, clipStack); err != nil {
 									return err
 								}
+								b.collectSubLinks(sub, grpMat)
+								i = popIdx
+								continue
+							}
+						}
+						if hasPDFBlend && !hasGroupEff {
+							if err := b.emitIsolatedBlendForm(grpBlend, cur.opacity*grpOp, clipStack, func(formPB *ooxDirectPDFPageBuilder) error {
+								return formPB.emitElements(sub, ooxGroupFrame{matrix: grpMat, opacity: 1.0, effects: cur.effects}, nil)
+							}); err != nil {
+								return err
 							}
 							i = popIdx
 							continue
@@ -3138,21 +3390,121 @@ func (b *ooxDirectPDFPageBuilder) emitElements(elems []ooxgo.SceneElement, initS
 				}
 			}
 		case ooxgo.SceneElementPath:
-			if err := b.withBlendMode(el.BlendMode, func(drawPB *ooxDirectPDFPageBuilder) error {
-				return drawPB.emitPath(el.Path, cur, clipStack)
-			}); err != nil {
+			if ooxIsNonNormalBlend(el.BlendMode) {
+				if el.Path == nil || el.Path.Path.Empty() {
+					continue
+				}
+				if _, ok := ooxDirectPDFBlendName(el.BlendMode); ok {
+					pCopy := *el.Path
+					pOp := cur.opacity * ooxClampOpacity(pCopy.Opacity)
+					pCopy.Opacity = 1.0
+					if err := b.emitIsolatedBlendForm(el.BlendMode, pOp, clipStack, func(formPB *ooxDirectPDFPageBuilder) error {
+						return formPB.emitPath(&pCopy, ooxGroupFrame{matrix: cur.matrix, opacity: 1.0, effects: cur.effects}, nil)
+					}); err != nil {
+						return err
+					}
+					continue
+				}
+				mp := ooxCombineMatrix(cur.matrix, el.Path.Matrix)
+				pb := el.Path.Path.Transform(mp).Bounds()
+				if el.Path.Stroke != nil && el.Path.Stroke.Width > 0 {
+					pad := el.Path.Stroke.Width * ooxMatrixMaxScale(mp) * 2.5
+					pb = gfxgo.Rect{Min: gfxgo.Pt(pb.Min.X-pad, pb.Min.Y-pad), Max: gfxgo.Pt(pb.Max.X+pad, pb.Max.Y+pad)}
+				}
+				eff := el.Path.Effects
+				if eff == nil {
+					eff = cur.effects
+				}
+				rb := ooxEstimateEffectBoundsPt(pb, eff, mp)
+				if err := compositeNonNativeBlend(i, rb, clipStack); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := b.emitPath(el.Path, cur, clipStack); err != nil {
 				return err
 			}
 		case ooxgo.SceneElementText:
-			if err := b.withBlendMode(el.BlendMode, func(drawPB *ooxDirectPDFPageBuilder) error {
-				return drawPB.emitText(el.Text, cur, clipStack)
-			}); err != nil {
+			if ooxIsNonNormalBlend(el.BlendMode) {
+				if el.Text == nil || (el.Text.Text == "" && len(el.Text.Glyphs) == 0) {
+					continue
+				}
+				if _, ok := ooxDirectPDFBlendName(el.BlendMode); ok {
+					if err := b.emitIsolatedBlendForm(el.BlendMode, cur.opacity, clipStack, func(formPB *ooxDirectPDFPageBuilder) error {
+						return formPB.emitText(el.Text, ooxGroupFrame{matrix: cur.matrix, opacity: 1.0, effects: cur.effects}, nil)
+					}); err != nil {
+						return err
+					}
+					continue
+				}
+				mp := ooxCombineMatrix(cur.matrix, el.Text.Matrix)
+				tb := ooxDirectTextBoundsPt(el.Text, mp)
+				eff := el.Text.Effects
+				if eff == nil {
+					eff = cur.effects
+				}
+				rb := ooxEstimateEffectBoundsPt(tb, eff, mp)
+				if err := compositeNonNativeBlend(i, rb, clipStack); err != nil {
+					return err
+				}
+				if uri := strings.TrimSpace(el.Text.LinkURI); uri != "" {
+					if linkRect := ooxDirectTextLinkRectPt(el.Text, mp); !linkRect.Empty() {
+						b.links = append(b.links, ooxDirectPDFPageLink{rectPt: linkRect, uri: uri, targetPage: -1})
+					}
+				}
+				if actualText := ooxDirectGlyphsText(el.Text.Text, el.Text.Glyphs); actualText != "" {
+					sizePt := el.Text.FontSize
+					if !finite(sizePt) || sizePt <= 0 {
+						sizePt = 11.0
+					}
+					baseY := el.Text.Baseline
+					if !finite(baseY) || baseY == 0 {
+						baseY = el.Text.Y + sizePt*0.85
+					}
+					mMM := b.ptToPDFMM.Mul(mp)
+					o := mMM.TransformPoint(gfxgo.Pt(el.Text.X, baseY))
+					ex := mMM.TransformPoint(gfxgo.Pt(el.Text.X+1.0, baseY))
+					ey := mMM.TransformPoint(gfxgo.Pt(el.Text.X, baseY-1.0))
+					tm := gfxgo.Affine((ex.X-o.X)/ooxMMPerPt, (ex.Y-o.Y)/ooxMMPerPt, (ey.X-o.X)/ooxMMPerPt, (ey.Y-o.Y)/ooxMMPerPt, o.X, o.Y)
+					marks := b.pushClips(clipStack)
+					b.cb.WriteInvisibleActualText(tm, sizePt*ooxMMPerPt, actualText, gfxgo.Path{})
+					b.popClips(marks)
+				}
+				continue
+			}
+			if err := b.emitText(el.Text, cur, clipStack); err != nil {
 				return err
 			}
 		case ooxgo.SceneElementImage:
-			if err := b.withBlendMode(el.BlendMode, func(drawPB *ooxDirectPDFPageBuilder) error {
-				return drawPB.emitImage(el.Image, cur, clipStack)
-			}); err != nil {
+			if ooxIsNonNormalBlend(el.BlendMode) {
+				if el.Image == nil || el.Image.Bounds.Empty() {
+					continue
+				}
+				if _, ok := ooxDirectPDFBlendName(el.BlendMode); ok {
+					if err := b.withBlendMode(el.BlendMode, func(drawPB *ooxDirectPDFPageBuilder) error {
+						return drawPB.emitImage(el.Image, cur, clipStack)
+					}); err != nil {
+						return err
+					}
+					continue
+				}
+				mp := ooxCombineMatrix(cur.matrix, el.Image.Matrix)
+				eff := el.Image.Effects
+				if eff == nil {
+					eff = cur.effects
+				}
+				var rb gfxgo.Rect
+				if ooxDirectImageHas3D(el.Image) {
+					rb = ooxImage3DBoundsPt(el.Image, mp, eff)
+				} else {
+					rb = ooxEstimateEffectBoundsPt(el.Image.Bounds.Transform(mp), eff, mp)
+				}
+				if err := compositeNonNativeBlend(i, rb, clipStack); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := b.emitImage(el.Image, cur, clipStack); err != nil {
 				return err
 			}
 		}
@@ -3281,7 +3633,9 @@ func (b *ooxDirectPDFPageBuilder) resolveLocalFontSource(data []byte, idx int, f
 		return src
 	}
 	src := b.session.resolveFontSource(data, idx, family)
-	b.localFonts[ptrKey] = src
+	if src != nil {
+		b.localFonts[ptrKey] = src
+	}
 	return src
 }
 
@@ -3435,12 +3789,14 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 	if eff == nil {
 		eff = state.effects
 	}
-	if uri := strings.TrimSpace(t.LinkURI); uri != "" && t.Width > 0 && t.Height > 0 {
-		b.links = append(b.links, ooxDirectPDFPageLink{
-			rectPt:     gfxgo.RectXYWH(t.X, t.Y, t.Width, t.Height).Transform(matPt),
-			uri:        uri,
-			targetPage: -1,
-		})
+	if uri := strings.TrimSpace(t.LinkURI); uri != "" {
+		if linkRect := ooxDirectTextLinkRectPt(t, matPt); !linkRect.Empty() {
+			b.links = append(b.links, ooxDirectPDFPageLink{
+				rectPt:     linkRect,
+				uri:        uri,
+				targetPage: -1,
+			})
+		}
 	}
 	if t.Background != nil && t.Background.A > 0 && t.Width > 0 && t.Height > 0 {
 		bgClr := *t.Background
@@ -3489,7 +3845,15 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 	}
 	if !complexFill {
 		for _, g := range t.Glyphs {
+			if len(g.BitmapData) > 0 && (strings.EqualFold(strings.TrimSpace(g.BitmapFormat), "svg") || ooxIsSVGData(g.BitmapData)) {
+				complexFill = true
+				break
+			}
 			for _, cl := range g.ColorLayers {
+				if cl.LayerOp != ooxgo.ColorGlyphLayerOpPaint || cl.HasComposite || (cl.HasClipBox && !cl.ClipBox.Empty()) || !cl.ClipOutline.Empty() {
+					complexFill = true
+					break
+				}
 				if cl.Paint != nil && cl.Paint.Kind != ooxgo.ScenePaintNone {
 					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseForeground, t.Color, gfxgo.Identity())
 					if _, vis, native := ooxNativePDFScenePaint(tp, effOp); vis && !native {
@@ -3503,6 +3867,22 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 			}
 		}
 	}
+	mMM := b.ptToPDFMM.Mul(matPt)
+	sizeMM := sizePt * ooxMMPerPt
+	buildTextMatrix := func(xPt, yPt float64) gfxgo.Matrix {
+		o := mMM.TransformPoint(gfxgo.Pt(xPt, yPt))
+		ex := mMM.TransformPoint(gfxgo.Pt(xPt+1.0, yPt))
+		ey := mMM.TransformPoint(gfxgo.Pt(xPt, yPt-1.0))
+		tm := gfxgo.Affine(
+			(ex.X-o.X)/ooxMMPerPt, (ex.Y-o.Y)/ooxMMPerPt,
+			(ey.X-o.X)/ooxMMPerPt, (ey.Y-o.Y)/ooxMMPerPt,
+			o.X, o.Y,
+		)
+		if math.Abs(scaleX-1.0) > 1e-4 {
+			tm = tm.Mul(gfxgo.Scale(scaleX, 1.0))
+		}
+		return tm
+	}
 	complexStroke := t.Stroke != nil && t.Stroke.Paint.Kind != ooxgo.ScenePaintNone && t.Stroke.Paint.Kind != ooxgo.ScenePaintSolid && t.Stroke.Width > 0
 	if ooxHasActiveEffects(eff) || t.Emboss || t.Imprint || t.Vertical || complexFill || complexStroke {
 		tb := ooxDirectTextBoundsPt(t, matPt)
@@ -3511,9 +3891,16 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 		tcopy.Matrix = matPt
 		tcopy.Effects = eff
 		tcopy.Background = nil
-		return b.renderOffscreenAndDraw(rb, effOp, clips, []ooxgo.SceneElement{{Kind: ooxgo.SceneElementText, Text: &tcopy}})
+		if err := b.renderOffscreenAndDraw(rb, effOp, clips, []ooxgo.SceneElement{{Kind: ooxgo.SceneElementText, Text: &tcopy}}); err != nil {
+			return err
+		}
+		if actualText := ooxDirectGlyphsText(t.Text, t.Glyphs); actualText != "" {
+			marks := b.pushClips(clips)
+			b.cb.WriteInvisibleActualText(buildTextMatrix(t.X, baseY), sizeMM, actualText, gfxgo.Path{})
+			b.popClips(marks)
+		}
+		return nil
 	}
-	mMM := b.ptToPDFMM.Mul(matPt)
 	var strokeStyle *codecpdf.TextStrokeStyle
 	var outlineStrokePaint gfxgo.Paint
 	hasOutlineStroke := false
@@ -3561,6 +3948,8 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 		gyPt    float64
 		advPt   float64
 		isMark  bool
+		fontSrc *codecpdf.FontSource
+		gid     uint16
 	}
 	glyphs := t.Glyphs
 	layouts := make([]directGlyphLayout, len(glyphs))
@@ -3569,7 +3958,16 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 	measuredEnd := 0.0
 	for i := range glyphs {
 		g := &glyphs[i]
-		isMark := unicode.Is(unicode.Mn, g.Rune) || unicode.Is(unicode.Me, g.Rune)
+		fam := t.FontFamily
+		if g.FontFamily != "" {
+			fam = g.FontFamily
+		}
+		fontSrc := b.resolveLocalFontSource(g.FontData, g.FontIndex, fam)
+		gid := g.GID
+		if gid == 0 && g.Rune != 0 && fontSrc != nil && fontSrc.SFNT != nil {
+			gid = fontSrc.SFNT.GlyphIndex(g.Rune)
+		}
+		isMark := ooxFontIsMarkGlyph(b.resolveLocalFontOTMeta(fontSrc), gid, g.Rune)
 		if !isMark {
 			if seenBase {
 				spacingAcc += charSpacing
@@ -3590,6 +3988,8 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 			gyPt:    baseY - g.YOffset,
 			advPt:   advPt,
 			isMark:  isMark,
+			fontSrc: fontSrc,
+			gid:     gid,
 		}
 	}
 	lineW := t.Width
@@ -3604,21 +4004,6 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 	hasDecor := (lineW > 0 && (hasUnderline || t.Strikeout || t.DoubleStrike)) || (hasEmphasis && (len(glyphs) > 0 || noGlyphVisibleText))
 	if len(glyphs) == 0 && !noGlyphVisibleText && !hasDecor {
 		return nil
-	}
-	sizeMM := sizePt * ooxMMPerPt
-	buildTextMatrix := func(xPt, yPt float64) gfxgo.Matrix {
-		o := mMM.TransformPoint(gfxgo.Pt(xPt, yPt))
-		ex := mMM.TransformPoint(gfxgo.Pt(xPt+1.0, yPt))
-		ey := mMM.TransformPoint(gfxgo.Pt(xPt, yPt-1.0))
-		tm := gfxgo.Affine(
-			(ex.X-o.X)/ooxMMPerPt, (ex.Y-o.Y)/ooxMMPerPt,
-			(ey.X-o.X)/ooxMMPerPt, (ey.Y-o.Y)/ooxMMPerPt,
-			o.X, o.Y,
-		)
-		if math.Abs(scaleX-1.0) > 1e-4 {
-			tm = tm.Mul(gfxgo.Scale(scaleX, 1.0))
-		}
-		return tm
 	}
 	if noGlyphVisibleText {
 		plain := *t
@@ -3660,6 +4045,23 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 		textScopeOpen = true
 		textScopeEmitted = false
 	}
+	glyphActualText := func(g ooxgo.SceneGlyph) string {
+		if g.Cluster != "" {
+			return g.Cluster
+		}
+		if g.Rune != 0 {
+			return string(g.Rune)
+		}
+		return ""
+	}
+	glyphSkew := func(g ooxgo.SceneGlyph, fontSrc *codecpdf.FontSource) float64 {
+		wantItalic := t.Italic || g.Italic
+		fontIsItalic := g.FontItalic || (fontSrc != nil && fontSrc.Italic)
+		if wantItalic && !fontIsItalic {
+			return 0.22 * sizePt
+		}
+		return 0
+	}
 	for i := 0; i < len(glyphs); {
 		g := glyphs[i]
 		gl := layouts[i]
@@ -3667,29 +4069,35 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 		gyPt := gl.gyPt
 		if len(g.ColorLayers) > 0 {
 			closeNativeScope()
-			gm := gfxgo.Affine(sizePt*scaleX, 0, 0, -sizePt, gxPt, gyPt)
+			gm := gfxgo.Affine(sizePt*scaleX, 0, glyphSkew(g, gl.fontSrc), -sizePt, gxPt, gyPt)
 			for _, cl := range g.ColorLayers {
 				if cl.Outline.Empty() {
 					continue
 				}
 				lp := cl.Outline.Transform(gm)
+				layerAlpha := ooxClampOpacity(cl.Alpha)
 				var lPaint gfxgo.Paint
 				var okP bool
 				if cl.Paint != nil && cl.Paint.Kind != ooxgo.ScenePaintNone {
 					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseForeground, t.Color, gm)
 					var vis, native bool
-					lPaint, vis, native = ooxNativePDFScenePaint(tp, effOp)
+					lPaint, vis, native = ooxNativePDFScenePaint(tp, effOp*layerAlpha)
 					okP = vis && native
 				} else if cl.UseForeground {
-					lPaint, okP = fillPaint, hasFill
+					c := fillPaint.Color
+					c.A *= float32(layerAlpha)
+					lPaint, okP = gfxgo.Solid(c), hasFill && c.A > 1e-6
 				} else {
 					c := cl.Color
-					c.A *= float32(effOp)
+					c.A *= float32(effOp * layerAlpha)
 					lPaint, okP = gfxgo.Solid(c), c.A > 1e-6
 				}
 				if okP {
 					b.cb.RenderPath(lp, codecpdf.PathStyle{Fill: lPaint, HasFill: true, FillRule: gfxgo.FillNonZero}, mMM)
 				}
+			}
+			if txtStr := glyphActualText(g); txtStr != "" {
+				b.cb.WriteInvisibleActualText(buildTextMatrix(gxPt, gyPt), sizeMM, txtStr, gfxgo.Path{})
 			}
 			i++
 			continue
@@ -3727,20 +4135,60 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 					return err
 				}
 			}
+			emittedNativeText := false
+			if g.BitmapMetrics.DrawOutlines {
+				if gl.fontSrc != nil && gl.fontSrc.SFNT != nil {
+					upem := float64(gl.fontSrc.SFNT.UnitsPerEm())
+					advDesign := int32(math.Round(gl.advPt / (sizePt * scaleX) * upem))
+					openNativeScope()
+					fauxBold := 0.0
+					if (t.Bold || g.Bold) && !gl.fontSrc.Bold {
+						fauxBold = 0.025
+					}
+					fauxItalic := 0.0
+					if (t.Italic || g.Italic) && !gl.fontSrc.Italic {
+						fauxItalic = 0.22
+					}
+					b.cb.RenderGlyphs(gl.fontSrc, sizeMM, false, fillPaint, buildTextMatrix(gxPt, gyPt), fauxBold, fauxItalic, []codecpdf.TextGlyph{{
+						ID:       gl.gid,
+						Text:     glyphActualText(g),
+						XAdvance: advDesign,
+					}})
+					textScopeEmitted = true
+					closeNativeScope()
+					emittedNativeText = true
+				} else if outline, ok := g.GlyphOutline(); ok && !outline.Empty() {
+					gm := gfxgo.Affine(sizePt*scaleX, 0, glyphSkew(g, gl.fontSrc), -sizePt, gxPt, gyPt)
+					st := codecpdf.PathStyle{Fill: fillPaint, HasFill: hasFill, FillRule: gfxgo.FillNonZero}
+					if hasOutlineStroke {
+						miter := max(t.Stroke.MiterLimit, 4.0)
+						st.Stroke = outlineStrokePaint
+						st.HasStroke = true
+						st.Style = gfxgo.StrokeStyle{
+							Width:      max(t.Stroke.Width, 1e-4),
+							Cap:        t.Stroke.Cap,
+							Join:       t.Stroke.Join,
+							MiterLimit: &miter,
+						}
+					}
+					b.cb.RenderPath(outline.Transform(gm), st, mMM)
+				}
+			}
+			if !emittedNativeText {
+				if txtStr := glyphActualText(g); txtStr != "" {
+					b.cb.WriteInvisibleActualText(buildTextMatrix(gxPt, gyPt), sizeMM, txtStr, gfxgo.Path{})
+				}
+			}
 			i++
 			continue
 		}
-		fam := t.FontFamily
-		if g.FontFamily != "" {
-			fam = g.FontFamily
-		}
 		isBold := t.Bold || g.Bold
 		isItalic := t.Italic || g.Italic
-		fontSrc := b.resolveLocalFontSource(g.FontData, g.FontIndex, fam)
+		fontSrc := gl.fontSrc
 		if fontSrc == nil || fontSrc.SFNT == nil {
 			closeNativeScope()
 			if outline, ok := g.GlyphOutline(); ok && !outline.Empty() {
-				gm := gfxgo.Affine(sizePt*scaleX, 0, 0, -sizePt, gxPt, gyPt)
+				gm := gfxgo.Affine(sizePt*scaleX, 0, glyphSkew(g, fontSrc), -sizePt, gxPt, gyPt)
 				st := codecpdf.PathStyle{Fill: fillPaint, HasFill: hasFill, FillRule: gfxgo.FillNonZero}
 				if hasOutlineStroke {
 					miter := max(t.Stroke.MiterLimit, 4.0)
@@ -3754,6 +4202,9 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 					}
 				}
 				b.cb.RenderPath(outline.Transform(gm), st, mMM)
+			}
+			if txtStr := glyphActualText(g); txtStr != "" {
+				b.cb.WriteInvisibleActualText(buildTextMatrix(gxPt, gyPt), sizeMM, txtStr, gfxgo.Path{})
 			}
 			i++
 			continue
@@ -3771,24 +4222,12 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 			if math.Abs(curL.gyPt-runBaseY) > 1e-3 {
 				break
 			}
-			cFam := t.FontFamily
-			if cur.FontFamily != "" {
-				cFam = cur.FontFamily
-			}
 			cBold := t.Bold || cur.Bold
 			cItalic := t.Italic || cur.Italic
-			cSrc := b.resolveLocalFontSource(cur.FontData, cur.FontIndex, cFam)
-			if cSrc != fontSrc || cBold != isBold || cItalic != isItalic {
+			if curL.fontSrc != fontSrc || cBold != isBold || cItalic != isItalic {
 				break
 			}
-			gid := cur.GID
-			if gid == 0 && cur.Rune != 0 {
-				gid = fontSrc.SFNT.GlyphIndex(cur.Rune)
-			}
-			txtStr := cur.Cluster
-			if txtStr == "" && cur.Rune != 0 {
-				txtStr = string(cur.Rune)
-			}
+			txtStr := glyphActualText(cur)
 			advPt := curL.advPt
 			if i+1 < len(glyphs) {
 				nextG := glyphs[i+1]
@@ -3799,7 +4238,7 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 			}
 			advDesign := int32(math.Round(advPt / (sizePt * scaleX) * upem))
 			pdfGlyphs = append(pdfGlyphs, codecpdf.TextGlyph{
-				ID:       gid,
+				ID:       curL.gid,
 				Text:     txtStr,
 				XAdvance: advDesign,
 			})
@@ -3824,7 +4263,7 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 	if hasDecor {
 		thick := max(sizePt*0.065, 0.45)
 		baseDecorColor := t.Color
-		if baseDecorColor.A <= 1e-6 && t.Fill != nil && t.Fill.Kind == ooxgo.ScenePaintSolid {
+		if t.Fill != nil && t.Fill.Kind == ooxgo.ScenePaintSolid && t.Fill.Color.A > 1e-6 {
 			baseDecorColor = t.Fill.Color
 		}
 		if hasUnderline && lineW > 0 {

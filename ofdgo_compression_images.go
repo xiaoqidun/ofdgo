@@ -1141,13 +1141,13 @@ func (v *compressionImages) markPatternOriginal(pattern *Pattern, seenPatterns m
 		v.markResourceOriginal(pattern.CellContent.Thumbnail)
 	}
 	for member := range pattern.CellContent.objects() {
-		v.markObjectOriginal(member, seenPatterns, seenComposites)
+		v.markObjectOriginal(member, nil, seenPatterns, seenComposites)
 	}
 }
 
 // markObjectOriginal 递归标记图形对象及其关联底纹与复合图元中的图像保留原图尺寸
-// 入参: object 图形对象, seenPatterns 已访问底纹集合, seenComposites 已访问复合图元集合
-func (v *compressionImages) markObjectOriginal(object GraphicObject, seenPatterns map[*Pattern]bool, seenComposites map[*CompositeGraphicUnit]bool) {
+// 入参: object 图形对象, defaults 继承的默认绘制参数, seenPatterns 已访问底纹集合, seenComposites 已访问复合图元集合
+func (v *compressionImages) markObjectOriginal(object GraphicObject, defaults *DrawParam, seenPatterns map[*Pattern]bool, seenComposites map[*CompositeGraphicUnit]bool) {
 	switch object.Type {
 	case "ImageObject":
 		if img := object.ImageObject; img != nil {
@@ -1164,12 +1164,12 @@ func (v *compressionImages) markObjectOriginal(object GraphicObject, seenPattern
 			if pathObj.StrokeColor != nil && pathObj.StrokeColor.Pattern != nil {
 				v.markPatternOriginal(pathObj.StrokeColor.Pattern, seenPatterns, seenComposites)
 			}
-			if defaults := v.renderer.drawParamDefaults(pathObj.DrawParam, nil); defaults != nil {
-				if defaults.FillColor != nil && defaults.FillColor.Pattern != nil {
-					v.markPatternOriginal(defaults.FillColor.Pattern, seenPatterns, seenComposites)
+			if resolved := v.renderer.drawParamDefaults(pathObj.DrawParam, defaults); resolved != nil {
+				if resolved.FillColor != nil && resolved.FillColor.Pattern != nil {
+					v.markPatternOriginal(resolved.FillColor.Pattern, seenPatterns, seenComposites)
 				}
-				if defaults.StrokeColor != nil && defaults.StrokeColor.Pattern != nil {
-					v.markPatternOriginal(defaults.StrokeColor.Pattern, seenPatterns, seenComposites)
+				if resolved.StrokeColor != nil && resolved.StrokeColor.Pattern != nil {
+					v.markPatternOriginal(resolved.StrokeColor.Pattern, seenPatterns, seenComposites)
 				}
 			}
 		}
@@ -1181,25 +1181,36 @@ func (v *compressionImages) markObjectOriginal(object GraphicObject, seenPattern
 			if textObj.StrokeColor != nil && textObj.StrokeColor.Pattern != nil {
 				v.markPatternOriginal(textObj.StrokeColor.Pattern, seenPatterns, seenComposites)
 			}
-			if defaults := v.renderer.drawParamDefaults(textObj.DrawParam, nil); defaults != nil {
-				if defaults.FillColor != nil && defaults.FillColor.Pattern != nil {
-					v.markPatternOriginal(defaults.FillColor.Pattern, seenPatterns, seenComposites)
+			if resolved := v.renderer.drawParamDefaults(textObj.DrawParam, defaults); resolved != nil {
+				if resolved.FillColor != nil && resolved.FillColor.Pattern != nil {
+					v.markPatternOriginal(resolved.FillColor.Pattern, seenPatterns, seenComposites)
 				}
-				if defaults.StrokeColor != nil && defaults.StrokeColor.Pattern != nil {
-					v.markPatternOriginal(defaults.StrokeColor.Pattern, seenPatterns, seenComposites)
+				if resolved.StrokeColor != nil && resolved.StrokeColor.Pattern != nil {
+					v.markPatternOriginal(resolved.StrokeColor.Pattern, seenPatterns, seenComposites)
 				}
 			}
 		}
 	case "CompositeObject":
-		if comp := object.CompositeObject; comp != nil && comp.ResourceID != "" {
-			unit := v.renderer.compositeDefinition(comp.ResourceID)
-			if unit == nil || seenComposites[unit] {
-				return
+		if comp := object.CompositeObject; comp != nil {
+			resolved := v.renderer.drawParamDefaults(comp.DrawParam, defaults)
+			if resolved != nil {
+				if resolved.FillColor != nil && resolved.FillColor.Pattern != nil {
+					v.markPatternOriginal(resolved.FillColor.Pattern, seenPatterns, seenComposites)
+				}
+				if resolved.StrokeColor != nil && resolved.StrokeColor.Pattern != nil {
+					v.markPatternOriginal(resolved.StrokeColor.Pattern, seenPatterns, seenComposites)
+				}
 			}
-			seenComposites[unit] = true
-			v.markResourceOriginal(unit.Thumbnail, unit.Substitution)
-			for child := range unit.objects() {
-				v.markObjectOriginal(child, seenPatterns, seenComposites)
+			if comp.ResourceID != "" {
+				unit := v.renderer.compositeDefinition(comp.ResourceID)
+				if unit == nil || seenComposites[unit] {
+					return
+				}
+				seenComposites[unit] = true
+				v.markResourceOriginal(unit.Thumbnail, unit.Substitution)
+				for child := range unit.objects() {
+					v.markObjectOriginal(child, resolved, seenPatterns, seenComposites)
+				}
 			}
 		}
 	}

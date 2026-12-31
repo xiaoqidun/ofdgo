@@ -1642,19 +1642,16 @@ func finishPendingImport(ctx context.Context, importer *ofdgo.Importer) (*ofdgo.
 }
 
 // lookupOutputFormat 按格式标识或常见别名查找标准输出格式描述
-// 入参: value 格式标识或别名(jpeg/openxps/htm)
+// 入参: value 格式标识或别名
 // 返回: ofdgo.OutputFormat 输出格式描述, bool 是否支持
 func lookupOutputFormat(value string) (ofdgo.OutputFormat, bool) {
-	switch value = strings.ToLower(strings.TrimSpace(value)); value {
-	case "jpeg":
-		value = ofdgo.FormatJPG
-	case "openxps":
-		value = ofdgo.FormatOXPS
-	case "htm":
-		value = ofdgo.FormatHTML
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || strings.HasPrefix(trimmed, ".") {
+		return ofdgo.OutputFormat{}, false
 	}
+	normalized := ofdgo.NormalizeFormat(trimmed)
 	for _, format := range ofdgo.OutputFormats() {
-		if format.Value == value {
+		if format.Value == normalized {
 			return format, true
 		}
 	}
@@ -3215,7 +3212,7 @@ func cloneWebUIHTMLOptions(options ofdgo.HTMLOptions) ofdgo.HTMLOptions {
 // 返回: ofdgo.ContentMode 内容形态, error 参数错误
 func contentModeFromJS(value platformValue) (ofdgo.ContentMode, error) {
 	if value.Type() != platformTypeString {
-		return ofdgo.ContentModeVector, fmt.Errorf("invalid contentMode option")
+		return ofdgo.ContentModeVector, fmt.Errorf("内容形态选项无效")
 	}
 	switch strings.ToLower(strings.TrimSpace(value.String())) {
 	case "", "vector":
@@ -3227,7 +3224,7 @@ func contentModeFromJS(value platformValue) (ofdgo.ContentMode, error) {
 	case "mono":
 		return ofdgo.ContentModeMono, nil
 	default:
-		return ofdgo.ContentModeVector, fmt.Errorf("invalid contentMode %q", value.String())
+		return ofdgo.ContentModeVector, fmt.Errorf("不支持的内容形态%q", value.String())
 	}
 }
 
@@ -5562,7 +5559,7 @@ func remapPPTXPageIndices(ctx context.Context, input *ofdgo.Input, password []by
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("selected pages are excluded by PPTX import options")
+		return nil, fmt.Errorf("所选页面已被PPTX导入选项过滤")
 	}
 	return validateBounds(out)
 }
@@ -8226,19 +8223,19 @@ func (s *session) validateOOXImportForExport(opts exportOptions) error {
 		return fmt.Errorf("ofd document is not opened")
 	}
 	if (s.editing || s.editor != nil) && (opts.hasSkipHiddenSlides || opts.hasOOXImport) {
-		return fmt.Errorf("cannot apply Office import options in edit mode")
+		return fmt.Errorf("编辑模式下无法应用Office导入选项")
 	}
 	if s.sourceFormat != ofdgo.FormatDOCX && opts.hasOOXImport && (strings.TrimSpace(opts.ooxImport.RevisionMode) != "" || opts.ooxImport.ShowComments != nil) {
-		return fmt.Errorf("DOCX import options require an unedited DOCX source")
+		return fmt.Errorf("DOCX导入选项仅适用于未编辑的DOCX源文档")
 	}
 	if s.sourceFormat != ofdgo.FormatPPTX && ((opts.hasSkipHiddenSlides && opts.skipHiddenSlides) || (opts.hasOOXImport && opts.ooxImport.IncludeNotesSlides)) {
-		return fmt.Errorf("PPTX import options require an unedited PPTX source")
+		return fmt.Errorf("PPTX导入选项仅适用于未编辑的PPTX源文档")
 	}
 	if s.sourceFormat != ofdgo.FormatXLSX && opts.hasOOXImport && (opts.ooxImport.ExcelFitToWidth > 0 || opts.ooxImport.ExcelAutoLandscape || opts.ooxImport.ExcelShowGridLines != nil || opts.ooxImport.ExcelEvaluateAutoFilter || opts.ooxImport.ExcelEvaluateFormulasOnOpen || opts.ooxImport.ExcelSheetLayout != ofdgo.OOXSheetLayoutAuto || len(opts.ooxImport.SheetFilter) > 0) {
 		return fmt.Errorf("XLSX导入选项仅适用于未编辑的XLSX源文档")
 	}
 	if s.ooxImportOptionsChanged(opts) && !s.canConvertOOXSource() {
-		return fmt.Errorf("cannot apply changed Office import options without original unedited source")
+		return fmt.Errorf("缺少原始未编辑源文档，无法应用变更后的Office导入选项")
 	}
 	return nil
 }
@@ -17095,7 +17092,7 @@ func (e *businessEngine) exportVersion(args []platformValue) (any, error) {
 				return nil, modeErr
 			}
 			if mode != ofdgo.ContentModeVector {
-				return nil, fmt.Errorf("version export does not support raster contentMode")
+				return nil, fmt.Errorf("导出历史版本不支持纯图、灰度或黑白模式")
 			}
 		}
 	}
@@ -19477,11 +19474,11 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 		keepPwd = e.effectiveKeepPassword()
 	}
 	if len(saveOpts.outputPassword) == 0 && saveOpts.keepPassword && !ofdEncrypted && len(keepPwd) == 0 && sourceCertOnly {
-		return nil, fmt.Errorf("cannot preserve Office X.509 certificate encryption when saving as OFD")
+		return nil, fmt.Errorf("另存为OFD时无法保留Office证书加密")
 	}
 	if e.currentEditor == nil {
 		if e.currentSession == nil {
-			return nil, fmt.Errorf("ofd document is not opened")
+			return nil, fmt.Errorf("文档尚未打开")
 		}
 		sourceInput := e.currentSession.sourceInput
 		sourceFormat := e.currentSession.sourceFormat
@@ -19490,10 +19487,10 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 			sourceFormat = e.source.format
 		}
 		if sourceFormat != ofdgo.FormatDOCX && saveOpts.hasOOXImport && (strings.TrimSpace(saveOpts.ooxImport.RevisionMode) != "" || saveOpts.ooxImport.ShowComments != nil) {
-			return nil, fmt.Errorf("DOCX import options require an unedited DOCX source")
+			return nil, fmt.Errorf("DOCX导入选项仅适用于未编辑的DOCX源文档")
 		}
 		if sourceFormat != ofdgo.FormatPPTX && ((saveOpts.hasSkipHiddenSlides && saveOpts.skipHiddenSlides) || (saveOpts.hasOOXImport && saveOpts.ooxImport.IncludeNotesSlides)) {
-			return nil, fmt.Errorf("PPTX import options require an unedited PPTX source")
+			return nil, fmt.Errorf("PPTX导入选项仅适用于未编辑的PPTX源文档")
 		}
 		if sourceFormat != ofdgo.FormatXLSX && saveOpts.hasOOXImport && (saveOpts.ooxImport.ExcelFitToWidth > 0 || saveOpts.ooxImport.ExcelAutoLandscape || saveOpts.ooxImport.ExcelShowGridLines != nil || saveOpts.ooxImport.ExcelEvaluateAutoFilter || saveOpts.ooxImport.ExcelEvaluateFormulasOnOpen || saveOpts.ooxImport.ExcelSheetLayout != ofdgo.OOXSheetLayoutAuto || len(saveOpts.ooxImport.SheetFilter) > 0) {
 			return nil, fmt.Errorf("XLSX导入选项仅适用于未编辑的XLSX源文档")
@@ -19501,7 +19498,7 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 		importChanged := e.currentSession.ooxImportOptionsChanged(saveOpts)
 		if importChanged {
 			if sourceInput == nil || !isOOXFormat(sourceFormat) {
-				return nil, fmt.Errorf("cannot apply changed Office import options without original Office source")
+				return nil, fmt.Errorf("缺少原始Office源文档，无法应用变更后的Office导入选项")
 			}
 			return e.saveSourceCompressed(sourceInput, sourceFormat, args, options.Compression, saveOpts)
 		}
@@ -19532,7 +19529,7 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 		return e.saveEditor(editor, args)
 	}
 	if saveOpts.hasSkipHiddenSlides || saveOpts.hasOOXImport || (e.currentSession != nil && e.currentSession.ooxImportOptionsChanged(saveOpts)) {
-		return nil, fmt.Errorf("cannot apply Office import options in edit mode")
+		return nil, fmt.Errorf("编辑模式下无法应用Office导入选项")
 	}
 	editor := e.currentEditor
 	mismatch, err := e.editorTargetMismatch()
@@ -19607,13 +19604,13 @@ func (e *businessEngine) saveRasterOFD(editor *ofdgo.Editor, args []platformValu
 				methods = []string{ofdEnc.Method}
 			}
 			if len(methods) > 0 && !slices.Contains(methods, "1.1.1") {
-				return nil, fmt.Errorf("cannot preserve certificate encryption when saving raster OFD")
+				return nil, fmt.Errorf("纯图模式保存OFD时无法保留证书加密")
 			}
-			return nil, fmt.Errorf("cannot preserve encryption without a password when saving raster OFD")
+			return nil, fmt.Errorf("缺少口令，纯图模式保存OFD时无法保留加密")
 		}
 	} else if !ofdEnc.Encrypted && len(outPwd) == 0 && keepPassword {
 		if len(keepPwd) == 0 && sourceCertOnly {
-			return nil, fmt.Errorf("cannot preserve Office X.509 certificate encryption when saving as OFD")
+			return nil, fmt.Errorf("另存为OFD时无法保留Office证书加密")
 		}
 		if len(keepPwd) > 0 {
 			outPwd = slices.Clone(keepPwd)
@@ -19894,7 +19891,7 @@ func (e *businessEngine) saveEditor(editor *ofdgo.Editor, args []platformValue) 
 		keepPwd = e.effectiveKeepPassword()
 	}
 	if len(outPwd) == 0 && keepPassword && !editor.Encryption().Encrypted && len(keepPwd) == 0 && sourceCertOnly {
-		return nil, fmt.Errorf("cannot preserve Office X.509 certificate encryption when saving as OFD")
+		return nil, fmt.Errorf("另存为OFD时无法保留Office证书加密")
 	}
 	if len(outPwd) == 0 && keepPassword && !editor.Encryption().Encrypted && len(keepPwd) > 0 {
 		outPwd = slices.Clone(keepPwd)

@@ -278,6 +278,8 @@ func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrint
 // installSystemPrinter 向本机系统添加或更新虚拟打印机队列，权限不足时按需拉起自身特权执行
 // 返回: virtualPrinterStatus 最新虚拟打印状态, error 安装错误
 func (h *host) installSystemPrinter() (virtualPrinterStatus, error) {
+	h.printerOpMu.Lock()
+	defer h.printerOpMu.Unlock()
 	h.printerMu.Lock()
 	srv := h.printerServer
 	h.printerMu.Unlock()
@@ -312,6 +314,8 @@ func (h *host) installSystemPrinter() (virtualPrinterStatus, error) {
 // uninstallSystemPrinter 从本机系统移除虚拟打印机队列，权限不足时按需拉起自身特权执行
 // 返回: virtualPrinterStatus 最新虚拟打印状态, error 移除错误
 func (h *host) uninstallSystemPrinter() (virtualPrinterStatus, error) {
+	h.printerOpMu.Lock()
+	defer h.printerOpMu.Unlock()
 	err := printer.UninstallSystemPrinter()
 	if errors.Is(err, printer.ErrElevationRequired) {
 		err = runElevated(elevatedRequest{Action: "printer.uninstall"})

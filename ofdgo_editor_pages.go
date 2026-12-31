@@ -1051,13 +1051,6 @@ func (e *Editor) CropPagesByMarginsContext(ctx context.Context, pages []int, top
 // 返回: error 错误信息
 func (e *Editor) rotateSinglePage(page, turn int, cache map[pageTemplateTransformKey]string, destTargets map[string]Matrix) error {
 	defer e.bindPageIndex(page)()
-	stamps, err := e.PageSignatureStampCapabilities(page)
-	if err != nil {
-		return err
-	}
-	if len(stamps) > 0 {
-		return fmt.Errorf("cannot rotate page %d containing signature stamps", page+1)
-	}
 	content, err := e.page(page)
 	if err != nil {
 		return err
@@ -1093,13 +1086,6 @@ func (e *Editor) rotateSinglePage(page, turn int, cache map[pageTemplateTransfor
 // 返回: error 错误信息
 func (e *Editor) cropSinglePage(page int, cropBox Box, cache map[pageTemplateTransformKey]string, destTargets map[string]Matrix) error {
 	defer e.bindPageIndex(page)()
-	stamps, err := e.PageSignatureStampCapabilities(page)
-	if err != nil {
-		return err
-	}
-	if len(stamps) > 0 {
-		return fmt.Errorf("cannot crop page %d containing signature stamps", page+1)
-	}
 	content, err := e.page(page)
 	if err != nil {
 		return err
@@ -1185,10 +1171,155 @@ func (e *Editor) applyPageTransform(page int, content *PageContent, matrix Matri
 			return err
 		}
 	}
+	var clampBox *Box
+	if clamp {
+		clampBox = &newPhys
+	}
+	if err := e.transformPageSignatureStamps(context.Background(), page, matrix, clampBox); err != nil {
+		return err
+	}
 	if targetID := editorResourceID(content.ID); targetID != "" && matrix != IdentityMatrix() {
 		destTargets[targetID] = matrix
 	}
 	return nil
+}
+
+// transformPageSignatureStamps 同步按页面仿射矩阵变换关联签章外观的Boundary与Clip属性，裁剪模式下自动裁交或移除越界印章
+// 入参: ctx 取消上下文, page 零基页码, matrix 页面仿射矩阵, clampBox 可选页面物理裁剪边界
+// 返回: error 读取或提交错误
+func (e *Editor) transformPageSignatureStamps(ctx context.Context, page int, matrix Matrix, clampBox *Box) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if matrix == IdentityMatrix() && clampBox == nil {
+		return nil
+	}
+	if e.source == nil || e.source.document == nil || e.source.document.Signatures == "" {
+		return nil
+	}
+	reader, err := e.readerContext(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	doc, err := reader.docContext(ctx)
+	if err != nil {
+		return err
+	}
+	if page < 0 || page >= len(doc.Pages.Page) {
+		return fmt.Errorf("page index %d out of range", page)
+	}
+	if doc.Signatures == "" {
+		return nil
+	}
+	listName, listData, _, entries, err := e.loadSignatureStampContext(ctx, reader, doc)
+	if err != nil || len(entries) == 0 {
+		return err
+	}
+	pageID := doc.Pages.Page[page].ID
+	changes := make(map[string][]byte)
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		sigPath := reader.resolvePackagePath(signatureRefPath(listName, entry.BaseLoc))
+		sigData, rErr := reader.readFileViewContext(ctx, sigPath)
+		if rErr != nil {
+			return rErr
+		}
+		root, pErr := parseEditorXMLContext(ctx, sigData)
+		if pErr != nil {
+			return pErr
+		}
+		info := root.child("SignedInfo")
+		if info == nil {
+			continue
+		}
+		var patches []editorXMLPatch
+		for _, node := range info.children {
+			if !node.matchesOFD("StampAnnot") || !sameResourceID(node.attr("PageRef"), pageID) {
+				continue
+			}
+			origBox, bErr := parseSignatureStampBox(node.attr("Boundary"))
+			if bErr != nil {
+				return bErr
+			}
+			newBox := matrix.TransformBox(origBox)
+			var newAbsClip Box
+			hasClip := false
+			if clipAttr := node.attr("Clip"); clipAttr != "" {
+				origClip, cErr := parseSignatureStampBox(clipAttr)
+				if cErr != nil {
+					return cErr
+				}
+				origAbsClip := Box{X: origBox.X + origClip.X, Y: origBox.Y + origClip.Y, W: origClip.W, H: origClip.H}
+				newAbsClip = matrix.TransformBox(origAbsClip)
+				hasClip = true
+			}
+			visible := newBox
+			if hasClip {
+				visible = newAbsClip
+			}
+			if clampBox != nil {
+				if !boxesIntersect(visible, *clampBox) {
+					patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
+					continue
+				}
+				if !boxContainedInAny(visible, []Box{*clampBox}) {
+					ix0 := math.Max(visible.X, clampBox.X)
+					iy0 := math.Max(visible.Y, clampBox.Y)
+					ix1 := math.Min(visible.X+visible.W, clampBox.X+clampBox.W)
+					iy1 := math.Min(visible.Y+visible.H, clampBox.Y+clampBox.H)
+					if ix1 <= ix0 || iy1 <= iy0 {
+						patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
+						continue
+					}
+					newAbsClip = Box{X: ix0, Y: iy0, W: ix1 - ix0, H: iy1 - iy0}
+					hasClip = true
+				}
+			}
+			if !signatureWriteBoxValid(newBox) {
+				return fmt.Errorf("invalid signature appearance boundary")
+			}
+			patch, aErr := editorXMLAttributePatch(sigData, node, "Boundary", signatureWriteBox(newBox))
+			if aErr != nil {
+				return aErr
+			}
+			if hasClip {
+				cx0 := math.Max(0, newAbsClip.X-newBox.X)
+				cy0 := math.Max(0, newAbsClip.Y-newBox.Y)
+				cx1 := math.Min(newBox.W, newAbsClip.X+newAbsClip.W-newBox.X)
+				cy1 := math.Min(newBox.H, newAbsClip.Y+newAbsClip.H-newBox.Y)
+				relClip := Box{X: cx0, Y: cy0, W: cx1 - cx0, H: cy1 - cy0}
+				var clipVal *string
+				if !(relClip.X <= 1e-9 && relClip.Y <= 1e-9 && math.Abs(relClip.W-newBox.W) <= 1e-9 && math.Abs(relClip.H-newBox.H) <= 1e-9) {
+					encoded := signatureWriteBox(relClip)
+					clipVal = &encoded
+				}
+				header := *node
+				header.start, header.open, header.end = 0, len(patch.data), -1
+				if node.open == node.end {
+					header.end = header.open
+				}
+				clipPatch, cErr := editorXMLAttributeChange(patch.data, &header, "Clip", clipVal)
+				if cErr != nil {
+					return cErr
+				}
+				patch.data = clipPatch.data
+			}
+			patches = append(patches, patch)
+		}
+		if len(patches) > 0 {
+			changes[entry.ID] = editorPatchXML(sigData, patches)
+		}
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	return e.commitSignatureStampChanges(ctx, reader, listName, listData, changes, "")
 }
 
 // pruneCroppedPageContent 物理移除完全落在新页面物理区域外的对象与注解，并对部分越界对象施加页面边界裁剪

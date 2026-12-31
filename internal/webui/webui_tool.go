@@ -41,8 +41,8 @@ func toolPaperFromJS(raw platformValue) ofdgo.PaperOptions {
 		return ofdgo.PaperOptions{}
 	}
 	opts := ofdgo.PaperOptions{
-		Preset:    optionalString(raw.Get("preset")),
-		Direction: optionalString(raw.Get("direction")),
+		Preset:    ofdgo.PaperPreset(optionalString(raw.Get("preset"))),
+		Direction: ofdgo.PaperDirection(optionalString(raw.Get("direction"))),
 	}
 	if v := raw.Get("width"); v.Type() == platformTypeNumber {
 		opts.Width = v.Float()
@@ -98,9 +98,10 @@ func toolFilesToJS(files []toolFileOutput) []any {
 	return out
 }
 
-// toolRendererOptions 收集当前引擎已注册的字体目录与批量字体供拼拆渲染复用
-// 返回: []ofdgo.RendererOption 渲染器字体选项列表
-func (e *businessEngine) toolRendererOptions() []ofdgo.RendererOption {
+// toolRendererOptions 收集当前引擎与会话已注册的字体目录、字体文件系统及渲染后端供拼拆复用
+// 入参: backends 可选显式渲染后端覆盖
+// 返回: []ofdgo.RendererOption 渲染器配置选项列表
+func (e *businessEngine) toolRendererOptions(backends *ofdgo.RenderBackends) []ofdgo.RendererOption {
 	var opts []ofdgo.RendererOption
 	if len(e.fontDirs) > 0 {
 		opts = append(opts, ofdgo.WithFontDirs(e.fontDirs...))
@@ -108,7 +109,39 @@ func (e *businessEngine) toolRendererOptions() []ofdgo.RendererOption {
 	if e.batchFontFS != nil {
 		opts = append(opts, ofdgo.WithFontFS(e.batchFontFS))
 	}
+	if e.currentSession != nil && e.currentSession.Renderer != nil {
+		dirs, sources := e.currentSession.Renderer.FontSources()
+		if len(dirs) > 0 {
+			opts = append(opts, ofdgo.WithFontDirs(dirs...))
+		}
+		if len(sources) > 0 {
+			opts = append(opts, ofdgo.WithFontFS(sources...))
+		}
+	}
+	if backends != nil {
+		opts = append(opts, ofdgo.WithRenderBackends(*backends))
+	}
 	return opts
+}
+
+// toolRenderBackends 解析前端传入或当前会话选定的渲染后端组合
+// 入参: settings 前端配置对象
+// 返回: *ofdgo.RenderBackends 渲染后端指针, error 后端名称错误
+func (e *businessEngine) toolRenderBackends(settings platformValue) (*ofdgo.RenderBackends, error) {
+	if !isNilValue(settings) && settings.Type() == platformTypeObject {
+		if name := optionalString(settings.Get("backend")); name != "" {
+			b, err := ofdgo.NewRenderBackends(name)
+			if err != nil {
+				return nil, fmt.Errorf("不支持的渲染后端%q", name)
+			}
+			return &b, nil
+		}
+	}
+	if e.currentSession != nil && e.currentSession.Renderer != nil {
+		b := e.currentSession.Renderer.Backends()
+		return &b, nil
+	}
+	return nil, nil
 }
 
 // toolOptionalInt 读取可选整数字段，缺省、非数字或非有限值时返回默认值
@@ -164,7 +197,7 @@ func (e *businessEngine) toolCredentialsFromJS(credVal platformValue) (*ofdgo.Cr
 		return nil, nil
 	}
 	if credVal.Type() != platformTypeObject {
-		return nil, fmt.Errorf("invalid credentials object")
+		return nil, fmt.Errorf("凭据参数格式无效")
 	}
 	cred, err := e.credentialsFromJS(credVal)
 	if err != nil {
@@ -208,7 +241,7 @@ func toolDiagnosticsToJS(list []ofdgo.Diagnostic) []any {
 // 返回: any 探测结果对象, error 探测或取消错误
 func (e *businessEngine) toolProbe(args []platformValue) (any, error) {
 	if len(args) < 1 || isNilValue(args[0]) {
-		return nil, fmt.Errorf("missing probe input")
+		return nil, fmt.Errorf("缺少待探测的输入文件")
 	}
 	input, err := e.inputFromValue(args[0])
 	if err != nil {
@@ -263,7 +296,7 @@ func (e *businessEngine) toolProbe(args []platformValue) (any, error) {
 // 返回: any 缩略图字节与MIME, error 渲染或取消错误
 func (e *businessEngine) toolThumb(args []platformValue) (any, error) {
 	if len(args) < 2 || isNilValue(args[0]) {
-		return nil, fmt.Errorf("missing thumb arguments")
+		return nil, fmt.Errorf("缺少缩略图渲染参数")
 	}
 	input, err := e.inputFromValue(args[0])
 	if err != nil {
@@ -271,18 +304,26 @@ func (e *businessEngine) toolThumb(args []platformValue) (any, error) {
 	}
 	defer input.Close()
 	if args[1].Type() != platformTypeNumber {
-		return nil, fmt.Errorf("invalid page index")
+		return nil, fmt.Errorf("页码参数无效")
 	}
 	pageFloat := args[1].Float()
 	if math.IsNaN(pageFloat) || math.IsInf(pageFloat, 0) || pageFloat != math.Trunc(pageFloat) || pageFloat < 0 || pageFloat > float64(math.MaxInt32) {
-		return nil, fmt.Errorf("invalid page index %v", pageFloat)
+		return nil, fmt.Errorf("页码参数%v超出范围", pageFloat)
 	}
 	pageIndex := int(pageFloat)
+	var thumbSettings platformValue
+	if len(args) > 2 {
+		thumbSettings = args[2]
+	}
+	backends, err := e.toolRenderBackends(thumbSettings)
+	if err != nil {
+		return nil, err
+	}
 	opts := ofdgo.ThumbOptions{
 		MaxSide:         200,
 		Runtime:         e.runtime,
 		Compatibility:   e.compatibility,
-		RendererOptions: e.toolRendererOptions(),
+		RendererOptions: e.toolRendererOptions(backends),
 	}
 	if len(args) > 2 && !isNilValue(args[2]) && args[2].Type() == platformTypeObject {
 		s := args[2]
@@ -314,7 +355,7 @@ func (e *businessEngine) toolThumb(args []platformValue) (any, error) {
 // 返回: any 合并结果字节与统计, error 合并或取消错误
 func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
 	if len(args) < 2 || !isArrayValue(args[0]) {
-		return nil, fmt.Errorf("missing merge arguments")
+		return nil, fmt.Errorf("缺少合并参数")
 	}
 	itemsArg := args[0]
 	settings := args[1]
@@ -329,11 +370,11 @@ func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
 	for i := range count {
 		entry := itemsArg.Index(i)
 		if isNilValue(entry) || entry.Type() != platformTypeObject {
-			return nil, fmt.Errorf("item %d: invalid merge item", i+1)
+			return nil, fmt.Errorf("第%d个合并项参数无效", i+1)
 		}
 		input, err := e.inputFromValue(entry.Get("input"))
 		if err != nil {
-			return nil, fmt.Errorf("item %d: %w", i+1, err)
+			return nil, fmt.Errorf("第%d个合并项读取失败：%w", i+1, err)
 		}
 		cleanups = append(cleanups, func() { _ = input.Close() })
 		item := ofdgo.MergeItem{
@@ -356,18 +397,23 @@ func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
 		}
 		items[i] = item
 	}
+	backends, err := e.toolRenderBackends(settings)
+	if err != nil {
+		return nil, err
+	}
 	opts := ofdgo.MergeOptions{
 		OutputFormat:    ofdgo.FormatOFD,
 		Runtime:         e.runtime,
 		Compatibility:   e.compatibility,
-		RendererOptions: e.toolRendererOptions(),
+		Backends:        backends,
+		RendererOptions: e.toolRendererOptions(backends),
 	}
 	if !isNilValue(settings) && settings.Type() == platformTypeObject {
 		if v := optionalString(settings.Get("format")); v != "" {
 			opts.OutputFormat = v
 		}
-		opts.Structure = optionalString(settings.Get("structure"))
-		opts.OutlineMode = optionalString(settings.Get("outlineMode"))
+		opts.Structure = ofdgo.MergeStructure(optionalString(settings.Get("structure")))
+		opts.OutlineMode = ofdgo.MergeOutlineMode(optionalString(settings.Get("outlineMode")))
 		opts.Paper = toolPaperFromJS(settings.Get("paper"))
 		opts.PadEvenPages = optionalBool(settings.Get("padEvenPages"))
 		opts.ContinuousPageNumbers = optionalBool(settings.Get("continuousPageNumbers"))
@@ -376,7 +422,7 @@ func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
 		if v := settings.Get("fontMode"); v.Type() == platformTypeNumber {
 			f := v.Float()
 			if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 0 || f > float64(ofdgo.FontExternal) {
-				return nil, fmt.Errorf("invalid font mode %v", f)
+				return nil, fmt.Errorf("字体处理模式%v无效", f)
 			}
 			opts.FontMode = ofdgo.FontMode(int(f))
 		}
@@ -400,7 +446,7 @@ func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
 			for i := 0; i < planVal.Length(); i++ {
 				sp := planVal.Index(i)
 				if isNilValue(sp) || sp.Type() != platformTypeObject {
-					return nil, fmt.Errorf("invalid pagePlan entry %d", i)
+					return nil, fmt.Errorf("第%d条页面编排参数无效", i+1)
 				}
 				plan[i] = ofdgo.MergePageSpec{
 					ItemIndex: toolOptionalInt(sp.Get("itemIndex"), 0),
@@ -438,7 +484,7 @@ func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
 // 返回: any 预算计划或拆分产出文件集合, error 拆分或取消错误
 func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
 	if len(args) < 2 || isNilValue(args[0]) {
-		return nil, fmt.Errorf("missing split arguments")
+		return nil, fmt.Errorf("缺少拆分参数")
 	}
 	input, err := e.inputFromValue(args[0])
 	if err != nil {
@@ -446,14 +492,19 @@ func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
 	}
 	defer input.Close()
 	settings := args[1]
+	backends, err := e.toolRenderBackends(settings)
+	if err != nil {
+		return nil, err
+	}
 	opts := ofdgo.SplitOptions{
 		Runtime:         e.runtime,
 		Compatibility:   e.compatibility,
-		RendererOptions: e.toolRendererOptions(),
+		Backends:        backends,
+		RendererOptions: e.toolRendererOptions(backends),
 	}
 	var planOnly, archive bool
 	if !isNilValue(settings) && settings.Type() == platformTypeObject {
-		opts.Mode = optionalString(settings.Get("mode"))
+		opts.Mode = ofdgo.SplitMode(optionalString(settings.Get("mode")))
 		opts.Name = optionalString(settings.Get("name"))
 		opts.InputFormat = optionalString(settings.Get("inputFormat"))
 		opts.OutputFormat = optionalString(settings.Get("format"))
@@ -464,7 +515,7 @@ func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
 		if mbVal := settings.Get("maxMB"); mbVal.Type() == platformTypeNumber {
 			mb := mbVal.Float()
 			if math.IsNaN(mb) || math.IsInf(mb, 0) || mb < 0 || mb*1024*1024 > float64(math.MaxInt64/2) {
-				return nil, fmt.Errorf("invalid maxMB %v", mb)
+				return nil, fmt.Errorf("分卷体积上限%v无效", mb)
 			}
 			if mb > 0 {
 				opts.MaxBytes = int64(mb * 1024 * 1024)
@@ -472,13 +523,13 @@ func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
 		} else if maxBytesVal := settings.Get("maxBytes"); maxBytesVal.Type() == platformTypeNumber {
 			maxBytes := maxBytesVal.Float()
 			if math.IsNaN(maxBytes) || math.IsInf(maxBytes, 0) || maxBytes < 0 || maxBytes > float64(math.MaxInt64/2) {
-				return nil, fmt.Errorf("invalid maxBytes %v", maxBytes)
+				return nil, fmt.Errorf("分卷字节上限%v无效", maxBytes)
 			}
 			if maxBytes > 0 {
 				opts.MaxBytes = int64(maxBytes)
 			}
 		}
-		opts.TilePreset = optionalString(settings.Get("tilePreset"))
+		opts.TilePreset = ofdgo.SplitTilePreset(optionalString(settings.Get("tilePreset")))
 		opts.TileCols = toolOptionalInt(settings.Get("tileCols"), 0)
 		opts.TileRows = toolOptionalInt(settings.Get("tileRows"), 0)
 		opts.NamingPattern = optionalString(settings.Get("naming"))
@@ -546,8 +597,7 @@ func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
 	}
 	if archive {
 		var zipBuf bytes.Buffer
-		opts.Output = &zipBuf
-		rep, err := ofdgo.Split(e.operationContext(), input, opts)
+		rep, err := ofdgo.Split(e.operationContext(), input, &zipBuf, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -576,7 +626,7 @@ func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
 		})
 		return nil
 	}
-	rep, err := ofdgo.Split(e.operationContext(), input, opts)
+	rep, err := ofdgo.Split(e.operationContext(), input, nil, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -594,7 +644,7 @@ func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
 // 返回: any 成品字节或文件列表, error 拼图或取消错误
 func (e *businessEngine) toolStitch(args []platformValue) (any, error) {
 	if len(args) < 2 || !isArrayValue(args[0]) {
-		return nil, fmt.Errorf("missing stitch arguments")
+		return nil, fmt.Errorf("缺少拼图参数")
 	}
 	itemsArg := args[0]
 	settings := args[1]
@@ -609,11 +659,11 @@ func (e *businessEngine) toolStitch(args []platformValue) (any, error) {
 	for i := range count {
 		entry := itemsArg.Index(i)
 		if isNilValue(entry) || entry.Type() != platformTypeObject {
-			return nil, fmt.Errorf("stitch item %d: invalid item", i+1)
+			return nil, fmt.Errorf("第%d个拼图素材参数无效", i+1)
 		}
 		input, err := e.inputFromValue(entry.Get("input"))
 		if err != nil {
-			return nil, fmt.Errorf("stitch item %d: %w", i+1, err)
+			return nil, fmt.Errorf("第%d个拼图素材读取失败：%w", i+1, err)
 		}
 		cleanups = append(cleanups, func() { _ = input.Close() })
 		item := ofdgo.StitchItem{
@@ -636,27 +686,32 @@ func (e *businessEngine) toolStitch(args []platformValue) (any, error) {
 		}
 		items[i] = item
 	}
+	backends, err := e.toolRenderBackends(settings)
+	if err != nil {
+		return nil, err
+	}
 	opts := ofdgo.StitchOptions{
 		Runtime:         e.runtime,
 		Compatibility:   e.compatibility,
-		RendererOptions: e.toolRendererOptions(),
+		Backends:        backends,
+		RendererOptions: e.toolRendererOptions(backends),
 	}
 	if !isNilValue(settings) && settings.Type() == platformTypeObject {
 		opts.Name = optionalString(settings.Get("name"))
-		opts.Layout = optionalString(settings.Get("layout"))
+		opts.Layout = ofdgo.StitchLayout(optionalString(settings.Get("layout")))
 		opts.OutputFormat = optionalString(settings.Get("format"))
 		opts.Columns = toolOptionalInt(settings.Get("columns"), 2)
 		opts.Rows = toolOptionalInt(settings.Get("rows"), 2)
-		opts.LongSizeMode = optionalString(settings.Get("longSizeMode"))
+		opts.LongSizeMode = ofdgo.StitchLongSizeMode(optionalString(settings.Get("longSizeMode")))
 		opts.LongTargetPx = toolOptionalInt(settings.Get("longTargetPx"), 0)
 		opts.MaxSegmentPx = toolOptionalInt(settings.Get("maxSegmentPx"), 0)
 		opts.Gap = toolOptionalInt(settings.Get("gap"), 10)
 		opts.Margin = toolOptionalInt(settings.Get("margin"), 12)
 		opts.Background = optionalString(settings.Get("background"))
-		opts.Align = optionalString(settings.Get("align"))
-		opts.ScaleMode = optionalString(settings.Get("scaleMode"))
-		opts.CutLine = optionalString(settings.Get("cutLine"))
-		opts.Paging = optionalString(settings.Get("paging"))
+		opts.Align = ofdgo.StitchAlign(optionalString(settings.Get("align")))
+		opts.ScaleMode = ofdgo.StitchScaleMode(optionalString(settings.Get("scaleMode")))
+		opts.CutLine = ofdgo.StitchCutLine(optionalString(settings.Get("cutLine")))
+		opts.Paging = ofdgo.StitchPaging(optionalString(settings.Get("paging")))
 		opts.Paper = toolPaperFromJS(settings.Get("paper"))
 		opts.DPI = toolOptionalFloat(settings.Get("dpi"), 300)
 		opts.Quality = toolOptionalInt(settings.Get("quality"), 90)
@@ -706,7 +761,7 @@ func (e *businessEngine) toolStitch(args []platformValue) (any, error) {
 // 返回: any 扫描图集或导出文件集合, error 提取或取消错误
 func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 	if len(args) < 2 || isNilValue(args[0]) {
-		return nil, fmt.Errorf("missing extract arguments")
+		return nil, fmt.Errorf("缺少提图参数")
 	}
 	input, err := e.inputFromValue(args[0])
 	if err != nil {
@@ -777,15 +832,19 @@ func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 		}
 		return successResult(map[string]any{"images": list}), nil
 	}
+	backends, err := e.toolRenderBackends(settings)
+	if err != nil {
+		return nil, err
+	}
 	opts := ofdgo.ImageExtractOptions{
 		Deduplicate:     true,
 		Runtime:         e.runtime,
 		Compatibility:   e.compatibility,
-		RendererOptions: e.toolRendererOptions(),
+		Backends:        backends,
+		RendererOptions: e.toolRendererOptions(backends),
 	}
-	explicitEmptySelection := false
 	if !isNilValue(settings) && settings.Type() == platformTypeObject {
-		opts.Mode = optionalString(settings.Get("mode"))
+		opts.Mode = ofdgo.ImageExtractMode(optionalString(settings.Get("mode")))
 		opts.Name = optionalString(settings.Get("name"))
 		opts.InputFormat = optionalString(settings.Get("inputFormat"))
 		opts.OutputFormat = optionalString(settings.Get("format"))
@@ -793,7 +852,7 @@ func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 		opts.PageRange = optionalString(settings.Get("pageRange"))
 		opts.DPI = toolOptionalFloat(settings.Get("dpi"), 300)
 		opts.Quality = toolOptionalInt(settings.Get("quality"), 90)
-		opts.ColorMode = optionalString(settings.Get("colorMode"))
+		opts.ColorMode = ofdgo.ImageColorMode(optionalString(settings.Get("colorMode")))
 		opts.DocumentIndex = toolOptionalInt(settings.Get("documentIndex"), 0)
 		if v := settings.Get("deduplicate"); v.Type() == platformTypeBoolean {
 			opts.Deduplicate = v.Bool()
@@ -803,7 +862,7 @@ func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 		opts.MinHeight = minPx
 		if selVal := settings.Get("selectedIds"); isArrayValue(selVal) {
 			if selVal.Length() == 0 {
-				explicitEmptySelection = true
+				opts.SelectedIDs = []string{}
 			} else {
 				opts.SelectedIDs = e.stringsFromJS(selVal)
 			}
@@ -818,24 +877,15 @@ func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 			opts.PasswordUTF8 = true
 		}
 	}
-	if explicitEmptySelection && (opts.Mode == "" || opts.Mode == ofdgo.ImageExtractEmbedded) {
-		return successResult(map[string]any{
-			"archive": archive,
-			"mode":    ofdgo.ImageExtractEmbedded,
-			"count":   0,
-			"files":   []any{},
-		}), nil
-	}
 	if archive {
 		var zipBuf bytes.Buffer
-		opts.Output = &zipBuf
-		rep, err := ofdgo.ExtractImages(e.operationContext(), input, opts)
+		rep, err := ofdgo.ExtractImages(e.operationContext(), input, &zipBuf, opts)
 		if err != nil {
 			return nil, err
 		}
 		return successResult(map[string]any{
 			"archive":   true,
-			"mode":      rep.Mode,
+			"mode":      string(rep.Mode),
 			"count":     len(rep.Images),
 			"extension": "zip",
 			"mime":      "application/zip",
@@ -857,13 +907,13 @@ func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 		})
 		return nil
 	}
-	rep, err := ofdgo.ExtractImages(e.operationContext(), input, opts)
+	rep, err := ofdgo.ExtractImages(e.operationContext(), input, nil, opts)
 	if err != nil {
 		return nil, err
 	}
 	return successResult(map[string]any{
 		"archive": false,
-		"mode":    rep.Mode,
+		"mode":    string(rep.Mode),
 		"count":   len(files),
 		"files":   toolFilesToJS(files),
 	}), nil

@@ -6076,10 +6076,12 @@ const AI_TOOLS = [
 			let selected = tabs;
 			if (Array.isArray(args.tabIndices) && args.tabIndices.length) {
 				selected = [];
+				const byIndex = new Map(tabs.map(t => [t.index, t]));
 				for (const raw of args.tabIndices) {
 					const idx = Number(raw);
-					if (!Number.isInteger(idx) || idx < 1 || idx > tabs.length) throw new Error(`标签序号越界：${raw}`);
-					selected.push(tabs[idx - 1]);
+					const hit = Number.isInteger(idx) && idx >= 1 ? byIndex.get(idx) : null;
+					if (!hit) throw new Error(`标签序号无效或未打开文档：${raw}`);
+					selected.push(hit);
 				}
 			}
 			const format = String(args.format || "ofd").trim().toLowerCase();
@@ -6092,17 +6094,28 @@ const AI_TOOLS = [
 			if (!["keep", "a4", "a3", "a5"].includes(paper)) throw new Error(`无效的纸张规格：${paper}`);
 			const outPwd = typeof args.outputPassword === "string" ? args.outputPassword : "";
 			if (outPwd && format !== "ofd" && format !== "pdf") throw new Error(`目标格式${format.toUpperCase()}不支持口令加密`);
-			const items = selected.map(t => ({ name: t.name, input: t.file }));
-			const res = await ctx.callTool("ofdgoToolMerge", [items, {
-				format,
-				structure,
-				outlineMode,
-				paper: { preset: paper },
-				padEvenPages: Boolean(args.padEvenPages),
-				continuousPageNumbers: Boolean(args.continuousPageNumbers),
-				outputPassword: outPwd,
-				allowDecrypted: true,
-			}]);
+			const items = selected.map(t => ({
+				name: t.name,
+				input: t.file,
+				...(Number(t.documentIndex) > 0 ? { documentIndex: Math.trunc(Number(t.documentIndex)) } : {}),
+			}));
+			const pwdBytes = outPwd ? new TextEncoder().encode(outPwd) : null;
+			let res;
+			try {
+				res = await ctx.callTool("ofdgoToolMerge", [items, {
+					format,
+					structure,
+					outlineMode,
+					paper: { preset: paper },
+					padEvenPages: Boolean(args.padEvenPages),
+					continuousPageNumbers: Boolean(args.continuousPageNumbers),
+					...(pwdBytes ? { outputPassword: pwdBytes } : {}),
+					allowDecrypted: true,
+				}]);
+			} finally {
+				pwdBytes?.fill(0);
+			}
+			if (!res?.bytes?.byteLength) throw new Error("合并输出为空");
 			const baseName = String(selected[0].name || "合并文档").replace(/\.[^.]+$/, "");
 			const fileName = `${baseName}_合并.${res.extension || format}`;
 			const openInTab = args.openInTab !== false && ["ofd", "pdf", "xps", "oxps"].includes(res.format || format);
@@ -6111,7 +6124,7 @@ const AI_TOOLS = [
 			const outFmt = String(res.format || format).toUpperCase();
 			const detailParts = [outFmt];
 			if (res.documents > 1) detailParts.push(`${res.documents}卷`);
-			if (typeof args.outputPassword === "string" && args.outputPassword) detailParts.push("加密");
+			if (outPwd) detailParts.push("加密");
 			detailParts.push(`共${res.pages || 0}页`);
 			return {
 				detail: detailParts.join("、"),
@@ -6134,12 +6147,12 @@ const AI_TOOLS = [
 				outlineLevel: { type: "integer", description: "mode=outline时按第几级目录拆（1-3），默认1" },
 				maxMB: { type: "number", description: "mode=size时单份体积上限MB，默认10" },
 				tilePreset: { type: "string", enum: ["2x1", "1x2", "2x2", "3x3", "a4", "a3"], description: "mode=tile时切片规格，默认2x1" },
-				naming: { type: "string", description: "命名模板，如{名称}_{序号}或{名称}_{目录}" },
+				naming: { type: "string", description: "命名模板，如{名称}_{序号}或{名称}_{标题}" },
 				planOnly: { type: "boolean", description: "为true时仅返回拆分预览清单不生成下载" },
 			},
 		},
 		async run(ctx, args) {
-			ctx.requireDoc();
+			const st = ctx.requireDoc();
 			const file = await ctx.getTabDocumentFile();
 			if (!file) throw new Error("未打开文档");
 			const mode = String(args.mode || "pages").trim().toLowerCase();
@@ -6148,18 +6161,28 @@ const AI_TOOLS = [
 			if (!["same", "ofd", "pdf", "xps", "oxps", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
 			const tilePreset = String(args.tilePreset || "2x1").trim().toLowerCase();
 			if (mode === "tile" && !["2x1", "1x2", "2x2", "3x3", "a4", "a3"].includes(tilePreset)) throw new Error(`无效的切片规格：${tilePreset}`);
+			const rawPageCount = Number(args.pageCount);
+			const pageCount = Number.isFinite(rawPageCount) && rawPageCount > 0 ? Math.max(1, Math.trunc(rawPageCount)) : 1;
+			const rawPartCount = Number(args.partCount);
+			const partCount = Number.isFinite(rawPartCount) && rawPartCount > 0 ? Math.max(1, Math.trunc(rawPartCount)) : 2;
+			const rawOutlineLevel = Number(args.outlineLevel);
+			const outlineLevel = Number.isFinite(rawOutlineLevel) && rawOutlineLevel > 0 ? Math.min(3, Math.max(1, Math.trunc(rawOutlineLevel))) : 1;
+			const rawMaxMB = Number(args.maxMB);
+			const maxMB = Number.isFinite(rawMaxMB) && rawMaxMB > 0 ? rawMaxMB : 10;
+			const docIndex = Number.isInteger(Number(st.doc?.documentIndex)) && Number(st.doc?.documentIndex) > 0 ? Number(st.doc.documentIndex) : 0;
 			const planOnly = Boolean(args.planOnly);
 			const res = await ctx.callTool("ofdgoToolSplit", [file, {
 				mode,
 				name: file.name,
 				format,
 				rangeExpr: typeof args.rangeExpr === "string" ? args.rangeExpr : "",
-				pageCount: Number(args.pageCount) > 0 ? Number(args.pageCount) : 1,
-				partCount: Number(args.partCount) > 0 ? Number(args.partCount) : 2,
-				outlineLevel: Number(args.outlineLevel) > 0 ? Number(args.outlineLevel) : 1,
-				maxMB: Number(args.maxMB) > 0 ? Number(args.maxMB) : 10,
+				pageCount,
+				partCount,
+				outlineLevel,
+				maxMB,
 				tilePreset,
 				naming: typeof args.naming === "string" && args.naming.trim() ? args.naming.trim() : "{名称}_{序号}",
+				...(docIndex > 0 ? { documentIndex: docIndex } : {}),
 				planOnly,
 				archive: !planOnly,
 				allowDecrypted: true,
@@ -6168,9 +6191,10 @@ const AI_TOOLS = [
 				const plans = Array.isArray(res?.plans) ? res.plans : [];
 				return { detail: `共${plans.length}份`, result: { ok: true, mode, count: plans.length, plans } };
 			}
+			if (!res?.bytes?.byteLength) throw new Error("未生成可保存的拆分文件");
 			const baseName = String(file.name || "文档").replace(/\.[^.]+$/, "");
 			const zipName = `${baseName}_拆分.zip`;
-			if (res?.bytes) await ctx.downloadBytes(res.bytes, "application/zip", zipName);
+			await ctx.downloadBytes(res.bytes, "application/zip", zipName);
 			return { detail: `共${res?.count || 0}份`, result: { ok: true, mode, count: res?.count || 0, fileName: zipName } };
 		},
 	},
@@ -6193,7 +6217,7 @@ const AI_TOOLS = [
 			},
 		},
 		async run(ctx, args) {
-			ctx.requireDoc();
+			const st = ctx.requireDoc();
 			const file = await ctx.getTabDocumentFile();
 			if (!file) throw new Error("未打开文档");
 			const layout = String(args.layout || "grid").trim().toLowerCase();
@@ -6206,11 +6230,15 @@ const AI_TOOLS = [
 			if (!["none", "dashed", "border"].includes(cutLine)) throw new Error(`无效的裁线样式：${cutLine}`);
 			const cols = args.columns !== undefined ? Number(args.columns) : 2;
 			const rows = args.rows !== undefined ? Number(args.rows) : 2;
-			if (!Number.isInteger(cols) || cols < 1 || cols > 24 || !Number.isInteger(rows) || rows < 1 || rows > 24) throw new Error("行列数须为1至24的整数");
+			if (!Number.isFinite(cols) || !Number.isInteger(cols) || cols <= 0 || cols > 24 || !Number.isFinite(rows) || !Number.isInteger(rows) || rows <= 0 || rows > 24) throw new Error("行列数须为1至24的整数");
+			const rawDPI = Number(args.dpi);
+			const dpi = Number.isFinite(rawDPI) && rawDPI > 0 ? rawDPI : 300;
+			const docIndex = Number.isInteger(Number(st.doc?.documentIndex)) && Number(st.doc?.documentIndex) > 0 ? Number(st.doc.documentIndex) : 0;
 			const baseName = String(file.name || "拼图").replace(/\.[^.]+$/, "");
 			const res = await ctx.callTool("ofdgoToolStitch", [[{
 				name: file.name,
 				input: file,
+				...(docIndex > 0 ? { documentIndex: docIndex } : {}),
 				pageRange: typeof args.pages === "string" ? args.pages.trim() : "",
 			}], {
 				name: baseName,
@@ -6219,9 +6247,10 @@ const AI_TOOLS = [
 				columns: cols,
 				rows,
 				cutLine,
-				dpi: Number(args.dpi) > 0 ? Number(args.dpi) : 300,
+				dpi,
 				paper: { preset: paper },
 			}]);
+			if (!res?.bytes?.byteLength) throw new Error("拼图输出为空");
 			const outName = `${baseName}_拼图.${res.extension || format}`;
 			const openInTab = Boolean(args.openInTab) && !res.archive && ["ofd", "pdf"].includes(res.format || format);
 			if (openInTab) await ctx.openBytesInTab(res.bytes, res.mime, outName);
@@ -6250,7 +6279,7 @@ const AI_TOOLS = [
 			},
 		},
 		async run(ctx, args) {
-			ctx.requireDoc();
+			const st = ctx.requireDoc();
 			const file = await ctx.getTabDocumentFile();
 			if (!file) throw new Error("未打开文档");
 			const mode = String(args.mode || "embedded").trim().toLowerCase();
@@ -6264,6 +6293,11 @@ const AI_TOOLS = [
 			const rawColorMode = String(args.colorMode || "color").trim().toLowerCase();
 			if (!["color", "gray", "mono", "alpha"].includes(rawColorMode)) throw new Error(`无效的色彩模式：${rawColorMode}`);
 			const colorMode = format === "jb2" ? "mono" : ((format === "jpg" || format === "bmp") && rawColorMode === "alpha" ? "color" : rawColorMode);
+			const rawMinPx = Number(args.minPx);
+			const minPx = Number.isFinite(rawMinPx) && rawMinPx > 0 ? Math.trunc(rawMinPx) : 0;
+			const rawDPI = Number(args.dpi);
+			const dpi = Number.isFinite(rawDPI) && rawDPI > 0 ? rawDPI : 300;
+			const docIndex = Number.isInteger(Number(st.doc?.documentIndex)) && Number(st.doc?.documentIndex) > 0 ? Number(st.doc.documentIndex) : 0;
 			const res = await ctx.callTool("ofdgoToolExtract", [file, {
 				mode,
 				inspectOnly,
@@ -6271,9 +6305,10 @@ const AI_TOOLS = [
 				format,
 				pageRange: typeof args.pages === "string" ? args.pages.trim() : "",
 				deduplicate: args.deduplicate !== false,
-				minPx: Number(args.minPx) > 0 ? Number(args.minPx) : 0,
-				dpi: Number(args.dpi) > 0 ? Number(args.dpi) : 300,
+				minPx,
+				dpi,
 				colorMode,
+				...(docIndex > 0 ? { documentIndex: docIndex } : {}),
 				archive: !inspectOnly,
 			}]);
 			if (inspectOnly) {
@@ -6292,7 +6327,10 @@ const AI_TOOLS = [
 			const count = Number(res?.count) || 0;
 			const baseName = String(file.name || "图片").replace(/\.[^.]+$/, "");
 			const zipName = `${baseName}_${mode === "embedded" ? "原图" : "出图"}.zip`;
-			if (count > 0 && res?.bytes) await ctx.downloadBytes(res.bytes, "application/zip", zipName);
+			if (count > 0) {
+				if (!res?.bytes?.byteLength) throw new Error("提取图片输出为空");
+				await ctx.downloadBytes(res.bytes, "application/zip", zipName);
+			}
 			return { detail: `共${count}张`, result: { ok: true, mode, count, ...(count > 0 ? { fileName: zipName } : {}) } };
 		},
 	},
@@ -7025,6 +7063,43 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 	let truncated = false;
 	let streamCompleted = false;
 	const pendingFnCalls = new Map();
+	const findPendingFnCall = (itemId, callId, outputIndex) => {
+		if (itemId) {
+			const direct = pendingFnCalls.get(itemId);
+			if (direct) return direct;
+			for (const v of pendingFnCalls.values()) {
+				if (v.id === itemId) return v;
+			}
+		}
+		if (callId) {
+			const direct = pendingFnCalls.get(callId);
+			if (direct) return direct;
+			for (const v of pendingFnCalls.values()) {
+				if (v.call_id === callId) return v;
+			}
+		}
+		if (outputIndex) {
+			const direct = pendingFnCalls.get(outputIndex);
+			if (direct) return direct;
+			for (const v of pendingFnCalls.values()) {
+				if (v.output_index === outputIndex) return v;
+			}
+		}
+		return pendingFnCalls.size === 1 ? [...pendingFnCalls.values()][0] : null;
+	};
+	const takePendingFnCall = (itemId, callId, outputIndex) => {
+		let matched = null;
+		for (const [k, v] of pendingFnCalls.entries()) {
+			const hit = (itemId && (k === itemId || v.id === itemId))
+				|| (callId && (k === callId || v.call_id === callId))
+				|| (outputIndex && (k === outputIndex || v.output_index === outputIndex));
+			if (hit) {
+				if (!matched) matched = v;
+				pendingFnCalls.delete(k);
+			}
+		}
+		return matched;
+	};
 	const completedItems = [];
 	const toolCalls = [];
 	const emitDelta = delta => {
@@ -7055,32 +7130,32 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 			thinking += obj.delta;
 			emitDelta({ type: "thinking", text: obj.delta });
 		} else if (type === "response.output_item.added" && obj.item?.type === "function_call") {
-			const key = String(obj.item.id || obj.item.call_id || (obj.output_index != null ? obj.output_index : pendingFnCalls.size));
+			const itemId = obj.item.id != null && obj.item.id !== "" ? String(obj.item.id) : "";
+			const callId = obj.item.call_id != null && obj.item.call_id !== "" ? String(obj.item.call_id) : itemId;
+			const outputIndex = obj.output_index != null ? String(obj.output_index) : "";
+			const key = itemId || callId || outputIndex || String(pendingFnCalls.size);
 			pendingFnCalls.set(key, {
 				type: "function_call",
-				id: obj.item.id || "",
-				call_id: obj.item.call_id || obj.item.id || "",
+				id: itemId,
+				call_id: callId,
+				output_index: outputIndex,
 				name: obj.item.name || "",
 				arguments: typeof obj.item.arguments === "string" ? obj.item.arguments : "",
 			});
 		} else if (type === "response.function_call_arguments.delta" && typeof obj.delta === "string") {
-			const key = String(obj.item_id || obj.call_id || (obj.output_index != null ? obj.output_index : ""));
-			const pending = pendingFnCalls.get(key) || [...pendingFnCalls.values()].at(-1);
+			const itemId = obj.item_id != null && obj.item_id !== "" ? String(obj.item_id) : "";
+			const callId = obj.call_id != null && obj.call_id !== "" ? String(obj.call_id) : "";
+			const outputIndex = obj.output_index != null ? String(obj.output_index) : "";
+			const pending = findPendingFnCall(itemId, callId, outputIndex);
 			if (pending) pending.arguments += obj.delta;
 			emitDelta({ type: "tool", text: obj.delta });
 		} else if (type === "response.output_item.done" && obj.item) {
 			let doneItem = obj.item;
 			if (doneItem.type === "function_call") {
-				let matchedPending = null;
-				const itemId = doneItem.id ? String(doneItem.id) : "";
-				const callId = doneItem.call_id ? String(doneItem.call_id) : "";
+				const itemId = doneItem.id != null && doneItem.id !== "" ? String(doneItem.id) : "";
+				const callId = doneItem.call_id != null && doneItem.call_id !== "" ? String(doneItem.call_id) : "";
 				const outIdx = obj.output_index != null ? String(obj.output_index) : "";
-				for (const [k, v] of pendingFnCalls.entries()) {
-					if ((itemId && k === itemId) || (callId && k === callId) || (outIdx && k === outIdx) || (v.call_id && v.call_id === (doneItem.call_id || doneItem.id))) {
-						if (!matchedPending) matchedPending = v;
-						pendingFnCalls.delete(k);
-					}
-				}
+				const matchedPending = takePendingFnCall(itemId, callId, outIdx);
 				const hasDoneArgs = typeof doneItem.arguments === "string" ? doneItem.arguments.trim().length > 0 : doneItem.arguments != null;
 				if (!hasDoneArgs && matchedPending?.arguments) {
 					doneItem = { ...doneItem, arguments: matchedPending.arguments };
@@ -7103,32 +7178,34 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 				if (outTok > 0) outputTokens = outTok;
 				if (rTok > 0) thoughtTokens = rTok;
 			}
-			const mergePendingFnCall = item => {
+			const mergePendingFnCall = (item, idx) => {
 				if (item?.type !== "function_call") return item;
 				const hasArgs = typeof item.arguments === "string" ? item.arguments.trim().length > 0 : item.arguments != null;
 				if (hasArgs && item.name) return item;
-				for (const [k, v] of pendingFnCalls.entries()) {
-					if ((item.id && k === String(item.id)) || (item.call_id && k === String(item.call_id)) || (v.call_id && v.call_id === (item.call_id || item.id))) {
-						pendingFnCalls.delete(k);
-						return { ...item, arguments: hasArgs ? item.arguments : (v.arguments || ""), name: item.name || v.name || "" };
-					}
+				const itemId = item.id != null && item.id !== "" ? String(item.id) : "";
+				const callId = item.call_id != null && item.call_id !== "" ? String(item.call_id) : "";
+				const outIdx = idx != null ? String(idx) : "";
+				const v = takePendingFnCall(itemId, callId, outIdx);
+				if (v) {
+					return { ...item, arguments: hasArgs ? item.arguments : (v.arguments || ""), name: item.name || v.name || "" };
 				}
 				return item;
 			};
 			if (Array.isArray(obj.response?.output)) {
 				if (!completedItems.length) {
-					for (const rawItem of obj.response.output) {
-						const item = mergePendingFnCall(rawItem);
+					for (let idx = 0; idx < obj.response.output.length; idx++) {
+						const item = mergePendingFnCall(obj.response.output[idx], idx);
 						completedItems.push(item);
 						collectOpenAIFunctionCall(item, toolCalls);
 					}
 				} else {
 					const seenCalls = new Set(toolCalls.map(tc => tc.id).filter(Boolean));
-					for (const rawItem of obj.response.output) {
+					for (let idx = 0; idx < obj.response.output.length; idx++) {
+						const rawItem = obj.response.output[idx];
 						const cid = rawItem?.type === "function_call" ? (rawItem.call_id || rawItem.id) : "";
 						if (cid && !seenCalls.has(cid)) {
 							seenCalls.add(cid);
-							const item = mergePendingFnCall(rawItem);
+							const item = mergePendingFnCall(rawItem, idx);
 							completedItems.push(item);
 							collectOpenAIFunctionCall(item, toolCalls);
 						}
@@ -9557,8 +9634,14 @@ class AssistantController {
 								rollbackStepStream();
 								const delayMs = Number(streamErr?.retryAfterMs) > 0 ? Math.min(30000, Math.round(Number(streamErr.retryAfterMs))) : STREAM_RETRY_DELAYS[attempt];
 								const retryChip = this.appendStepNote(stepsWrap, "running", `重试请求 · 第${attempt + 1}次`, ts);
-								await abortableDelay(delayMs, abortController.signal);
-								retryChip.className = "ai-step done";
+								try {
+									await abortableDelay(delayMs, abortController.signal);
+									retryChip.className = "ai-step done";
+								} catch (delayErr) {
+									retryChip.className = "ai-step failed";
+									if (delayErr?.name === "AbortError") retryChip.textContent = "重试请求 · 已取消";
+									throw delayErr;
+								}
 								continue;
 							}
 							throw streamErr;
@@ -10026,8 +10109,19 @@ export function createAssistantFeature(api) {
 			btn.addEventListener("click", async () => {
 				hideMenu(ui.providerMenu);
 				hideMenu(ui.modelMenu);
+				const targetName = prof.name;
+				const needsHydrate = api.isIntelligenceHydrated?.() === false || hasRedactedKeys();
+				if (needsHydrate) {
+					if (!await ensureHydratedConfig()) return;
+					const next = window.ofdgoConfig.normalizeIntelligence(settings);
+					if (next.profiles.some(p => p.name === targetName)) next.current = targetName;
+					resetKeyMask();
+					await applySettings(next, true);
+					api.setStatus("", false);
+					return;
+				}
 				const { next, applyCache } = readFromControls();
-				next.current = prof.name;
+				next.current = targetName;
 				resetKeyMask();
 				await applySettings(next, true, applyCache);
 				api.setStatus("", false);
@@ -10062,7 +10156,7 @@ export function createAssistantFeature(api) {
 			btn.addEventListener("click", async () => {
 				hideMenu(ui.modelMenu);
 				ui.model.value = id;
-				await commitControls();
+				await commitControls("model");
 			});
 			return btn;
 		}));
@@ -10139,7 +10233,7 @@ export function createAssistantFeature(api) {
 		const hasActive = Boolean(active);
 		const proto = ui.protocol.value || active?.protocol || "gemini";
 		const hasEndpoint = Boolean(cleanEndpoint(ui.endpoint.value));
-		const hasKey = Boolean(ui.key.value.trim());
+		const hasKey = Boolean(ui.key.value.trim() || ((api.isIntelligenceHydrated?.() === false || hasRedactedKeys()) && active?.hasKey));
 		const hasModel = Boolean(ui.model.value.trim());
 		const authReady = proto !== "gemini" || hasKey;
 		ui.providerName.disabled = busy || !hasActive;
@@ -10267,7 +10361,43 @@ export function createAssistantFeature(api) {
 		saveQueue = task;
 		return task;
 	};
-	const commitControls = async () => {
+	const captureControlIntent = (changedField = null) => {
+		const active = getActiveProfile(settings);
+		const intent = { profileName: active?.name || "" };
+		const checkedEnabled = ui.section.querySelector('input[name="assistantEnabled"]:checked')?.value === "true";
+		if (changedField === "enabled" || (!changedField && checkedEnabled !== Boolean(settings.enabled))) {
+			intent.enabled = checkedEnabled;
+		}
+		if (active) {
+			if (changedField === "providerName" || (!changedField && ui.providerName.value !== active.name)) intent.providerName = ui.providerName.value;
+			if (changedField === "protocol" || (!changedField && ui.protocol.value !== active.protocol)) intent.protocol = ui.protocol.value;
+			if (changedField === "endpoint" || (!changedField && ui.endpoint.value !== active.endpoint)) intent.endpoint = ui.endpoint.value;
+			if (changedField === "key" || (!changedField && ui.key.value.trim() && ui.key.value !== active.key)) intent.key = ui.key.value;
+			if (changedField === "model" || (!changedField && ui.model.value !== active.model)) intent.model = ui.model.value;
+		}
+		return intent;
+	};
+	const restoreControlIntent = intent => {
+		if (!intent) return;
+		if (typeof intent.enabled === "boolean") {
+			const radio = ui.section.querySelector(`input[name="assistantEnabled"][value="${intent.enabled ? "true" : "false"}"]`);
+			if (radio) radio.checked = true;
+		}
+		const active = getActiveProfile(settings);
+		if (!active || (intent.profileName && active.name !== intent.profileName)) return;
+		if (intent.providerName !== undefined) ui.providerName.value = intent.providerName;
+		if (intent.protocol !== undefined) ui.protocol.value = intent.protocol;
+		if (intent.endpoint !== undefined) ui.endpoint.value = intent.endpoint;
+		if (intent.key !== undefined) ui.key.value = intent.key;
+		if (intent.model !== undefined) ui.model.value = intent.model;
+		syncActionButtons();
+	};
+	const commitControls = async (changedField = null) => {
+		if (api.isIntelligenceHydrated?.() === false || hasRedactedKeys()) {
+			const intent = captureControlIntent(changedField);
+			if (!await ensureHydratedConfig()) return { saved: false, hostChanged: false, nameError: "" };
+			restoreControlIntent(intent);
+		}
 		const { next, hostChanged, nameError, applyCache } = readFromControls();
 		let saved = true;
 		if (!sameIntelligenceConfig(settings, next)) saved = await applySettings(next, true, applyCache);
@@ -10757,15 +10887,22 @@ export function createAssistantFeature(api) {
 				if (typeof api.getAllOpenDocumentFiles !== "function") throw new Error("当前环境暂不支持读取多标签文档");
 				return raceAbort(api.getAllOpenDocumentFiles(), signal);
 			},
-			downloadBytes: (bytes, mime, name) => {
+			downloadBytes: async (bytes, mime, name) => {
 				assertOwnerAlive();
 				if (typeof api.downloadBytes !== "function") throw new Error("当前环境暂不支持下载文件");
-				return api.downloadBytes(bytes, mime, name);
+				if (!bytes?.byteLength) throw new Error("导出内容为空");
+				try {
+					await raceAbort(Promise.resolve(api.downloadBytes(bytes, mime, name, signal)), signal);
+				} catch (err) {
+					if (err?.name === "AbortError" && !signal?.aborted) throw new Error("用户已取消保存");
+					throw err;
+				}
 			},
 			openBytesInTab: (bytes, mime, name) => {
 				assertOwnerAlive();
 				if (typeof api.openBytesInTab !== "function") throw new Error("当前环境暂不支持打开文档");
-				return raceAbort(api.openBytesInTab(bytes, mime, name), signal);
+				if (!bytes?.byteLength) throw new Error("导出内容为空");
+				return raceAbort(api.openBytesInTab(bytes, mime, name, { background: Boolean(controller.running) }), signal);
 			},
 			getAttachment: ref => controller.getAttachment(ref, ownerTab?.id),
 		};
@@ -10814,7 +10951,11 @@ export function createAssistantFeature(api) {
 		btn.textContent = preset.label;
 		btn.addEventListener("click", async () => {
 			hideMenu(ui.presetMenu);
-			const { next, applyCache } = readFromControls();
+			const needsHydrate = api.isIntelligenceHydrated?.() === false || hasRedactedKeys();
+			if (needsHydrate && !await ensureHydratedConfig()) return;
+			const { next, applyCache } = needsHydrate
+				? { next: window.ofdgoConfig.normalizeIntelligence(settings), applyCache: null }
+				: readFromControls();
 			const name = uniqueProfileName(preset.label, next.profiles);
 			next.profiles = [...next.profiles, { name, protocol: preset.protocol, endpoint: preset.endpoint, key: "", model: "" }];
 			next.current = name;
@@ -10830,8 +10971,12 @@ export function createAssistantFeature(api) {
 	ui.deleteButton.addEventListener("click", async () => {
 		hideMenu(ui.providerMenu);
 		hideMenu(ui.modelMenu);
+		const targetName = getActiveProfile(settings)?.name || "";
+		if (api.isIntelligenceHydrated?.() === false || hasRedactedKeys()) {
+			if (!await ensureHydratedConfig()) return;
+		}
 		const next = window.ofdgoConfig.normalizeIntelligence(settings);
-		const active = getActiveProfile(next);
+		const active = (targetName && next.profiles.find(p => p.name === targetName)) || getActiveProfile(next);
 		if (!active) return;
 		const remain = next.profiles.filter(p => p.name !== active.name);
 		next.profiles = remain;
@@ -10879,11 +11024,16 @@ export function createAssistantFeature(api) {
 	ui.keyClear.addEventListener("click", async () => {
 		if (!getActiveProfile(settings)) return;
 		ui.key.value = "";
-		const res = await commitControls();
+		const res = await commitControls("key");
 		if (res.saved && !res.nameError) api.setStatus("已清空", false);
 	});
 	ui.protocol.addEventListener("change", async () => {
 		hideMenu(ui.modelMenu);
+		if (api.isIntelligenceHydrated?.() === false || hasRedactedKeys()) {
+			const intent = captureControlIntent("protocol");
+			if (!await ensureHydratedConfig()) return;
+			restoreControlIntent(intent);
+		}
 		const { next, nameError, applyCache } = readFromControls();
 		const active = getActiveProfile(next);
 		if (!active) return;
@@ -10895,22 +11045,22 @@ export function createAssistantFeature(api) {
 	for (const radio of ui.section.querySelectorAll('input[type="radio"]')) {
 		radio.addEventListener("change", () => {
 			api.setStatus("", false);
-			void commitControls();
+			void commitControls("enabled");
 		});
 	}
-	for (const input of [ui.providerName, ui.endpoint, ui.key, ui.model]) {
+	for (const [field, input] of [["providerName", ui.providerName], ["endpoint", ui.endpoint], ["key", ui.key], ["model", ui.model]]) {
 		input.addEventListener("input", () => {
 			syncActionButtons();
 			if (input === ui.model && ui.modelMenu.matches(":popover-open")) openModelMenu(ui.model.value);
 		});
-		input.addEventListener("change", () => void commitControls());
+		input.addEventListener("change", () => void commitControls(field));
 		input.addEventListener("keydown", event => {
 			if (event.key === "Enter" && !event.isComposing) {
 				event.preventDefault();
 				event.stopPropagation();
 				hideMenu(ui.providerMenu);
 				hideMenu(ui.modelMenu);
-				void commitControls();
+				void commitControls(field);
 			}
 		});
 	}

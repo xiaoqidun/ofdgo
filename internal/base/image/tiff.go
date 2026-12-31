@@ -332,15 +332,11 @@ func readTIFFDirectory(ctx context.Context, input io.Reader, order binary.ByteOr
 		if bitsCount > 65535 || bitsOffset < 8 {
 			return result, end, fmt.Errorf("invalid TIFF bits per sample")
 		}
-		maxDepth, minDepth, ok, err := readTIFFBitsPerSample(ctx, input, order, bitsOffset, bitsCount, end)
+		maxDepth, minDepth, err := readTIFFBitsPerSample(ctx, input, order, bitsOffset, bitsCount, end)
 		if err != nil {
 			return result, end, err
 		}
-		if ok {
-			result.depth, result.lowDepth = maxDepth, minDepth < 8
-		} else {
-			result.depth, result.lowDepth = 16, false
-		}
+		result.depth, result.lowDepth = maxDepth, minDepth < 8
 	}
 	if result.mask && (invalidMaskDepth || result.photometric != 4 || result.Samples != 1 || result.depth != 1) {
 		return result, position, fmt.Errorf("invalid TIFF transparency mask")
@@ -348,17 +344,17 @@ func readTIFFDirectory(ctx context.Context, input io.Reader, order binary.ByteOr
 	return result, end, nil
 }
 
-// readTIFFBitsPerSample 读取多通道BitsPerSample数组的最大和最小位深，非随机流返回false保留流位置
+// readTIFFBitsPerSample 读取多通道BitsPerSample数组的最大和最小位深，非随机流返回ErrTIFFRandomAccess
 // 入参: ctx 取消上下文, input 输入流, order 字节序, offset 数组偏移, count 通道数, restore 恢复的流位置
-// 返回: uint32 最大位深, uint32 最小位深, bool 是否完成读取, error 读取或取消错误
-func readTIFFBitsPerSample(ctx context.Context, input io.Reader, order binary.ByteOrder, offset int64, count uint32, restore int64) (uint32, uint32, bool, error) {
+// 返回: uint32 最大位深, uint32 最小位深, error 读取、随机访问或取消错误
+func readTIFFBitsPerSample(ctx context.Context, input io.Reader, order binary.ByteOrder, offset int64, count uint32, restore int64) (uint32, uint32, error) {
 	var buf [512]byte
 	var maxDepth, minDepth uint32
 	if ra, ok := input.(io.ReaderAt); ok {
 		var read uint32
 		for read < count {
 			if err := ctx.Err(); err != nil {
-				return 0, 0, false, err
+				return 0, 0, err
 			}
 			chunk := min(count-read, uint32(len(buf)/2))
 			slice := buf[:chunk*2]
@@ -367,7 +363,7 @@ func readTIFFBitsPerSample(ctx context.Context, input io.Reader, order binary.By
 				n, err := ra.ReadAt(slice[done:], offset+int64(read)*2+int64(done))
 				done += n
 				if err != nil && (err != io.EOF || done < len(slice)) {
-					return 0, 0, false, err
+					return 0, 0, err
 				}
 			}
 			for i := uint32(0); i < chunk; i++ {
@@ -381,24 +377,24 @@ func readTIFFBitsPerSample(ctx context.Context, input io.Reader, order binary.By
 			}
 			read += chunk
 		}
-		return maxDepth, minDepth, true, nil
+		return maxDepth, minDepth, nil
 	}
 	seeker, ok := input.(io.Seeker)
 	if !ok {
-		return 0, 0, false, nil
+		return 0, 0, ErrTIFFRandomAccess
 	}
 	if _, err := seeker.Seek(offset, io.SeekStart); err != nil {
-		return 0, 0, false, err
+		return 0, 0, err
 	}
 	var read uint32
 	for read < count {
 		if err := ctx.Err(); err != nil {
-			return 0, 0, false, err
+			return 0, 0, err
 		}
 		chunk := min(count-read, uint32(len(buf)/2))
 		slice := buf[:chunk*2]
 		if _, err := io.ReadFull(input, slice); err != nil {
-			return 0, 0, false, err
+			return 0, 0, err
 		}
 		for i := uint32(0); i < chunk; i++ {
 			d := uint32(order.Uint16(slice[i*2:]))
@@ -412,9 +408,9 @@ func readTIFFBitsPerSample(ctx context.Context, input io.Reader, order binary.By
 		read += chunk
 	}
 	if _, err := seeker.Seek(restore, io.SeekStart); err != nil {
-		return 0, 0, false, nil
+		return 0, 0, err
 	}
-	return maxDepth, minDepth, true, nil
+	return maxDepth, minDepth, nil
 }
 
 // ReadTIFFLayoutsContext 扫描TIFF目录链并按顺序返回全部主图页面布局，支持多页TIFF

@@ -144,13 +144,14 @@ func splitTableCellByHeight(e *Editor, pageIdx int, cell TableCell, spanW, avail
 	}
 	splitPos := lRes.lines[fitLines-1].end
 	totalRunes := cell.Content.Len()
-	if splitPos <= 0 || splitPos >= totalRunes {
+	tailStart, dropIndent := richTextSplitPoint(cell.Content, splitPos)
+	if splitPos <= 0 || tailStart >= totalRunes {
 		return cell, TableCell{}, false, nil
 	}
 	head := cloneTableCell(cell)
 	head.Content = sliceRichText(cell.Content, 0, splitPos, false)
 	tail := cloneTableCell(cell)
-	tail.Content = sliceRichText(cell.Content, splitPos, totalRunes, true)
+	tail.Content = sliceRichText(cell.Content, tailStart, totalRunes, dropIndent)
 	return head, tail, true, nil
 }
 

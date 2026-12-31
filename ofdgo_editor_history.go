@@ -591,6 +591,7 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	before.pageCOW = e.pageCOW.clone()
 	beforeHold := before.encHold
 	next := e.transactionStateSharedSource()
+	next.fontRenderer = e.fontRenderer
 	next.pages = e.pages
 	next.pageCOW = e.pageCOW
 	next.encHold = beforeHold.clone()
@@ -844,6 +845,7 @@ func (e *Editor) transactionState() Editor {
 	next.richIndex = nil
 	next.tableIndex = nil
 	next.barcodeIndex = nil
+	next.fontRenderer = nil
 	next.xmlRefCache = nil
 	next.resetFontByID()
 	next.clearPrecollectedFontUsage()
@@ -882,6 +884,7 @@ func (e *Editor) transactionStateSharedSource() Editor {
 	next.richIndex = nil
 	next.tableIndex = nil
 	next.barcodeIndex = nil
+	next.fontRenderer = nil
 	next.resetFontByID()
 	if e.precollectedFontValid && e.precollectedFontRevision == e.revision {
 		next.precollectedFontUsage = clonePrecollectedFontUsage(e.precollectedFontUsage)
@@ -1559,7 +1562,8 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 			after := e.transactionStateSharedSource()
 			before.pages, after.pages, before.history, after.history, before.previewPages, after.previewPages = nil, nil, nil, nil, nil, nil
 			before.encryption, before.encHold, after.encryption, after.encHold, before.xmlRefCache, after.xmlRefCache = nil, nil, nil, nil, nil, nil
-			before.barcodeIndex, after.barcodeIndex = nil, nil
+			before.objectIndices, before.nameCache, before.richIndex, before.tableIndex, before.barcodeIndex, before.fontRenderer = nil, nil, nil, nil, nil, nil
+			after.objectIndices, after.nameCache, after.richIndex, after.tableIndex, after.barcodeIndex, after.fontRenderer = nil, nil, nil, nil, nil, nil
 			before.resetFontByID()
 			before.clearPrecollectedFontUsage()
 			after.clearPrecollectedFontUsage()
@@ -1584,7 +1588,8 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 		after.pageCOW = e.pageCOW.clone()
 		before.history, after.history, before.previewPages, after.previewPages = nil, nil, nil, nil
 		before.encryption, before.encHold, after.encryption, after.encHold, before.xmlRefCache, after.xmlRefCache = nil, nil, nil, nil, nil, nil
-		before.barcodeIndex, after.barcodeIndex = nil, nil
+		before.objectIndices, before.nameCache, before.richIndex, before.tableIndex, before.barcodeIndex, before.fontRenderer = nil, nil, nil, nil, nil, nil
+		after.objectIndices, after.nameCache, after.richIndex, after.tableIndex, after.barcodeIndex, after.fontRenderer = nil, nil, nil, nil, nil, nil
 		before.resetFontByID()
 		before.clearPrecollectedFontUsage()
 		after.clearPrecollectedFontUsage()

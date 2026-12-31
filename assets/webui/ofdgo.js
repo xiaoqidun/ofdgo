@@ -590,7 +590,11 @@ function ensureToolFeature() {
 		toolFeature = mountSpliceFeature({
 			hasCurrentDocument: () => Boolean(documentTab()?.state?.doc && !documentTab()?.closed),
 			getCurrentDocumentFile: () => getTabDocumentFile(documentTab()),
-			downloadBytes: (bytes, mime, name) => nativeHost ? nativeHost.download(bytes, mime, name) : downloadBytes(bytes, mime, name),
+			downloadBytes: async (bytes, mime, name) => {
+				if (!bytes?.byteLength) throw new Error("输出内容为空");
+				if (nativeHost) return await nativeHost.download(bytes, mime, name);
+				downloadBytes(bytes, mime, name);
+			},
 			openBytesInTab,
 			releaseNative: files => releaseNative(files),
 			detachOther: () => documentDialogs?.detachOther(el.splicePanel),
@@ -599,6 +603,20 @@ function ensureToolFeature() {
 				if (el.splicePanel?.open) el.splicePanel.close();
 			},
 			ensureFonts: () => { void ensureLocalFonts({ tab: documentTab(), syncEditor: false }); },
+			getCompatibility: () => {
+				const payload = compatibilityPayload();
+				return { version: JSON.stringify(payload), payload };
+			},
+			getFontVersion: () => JSON.stringify([fontManager.permission, fontManager.records().map(font => [font.id, font.name, font.enabled, font.checksum])]),
+			getBatchFonts: async () => {
+				if (fontManager.canReadLocal() && !fontManager.catalogLoaded && (nativeHost || fontManager.permission === "granted" || fontManager.catalogPromise)) {
+					await (fontManager.catalogPromise || fontManager.queryLocal()).catch(() => {});
+				}
+				return fontManager.sessionFiles(true, true);
+			},
+			getRenderBackend: () => documentTab()?.state?.renderBackend || state.renderBackend || "default",
+			requestCredentials: (code, passwordOnly, fileName, isCanceled) => requestStackedCredentials(code, passwordOnly, fileName, isCanceled),
+			requestConfirmation: message => requestConfirmation(message, null),
 			onRunningChange: running => {
 				if (running) window.addEventListener("beforeunload", warnTool);
 				else window.removeEventListener("beforeunload", warnTool);
@@ -646,6 +664,7 @@ function ensureNativeConfigHydrated(force = false) {
 		const normalizedIntel = window.ofdgoConfig.normalizeIntelligence(stored.intelligence);
 		if (normalizedIntel.profiles.some(p => p.hasKey && !p.key)) return false;
 		nativeConfigHydrated = true;
+		if (appearanceStatus.get("assistant")?.text === "读取配置失败") setAppearanceStatus("", false, "assistant", false);
 		if (typeof stored.associationSupported === "boolean") el.associationCategory.hidden = !stored.associationSupported;
 		applyCompatibilitySettings(stored.compatibility, false);
 		if (assistantFeature) await assistantFeature.applySettings(stored.intelligence, false);
@@ -3454,7 +3473,7 @@ function renderVirtualPrinter(status, message = "") {
 	el.printerNotice.textContent = external ? "已有打印服务运行，当前设置仅供查看" : "虚拟打印机仅在程序运行时可用";
 	const saveDirectory = status.saveDirectory || "";
 	const saveMode = status.saveMode === "silent" && saveDirectory ? "silent" : "prompt";
-	check("printerEnabled", status.running ? "true" : "false");
+	check("printerEnabled", (external ? status.running : status.enabled) ? "true" : "false");
 	check("printerOutputMode", saveMode);
 	const listenAddress = status.listenAddress || "127.0.0.1:8631";
 	el.printerListenAddr.value = listenAddress;
@@ -3481,7 +3500,8 @@ function readVirtualPrinterControls() {
 
 function sameVirtualPrinterConfig(a, b) {
 	return Boolean(a && b)
-		&& Boolean(a.running) === Boolean(b.enabled)
+		&& !a.error
+		&& Boolean(a.enabled) === Boolean(b.enabled)
 		&& (a.saveMode || "prompt") === (b.saveMode || "prompt")
 		&& (a.saveDirectory || "") === (b.saveDirectory || "")
 		&& (a.listenAddress || "") === (b.listenAddress || "");
@@ -11974,7 +11994,8 @@ async function quickDetectPDFFormat(source) {
 	return "";
 }
 
-async function openOFD(file, remote = null, handle = file?.handle) {
+async function openOFD(file, remote = null, handle = file?.handle, options = null) {
+	const background = Boolean(options?.background);
 	if (workspace.closing || !file) {
 		await releaseNative([file, handle]);
 		return;
@@ -11994,7 +12015,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 	tab.status = STATUS.opening;
 	const previousIndex = workspace.tabs.indexOf(previous);
 	const replacePrevious = previousIndex >= 0 && !workspace.switching && !previous.closed && !previous.replacing
-		&& !previous.closing && !previous.state.doc && !previous.opening && !previous.state.dirty && !previous.error
+		&& !background && !previous.closing && !previous.state.doc && !previous.opening && !previous.state.dirty && !previous.error
 		&& !assistantFeature?.isProtectedTab?.(previous)
 		&& !documentDialogs?.current(previous)?.stack.length;
 	if (replacePrevious) {
@@ -12008,7 +12029,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 	let accepted = false;
 	try {
 		setBusy(true, "正在读取文档", 10, STATUS.opening, tab);
-		const activated = await activateDocumentTab(tab);
+		const activated = background ? false : await activateDocumentTab(tab);
 		if (replacePrevious) {
 			if (!activated && workspace.active === previous && !previous.closed) {
 				previous.replacing = false;
@@ -13168,8 +13189,8 @@ async function requestCredentials(code, openSeq, passwordOnly = false, tab = doc
 	return promise;
 }
 
-async function requestBatchCredentials(code, passwordOnly = false, fileName = "") {
-	while (!batch.canceled) {
+async function requestStackedCredentials(code, passwordOnly = false, fileName = "", isCanceled = () => false) {
+	while (!isCanceled()) {
 		if (workspace.batchCredentials || credentialRequest || el.credentialsPanel.open || documentDialogs.current()?.stack.includes(el.credentialsPanel)) {
 			await new Promise(resolve => credentialWaiters.push(resolve));
 			continue;
@@ -13183,6 +13204,10 @@ async function requestBatchCredentials(code, passwordOnly = false, fileName = ""
 		});
 	}
 	return null;
+}
+
+function requestBatchCredentials(code, passwordOnly = false, fileName = "") {
+	return requestStackedCredentials(code, passwordOnly, fileName, () => batch.canceled);
 }
 
 async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, importing = false, external = false, tab = documentTab()) {
@@ -15447,7 +15472,10 @@ async function commitInvoice(draft, request) {
 }
 
 function settingsPages(container, id, value, change) {
-	return settingsSelect(container, "页码", id, pageSelectChoices(state.doc.pageCount || 0, index => index, value, state.pageIndex), value, change);
+	const count = state.doc.pageCount || 0;
+	const select = settingsSelect(container, "页码", id, pageSelectChoices(count, index => index, value, state.pageIndex), value, change);
+	attachPageSelectJump(select, count, index => String(index), raw => Number(raw));
+	return select;
 }
 
 function outlineSettingsChoices() {
@@ -15479,7 +15507,7 @@ function renderActionSettings() {
 		if (!el.objectStylePanel.open) settingsPickControl(objects, "action");
 	}
 	if (settings.scope === "outline") settingsSelect(context, "目录", "Outline", outlineSettingsChoices(), JSON.stringify(settings.path), value => { settings.path = JSON.parse(value); settings.selected = -1; loadDocumentSettings(); });
-	if (el.objectStylePanel.open) for (const field of context.querySelectorAll("select")) field.disabled = true;
+	if (el.objectStylePanel.open) for (const field of context.querySelectorAll("select, input.page-select-jump")) field.disabled = true;
 	if (settings.selected >= settings.actions.length) settings.selected = -1;
 	settingsSelect(context, "动作", "Entry", [[-1, "新增"], ...settings.actions.map((item, index) => [index, `${index + 1} · ${actionSettingsLabel(item)}`])], settings.selected, value => { settings.selected = Number(value); renderDocumentSettings(); });
 	const action = settings.actions[settings.selected] || {};
@@ -15522,10 +15550,12 @@ function renderActionFields(type, action) {
 function renderDestinationFields(container, dest = {}) {
 	const type = dest?.Type || "XYZ";
 	settingsSelect(container, "定位", "DestType", [["XYZ", "坐标"], ["Fit", "适页"], ["FitH", "适宽"], ["FitV", "适高"], ["FitR", "区域"]], type, () => updateDestinationFields());
+	const count = state.doc.pageCount || 0;
 	const index = pageIndexByID(state.doc.pages, dest?.PageID);
-	const pages = pageSelectChoices(state.doc.pageCount || 0, idx => pageIDAt(state.doc, idx), index, settings.page, state.pageIndex);
+	const pages = pageSelectChoices(count, idx => pageIDAt(state.doc, idx), index, settings.page, state.pageIndex);
 	if (dest?.PageID && index < 0) pages.push([dest.PageID, "页面缺失"]);
-	settingsSelect(container, "页码", "DestPage", pages, index >= 0 ? pageIDAt(state.doc, index) : dest?.PageID || pageIDAt(state.doc, settings.page));
+	const destSelect = settingsSelect(container, "页码", "DestPage", pages, index >= 0 ? pageIDAt(state.doc, index) : dest?.PageID || pageIDAt(state.doc, settings.page));
+	attachPageSelectJump(destSelect, count, idx => pageIDAt(state.doc, idx), raw => pageIndexByID(state.doc.pages, raw));
 	for (const [id, label] of [["Left", "左侧"], ["Top", "顶部"], ["Right", "右侧"], ["Bottom", "底部"], ["Zoom", "缩放"]]) {
 		const field = settingsField(container, label, id, dest?.[id] ?? "", "number");
 		field.placeholder = id === "Zoom" ? "保持" : "默认";
@@ -16155,6 +16185,7 @@ async function openResourceManagement() {
 	renderResourceTabs();
 	populatePageSelect(resourceElements.Page, state.doc.pageCount || 0, state.pageIndex, index => String(index));
 	resourceElements.Page.value = String(state.pageIndex);
+	syncPageSelectJump(resourceElements.Page);
 	await resourceTask(loadManagedResources);
 }
 
@@ -16446,7 +16477,10 @@ function updateResourceControls() {
 async function syncResourceReference() {
 	const tab = documentTab(), resourceManager = tab.resources;
 	const reference = resourceManager.references[Number(resourceElements.Reference.value) - resourceManager.referenceOffset];
-	if (reference?.pageIndex >= 0 && ensurePageSelectOption(resourceElements.Page, reference.pageIndex)) resourceElements.Page.value = String(reference.pageIndex);
+	if (reference?.pageIndex >= 0 && ensurePageSelectOption(resourceElements.Page, reference.pageIndex)) {
+		resourceElements.Page.value = String(reference.pageIndex);
+		syncPageSelectJump(resourceElements.Page);
+	}
 	await loadResourceTargets(reference?.pageIndex >= 0 ? reference.object : "");
 	if (isForegroundDocument(tab)) updateResourceControls();
 }
@@ -16574,7 +16608,10 @@ function pickResourceObject(event) {
 			if (!isForegroundDocument(tab) || resourceManager.pick !== picking || picking.scope !== documentPanelScope(state)) return;
 			picking.sequence = state.openSeq;
 			finishResourcePick();
-			if (ensurePageSelectOption(resourceElements.Page, item.index)) resourceElements.Page.value = String(item.index);
+			if (ensurePageSelectOption(resourceElements.Page, item.index)) {
+				resourceElements.Page.value = String(item.index);
+				syncPageSelectJump(resourceElements.Page);
+			}
 			await loadResourceTargets(item.id);
 			if (isForegroundDocument(tab)) resourceElements.Status.textContent = "";
 		};
@@ -16606,7 +16643,10 @@ async function changeManagedResource(action, item, file) {
 		await loadManagedResources(tab);
 		if (!isForegroundDocument(tab)) return;
 		if (action === "bind" || action === "unbind") {
-			if (ensurePageSelectOption(resourceElements.Page, page)) resourceElements.Page.value = String(page);
+			if (ensurePageSelectOption(resourceElements.Page, page)) {
+				resourceElements.Page.value = String(page);
+				syncPageSelectJump(resourceElements.Page);
+			}
 			await loadResourceTargets(object);
 			if (isForegroundDocument(tab)) resourceElements.Status.textContent = action === "bind" ? "已绑定" : "已解绑";
 		}
@@ -21344,26 +21384,126 @@ function pageSelectChoices(count, valueOf, ...anchors) {
 	return choices;
 }
 
-function populatePageSelect(select, count, selectedIndex, valueOf) {
+function populatePageSelect(select, count, selectedIndex, valueOf, indexOfValue = null) {
 	const fragment = document.createDocumentFragment();
 	for (const index of pageSelectIndices(count, selectedIndex, state.pageIndex)) {
-		fragment.append(new Option(`第${index + 1}页`, valueOf(index)));
+		const option = new Option(`第${index + 1}页`, valueOf(index));
+		option.dataset.pageIndex = String(index);
+		fragment.append(option);
 	}
 	select.replaceChildren(fragment);
+	attachPageSelectJump(select, count, valueOf, indexOfValue || (raw => {
+		const opt = select.selectedOptions?.[0];
+		if (opt?.dataset?.pageIndex !== undefined) return Number(opt.dataset.pageIndex);
+		return Number(raw);
+	}));
 }
 
-function ensurePageSelectOption(select, pageIndex) {
+function syncPageSelectJump(select) {
+	const meta = select?._pageJumpMeta;
+	if (!meta || !meta.input) return;
+	const opt = select.selectedOptions?.[0];
+	let idx = opt?.dataset?.pageIndex !== undefined ? Number(opt.dataset.pageIndex) : meta.indexOfValue(select.value);
+	if (!Number.isInteger(idx) || idx < 0) idx = -1;
+	meta.input.value = idx >= 0 ? String(idx + 1) : "";
+	meta.input.disabled = select.disabled;
+}
+
+function attachPageSelectJump(select, count, valueOf = index => String(index), indexOfValue = raw => Number(raw)) {
+	if (!select) return;
+	const prev = select._pageJumpMeta;
+	if (count <= PAGE_SELECT_LIMIT) {
+		if (prev?.input) prev.input.remove();
+		if (prev?.wrap && prev.wrap.parentNode) {
+			prev.wrap.parentNode.insertBefore(select, prev.wrap);
+			prev.wrap.remove();
+		}
+		if (prev?.onSelectChange) select.removeEventListener("change", prev.onSelectChange);
+		delete select._pageJumpMeta;
+		return;
+	}
+	let wrap = prev?.wrap || null;
+	let input = prev?.input || null;
+	if (prev?.onSelectChange) select.removeEventListener("change", prev.onSelectChange);
+	if (!wrap || !wrap.contains(select)) {
+		const parent = select.parentElement;
+		if (parent?.tagName === "LABEL" && parent.classList.contains("form-row")) {
+			const row = document.createElement("div");
+			row.className = parent.className;
+			const first = parent.firstElementChild;
+			const lbl = document.createElement("label");
+			if (select.id) lbl.htmlFor = select.id;
+			lbl.textContent = first ? first.textContent : "页码";
+			wrap = document.createElement("div");
+			wrap.className = "page-select-group";
+			wrap.append(select);
+			row.append(lbl, wrap);
+			parent.replaceWith(row);
+		} else {
+			wrap = document.createElement("div");
+			wrap.className = "page-select-group";
+			if (parent) parent.insertBefore(wrap, select);
+			wrap.append(select);
+		}
+	}
+	if (!input) {
+		input = document.createElement("input");
+		input.type = "number";
+		input.className = "page-select-jump";
+		input.min = "1";
+		input.step = "1";
+		wrap?.append(input);
+	}
+	input.max = String(count);
+	input.placeholder = `1-${count}`;
+	input.title = `输入页码(1-${count})`;
+	const applyJump = () => {
+		const raw = Number(input.value);
+		const pageNum = Math.trunc(raw);
+		if (!Number.isFinite(raw) || pageNum < 1 || pageNum > count) {
+			syncPageSelectJump(select);
+			return;
+		}
+		const targetIndex = pageNum - 1;
+		const targetVal = String(valueOf(targetIndex));
+		ensurePageSelectOption(select, targetIndex, valueOf);
+		if (select.value !== targetVal) {
+			select.value = targetVal;
+			select.dispatchEvent(new Event("change", { bubbles: true }));
+		}
+		syncPageSelectJump(select);
+	};
+	input.onchange = applyJump;
+	input.onkeydown = event => {
+		if (event.key !== "Enter") return;
+		event.preventDefault();
+		event.stopPropagation();
+		applyJump();
+	};
+	const onSelectChange = () => syncPageSelectJump(select);
+	select.addEventListener("change", onSelectChange);
+	select._pageJumpMeta = { wrap, input, count, valueOf, indexOfValue, onSelectChange };
+	syncPageSelectJump(select);
+}
+
+function ensurePageSelectOption(select, pageIndex, valueOf = null) {
 	const index = Number(pageIndex);
 	const count = state.doc?.pageCount || 0;
 	if (!Number.isInteger(index) || index < 0 || index >= count) return false;
-	const value = String(index);
+	const resolveValue = valueOf || select?._pageJumpMeta?.valueOf || (i => String(i));
+	const value = String(resolveValue(index));
 	for (const option of select.options) {
-		if (option.value === value) return true;
+		if (option.value === value) {
+			if (option.dataset.pageIndex === undefined) option.dataset.pageIndex = String(index);
+			return true;
+		}
 	}
 	const option = new Option(`第${index + 1}页`, value);
+	option.dataset.pageIndex = String(index);
 	let before = null;
 	for (const existing of select.options) {
-		if (Number(existing.value) > index) {
+		const existingIdx = existing.dataset.pageIndex !== undefined ? Number(existing.dataset.pageIndex) : Number(existing.value);
+		if (Number.isInteger(existingIdx) && existingIdx > index) {
 			before = existing;
 			break;
 		}
@@ -22081,8 +22221,11 @@ function addStructureReference(reference = {}) {
 	ids.name = "ids";
 	ids.value = (reference.objectIds || []).join(",");
 	const refIndex = reference.pageId ? pageIndexByID(state.doc.pages, reference.pageId) : state.pageIndex;
-	populatePageSelect(page, state.doc.pageCount || 0, refIndex, index => pageIDAt(state.doc, index));
-	if (reference.pageId) page.value = reference.pageId;
+	populatePageSelect(page, state.doc.pageCount || 0, refIndex, index => pageIDAt(state.doc, index), raw => pageIndexByID(state.doc.pages, raw));
+	if (reference.pageId) {
+		page.value = reference.pageId;
+		syncPageSelectJump(page);
+	}
 	const remove = document.createElement("button"), add = document.createElement("button");
 	for (const [button, label, text] of [[remove, "删除引用", ""], [add, "添加图元", "+"]]) {
 		button.type = "button";
@@ -22099,11 +22242,12 @@ function addStructureReference(reference = {}) {
 		line.className = "form-row";
 		title.textContent = label;
 		unit.className = "form-unit";
-		unit.append(control);
+		unit.append(control === page && page._pageJumpMeta?.wrap ? page._pageJumpMeta.wrap : control);
 		if (button) unit.append(button);
 		line.append(title, unit);
 		row.append(line);
 	}
+	if (page._pageJumpMeta) syncPageSelectJump(page);
 	el.structureReferences.append(row);
 	const load = async () => {
 		const value = page.value, sequence = state.openSeq;
@@ -25209,10 +25353,38 @@ async function flushAIBatch(tab, end = false) {
 	}
 }
 
+async function waitTabIdleForTool(tab) {
+	for (let i = 0; i < 750; i++) {
+		if (!tab || tab.closed) return false;
+		if (!tab.opening && !tab.busy && !tab.editSwitching && !tab.editSwitchingSilent && !tab.lightEditTask && !tab.lightEditQueue) return true;
+		await new Promise(resolve => window.setTimeout(resolve, 40));
+	}
+	return Boolean(tab && !tab.closed);
+}
+
 async function getTabDocumentFile(targetTab = documentTab()) {
 	if (!targetTab || targetTab.closed || !targetTab.state?.doc) return null;
+	await waitTabIdleForTool(targetTab);
+	if (targetTab.closed || !targetTab.state?.doc) return null;
 	const targetState = targetTab.state;
-	const isEncrypted = Boolean(targetState.doc?.encryption?.encrypted);
+	if (!targetState.sourceComplete && (targetState.sourceFormat || targetState.doc?.pendingSource)) {
+		await completeSource(targetTab, true);
+		if (targetTab.closed || !targetTab.state?.doc) return null;
+	}
+	let isEncrypted = Boolean(
+		targetState.doc?.encryption?.encrypted
+		|| targetState.doc?.encryption?.policyRequired
+		|| targetState.savedEncrypted
+		|| (targetState.sourceFormat === "pdf" && targetState.doc?.permissions?.declared)
+	);
+	if (!isEncrypted && targetState.sourceFormat === "pdf" && targetState.ofdBytes && !targetState.dirty && !targetState.editing && !targetState.encryptionDirty && !targetState.fontDirty) {
+		const tool = await ensureToolFeature().catch(() => null);
+		if (tool) {
+			const probed = await tool.callTool("ofdgoToolProbe", [targetState.ofdBytes, { inputFormat: "pdf" }]).catch(() => null);
+			if (probed?.encrypted) isEncrypted = true;
+		}
+		if (targetTab.closed || !targetTab.state?.doc) return null;
+	}
 	const needSnapshot = Boolean(isEncrypted || targetState.dirty || targetState.editing || targetState.encryptionDirty || targetState.fontDirty || !targetState.ofdBytes);
 	if (needSnapshot) {
 		if (isForegroundDocument(targetTab) && canvasEditor?.input) {
@@ -25239,25 +25411,32 @@ async function getTabDocumentFile(targetTab = documentTab()) {
 
 async function getAllOpenDocumentFiles() {
 	const items = [];
-	for (let i = 0; i < workspace.tabs.length; i++) {
-		const tab = workspace.tabs[i];
-		if (!tab || tab.closed || !tab.state?.doc) continue;
+	const snapshot = workspace.tabs.slice();
+	for (let i = 0; i < snapshot.length; i++) {
+		const tab = snapshot[i];
+		if (!tab || tab.closed) continue;
+		if (tab.opening || tab.busy || tab.editSwitching || tab.editSwitchingSilent || tab.lightEditTask || tab.lightEditQueue) {
+			await waitTabIdleForTool(tab);
+		}
+		if (tab.closed || !tab.state?.doc) continue;
 		const file = await getTabDocumentFile(tab);
 		if (!file) continue;
 		items.push({
-			index: items.length + 1,
+			index: i + 1,
 			active: tab === workspace.active,
 			name: tab.state.fileName || file.name || "未命名.ofd",
 			pages: tab.state.doc?.pageCount || 0,
+			documentIndex: Number(tab.state.doc?.documentIndex) || 0,
 			file,
 		});
 	}
 	return items;
 }
 
-async function openBytesInTab(bytes, mime, name) {
+async function openBytesInTab(bytes, mime, name, options = null) {
+	if (!bytes?.byteLength) throw new Error("输出内容为空");
 	const file = new File([bytes], name || "未命名.ofd", { type: mime || "application/ofd" });
-	await openOFD(file);
+	await openOFD(file, null, undefined, options);
 }
 
 function mountAssistantFeature(createAssistantFeatureFn) {
@@ -25312,7 +25491,11 @@ function mountAssistantFeature(createAssistantFeatureFn) {
 		},
 		getTabDocumentFile: (t = documentTab()) => getTabDocumentFile(t),
 		getAllOpenDocumentFiles,
-		downloadBytes,
+		downloadBytes: async (bytes, mime, name, signal) => {
+			if (!bytes?.byteLength) throw new Error("导出内容为空");
+			if (nativeHost) return await nativeHost.download(bytes, mime, name, signal);
+			downloadBytes(bytes, mime, name);
+		},
 		openBytesInTab,
 		onInfoVisible: () => {
 			if (fontListDirty && isFontListVisible()) renderFontList(true);

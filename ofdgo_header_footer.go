@@ -36,6 +36,7 @@ const headerFooterTagType = "OFDGo.HeaderFooter"
 // headerFooterNamespace 标识页眉页脚编辑语义命名空间，版本仅随不兼容语义变更升级
 const headerFooterNamespace = "https://ofdgo.aite.me/ns/header-footer/1"
 
+// 页眉页脚奇偶页筛选模式常量
 const (
 	// HeaderFooterParityAll 应用于范围内全部页面
 	HeaderFooterParityAll HeaderFooterParity = "all"
@@ -43,12 +44,20 @@ const (
 	HeaderFooterParityOdd HeaderFooterParity = "odd"
 	// HeaderFooterParityEven 仅应用于范围内偶数页（按1基物理页序）
 	HeaderFooterParityEven HeaderFooterParity = "even"
+)
+
+// 页眉页脚防重叠策略常量
+const (
 	// HeaderFooterOverlapOverlay 直接叠加绘制在页面顶层
 	HeaderFooterOverlapOverlay HeaderFooterOverlap = "overlay"
 	// HeaderFooterOverlapShrink 等比微缩页面内容以腾出页眉页脚安全带
 	HeaderFooterOverlapShrink HeaderFooterOverlap = "shrink"
 	// HeaderFooterOverlapOverwrite 清理安全带内原有边缘文字与横线后再写入
 	HeaderFooterOverlapOverwrite HeaderFooterOverlap = "overwrite"
+)
+
+// 页眉页脚分隔线样式常量
+const (
 	// HeaderFooterLineNone 无分隔线
 	HeaderFooterLineNone HeaderFooterLineStyle = "none"
 	// HeaderFooterLineSolid 单实线分隔线
@@ -57,6 +66,10 @@ const (
 	HeaderFooterLineDashed HeaderFooterLineStyle = "dashed"
 	// HeaderFooterLineDouble 双平行分隔线
 	HeaderFooterLineDouble HeaderFooterLineStyle = "double"
+)
+
+// 自动页码编号样式常量
+const (
 	// PageNumberArabic 阿拉伯数字页码（1,2,3）
 	PageNumberArabic PageNumberStyle = "arabic"
 	// PageNumberPadded 补零阿拉伯数字页码（01,02,03）

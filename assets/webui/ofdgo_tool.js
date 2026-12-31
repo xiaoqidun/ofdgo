@@ -1,13 +1,17 @@
 import { nativeHost, createEngineWorker, directoryPicker } from "./ofdgo_host.js";
 
-const SPLICE_DOC_ACCEPT = ".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx";
-const SPLICE_ACCEPT = ".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx,.png,.jpg,.jpeg,.bmp,.gif,.tif,.tiff,.webp,.jxl,.jxr,.wdp,.hdp,.jp2,.j2k,.jb2,.svg";
+const SPLICE_DOC_ACCEPT = ".ofd,.pdf,.xps,.oxps,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.pptx,.pptm,.potx,.potm,.ppsx,.ppsm";
+const SPLICE_ACCEPT = ".ofd,.pdf,.xps,.oxps,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.pptx,.pptm,.potx,.potm,.ppsx,.ppsm,.png,.jpg,.jpeg,.bmp,.gif,.tif,.tiff,.webp,.jxl,.jxr,.wdp,.hdp,.jp2,.j2k,.jpx,.j2c,.jb2,.jbig2,.gbig2,.svg";
 const SPLICE_DOC_EXT_RE = /\.(ofd|pdf|xps|oxps|docx|xlsx|pptx|docm|dotx|dotm|xlsm|xltx|xltm|pptm|potx|potm|ppsx|ppsm)$/i;
 const SPLICE_IMG_EXT_RE = /\.(png|jpe?g|bmp|gif|webp|tiff?|jxl|jxr|wdp|hdp|jp2|j2k|jpx|j2c|jb2|jbig2|gbig2|svg)$/i;
 const SPLICE_DOC_FORMATS = new Set(["ofd", "pdf", "xps", "oxps"]);
+const SPLICE_RASTER_FORMATS = new Set(["png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"]);
 const SPLICE_PWD_FORMATS = new Set(["ofd", "pdf"]);
 const SPLICE_LOSSLESS_ONLY_FORMATS = new Set(["png", "bmp", "tiff", "jb2"]);
 const SPLICE_NO_ALPHA_FORMATS = new Set(["jpg", "bmp", "jb2"]);
+const SPLICE_BACKEND_TOOLS = new Set(["ofdgoToolMerge", "ofdgoToolSplit", "ofdgoToolStitch", "ofdgoToolExtract", "ofdgoToolThumb"]);
+const CREDENTIAL_ERROR_CODES = new Set(["credentialsRequired", "invalidCredentials", "pdfPassword"]);
+const SPLIT_VISUAL_BATCH = 80;
 const SPLICE_DOC_TYPES = [{
 	description: "支持的文件",
 	accept: {
@@ -16,8 +20,19 @@ const SPLICE_DOC_TYPES = [{
 		"application/vnd.ms-xpsdocument": [".xps"],
 		"application/oxps": [".oxps"],
 		"application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"],
+		"application/vnd.ms-word.document.macroEnabled.12": [".docm"],
+		"application/vnd.openxmlformats-officedocument.wordprocessingml.template": [".dotx"],
+		"application/vnd.ms-word.template.macroEnabled.12": [".dotm"],
 		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"],
+		"application/vnd.ms-excel.sheet.macroEnabled.12": [".xlsm"],
+		"application/vnd.openxmlformats-officedocument.spreadsheetml.template": [".xltx"],
+		"application/vnd.ms-excel.template.macroEnabled.12": [".xltm"],
 		"application/vnd.openxmlformats-officedocument.presentationml.presentation": [".pptx"],
+		"application/vnd.ms-powerpoint.presentation.macroEnabled.12": [".pptm"],
+		"application/vnd.openxmlformats-officedocument.presentationml.template": [".potx"],
+		"application/vnd.ms-powerpoint.template.macroEnabled.12": [".potm"],
+		"application/vnd.openxmlformats-officedocument.presentationml.slideshow": [".ppsx"],
+		"application/vnd.ms-powerpoint.slideshow.macroEnabled.12": [".ppsm"],
 	},
 }];
 const SPLICE_MIXED_TYPES = [{
@@ -32,8 +47,8 @@ const SPLICE_MIXED_TYPES = [{
 		"image/webp": [".webp"],
 		"image/jxl": [".jxl"],
 		"image/vnd.ms-photo": [".jxr", ".wdp", ".hdp"],
-		"image/jp2": [".jp2", ".j2k"],
-		"image/jbig2": [".jb2"],
+		"image/jp2": [".jp2", ".j2k", ".jpx", ".j2c"],
+		"image/jbig2": [".jb2", ".jbig2", ".gbig2"],
 		"image/svg+xml": [".svg"],
 	},
 }];
@@ -82,6 +97,108 @@ function escapeHTML(text) {
 	return String(text ?? "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[ch]));
 }
 
+function wipeCredentials(cred) {
+	if (!cred || typeof cred !== "object") return;
+	cred.password?.fill?.(0);
+	cred.key?.fill?.(0);
+	cred.keyPassword?.fill?.(0);
+}
+
+function cloneCredentials(cred) {
+	if (!cred || typeof cred !== "object") return null;
+	const copy = { ...cred };
+	if (cred.password instanceof Uint8Array) copy.password = new Uint8Array(cred.password);
+	if (cred.key instanceof Uint8Array) copy.key = new Uint8Array(cred.key);
+	if (cred.keyPassword instanceof Uint8Array) copy.keyPassword = new Uint8Array(cred.keyPassword);
+	if (cred.certificate instanceof Uint8Array) copy.certificate = new Uint8Array(cred.certificate);
+	return copy;
+}
+
+function parseMergeRangeIndices(rangeText, totalPages) {
+	const count = Math.max(1, Number(totalPages) || 1);
+	const raw = String(rangeText || "").trim().replace(/[，、；;]+/g, ",");
+	if (!raw) return Array.from({ length: count }, (_, i) => i);
+	const indices = [];
+	for (const token of raw.split(",")) {
+		const part = token.trim();
+		if (!part) continue;
+		const match = part.match(/^(\d+)\s*-\s*(\d+)$/);
+		if (match) {
+			const a = Number(match[1]);
+			const b = Number(match[2]);
+			if (!Number.isInteger(a) || !Number.isInteger(b) || a < 1 || b < 1) continue;
+			const step = a <= b ? 1 : -1;
+			for (let p = a; step > 0 ? p <= b : p >= b; p += step) {
+				if (p >= 1 && p <= count) indices.push(p - 1);
+			}
+		} else if (/^\d+$/.test(part)) {
+			const p = Number(part);
+			if (p >= 1 && p <= count) indices.push(p - 1);
+		}
+	}
+	return indices;
+}
+
+function isContiguousRangeText(rangeText, totalPages) {
+	const raw = String(rangeText || "").trim().replace(/；+/g, ";").replace(/，+/g, ",");
+	if (!raw) return true;
+	if (raw.includes(",")) return false;
+	const count = Math.max(1, Number(totalPages) || 1);
+	let expected = 1;
+	const segs = raw.split(";").map(s => s.trim()).filter(Boolean);
+	if (!segs.length) return true;
+	for (const seg of segs) {
+		const m = seg.match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+		if (!m) return false;
+		const start = Number(m[1]);
+		const end = m[2] !== undefined ? Number(m[2]) : start;
+		if (!Number.isInteger(start) || !Number.isInteger(end) || start !== expected || end < start || end > count) return false;
+		expected = end + 1;
+	}
+	return expected === count + 1;
+}
+
+function isContiguousSplitPlans(plans, totalPages) {
+	if (!Array.isArray(plans) || !plans.length) return true;
+	const count = Math.max(1, Number(totalPages) || 1);
+	let expected = 0;
+	for (const pl of plans) {
+		const pages = Array.isArray(pl?.pages) ? pl.pages : [];
+		if (!pages.length) return false;
+		for (const p of pages) {
+			if (p !== expected) return false;
+			expected++;
+		}
+	}
+	return expected === count;
+}
+
+function formatSpliceError(err, fallback = "处理失败") {
+	if (err?.canceled || err?.name === "AbortError") return "已取消";
+	const code = String(err?.code || "");
+	if (code === "credentialsRequired") return "文档已加密，需解锁后处理";
+	if (code === "invalidCredentials") return "口令或凭据无效";
+	if (code === "pdfPassword") return "PDF口令缺失或错误";
+	if (code === "encryptionPolicyRequired") return "加密文档需确认脱密";
+	if (code === "documentPending") return "文档尚未准备完成";
+	if (code === "unsupportedEncryption") return "不支持此加密方式";
+	const msg = String(err?.message || "").trim();
+	if (!msg) return fallback;
+	if (/[\u4e00-\u9fff]/.test(msg)) return msg;
+	if (/cancel|abort/i.test(msg)) return "已取消";
+	if (/password|credential|decrypt|encrypt|owner-only|cannot preserve/i.test(msg)) return "文档受加密保护";
+	if (/page\s*range|invalid\s*range|out\s*of\s*range|page\s*index/i.test(msg)) return "页码范围无效";
+	if (/no\s*(outline|bookmark)|outline/i.test(msg)) return "文档无可用目录";
+	if (/single\s*document|multiple\s*document|sub-?document|document\s*count/i.test(msg)) return "文档仅含单个子文档";
+	if (/unsupported|not\s*support|unknown\s*format|invalid\s*format/i.test(msg)) return "暂不支持此格式";
+	if (/empty|no\s*pages|no\s*images|no\s*files|zero\s*pages/i.test(msg)) return "无可处理内容";
+	if (/corrupt|malformed|unexpected\s*eof|invalid\s*(zip|pdf|ofd|xml|image|file)/i.test(msg)) return "文件损坏或格式无效";
+	if (/memory|oom|too\s*large|limit|exceed/i.test(msg)) return "文件过大或超出限制";
+	if (/timeout/i.test(msg)) return "处理超时，请重试";
+	if (/permission|denied|read\s*only|access/i.test(msg)) return "没有写入权限";
+	return fallback;
+}
+
 export function mountSpliceFeature(deps) {
 	const panel = document.getElementById("splicePanel");
 	const button = document.getElementById("spliceButton");
@@ -111,6 +228,7 @@ export function mountSpliceFeature(deps) {
 		mergeOpts: {
 			format: "ofd",
 			compression: 3,
+			dpi: 300,
 			structure: "single",
 			paper: "keep",
 			paperDir: "auto",
@@ -133,7 +251,8 @@ export function mountSpliceFeature(deps) {
 		splitCuts: new Set(),
 		splitRangeText: "",
 		splitPlans: [],
-		splitOpts: { format: "same", compression: 0, naming: "{名称}_{序号}", output: nativeHost || window.showDirectoryPicker ? "directory" : "archive" },
+		splitVisualLimit: SPLIT_VISUAL_BATCH,
+		splitOpts: { format: "same", compression: 0, dpi: 300, naming: "{名称}_{序号}", output: nativeHost || window.showDirectoryPicker ? "directory" : "archive" },
 		stitchLayout: "grid",
 		stitchPreset: "2x2",
 		stitchLongPreset: "first",
@@ -180,6 +299,9 @@ export function mountSpliceFeature(deps) {
 	let workerSlot = null;
 	let workerPromise = null;
 	let workerSeq = 0;
+	let fontKeySeq = 0;
+	let fileSeq = 0;
+	let blankPageSeq = 0;
 	const activeRequests = new Map();
 	let activePickTarget = "merge";
 	let loadingFiles = false;
@@ -191,6 +313,45 @@ export function mountSpliceFeature(deps) {
 	const splitRowObserver = typeof ResizeObserver === "function" ? new ResizeObserver(entries => {
 		for (const entry of entries) syncSplitRowEnds(entry.target);
 	}) : null;
+
+	function clearMergePassword() {
+		state.mergeOpts.password = "";
+		const pwdEl = panelOptions?.querySelector("#coMPwd");
+		if (pwdEl) pwdEl.value = "";
+	}
+
+	function cancelThumbRequests(sourceId = "") {
+		if (!sourceId && thumbObserver) {
+			thumbObserver.disconnect();
+			thumbObserver = null;
+		}
+		if (workerSlot && !workerSlot.error) {
+			for (const [id, req] of activeRequests) {
+				if (req.slot !== workerSlot || !req.thumb) continue;
+				if (sourceId && req.sourceId !== sourceId) continue;
+				try { workerSlot.worker.postMessage({ type: "cancel", id }); } catch {}
+			}
+		}
+		if (sourceId) {
+			const prefix = `${sourceId}:`;
+			for (const key of Array.from(thumbPending)) {
+				if (key.startsWith(prefix)) thumbPending.delete(key);
+			}
+		} else {
+			thumbPending.clear();
+		}
+	}
+
+	function bindHorizontalWheel(container) {
+		if (!container) return;
+		container.addEventListener("wheel", e => {
+			if (container.scrollWidth <= container.clientWidth) return;
+			const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+			if (!delta) return;
+			e.preventDefault();
+			container.scrollLeft += delta;
+		}, { passive: false });
+	}
 
 	function syncSplitRowEnds(strip) {
 		if (!strip) return;
@@ -243,12 +404,90 @@ export function mountSpliceFeature(deps) {
 		if (list.length) void deps.releaseNative?.(list);
 	}
 
+	function postWorkerCall(slot, name, args, options = null) {
+		const signal = options?.signal || null;
+		if (signal?.aborted) return Promise.reject(Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" }));
+		const id = ++workerSeq;
+		const isTask = Boolean(options?.task);
+		const isThumb = Boolean(options?.thumb);
+		const sourceId = String(options?.sourceId || "");
+		return new Promise((resolve, reject) => {
+			let cleanup = null;
+			if (signal) {
+				const onAbort = () => {
+					const pending = activeRequests.get(id);
+					if (!pending) return;
+					try { slot.worker.postMessage({ type: "cancel", id }); } catch {}
+				};
+				signal.addEventListener("abort", onAbort, { once: true });
+				cleanup = () => signal.removeEventListener("abort", onAbort);
+			}
+			activeRequests.set(id, { slot, resolve, reject, task: isTask, thumb: isThumb, sourceId, cleanup });
+			try {
+				slot.worker.postMessage({ id, name, args });
+			} catch (err) {
+				activeRequests.delete(id);
+				cleanup?.();
+				reject(err);
+			}
+		});
+	}
+
+	function syncWorkerContext(slot, signal = null) {
+		if (!slot || slot.error) return Promise.resolve();
+		const next = slot.syncQueue.catch(() => {}).then(async () => {
+			if (slot.error || signal?.aborted) return;
+			const compat = deps.getCompatibility?.();
+			if (compat && compat.version !== slot.compatVersion) {
+				await postWorkerCall(slot, "ofdgoSetCompatibility", [compat.payload], { signal });
+				if (slot.error || signal?.aborted) return;
+				slot.compatVersion = compat.version;
+			}
+			const fontVer = deps.getFontVersion?.();
+			if (fontVer !== undefined && fontVer !== slot.fontVersion && typeof deps.getBatchFonts === "function") {
+				const fonts = await deps.getBatchFonts();
+				if (slot.error || signal?.aborted) return;
+				if (Array.isArray(fonts) && fonts.length > 0) {
+					const key = `tool-fonts-${++fontKeySeq}`;
+					await postWorkerCall(slot, "ofdgoSetBatchFonts", [fonts, key], { signal });
+					if (slot.error || signal?.aborted) return;
+					slot.batchFontKey = key;
+					slot.fontVersion = fontVer;
+				} else if (slot.batchFontKey) {
+					const oldKey = slot.batchFontKey;
+					await postWorkerCall(slot, "ofdgoSetBatchFonts", [null, oldKey], { signal });
+					if (slot.error || signal?.aborted) return;
+					slot.batchFontKey = "";
+					slot.fontVersion = fontVer;
+				} else {
+					slot.fontVersion = fontVer;
+				}
+			}
+		});
+		slot.syncQueue = next;
+		return next;
+	}
+
+	function injectBackendOption(name, args) {
+		if (!SPLICE_BACKEND_TOOLS.has(name) || !Array.isArray(args)) return args;
+		const backend = String(deps.getRenderBackend?.() || "default").trim() || "default";
+		const idx = name === "ofdgoToolThumb" ? 2 : 1;
+		const nextArgs = args.slice();
+		const rawOpts = nextArgs[idx];
+		if (rawOpts && typeof rawOpts === "object" && !Array.isArray(rawOpts)) {
+			if (!rawOpts.backend) nextArgs[idx] = { ...rawOpts, backend };
+		} else {
+			nextArgs[idx] = { backend };
+		}
+		return nextArgs;
+	}
+
 	function ensureWorker() {
 		if (workerSlot && !workerSlot.error) return Promise.resolve(workerSlot);
 		if (workerPromise) return workerPromise;
 		workerPromise = new Promise((resolve, reject) => {
 			const worker = createEngineWorker({ batch: true });
-			const slot = { worker, error: null, ready: false };
+			const slot = { worker, error: null, ready: false, compatVersion: "", fontVersion: "", batchFontKey: "", syncQueue: Promise.resolve() };
 			workerSlot = slot;
 			const fail = err => {
 				slot.error = err;
@@ -269,7 +508,10 @@ export function mountSpliceFeature(deps) {
 				if (data.type === "ready") {
 					slot.ready = true;
 					workerPromise = null;
-					resolve(slot);
+					void syncWorkerContext(slot).catch(() => {}).finally(() => {
+						if (slot.error) reject(slot.error);
+						else resolve(slot);
+					});
 					return;
 				}
 				if (data.type === "exit") {
@@ -281,7 +523,11 @@ export function mountSpliceFeature(deps) {
 				activeRequests.delete(data.id);
 				req.cleanup?.();
 				if (data.ok) req.resolve(data.data);
-				else req.reject(Object.assign(new Error(data.error || "处理失败"), { canceled: Boolean(data.canceled), name: data.canceled ? "AbortError" : "Error" }));
+				else req.reject(Object.assign(new Error(data.error || "处理失败"), {
+					canceled: Boolean(data.canceled),
+					code: String(data.code || ""),
+					name: data.canceled ? "AbortError" : "Error",
+				}));
 			};
 		});
 		return workerPromise;
@@ -292,31 +538,18 @@ export function mountSpliceFeature(deps) {
 		if (signal?.aborted) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
 		const slot = await ensureWorker();
 		if (signal?.aborted) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
-		const id = ++workerSeq;
-		const isTask = Boolean(options?.task);
-		return new Promise((resolve, reject) => {
-			let cleanup = null;
-			if (signal) {
-				const onAbort = () => {
-					const pending = activeRequests.get(id);
-					if (!pending) return;
-					try { slot.worker.postMessage({ type: "cancel", id }); } catch {}
-				};
-				signal.addEventListener("abort", onAbort, { once: true });
-				cleanup = () => signal.removeEventListener("abort", onAbort);
-			}
-			activeRequests.set(id, { slot, resolve, reject, task: isTask, cleanup });
-			try {
-				slot.worker.postMessage({ id, name, args });
-			} catch (err) {
-				activeRequests.delete(id);
-				cleanup?.();
-				reject(err);
-			}
-		});
+		if (name !== "ofdgoSetCompatibility" && name !== "ofdgoSetBatchFonts") {
+			await syncWorkerContext(slot, signal).catch(err => {
+				if (err?.canceled || err?.name === "AbortError" || signal?.aborted) throw err;
+			});
+			if (signal?.aborted) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+		}
+		const callArgs = injectBackendOption(name, args);
+		return postWorkerCall(slot, name, callArgs, options);
 	}
 
 	function cancelRunningTask() {
+		cancelThumbRequests();
 		if (!state.running || state.canceled) return;
 		state.canceled = true;
 		if (runBtn) runBtn.disabled = true;
@@ -385,8 +618,8 @@ export function mountSpliceFeature(deps) {
 		const pages = [];
 		let seq = 1;
 		for (const f of state.mergeFiles) {
-			const count = Math.max(1, f.pages || 1);
-			for (let i = 0; i < count; i++) {
+			const pageIndices = parseMergeRangeIndices(f.range, f.pages);
+			for (const i of pageIndices) {
 				pages.push({
 					uid: `p_${f.id}_${i}_${seq++}`,
 					fileId: f.id,
@@ -397,7 +630,7 @@ export function mountSpliceFeature(deps) {
 					blank: false,
 				});
 			}
-			if (state.mergePadEven && count % 2 === 1) {
+			if (state.mergePadEven && pageIndices.length % 2 === 1) {
 				pages.push({
 					uid: `pad_${f.id}_${seq++}`,
 					fileId: f.id,
@@ -418,16 +651,38 @@ export function mountSpliceFeature(deps) {
 	}
 
 	async function probeSourceFile(file) {
-		const info = await callTool("ofdgoToolProbe", [file, {}]);
-		return {
-			id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-			file,
-			name: file.name || "未命名.ofd",
-			format: String(info.format || ""),
-			pages: Math.max(1, Number(info.pages) || 1),
-			range: "",
-			rotate: 0,
-		};
+		let credentials = null;
+		try {
+			for (;;) {
+				const attemptCred = cloneCredentials(credentials);
+				try {
+					const info = await callTool("ofdgoToolProbe", [file, attemptCred ? { credentials: attemptCred } : {}]);
+					return {
+						id: `f_${++fileSeq}`,
+						file,
+						name: file.name || "未命名.ofd",
+						format: String(info.format || ""),
+						pages: Math.max(1, Number(info.pages) || 1),
+						encrypted: Boolean(info.encrypted),
+						allowDecrypted: false,
+						range: "",
+						rotate: 0,
+					};
+				} catch (err) {
+					wipeCredentials(attemptCred);
+					if (!CREDENTIAL_ERROR_CODES.has(err?.code) || typeof deps.requestCredentials !== "function") throw err;
+					const passwordOnly = err.code === "pdfPassword" || /\.pdf$/i.test(file.name || "");
+					const code = err.code === "pdfPassword" ? (credentials ? "invalidCredentials" : "credentialsRequired") : err.code;
+					wipeCredentials(credentials);
+					credentials = await deps.requestCredentials(code, passwordOnly, file.name || "", () => state.canceled);
+					if (!credentials) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+				} finally {
+					wipeCredentials(attemptCred);
+				}
+			}
+		} finally {
+			wipeCredentials(credentials);
+		}
 	}
 
 	function isThumbSourceAlive(sourceId) {
@@ -441,7 +696,7 @@ export function mountSpliceFeature(deps) {
 		if (thumbPending.has(key)) return "";
 		thumbPending.add(key);
 		try {
-			const res = await callTool("ofdgoToolThumb", [source.file, pageIndex, { maxSide: 160 }]);
+			const res = await callTool("ofdgoToolThumb", [source.file, pageIndex, { maxSide: 160 }], { thumb: true, sourceId: source.id });
 			if (!isThumbSourceAlive(source.id)) return "";
 			if (res?.bytes?.byteLength) {
 				const url = URL.createObjectURL(new Blob([res.bytes], { type: res.mime || "image/png" }));
@@ -559,6 +814,7 @@ export function mountSpliceFeature(deps) {
 				state.splitActiveIndex = startIdx;
 				state.splitCuts = new Set();
 				state.splitRangeText = "";
+				state.splitVisualLimit = SPLIT_VISUAL_BATCH;
 				await refreshSplitPlans();
 			} else if (targetMode === "stitch") {
 				for (const item of probed) {
@@ -591,7 +847,7 @@ export function mountSpliceFeature(deps) {
 			render();
 		} catch (err) {
 			releaseFiles(list.filter(f => !consumed.has(f)));
-			if (!state.running) setStatus(err?.message || "读取失败");
+			if (!state.running) setStatus(formatSpliceError(err, "读取失败"));
 		} finally {
 			loadingFiles = false;
 		}
@@ -607,7 +863,7 @@ export function mountSpliceFeature(deps) {
 			}
 			await addFilesForMode([current], state.mode);
 		} catch (err) {
-			setStatus(err?.message || "导入失败");
+			setStatus(formatSpliceError(err, "导入失败"));
 		}
 	}
 
@@ -619,7 +875,7 @@ export function mountSpliceFeature(deps) {
 				const files = await Promise.all(handles.map(handle => handle.getFile()));
 				if (files.length) await addFilesForMode(files, targetMode);
 			} catch (err) {
-				if (err?.name !== "AbortError") setStatus(err?.message || "选择失败");
+				if (err?.name !== "AbortError") setStatus(formatSpliceError(err, "选择失败"));
 			}
 			return;
 		}
@@ -631,6 +887,10 @@ export function mountSpliceFeature(deps) {
 
 	function activeSplitSource() {
 		return state.splitSources[state.splitActiveIndex] || null;
+	}
+
+	function effectiveSplitFormat(source = activeSplitSource()) {
+		return state.splitOpts.format === "same" ? String(source?.format || "").toLowerCase() : state.splitOpts.format;
 	}
 
 	function buildSplitRangeExprFromCuts(totalPages) {
@@ -647,6 +907,7 @@ export function mountSpliceFeature(deps) {
 
 	function buildSplitPayload(source, extra = {}) {
 		const rangeExpr = state.splitMode === "ranges" ? (state.splitRangeText || (state.splitCuts.size ? buildSplitRangeExprFromCuts(source.pages) : "")) : "";
+		const effFmt = effectiveSplitFormat(source);
 		return {
 			mode: state.splitMode,
 			name: source.name,
@@ -659,8 +920,10 @@ export function mountSpliceFeature(deps) {
 			maxMB: Math.max(0.1, Number(state.splitMaxMB) || 10),
 			tilePreset: state.splitTilePreset,
 			naming: state.splitOpts.naming || "{名称}_{序号}",
-			compression: SPLICE_LOSSLESS_ONLY_FORMATS.has(state.splitOpts.format) ? { mode: 0 } : (COMPRESSION_PRESETS[Number(state.splitOpts.compression) || 0] || { mode: 0 }),
+			compression: SPLICE_LOSSLESS_ONLY_FORMATS.has(effFmt) ? { mode: 0 } : (COMPRESSION_PRESETS[Number(state.splitOpts.compression) || 0] || { mode: 0 }),
+			...(SPLICE_RASTER_FORMATS.has(effFmt) ? { dpi: Number(state.splitOpts.dpi) || 300 } : {}),
 			archive: state.splitOpts.output === "archive",
+			allowDecrypted: Boolean(source.allowDecrypted),
 			...extra,
 		};
 	}
@@ -677,17 +940,20 @@ export function mountSpliceFeature(deps) {
 			const res = await callTool("ofdgoToolSplit", [src.file, buildSplitPayload(src, { planOnly: true })]);
 			if (seq !== splitPlanSeq) return;
 			state.splitPlans = Array.isArray(res?.plans) ? res.plans : [];
-			if (state.mode === "split") render();
+			if (state.mode === "split") {
+				setStatus("");
+				render();
+			}
 		} catch (err) {
-			if (seq === splitPlanSeq && state.mode === "split") setStatus(err?.message || "预算失败");
+			if (seq === splitPlanSeq && state.mode === "split") setStatus(formatSpliceError(err, "预算失败"));
 		}
 	}
 
 	async function refreshExtractAssets() {
 		const seq = ++extractScanSeq;
 		const src = state.extractSource;
-		revokeAssetURLs();
 		if (!src) {
+			revokeAssetURLs();
 			state.extractAssets = [];
 			if (state.mode === "extract" && state.extractSubMode === "embedded") render();
 			return;
@@ -697,29 +963,32 @@ export function mountSpliceFeature(deps) {
 			const res = await callTool("ofdgoToolExtract", [src.file, {
 				inspectOnly: true,
 				inputFormat: src.format,
+				pageRange: state.extractEmbedPages.trim(),
 				deduplicate: state.extractDedup,
 				minPx: Number(state.extractMinPx) || 0,
 			}]);
 			if (seq !== extractScanSeq) return;
 			const list = Array.isArray(res?.images) ? res.images : [];
-			state.extractAssets = list.map(item => {
+			const nextURLs = [];
+			const nextAssets = list.map(item => {
 				let thumbUrl = "";
 				if (item.thumb?.byteLength) {
 					thumbUrl = URL.createObjectURL(new Blob([item.thumb], { type: "image/png" }));
-					assetObjectURLs.push(thumbUrl);
+					nextURLs.push(thumbUrl);
 				}
 				return { ...item, thumbUrl, selected: true };
 			});
+			revokeAssetURLs();
+			assetObjectURLs = nextURLs;
+			state.extractAssets = nextAssets;
 			if (state.mode === "extract" && state.extractSubMode === "embedded") {
 				setStatus("");
 				render();
 			}
 		} catch (err) {
 			if (seq !== extractScanSeq) return;
-			state.extractAssets = [];
 			if (state.mode === "extract" && state.extractSubMode === "embedded") {
-				setStatus(err?.message || "扫描失败");
-				render();
+				setStatus(formatSpliceError(err, "扫描失败"));
 			}
 		}
 	}
@@ -768,10 +1037,11 @@ export function mountSpliceFeature(deps) {
 				if (!targetDir) return;
 			} catch (err) {
 				if (err?.name === "AbortError") return;
-				setStatus(err?.message || "目录不可用");
+				setStatus(formatSpliceError(err, "目录不可用"));
 				return;
 			}
 		}
+		cancelThumbRequests();
 		setRunning(true);
 		setStatus("正在处理");
 		try {
@@ -786,6 +1056,7 @@ export function mountSpliceFeature(deps) {
 				}));
 				const fmt = state.mergeOpts.format;
 				const isDoc = SPLICE_DOC_FORMATS.has(fmt);
+				const isRaster = SPLICE_RASTER_FORMATS.has(fmt);
 				const canPwd = SPLICE_PWD_FORMATS.has(fmt);
 				const usePlan = state.mergePagesEdited;
 				const pagePlan = usePlan ? state.mergePages.map(p => p.blank ? { blank: true } : {
@@ -793,33 +1064,42 @@ export function mountSpliceFeature(deps) {
 					pageIndex: p.pageIndex,
 					rotate: p.rotate || 0,
 				}) : [];
-				const res = await callTool("ofdgoToolMerge", [items, {
-					format: fmt,
-					compression: SPLICE_LOSSLESS_ONLY_FORMATS.has(fmt) ? { mode: 0 } : (COMPRESSION_PRESETS[Number(state.mergeOpts.compression) || 0] || { mode: 0 }),
-					structure: fmt === "ofd" ? state.mergeOpts.structure : "single",
-					paper: {
-						preset: state.mergeOpts.paper,
-						direction: state.mergeOpts.paperDir,
-						margin: Number(state.mergeOpts.paperMargin) || 0,
-						width: Number(state.mergeOpts.paperW) || 210,
-						height: Number(state.mergeOpts.paperH) || 297,
-					},
-					fontMode: fmt === "ofd" ? (Number(state.mergeOpts.fontMode) || 0) : 0,
-					outlineMode: isDoc ? state.mergeOpts.outline : "none",
-					outputPassword: canPwd ? (state.mergeOpts.password || "") : "",
-					padEvenPages: state.mergePadEven && !usePlan,
-					continuousPageNumbers: state.mergePageNum,
-					pagePlan,
-					allowDecrypted: true,
-				}], { task: true });
+				const pwdBytes = canPwd && state.mergeOpts.password ? new TextEncoder().encode(state.mergeOpts.password) : null;
+				let res;
+				try {
+					res = await callTool("ofdgoToolMerge", [items, {
+						format: fmt,
+						compression: SPLICE_LOSSLESS_ONLY_FORMATS.has(fmt) ? { mode: 0 } : (COMPRESSION_PRESETS[Number(state.mergeOpts.compression) || 0] || { mode: 0 }),
+						...(isRaster ? { dpi: Number(state.mergeOpts.dpi) || 300 } : {}),
+						structure: fmt === "ofd" ? state.mergeOpts.structure : "single",
+						paper: {
+							preset: state.mergeOpts.paper,
+							direction: state.mergeOpts.paperDir,
+							margin: Number(state.mergeOpts.paperMargin) || 0,
+							width: Number(state.mergeOpts.paperW) || 210,
+							height: Number(state.mergeOpts.paperH) || 297,
+						},
+						fontMode: fmt === "ofd" ? (Number(state.mergeOpts.fontMode) || 0) : 0,
+						outlineMode: isDoc ? state.mergeOpts.outline : "none",
+						...(pwdBytes ? { outputPassword: pwdBytes } : {}),
+						padEvenPages: state.mergePadEven && !usePlan,
+						continuousPageNumbers: state.mergePageNum,
+						pagePlan,
+						allowDecrypted: true,
+					}], { task: true });
+				} finally {
+					pwdBytes?.fill(0);
+				}
 				const outName = `${stripExt(state.mergeFiles[0]?.name || "合并文档")}_合并.${res.extension}`;
 				const doneText = res.documents > 1 ? `完成 · ${res.documents}卷 · ${res.pages}页` : `完成 · ${res.pages}页`;
 				if (state.mergeOpts.output === "open" && deps.openBytesInTab && SPLICE_DOC_FORMATS.has(res.format)) {
+					clearMergePassword();
 					setStatus(doneText);
 					deps.closePanelAll?.();
 					await deps.openBytesInTab(res.bytes, res.mime, outName);
 				} else {
 					await deps.downloadBytes(res.bytes, res.mime, outName);
+					clearMergePassword();
 					setStatus(doneText);
 				}
 			} else if (state.mode === "split") {
@@ -830,11 +1110,53 @@ export function mountSpliceFeature(deps) {
 				for (let i = 0; i < sources.length; i++) {
 					if (state.canceled) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
 					const src = sources[i];
-					const res = await callTool("ofdgoToolSplit", [src.file, buildSplitPayload(src, { archive: useArchive })], { task: true });
-					if (useArchive && res.bytes) {
+					let credentials = null;
+					let allowDecrypted = Boolean(src.allowDecrypted);
+					let res = null;
+					try {
+						for (;;) {
+							if (state.canceled) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+							const attemptCred = cloneCredentials(credentials);
+							try {
+								res = await callTool("ofdgoToolSplit", [src.file, buildSplitPayload(src, {
+									archive: useArchive,
+									allowDecrypted,
+									...(attemptCred ? { credentials: attemptCred } : {}),
+								})], { task: true });
+								break;
+							} catch (err) {
+								if (state.canceled || err?.canceled || err?.name === "AbortError") throw err;
+								const needDecryptConfirm = err?.code === "encryptionPolicyRequired"
+									|| /owner-only|cannot preserve|请设置加密方式/i.test(String(err?.message || ""));
+								if (needDecryptConfirm && !allowDecrypted) {
+									const ok = typeof deps.requestConfirmation === "function"
+										? await deps.requestConfirmation(`“${src.name}”拆分结果将不保留原加密，是否按明文继续？`)
+										: false;
+									if (!ok || state.canceled) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+									allowDecrypted = true;
+									src.allowDecrypted = true;
+									continue;
+								}
+								if (CREDENTIAL_ERROR_CODES.has(err?.code) && typeof deps.requestCredentials === "function") {
+									const passwordOnly = err.code === "pdfPassword" || /\.pdf$/i.test(src.name || "");
+									const code = err.code === "pdfPassword" ? (credentials ? "invalidCredentials" : "credentialsRequired") : err.code;
+									wipeCredentials(credentials);
+									credentials = await deps.requestCredentials(code, passwordOnly, src.name || "", () => state.canceled);
+									if (!credentials || state.canceled) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+									continue;
+								}
+								throw err;
+							} finally {
+								wipeCredentials(attemptCred);
+							}
+						}
+					} finally {
+						wipeCredentials(credentials);
+					}
+					if (useArchive && res?.bytes) {
 						await deps.downloadBytes(res.bytes, "application/zip", `${stripExt(src.name)}_拆分.zip`);
 						totalCount += Number(res.count) || 0;
-					} else if (Array.isArray(res.files)) {
+					} else if (Array.isArray(res?.files)) {
 						for (const f of res.files) allFiles.push(f);
 					}
 				}
@@ -855,6 +1177,7 @@ export function mountSpliceFeature(deps) {
 					inputFormat: it.format,
 					rotate: it.rotate || 0,
 				}));
+				const isGrid = state.stitchLayout === "grid";
 				const res = await callTool("ofdgoToolStitch", [items, {
 					name: stripExt(state.stitchItems[0]?.name || "拼图"),
 					layout: state.stitchLayout,
@@ -870,7 +1193,7 @@ export function mountSpliceFeature(deps) {
 					align: state.stitchAlign,
 					scaleMode: state.stitchPaperFit,
 					cutLine: state.stitchCutMode,
-					paging: state.stitchPaging,
+					...(isGrid ? { paging: state.stitchPaging } : {}),
 					dpi: Number(state.stitchDPI) || 300,
 					paper: {
 						preset: state.stitchPaper,
@@ -947,7 +1270,7 @@ export function mountSpliceFeature(deps) {
 				}
 			}
 		} catch (err) {
-			setStatus(err?.canceled || err?.name === "AbortError" ? "已取消" : (err?.message || "处理失败"));
+			setStatus(formatSpliceError(err, "处理失败"));
 		} finally {
 			if (targetDir) releaseFiles([targetDir]);
 			setRunning(false);
@@ -957,6 +1280,7 @@ export function mountSpliceFeature(deps) {
 	function syncMergeOptionControls() {
 		const fmt = state.mergeOpts.format;
 		const isDoc = SPLICE_DOC_FORMATS.has(fmt);
+		const isRaster = SPLICE_RASTER_FORMATS.has(fmt);
 		const isOFD = fmt === "ofd";
 		const canPwd = SPLICE_PWD_FORMATS.has(fmt);
 		const compEl = panelOptions.querySelector("#coMComp");
@@ -965,16 +1289,17 @@ export function mountSpliceFeature(deps) {
 		const fontEl = panelOptions.querySelector("#coMFont");
 		const outlineEl = panelOptions.querySelector("#coMOutline");
 		const pwdEl = panelOptions.querySelector("#coMPwd");
+		const pwdRow = panelOptions.querySelector("#coMPwdRow");
+		const dpiRow = panelOptions.querySelector("#coMDPIRow");
 		if (compEl) compEl.disabled = SPLICE_LOSSLESS_ONLY_FORMATS.has(fmt);
 		if (structEl) structEl.disabled = !isOFD;
 		if (fontEl) fontEl.disabled = !isOFD;
 		if (outlineEl) outlineEl.disabled = !isDoc;
+		if (pwdRow) pwdRow.hidden = isRaster;
+		if (dpiRow) dpiRow.hidden = !isRaster;
 		if (pwdEl) {
 			pwdEl.disabled = !canPwd;
-			if (!canPwd && pwdEl.value) {
-				pwdEl.value = "";
-				state.mergeOpts.password = "";
-			}
+			if (!canPwd && pwdEl.value) clearMergePassword();
 		}
 		if (outEl) {
 			const openOpt = outEl.querySelector('option[value="open"]');
@@ -988,9 +1313,16 @@ export function mountSpliceFeature(deps) {
 
 	function syncSplitOptionControls() {
 		const compEl = panelOptions.querySelector("#coSComp");
-		if (!compEl) return;
-		const effFmt = state.splitOpts.format === "same" ? (activeSplitSource()?.format || "") : state.splitOpts.format;
-		compEl.disabled = SPLICE_LOSSLESS_ONLY_FORMATS.has(effFmt);
+		const dpiRow = panelOptions.querySelector("#coSDPIRow");
+		const gridEl = panelOptions.querySelector(".splice-options-grid");
+		const effFmt = effectiveSplitFormat();
+		const isRaster = SPLICE_RASTER_FORMATS.has(effFmt);
+		if (compEl) compEl.disabled = SPLICE_LOSSLESS_ONLY_FORMATS.has(effFmt);
+		if (dpiRow) dpiRow.hidden = !isRaster;
+		if (gridEl) {
+			if (isRaster) gridEl.dataset.cols = "5";
+			else delete gridEl.dataset.cols;
+		}
 	}
 
 	function syncStitchOptionControls() {
@@ -1150,7 +1482,11 @@ export function mountSpliceFeature(deps) {
 			});
 			panelBody.querySelectorAll("[data-m-range]").forEach(inp => inp.onchange = () => {
 				const f = state.mergeFiles.find(x => x.id === inp.dataset.mRange);
-				if (f) f.range = inp.value.trim();
+				if (f) {
+					f.range = inp.value.trim();
+					rebuildMergePagesFromFiles();
+					render();
+				}
 			});
 			panelBody.querySelectorAll("[data-m-rot]").forEach(sel => sel.onchange = () => {
 				const f = state.mergeFiles.find(x => x.id === sel.dataset.mRot);
@@ -1167,6 +1503,7 @@ export function mountSpliceFeature(deps) {
 			panelBody.querySelectorAll("[data-m-rm]").forEach(b => b.onclick = () => {
 				const [removed] = state.mergeFiles.splice(Number(b.dataset.mRm), 1);
 				if (removed) {
+					cancelThumbRequests(removed.id);
 					revokeThumbsForFile(removed.id);
 					releaseFiles([removed.file]);
 				}
@@ -1175,21 +1512,22 @@ export function mountSpliceFeature(deps) {
 			});
 		} else {
 			const hasPages = state.mergePages.length > 0;
-			const hasSelected = state.selectedMergePages.size > 0;
 			const filtered = state.mergeFilterFile === "all" ? state.mergePages : state.mergePages.filter(p => p.fileId === state.mergeFilterFile);
+			const hasFiltered = filtered.length > 0;
+			const hasSelected = filtered.some(p => state.selectedMergePages.has(p.uid));
 			panelBody.innerHTML = `
 			<div class="splice-surface">
 				<div class="splice-subbar">
 					<div class="splice-eq-4">
-						<button type="button" class="button splice-mini" id="cmpAll"${hasPages ? "" : " disabled"}>全选</button>
-						<button type="button" class="button splice-mini" id="cmpOdd"${hasPages ? "" : " disabled"}>奇页</button>
-						<button type="button" class="button splice-mini" id="cmpEven"${hasPages ? "" : " disabled"}>偶页</button>
-						<button type="button" class="button splice-mini" id="cmpInv"${hasPages ? "" : " disabled"}>反选</button>
+						<button type="button" class="button splice-mini" id="cmpAll"${hasFiltered ? "" : " disabled"}>全选</button>
+						<button type="button" class="button splice-mini" id="cmpOdd"${hasFiltered ? "" : " disabled"}>奇页</button>
+						<button type="button" class="button splice-mini" id="cmpEven"${hasFiltered ? "" : " disabled"}>偶页</button>
+						<button type="button" class="button splice-mini" id="cmpInv"${hasFiltered ? "" : " disabled"}>反选</button>
 					</div>
 					<span class="splice-sep"></span>
 					<div class="splice-eq-4">
-						<button type="button" class="button splice-mini" id="cmpRotL"${hasPages ? "" : " disabled"}>左转</button>
-						<button type="button" class="button splice-mini" id="cmpRotR"${hasPages ? "" : " disabled"}>右转</button>
+						<button type="button" class="button splice-mini" id="cmpRotL"${hasFiltered ? "" : " disabled"}>左转</button>
+						<button type="button" class="button splice-mini" id="cmpRotR"${hasFiltered ? "" : " disabled"}>右转</button>
 						<button type="button" class="button splice-mini" id="cmpBlank"${hasPages ? "" : " disabled"}>空页</button>
 						<button type="button" class="button splice-mini" id="cmpDel"${hasSelected ? "" : " disabled"}>删除</button>
 					</div>
@@ -1219,15 +1557,22 @@ export function mountSpliceFeature(deps) {
 					else state.selectedMergePages.add(uid);
 					render();
 				};
-				card.ondragstart = () => { dragUid = card.dataset.uid; };
+				card.ondragstart = e => {
+					dragUid = card.dataset.uid;
+					if (e.dataTransfer) {
+						e.dataTransfer.effectAllowed = "move";
+						try { e.dataTransfer.setData("text/plain", dragUid); } catch {}
+					}
+				};
 				card.ondragover = e => { e.preventDefault(); card.classList.add("drag-over"); };
 				card.ondragleave = () => card.classList.remove("drag-over");
 				card.ondrop = e => {
 					e.preventDefault();
 					card.classList.remove("drag-over");
+					const sourceUid = dragUid || e.dataTransfer?.getData("text/plain") || "";
 					const target = card.dataset.uid;
-					if (!dragUid || dragUid === target) return;
-					const from = state.mergePages.findIndex(x => x.uid === dragUid);
+					if (!sourceUid || sourceUid === target) return;
+					const from = state.mergePages.findIndex(x => x.uid === sourceUid);
 					const to = state.mergePages.findIndex(x => x.uid === target);
 					if (from >= 0 && to >= 0) {
 						const [moved] = state.mergePages.splice(from, 1);
@@ -1237,13 +1582,25 @@ export function mountSpliceFeature(deps) {
 					}
 				};
 			});
-			panelBody.querySelectorAll("[data-filter]").forEach(b => b.onclick = () => { state.mergeFilterFile = b.dataset.filter; render(); });
-			panelBody.querySelector("#cmpAll").onclick = () => { state.mergePages.forEach(p => state.selectedMergePages.add(p.uid)); render(); };
-			panelBody.querySelector("#cmpOdd").onclick = () => { state.selectedMergePages.clear(); state.mergePages.forEach((p, i) => { if (i % 2 === 0) state.selectedMergePages.add(p.uid); }); render(); };
-			panelBody.querySelector("#cmpEven").onclick = () => { state.selectedMergePages.clear(); state.mergePages.forEach((p, i) => { if (i % 2 === 1) state.selectedMergePages.add(p.uid); }); render(); };
-			panelBody.querySelector("#cmpInv").onclick = () => { state.mergePages.forEach(p => { if (state.selectedMergePages.has(p.uid)) state.selectedMergePages.delete(p.uid); else state.selectedMergePages.add(p.uid); }); render(); };
+			panelBody.querySelectorAll("[data-filter]").forEach(b => b.onclick = () => {
+				state.mergeFilterFile = b.dataset.filter;
+				if (state.mergeFilterFile !== "all") {
+					const visibleUids = new Set(state.mergePages.filter(p => p.fileId === state.mergeFilterFile).map(p => p.uid));
+					for (const uid of Array.from(state.selectedMergePages)) {
+						if (!visibleUids.has(uid)) state.selectedMergePages.delete(uid);
+					}
+				}
+				render();
+			});
+			bindHorizontalWheel(panelBody.querySelector(".splice-chips"));
+			panelBody.querySelector("#cmpAll").onclick = () => { filtered.forEach(p => state.selectedMergePages.add(p.uid)); render(); };
+			panelBody.querySelector("#cmpOdd").onclick = () => { state.selectedMergePages.clear(); filtered.forEach((p, i) => { if (i % 2 === 0) state.selectedMergePages.add(p.uid); }); render(); };
+			panelBody.querySelector("#cmpEven").onclick = () => { state.selectedMergePages.clear(); filtered.forEach((p, i) => { if (i % 2 === 1) state.selectedMergePages.add(p.uid); }); render(); };
+			panelBody.querySelector("#cmpInv").onclick = () => { filtered.forEach(p => { if (state.selectedMergePages.has(p.uid)) state.selectedMergePages.delete(p.uid); else state.selectedMergePages.add(p.uid); }); render(); };
 			const rotateSel = delta => {
-				const targets = state.selectedMergePages.size ? state.mergePages.filter(p => state.selectedMergePages.has(p.uid)) : state.mergePages;
+				const visibleSelected = filtered.filter(p => state.selectedMergePages.has(p.uid));
+				const targets = visibleSelected.length ? visibleSelected : filtered;
+				if (!targets.length) return;
 				targets.forEach(p => { p.rotate = (p.rotate + delta + 360) % 360; });
 				state.mergePagesEdited = true;
 				render();
@@ -1251,15 +1608,17 @@ export function mountSpliceFeature(deps) {
 			panelBody.querySelector("#cmpRotL").onclick = () => rotateSel(-90);
 			panelBody.querySelector("#cmpRotR").onclick = () => rotateSel(90);
 			panelBody.querySelector("#cmpBlank").onclick = () => {
-				const idx = state.selectedMergePages.size ? state.mergePages.findIndex(p => state.selectedMergePages.has(p.uid)) + 1 : state.mergePages.length;
-				state.mergePages.splice(idx, 0, { uid: `blank_${Date.now()}`, fileId: "blank", fmt: "空白", pageIndex: -1, rotate: 0, color: "#8e969e", blank: true });
+				const visibleSelected = filtered.find(p => state.selectedMergePages.has(p.uid));
+				const idx = visibleSelected ? state.mergePages.indexOf(visibleSelected) + 1 : state.mergePages.length;
+				state.mergePages.splice(idx, 0, { uid: `blank_${++blankPageSeq}`, fileId: "blank", fmt: "空白", pageIndex: -1, rotate: 0, color: "#8e969e", blank: true });
 				state.mergePagesEdited = true;
 				render();
 			};
 			panelBody.querySelector("#cmpDel").onclick = () => {
-				if (!state.selectedMergePages.size) return;
-				state.mergePages = state.mergePages.filter(p => !state.selectedMergePages.has(p.uid));
-				state.selectedMergePages.clear();
+				const visibleSet = new Set(filtered.filter(p => state.selectedMergePages.has(p.uid)).map(p => p.uid));
+				if (!visibleSet.size) return;
+				state.mergePages = state.mergePages.filter(p => !visibleSet.has(p.uid));
+				for (const uid of visibleSet) state.selectedMergePages.delete(uid);
 				state.mergePagesEdited = true;
 				render();
 			};
@@ -1269,6 +1628,7 @@ export function mountSpliceFeature(deps) {
 		const mp = state.mergeOpts.paper;
 		const showPaper = mp !== "keep";
 		const customPaper = mp === "custom";
+		const isRaster = SPLICE_RASTER_FORMATS.has(state.mergeOpts.format);
 		panelOptions.innerHTML = `
 		<div class="splice-options-grid">
 			<div class="splice-opt"><label>格式</label><select id="coMFmt"><option value="ofd"${state.mergeOpts.format === "ofd" ? " selected" : ""}>OFD</option><option value="pdf"${state.mergeOpts.format === "pdf" ? " selected" : ""}>PDF</option><option value="xps"${state.mergeOpts.format === "xps" ? " selected" : ""}>XPS</option><option value="oxps"${state.mergeOpts.format === "oxps" ? " selected" : ""}>OXPS</option><option value="tiff"${state.mergeOpts.format === "tiff" ? " selected" : ""}>TIFF</option><option value="jxr"${state.mergeOpts.format === "jxr" ? " selected" : ""}>JXR</option><option value="jb2"${state.mergeOpts.format === "jb2" ? " selected" : ""}>JB2</option></select></div>
@@ -1278,7 +1638,8 @@ export function mountSpliceFeature(deps) {
 			<div class="splice-opt"><label>输出</label><select id="coMOut"><option value="save"${state.mergeOpts.output === "save" ? " selected" : ""}>另存</option><option value="open"${state.mergeOpts.output === "open" ? " selected" : ""}>打开</option></select></div>
 			<div class="splice-opt"><label>字体</label><select id="coMFont"><option value="0"${state.mergeOpts.fontMode === 0 ? " selected" : ""}>保持</option><option value="1"${state.mergeOpts.fontMode === 1 ? " selected" : ""}>内嵌</option><option value="2"${state.mergeOpts.fontMode === 2 ? " selected" : ""}>外部</option></select></div>
 			<div class="splice-opt"><label>目录</label><select id="coMOutline"><option value="filename"${state.mergeOpts.outline === "filename" ? " selected" : ""}>生成</option><option value="keep"${state.mergeOpts.outline === "keep" ? " selected" : ""}>保留</option><option value="none"${state.mergeOpts.outline === "none" ? " selected" : ""}>关闭</option></select></div>
-			<div class="splice-opt"><label>口令</label><input id="coMPwd" type="password" value="${escapeHTML(state.mergeOpts.password)}" autocomplete="new-password"></div>
+			<div class="splice-opt" id="coMPwdRow"${isRaster ? " hidden" : ""}><label>口令</label><input id="coMPwd" type="password" value="${escapeHTML(state.mergeOpts.password)}" autocomplete="new-password"></div>
+			<div class="splice-opt" id="coMDPIRow"${isRaster ? "" : " hidden"}><label>精度</label><select id="coMDPI"><option value="96"${state.mergeOpts.dpi === 96 ? " selected" : ""}>96 DPI</option><option value="150"${state.mergeOpts.dpi === 150 ? " selected" : ""}>150 DPI</option><option value="300"${state.mergeOpts.dpi === 300 ? " selected" : ""}>300 DPI</option><option value="600"${state.mergeOpts.dpi === 600 ? " selected" : ""}>600 DPI</option></select></div>
 			${showPaper ? `
 			<div class="splice-opt"><label>方向</label><select id="coMPDir"><option value="auto"${state.mergeOpts.paperDir === "auto" ? " selected" : ""}>自动</option><option value="portrait"${state.mergeOpts.paperDir === "portrait" ? " selected" : ""}>竖向</option><option value="landscape"${state.mergeOpts.paperDir === "landscape" ? " selected" : ""}>横向</option></select></div>
 			<div class="splice-opt"><label>边距</label><div class="form-unit"><input id="coMPMargin" type="number" min="0" step="any" value="${state.mergeOpts.paperMargin}"><span>mm</span></div></div>
@@ -1287,6 +1648,7 @@ export function mountSpliceFeature(deps) {
 		</div>`;
 		panelOptions.querySelector("#coMFmt").onchange = e => { state.mergeOpts.format = e.target.value; syncMergeOptionControls(); };
 		panelOptions.querySelector("#coMComp").onchange = e => { state.mergeOpts.compression = Number(e.target.value) || 0; };
+		panelOptions.querySelector("#coMDPI").onchange = e => { state.mergeOpts.dpi = Number(e.target.value) || 300; };
 		panelOptions.querySelector("#coMStruct").onchange = e => { state.mergeOpts.structure = e.target.value; };
 		panelOptions.querySelector("#coMOut").onchange = e => { state.mergeOpts.output = e.target.value; };
 		panelOptions.querySelector("#coMFont").onchange = e => { state.mergeOpts.fontMode = Number(e.target.value) || 0; };
@@ -1319,6 +1681,8 @@ export function mountSpliceFeature(deps) {
 		footLeft.querySelector("#cfAdd").onclick = () => void pickFiles("merge", true);
 		footLeft.querySelector("#cfCur").onclick = () => void importCurrentDocument();
 		footLeft.querySelector("#cfClr").onclick = () => {
+			cancelThumbRequests();
+			clearMergePassword();
 			const oldFiles = state.mergeFiles.map(f => f.file);
 			for (const f of state.mergeFiles) revokeThumbsForFile(f.id);
 			state.mergeFiles = [];
@@ -1369,40 +1733,116 @@ export function mountSpliceFeature(deps) {
 		const planBar = plans.length ? `
 		<div class="splice-plan-bar">
 			<span class="splice-muted">预览</span>
-			${plans.slice(0, 8).map((pl, idx) => `<span class="splice-plan-tag"><span class="splice-dot" style="background:${SOURCE_COLORS[idx % SOURCE_COLORS.length]}"></span>${escapeHTML(pl.title || `第${pad2(idx + 1)}份`)} · ${escapeHTML(pl.rangeText || "")}</span>`).join("")}
-			${plans.length > 8 ? `<span class="splice-plan-tag">共${plans.length}份</span>` : ""}
+			<div class="splice-plan-tags">
+				${plans.map((pl, idx) => `<span class="splice-plan-tag"><span class="splice-dot" style="background:${SOURCE_COLORS[idx % SOURCE_COLORS.length]}"></span>${escapeHTML(pl.title || `第${pad2(idx + 1)}份`)} · ${escapeHTML(pl.rangeText || "")}</span>`).join("")}
+			</div>
+			${plans.length > 1 ? `<span class="splice-muted">共${plans.length}份</span>` : ""}
 			${hasCuts ? `<button type="button" class="button splice-mini" id="csResetCuts">重置</button>` : ""}
 		</div>` : "";
+
+		const allowCuts = Boolean(src)
+			&& state.splitMode !== "parity"
+			&& state.splitMode !== "docs"
+			&& isContiguousSplitPlans(plans, src.pages)
+			&& !(state.splitMode === "ranges" && state.splitRangeText && !isContiguousRangeText(state.splitRangeText, src.pages));
 
 		if (!src) {
 			panelBody.innerHTML = `<div class="splice-surface">${subbar}<div class="splice-empty">暂无文件</div></div>`;
 		} else if (state.splitView === "pages") {
 			if (state.splitMode === "tile") {
 				panelBody.innerHTML = `<div class="splice-surface">${subbar}<div class="splice-tile-stage"><canvas id="csTileCanvas" width="440" height="210"></canvas></div>${planBar}</div>`;
+				bindHorizontalWheel(panelBody.querySelector(".splice-plan-tags"));
 				drawTileSplitPreview();
 			} else {
 				const pageToGroup = new Map();
 				const activeCuts = new Set();
 				plans.forEach((pl, gi) => {
 					const pages = Array.isArray(pl.pages) ? pl.pages : [];
-					for (const p of pages) pageToGroup.set(p, gi);
-					if (state.splitMode !== "parity" && pages.length && gi < plans.length - 1) {
+					for (const p of pages) {
+						if (!pageToGroup.has(p)) pageToGroup.set(p, gi);
+					}
+					if (allowCuts && pages.length && gi < plans.length - 1) {
 						activeCuts.add(pages[pages.length - 1] + 1);
 					}
 				});
-				const maxVisual = Math.min(src.pages, 200);
+				const buildSplitItemHTML = p => {
+					const gi = pageToGroup.has(p) ? pageToGroup.get(p) : -1;
+					const col = gi >= 0 ? SOURCE_COLORS[gi % SOURCE_COLORS.length] : "#8e969e";
+					const pillText = gi >= 0 ? (plans[gi]?.title || `第${pad2(gi + 1)}份`) : "未选";
+					const cutAfter = allowCuts && activeCuts.has(p + 1);
+					const cutSlot = allowCuts && p + 1 < src.pages
+						? `<div class="splice-cut-slot${cutAfter ? " active" : ""}" data-cut="${p + 1}"><span class="splice-cut-btn">✂</span></div>`
+						: "";
+					return `<div class="splice-split-item"><div class="splice-split-card"><div class="splice-group-pill" style="background:color-mix(in srgb,${col} 15%,transparent);color:${col}">${escapeHTML(pillText)}</div><div class="splice-thumb-box"><img data-thumb-key="${escapeHTML(`${src.id}:${p}`)}" alt="" hidden><span class="splice-thumb-ph">P${p + 1}</span></div><span class="splice-num">第${pad2(p + 1)}页</span></div>${cutSlot}</div>`;
+				};
+				let shownCount = Math.min(src.pages, Math.max(SPLIT_VISUAL_BATCH, state.splitVisualLimit));
 				const itemsHTML = [];
-				for (let p = 0; p < maxVisual; p++) {
-					const gi = pageToGroup.get(p) ?? 0;
-					const col = SOURCE_COLORS[gi % SOURCE_COLORS.length];
-					const cutAfter = activeCuts.has(p + 1);
-					itemsHTML.push(`<div class="splice-split-item"><div class="splice-split-card"><div class="splice-group-pill" style="background:color-mix(in srgb,${col} 15%,transparent);color:${col}">${escapeHTML(plans[gi]?.title || `第${pad2(gi + 1)}份`)}</div><div class="splice-thumb-box"><img data-thumb-key="${escapeHTML(`${src.id}:${p}`)}" alt="" hidden><span class="splice-thumb-ph">P${p + 1}</span></div><span class="splice-num">第${pad2(p + 1)}页</span></div>${p + 1 < maxVisual ? `<div class="splice-cut-slot${cutAfter ? " active" : ""}" data-cut="${p + 1}"><span class="splice-cut-btn">✂</span></div>` : ""}</div>`);
-				}
-				panelBody.innerHTML = `<div class="splice-surface">${subbar}<div class="splice-grid-scroll"><div class="splice-split-strip">${itemsHTML.join("")}</div></div>${planBar}</div>`;
+				for (let p = 0; p < shownCount; p++) itemsHTML.push(buildSplitItemHTML(p));
+				const moreBarHTML = shownCount < src.pages
+					? `<div class="splice-more-bar" id="csMoreBar"><span id="csMoreStat">已显示${shownCount}/${src.pages}页</span><button type="button" class="button splice-mini" id="csLoadMore">加载更多</button><button type="button" class="button splice-mini" id="csLoadAll">加载全部</button></div>`
+					: "";
+				panelBody.innerHTML = `<div class="splice-surface">${subbar}<div class="splice-grid-scroll" id="csSplitScroll"><div class="splice-split-strip">${itemsHTML.join("")}</div>${moreBarHTML}</div>${planBar}</div>`;
+				bindHorizontalWheel(panelBody.querySelector(".splice-plan-tags"));
 				const splitStrip = panelBody.querySelector(".splice-split-strip");
+				const splitScroll = panelBody.querySelector("#csSplitScroll");
+				const bindCutSlot = slot => {
+					slot.onclick = () => {
+						if (!allowCuts) return;
+						const pos = Number(slot.dataset.cut);
+						const next = new Set();
+						plans.forEach((pl, gi) => {
+							const pages = Array.isArray(pl.pages) ? pl.pages : [];
+							if (pages.length && gi < plans.length - 1) next.add(pages[pages.length - 1] + 1);
+						});
+						if (next.has(pos)) next.delete(pos);
+						else next.add(pos);
+						state.splitMode = "ranges";
+						state.splitCuts = next;
+						state.splitRangeText = src && next.size ? buildSplitRangeExprFromCuts(src.pages) : "";
+						void refreshSplitPlans();
+					};
+				};
+				const appendVisualPages = targetCount => {
+					if (!splitStrip) return;
+					const nextCount = Math.min(src.pages, Math.max(shownCount, targetCount));
+					if (nextCount <= shownCount) return;
+					const fragHTML = [];
+					for (let p = shownCount; p < nextCount; p++) fragHTML.push(buildSplitItemHTML(p));
+					const prevLen = splitStrip.children.length;
+					splitStrip.insertAdjacentHTML("beforeend", fragHTML.join(""));
+					for (let i = prevLen; i < splitStrip.children.length; i++) {
+						const slot = splitStrip.children[i].querySelector("[data-cut]");
+						if (slot) bindCutSlot(slot);
+					}
+					shownCount = nextCount;
+					state.splitVisualLimit = nextCount;
+					const moreBar = panelBody.querySelector("#csMoreBar");
+					if (moreBar) {
+						if (shownCount >= src.pages) moreBar.remove();
+						else {
+							const statEl = moreBar.querySelector("#csMoreStat");
+							if (statEl) statEl.textContent = `已显示${shownCount}/${src.pages}页`;
+						}
+					}
+					syncSplitRowEnds(splitStrip);
+					scheduleVisibleThumbs();
+				};
 				if (splitStrip) {
+					splitStrip.querySelectorAll("[data-cut]").forEach(bindCutSlot);
 					syncSplitRowEnds(splitStrip);
 					splitRowObserver?.observe(splitStrip);
+				}
+				const moreBtn = panelBody.querySelector("#csLoadMore");
+				if (moreBtn) moreBtn.onclick = () => appendVisualPages(shownCount + SPLIT_VISUAL_BATCH);
+				const allBtn = panelBody.querySelector("#csLoadAll");
+				if (allBtn) allBtn.onclick = () => appendVisualPages(src.pages);
+				if (splitScroll && shownCount < src.pages) {
+					splitScroll.addEventListener("scroll", () => {
+						if (shownCount >= src.pages) return;
+						if (splitScroll.scrollTop + splitScroll.clientHeight >= splitScroll.scrollHeight - 160) {
+							appendVisualPages(shownCount + SPLIT_VISUAL_BATCH);
+						}
+					}, { passive: true });
 				}
 				scheduleVisibleThumbs();
 			}
@@ -1424,17 +1864,26 @@ export function mountSpliceFeature(deps) {
 		}
 
 		const srcPick = panelBody.querySelector("#csSrcPick");
-		if (srcPick) srcPick.onchange = () => { state.splitActiveIndex = Number(srcPick.value) || 0; state.splitCuts = new Set(); state.splitRangeText = ""; void refreshSplitPlans(); };
+		if (srcPick) srcPick.onchange = () => {
+			cancelThumbRequests();
+			state.splitActiveIndex = Number(srcPick.value) || 0;
+			state.splitCuts = new Set();
+			state.splitRangeText = "";
+			state.splitVisualLimit = SPLIT_VISUAL_BATCH;
+			void refreshSplitPlans();
+		};
 		const rmSrcBtn = panelBody.querySelector("#csRmSrc");
 		if (rmSrcBtn) rmSrcBtn.onclick = () => {
 			const [removed] = state.splitSources.splice(state.splitActiveIndex, 1);
 			if (removed) {
+				cancelThumbRequests(removed.id);
 				revokeThumbsForFile(removed.id);
 				releaseFiles([removed.file]);
 			}
 			state.splitActiveIndex = Math.max(0, Math.min(state.splitActiveIndex, state.splitSources.length - 1));
 			state.splitCuts = new Set();
 			state.splitRangeText = "";
+			state.splitVisualLimit = SPLIT_VISUAL_BATCH;
 			setStatus("");
 			void refreshSplitPlans();
 		};
@@ -1462,42 +1911,32 @@ export function mountSpliceFeature(deps) {
 			state.splitRangeText = rangeEl.value.trim().replace(/；+/g, ";").replace(/，+/g, ",");
 			if (!src) return;
 			const nextCuts = new Set();
-			for (const seg of state.splitRangeText.split(";")) {
-				const m = seg.trim().match(/(\d+)\s*$/);
-				if (m) {
-					const end = Number(m[1]);
-					if (end >= 1 && end < src.pages) nextCuts.add(end);
+			if (isContiguousRangeText(state.splitRangeText, src.pages)) {
+				for (const seg of state.splitRangeText.split(";")) {
+					const m = seg.trim().match(/(\d+)\s*$/);
+					if (m) {
+						const end = Number(m[1]);
+						if (end >= 1 && end < src.pages) nextCuts.add(end);
+					}
 				}
 			}
 			state.splitCuts = nextCuts;
 			void refreshSplitPlans();
 		};
-		panelBody.querySelectorAll("[data-cut]").forEach(slot => slot.onclick = () => {
-			if (state.splitMode === "parity") return;
-			const pos = Number(slot.dataset.cut);
-			const next = new Set();
-			plans.forEach((pl, gi) => {
-				const pages = Array.isArray(pl.pages) ? pl.pages : [];
-				if (pages.length && gi < plans.length - 1) next.add(pages[pages.length - 1] + 1);
-			});
-			if (next.has(pos)) next.delete(pos);
-			else next.add(pos);
-			state.splitMode = "ranges";
-			state.splitCuts = next;
-			state.splitRangeText = src && next.size ? buildSplitRangeExprFromCuts(src.pages) : "";
-			void refreshSplitPlans();
-		});
 
 		const canDir = Boolean(nativeHost || window.showDirectoryPicker);
+		const isRaster = SPLICE_RASTER_FORMATS.has(effectiveSplitFormat(src));
 		panelOptions.innerHTML = `
-		<div class="splice-options-grid">
+		<div class="splice-options-grid"${isRaster ? ' data-cols="5"' : ""}>
 			<div class="splice-opt"><label>格式</label><select id="coSFmt"><option value="same"${state.splitOpts.format === "same" ? " selected" : ""}>原样</option><option value="ofd"${state.splitOpts.format === "ofd" ? " selected" : ""}>OFD</option><option value="pdf"${state.splitOpts.format === "pdf" ? " selected" : ""}>PDF</option><option value="xps"${state.splitOpts.format === "xps" ? " selected" : ""}>XPS</option><option value="oxps"${state.splitOpts.format === "oxps" ? " selected" : ""}>OXPS</option><option value="png"${state.splitOpts.format === "png" ? " selected" : ""}>PNG</option><option value="jpg"${state.splitOpts.format === "jpg" ? " selected" : ""}>JPG</option><option value="tiff"${state.splitOpts.format === "tiff" ? " selected" : ""}>TIFF</option><option value="bmp"${state.splitOpts.format === "bmp" ? " selected" : ""}>BMP</option><option value="jxl"${state.splitOpts.format === "jxl" ? " selected" : ""}>JXL</option><option value="jxr"${state.splitOpts.format === "jxr" ? " selected" : ""}>JXR</option><option value="jp2"${state.splitOpts.format === "jp2" ? " selected" : ""}>JP2</option><option value="jb2"${state.splitOpts.format === "jb2" ? " selected" : ""}>JB2</option></select></div>
 			<div class="splice-opt"><label>压缩</label><select id="coSComp"><option value="0"${state.splitOpts.compression === 0 ? " selected" : ""}>原始</option><option value="1"${state.splitOpts.compression === 1 ? " selected" : ""}>无损</option><option value="2"${state.splitOpts.compression === 2 ? " selected" : ""}>轻压</option><option value="3"${state.splitOpts.compression === 3 ? " selected" : ""}>均衡</option><option value="4"${state.splitOpts.compression === 4 ? " selected" : ""}>强压</option></select></div>
+			<div class="splice-opt" id="coSDPIRow"${isRaster ? "" : " hidden"}><label>精度</label><select id="coSDPI"><option value="96"${state.splitOpts.dpi === 96 ? " selected" : ""}>96 DPI</option><option value="150"${state.splitOpts.dpi === 150 ? " selected" : ""}>150 DPI</option><option value="300"${state.splitOpts.dpi === 300 ? " selected" : ""}>300 DPI</option><option value="600"${state.splitOpts.dpi === 600 ? " selected" : ""}>600 DPI</option></select></div>
 			<div class="splice-opt"><label>命名</label><input id="coSName" type="text" value="${escapeHTML(state.splitOpts.naming)}"></div>
 			<div class="splice-opt"><label>输出</label><select id="coSOut"><option value="directory"${state.splitOpts.output === "directory" ? " selected" : ""}${canDir ? "" : " disabled"}>目录</option><option value="archive"${state.splitOpts.output === "archive" ? " selected" : ""}>打包</option></select></div>
 		</div>`;
 		panelOptions.querySelector("#coSFmt").onchange = e => { state.splitOpts.format = e.target.value; syncSplitOptionControls(); };
 		panelOptions.querySelector("#coSComp").onchange = e => { state.splitOpts.compression = Number(e.target.value) || 0; };
+		panelOptions.querySelector("#coSDPI").onchange = e => { state.splitOpts.dpi = Number(e.target.value) || 300; };
 		panelOptions.querySelector("#coSName").onchange = e => { state.splitOpts.naming = e.target.value.trim() || "{名称}_{序号}"; void refreshSplitPlans(); };
 		panelOptions.querySelector("#coSOut").onchange = e => { state.splitOpts.output = e.target.value; };
 		syncSplitOptionControls();
@@ -1507,6 +1946,7 @@ export function mountSpliceFeature(deps) {
 		footLeft.querySelector("#cfCur").onclick = () => void importCurrentDocument();
 		footLeft.querySelector("#cfClr").onclick = () => {
 			splitPlanSeq++;
+			cancelThumbRequests();
 			const oldFiles = state.splitSources.map(s => s.file);
 			for (const s of state.splitSources) revokeThumbsForFile(s.id);
 			state.splitSources = [];
@@ -1514,6 +1954,7 @@ export function mountSpliceFeature(deps) {
 			state.splitCuts = new Set();
 			state.splitRangeText = "";
 			state.splitPlans = [];
+			state.splitVisualLimit = SPLIT_VISUAL_BATCH;
 			releaseFiles(oldFiles);
 			setStatus("");
 			render();
@@ -1528,37 +1969,58 @@ export function mountSpliceFeature(deps) {
 		const dark = document.documentElement.dataset.theme === "dark";
 		ctx.clearRect(0, 0, W, H);
 		const map = { "2x1": { c: 2, r: 1, w: 300, h: 170 }, "1x2": { c: 1, r: 2, w: 180, h: 186 }, a4: { c: 1, r: 3, w: 124, h: 190 }, a3: { c: 1, r: 2, w: 132, h: 190 }, "2x2": { c: 2, r: 2, w: 220, h: 180 }, "3x3": { c: 3, r: 3, w: 192, h: 186 } };
-		const cfg = map[state.splitTilePreset] || map["2x1"];
-		const sx = Math.round((W - cfg.w) / 2), sy = Math.round((H - cfg.h) / 2);
+		const baseCfg = map[state.splitTilePreset] || map["2x1"];
+		const plan0 = state.splitPlans[0];
+		const planCols = Number(plan0?.tileCols) > 0 ? Math.trunc(Number(plan0.tileCols)) : 0;
+		const planRows = Number(plan0?.tileRows) > 0 ? Math.trunc(Number(plan0.tileRows)) : 0;
+		const useDynamic = (state.splitTilePreset === "a4" || state.splitTilePreset === "a3") && planCols > 0 && planRows > 0;
+		const cols = useDynamic ? planCols : baseCfg.c;
+		const rows = useDynamic ? planRows : baseCfg.r;
+		let w = baseCfg.w, h = baseCfg.h;
+		if (useDynamic) {
+			const ratio = cols / rows;
+			const maxW = 340, maxH = 190;
+			if (ratio >= maxW / maxH) {
+				w = maxW;
+				h = Math.max(60, Math.round(maxW / ratio));
+			} else {
+				h = maxH;
+				w = Math.max(80, Math.round(maxH * ratio));
+			}
+		}
+		const sx = Math.round((W - w) / 2), sy = Math.round((H - h) / 2);
 		ctx.fillStyle = dark ? "#242a30" : "#ffffff";
-		ctx.fillRect(sx, sy, cfg.w, cfg.h);
+		ctx.fillRect(sx, sy, w, h);
 		ctx.strokeStyle = dark ? "#45505a" : "#b8c2ca";
-		ctx.strokeRect(sx + 0.5, sy + 0.5, cfg.w - 1, cfg.h - 1);
-		const cw = cfg.w / cfg.c, ch = cfg.h / cfg.r;
+		ctx.strokeRect(sx + 0.5, sy + 0.5, w - 1, h - 1);
+		const cw = w / cols, ch = h / rows;
 		let seq = 1;
-		for (let r = 0; r < cfg.r; r++) {
-			for (let c = 0; c < cfg.c; c++) {
+		for (let r = 0; r < rows; r++) {
+			for (let c = 0; c < cols; c++) {
 				const x = sx + c * cw, y = sy + r * ch;
 				ctx.fillStyle = seq % 2 === 1 ? (dark ? "rgba(45,180,156,0.16)" : "rgba(11,124,107,0.08)") : (dark ? "rgba(86,156,230,0.16)" : "rgba(45,108,180,0.08)");
-				ctx.fillRect(x + 2, y + 2, cw - 4, ch - 4);
-				ctx.fillStyle = dark ? "#e5eaee" : "#1f262a";
-				ctx.font = "600 12px 'Segoe UI','Microsoft YaHei',sans-serif";
-				ctx.textAlign = "center";
-				ctx.textBaseline = "middle";
-				ctx.fillText(`切块${pad2(seq++)}`, x + cw / 2, y + ch / 2);
+				ctx.fillRect(x + 1, y + 1, Math.max(1, cw - 2), Math.max(1, ch - 2));
+				if (cw >= 32 && ch >= 18) {
+					ctx.fillStyle = dark ? "#e5eaee" : "#1f262a";
+					ctx.font = "600 12px 'Segoe UI','Microsoft YaHei',sans-serif";
+					ctx.textAlign = "center";
+					ctx.textBaseline = "middle";
+					ctx.fillText(`切块${pad2(seq)}`, x + cw / 2, y + ch / 2);
+				}
+				seq++;
 			}
 		}
 		ctx.save();
 		ctx.strokeStyle = dark ? "#2db49c" : "#0b7c6b";
 		ctx.lineWidth = 1.5;
 		ctx.setLineDash([5, 4]);
-		for (let c = 1; c < cfg.c; c++) {
+		for (let c = 1; c < cols; c++) {
 			const lx = sx + c * cw;
-			ctx.beginPath(); ctx.moveTo(lx, sy - 4); ctx.lineTo(lx, sy + cfg.h + 4); ctx.stroke();
+			ctx.beginPath(); ctx.moveTo(lx, sy - 4); ctx.lineTo(lx, sy + h + 4); ctx.stroke();
 		}
-		for (let r = 1; r < cfg.r; r++) {
+		for (let r = 1; r < rows; r++) {
 			const ly = sy + r * ch;
-			ctx.beginPath(); ctx.moveTo(sx - 4, ly); ctx.lineTo(sx + cfg.w + 4, ly); ctx.stroke();
+			ctx.beginPath(); ctx.moveTo(sx - 4, ly); ctx.lineTo(sx + w + 4, ly); ctx.stroke();
 		}
 		ctx.restore();
 	}
@@ -1569,13 +2031,13 @@ export function mountSpliceFeature(deps) {
 			: `<button type="button" class="button splice-preset" data-selected="${state.stitchLongPreset === "first"}" data-lpreset="first">首图</button><button type="button" class="button splice-preset" data-selected="${state.stitchLongPreset === "max"}" data-lpreset="max">最大</button><button type="button" class="button splice-preset" data-selected="${state.stitchLongPreset === "min"}" data-lpreset="min">最小</button><button type="button" class="button splice-preset" data-selected="${state.stitchLongPreset === "custom"}" data-lpreset="custom">指定</button>`;
 
 		const params = state.stitchLayout === "grid"
-			? `<div class="splice-opt"><label>列数</label><div class="form-unit"><input id="cstCols" type="number" min="1" max="12" value="${state.stitchCols}"><span>列</span></div></div>
-			   <div class="splice-opt"><label>行数</label><div class="form-unit"><input id="cstRows" type="number" min="1" max="12" value="${state.stitchRows}"><span>行</span></div></div>
+			? `<div class="splice-opt"><label>列数</label><div class="form-unit"><input id="cstCols" type="number" min="1" value="${state.stitchCols}"><span>列</span></div></div>
+			   <div class="splice-opt"><label>行数</label><div class="form-unit"><input id="cstRows" type="number" min="1" value="${state.stitchRows}"><span>行</span></div></div>
 			   <div class="splice-opt"><label>间距</label><div class="form-unit"><input id="cstGap" type="number" min="0" value="${state.stitchGap}"><span>px</span></div></div>
 			   <div class="splice-opt"><label>边距</label><div class="form-unit"><input id="cstMargin" type="number" min="0" value="${state.stitchMargin}"><span>px</span></div></div>
 			   <div class="splice-opt"><label>底色</label><select id="cstBg"><option value="#ffffff"${state.stitchBg === "#ffffff" ? " selected" : ""}>纯白</option><option value="#f4f6f8"${state.stitchBg === "#f4f6f8" ? " selected" : ""}>浅灰</option><option value="transparent"${state.stitchBg === "transparent" ? " selected" : ""}>透明</option></select></div>
 			   <div class="splice-opt"><label>裁线</label><select id="cstCut"><option value="none"${state.stitchCutMode === "none" ? " selected" : ""}>关闭</option><option value="dashed"${state.stitchCutMode === "dashed" ? " selected" : ""}>虚线</option><option value="border"${state.stitchCutMode === "border" ? " selected" : ""}>边框</option></select></div>`
-			: `<div class="splice-opt"><label>${state.stitchLayout === "vertical" ? "定宽" : "定高"}</label><div class="form-unit"><input id="cstLongSz" type="number" min="100" value="${state.stitchLongSize}"${state.stitchLongPreset === "custom" ? "" : " disabled"}><span>px</span></div></div>
+			: `<div class="splice-opt"><label>${state.stitchLayout === "vertical" ? "定宽" : "定高"}</label><div class="form-unit"><input id="cstLongSz" type="number" min="100" value="${state.stitchLongSize}"><span>px</span></div></div>
 			   <div class="splice-opt"><label>分段</label><div class="form-unit"><input id="cstSegH" type="number" min="0" value="${state.stitchSegHeight}"><span>px</span></div></div>
 			   <div class="splice-opt"><label>间距</label><div class="form-unit"><input id="cstGap" type="number" min="0" value="${state.stitchGap}"><span>px</span></div></div>
 			   <div class="splice-opt"><label>边距</label><div class="form-unit"><input id="cstMargin" type="number" min="0" value="${state.stitchMargin}"><span>px</span></div></div>
@@ -1639,7 +2101,16 @@ export function mountSpliceFeature(deps) {
 		const bindChg = (id, fn) => { const node = panelBody.querySelector(id); if (node) node.onchange = fn; };
 		bindVal("#cstCols", e => { state.stitchCols = Math.max(1, Number(e.target.value) || 1); state.stitchPreset = `${state.stitchCols}x${state.stitchRows}`; drawStitchPreview(); });
 		bindVal("#cstRows", e => { state.stitchRows = Math.max(1, Number(e.target.value) || 1); state.stitchPreset = `${state.stitchCols}x${state.stitchRows}`; drawStitchPreview(); });
-		bindVal("#cstLongSz", e => { state.stitchLongSize = Math.max(100, Number(e.target.value) || 1920); });
+		bindVal("#cstLongSz", e => {
+			state.stitchLongSize = Math.max(100, Number(e.target.value) || 1920);
+			if (state.stitchLongPreset !== "custom") {
+				state.stitchLongPreset = "custom";
+				panelBody.querySelectorAll("[data-lpreset]").forEach(btn => {
+					btn.setAttribute("data-selected", btn.dataset.lpreset === "custom" ? "true" : "false");
+				});
+			}
+			drawStitchPreview();
+		});
 		bindVal("#cstSegH", e => { state.stitchSegHeight = Math.max(0, Number(e.target.value) || 0); });
 		bindVal("#cstGap", e => { state.stitchGap = Math.max(0, Number(e.target.value) || 0); drawStitchPreview(); });
 		bindVal("#cstMargin", e => { state.stitchMargin = Math.max(0, Number(e.target.value) || 0); drawStitchPreview(); });
@@ -1757,39 +2228,62 @@ export function mountSpliceFeature(deps) {
 		ctx.strokeStyle = isDark ? "#4a525a" : "#c7cfd6";
 		ctx.lineWidth = 1;
 		ctx.strokeRect(sx + 0.5, sy + 0.5, sheetW - 1, sheetH - 1);
-		const pad = Math.min(22, (Number(state.stitchMargin) || 0) * 0.7);
-		const gap = Math.min(20, (Number(state.stitchGap) || 0) * 0.65);
-		const innerW = sheetW - pad * 2, innerH = sheetH - pad * 2;
 		const items = state.stitchItems;
 		const cols = state.stitchLayout === "grid" ? Math.max(1, state.stitchCols) : state.stitchLayout === "horizontal" ? Math.max(1, items.length) : 1;
 		const rows = state.stitchLayout === "grid" ? Math.max(1, state.stitchRows) : state.stitchLayout === "vertical" ? Math.max(1, items.length) : 1;
-		const cellW = (innerW - gap * (cols - 1)) / cols;
-		const cellH = (innerH - gap * (rows - 1)) / rows;
+		const minCell = 2;
+		const maxPadX = Math.max(0, (sheetW - cols * minCell) / 2);
+		const maxPadY = Math.max(0, (sheetH - rows * minCell) / 2);
+		const pad = Math.min(22, Math.max(0, (Number(state.stitchMargin) || 0) * 0.7), maxPadX, maxPadY);
+		const innerW = Math.max(cols * minCell, sheetW - pad * 2);
+		const innerH = Math.max(rows * minCell, sheetH - pad * 2);
+		const baseGap = Math.min(20, Math.max(0, (Number(state.stitchGap) || 0) * 0.65));
+		const gapX = cols > 1 ? Math.max(0, Math.min(baseGap, (innerW - cols * minCell) / (cols - 1))) : 0;
+		const gapY = rows > 1 ? Math.max(0, Math.min(baseGap, (innerH - rows * minCell) / (rows - 1))) : 0;
+		const cellW = Math.max(minCell, (innerW - gapX * (cols - 1)) / cols);
+		const cellH = Math.max(minCell, (innerH - gapY * (rows - 1)) / rows);
+		const isLong = state.stitchLayout !== "grid";
 		for (let r = 0; r < rows; r++) {
 			for (let c = 0; c < cols; c++) {
 				const idx = r * cols + c;
-				const x = sx + pad + c * (cellW + gap);
-				const y = sy + pad + r * (cellH + gap);
+				let x = sx + pad + c * (cellW + gapX);
+				let y = sy + pad + r * (cellH + gapY);
+				let drawW = cellW;
+				let drawH = cellH;
 				const it = items[idx];
 				if (it) {
-					state.stitchCellRects.push({ idx, x, y, w: cellW, h: cellH });
+					if (isLong && items.length > 1) {
+						const factor = idx % 2 === 1 ? 0.84 : 1;
+						if (state.stitchLayout === "vertical") {
+							drawW = Math.max(minCell, cellW * factor);
+							if (state.stitchAlign === "center") x += (cellW - drawW) / 2;
+							else if (state.stitchAlign === "end") x += cellW - drawW;
+						} else {
+							drawH = Math.max(minCell, cellH * factor);
+							if (state.stitchAlign === "center") y += (cellH - drawH) / 2;
+							else if (state.stitchAlign === "end") y += cellH - drawH;
+						}
+					}
+					state.stitchCellRects.push({ idx, x, y, w: drawW, h: drawH });
 					ctx.fillStyle = "#e6f3f0";
-					ctx.fillRect(x, y, cellW, cellH);
+					ctx.fillRect(x, y, drawW, drawH);
 					ctx.strokeStyle = state.stitchCutMode === "border" ? "#6c767f" : "#0b7c6b";
-					ctx.strokeRect(x + 0.5, y + 0.5, cellW - 1, cellH - 1);
-					ctx.save();
-					ctx.translate(x + cellW / 2, y + cellH / 2);
-					ctx.rotate((it.rotate || 0) * Math.PI / 180);
-					ctx.fillStyle = "#1f262a";
-					ctx.font = "600 11px 'Segoe UI','Microsoft YaHei',sans-serif";
-					ctx.textAlign = "center";
-					ctx.textBaseline = "middle";
-					ctx.fillText(`#${pad2(idx + 1)} ${extUpper(it.name, it.format)}${it.rotate ? ` ${it.rotate}°` : ""}`, 0, 0);
-					ctx.restore();
+					ctx.strokeRect(x + 0.5, y + 0.5, Math.max(1, drawW - 1), Math.max(1, drawH - 1));
+					if (drawW >= 24 && drawH >= 14) {
+						ctx.save();
+						ctx.translate(x + drawW / 2, y + drawH / 2);
+						ctx.rotate((it.rotate || 0) * Math.PI / 180);
+						ctx.fillStyle = "#1f262a";
+						ctx.font = "600 11px 'Segoe UI','Microsoft YaHei',sans-serif";
+						ctx.textAlign = "center";
+						ctx.textBaseline = "middle";
+						ctx.fillText(`#${pad2(idx + 1)} ${extUpper(it.name, it.format)}${it.rotate ? ` ${it.rotate}°` : ""}`, 0, 0);
+						ctx.restore();
+					}
 				} else {
 					ctx.strokeStyle = "#cbd2d8";
 					ctx.setLineDash([3, 3]);
-					ctx.strokeRect(x + 0.5, y + 0.5, cellW - 1, cellH - 1);
+					ctx.strokeRect(x + 0.5, y + 0.5, Math.max(1, cellW - 1), Math.max(1, cellH - 1));
 					ctx.setLineDash([]);
 				}
 			}
@@ -1799,11 +2293,11 @@ export function mountSpliceFeature(deps) {
 			ctx.strokeStyle = "#8e99a2";
 			ctx.setLineDash([4, 3]);
 			for (let c = 1; c < cols; c++) {
-				const lx = sx + pad + c * cellW + (c - 0.5) * gap;
+				const lx = sx + pad + c * cellW + (c - 0.5) * gapX;
 				ctx.beginPath(); ctx.moveTo(lx, sy + 4); ctx.lineTo(lx, sy + sheetH - 4); ctx.stroke();
 			}
 			for (let r = 1; r < rows; r++) {
-				const ly = sy + pad + r * cellH + (r - 0.5) * gap;
+				const ly = sy + pad + r * cellH + (r - 0.5) * gapY;
 				ctx.beginPath(); ctx.moveTo(sx + 4, ly); ctx.lineTo(sx + sheetW - 4, ly); ctx.stroke();
 			}
 			ctx.restore();
@@ -1869,7 +2363,10 @@ export function mountSpliceFeature(deps) {
 				<div class="splice-opt"><label>输出</label><select id="coEOut"><option value="directory"${state.extractEmbedOutput === "directory" ? " selected" : ""}${canDir ? "" : " disabled"}>目录</option><option value="archive"${state.extractEmbedOutput === "archive" ? " selected" : ""}>打包</option></select></div>
 			</div>`;
 			panelOptions.querySelector("#coEFmt").onchange = e => { state.extractEmbedFormat = e.target.value; };
-			panelOptions.querySelector("#coEPages").onchange = e => { state.extractEmbedPages = e.target.value.trim(); };
+			panelOptions.querySelector("#coEPages").onchange = e => {
+				state.extractEmbedPages = e.target.value.trim();
+				void refreshExtractAssets();
+			};
 			panelOptions.querySelector("#coEName").onchange = e => { state.extractEmbedNaming = e.target.value.trim() || "{名称}_{序号}"; };
 			panelOptions.querySelector("#coEOut").onchange = e => { state.extractEmbedOutput = e.target.value; };
 		} else {
@@ -1966,6 +2463,7 @@ export function mountSpliceFeature(deps) {
 	modeTabs.querySelectorAll("[data-mode]").forEach(btn => {
 		btn.addEventListener("click", () => {
 			if (state.running || state.mode === btn.dataset.mode) return;
+			cancelThumbRequests();
 			state.mode = btn.dataset.mode;
 			setStatus("");
 			render();
@@ -1974,6 +2472,7 @@ export function mountSpliceFeature(deps) {
 	viewSeg.querySelectorAll("[data-view]").forEach(btn => {
 		btn.addEventListener("click", () => {
 			if (state.running) return;
+			cancelThumbRequests();
 			if (state.mode === "merge") state.mergeView = btn.dataset.view;
 			else if (state.mode === "split") state.splitView = btn.dataset.view;
 			render();
@@ -1981,6 +2480,8 @@ export function mountSpliceFeature(deps) {
 	});
 	closeBtn.addEventListener("click", () => panel.close());
 	panel.addEventListener("close", () => {
+		cancelThumbRequests();
+		clearMergePassword();
 		splitRowObserver?.disconnect();
 		if (thumbObserver) {
 			thumbObserver.disconnect();

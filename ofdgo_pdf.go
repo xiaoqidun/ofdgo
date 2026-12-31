@@ -4053,35 +4053,70 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 		var clearedIDs map[string]bool
 		clearedImage := false
 		clearedSpace := false
+		clearedComposite := false
+		writeIdx := resStart
 		for i := resStart; i < len(workerEditor.resources); i++ {
-			resItem := &workerEditor.resources[i]
+			resItem := workerEditor.resources[i]
+			drop := false
 			if resItem.image != nil {
-				if len(resItem.data) != 0 {
-					if clearedIDs == nil {
-						clearedIDs = make(map[string]bool)
-					}
-					clearedIDs[resItem.image.ID] = true
-					clearedImage = true
+				id := resItem.image.ID
+				if clearedIDs == nil {
+					clearedIDs = make(map[string]bool)
 				}
-				resItem.data = nil
+				clearedIDs[id] = true
+				clearedImage = true
+				delete(workerEditor.images, id)
+				delete(workerImporter.workerImageChecksums, id)
+				drop = true
 			} else if resItem.font != nil {
-				if len(resItem.data) != 0 {
+				if len(resItem.data) != 0 || resItem.font.FontFile != "" {
+					id := resItem.font.ID
 					if clearedIDs == nil {
 						clearedIDs = make(map[string]bool)
 					}
-					clearedIDs[resItem.font.ID] = true
+					clearedIDs[id] = true
+					delete(workerEditor.fonts, id)
+					delete(workerEditor.fontMetrics, id)
+					delete(workerImporter.workerFontChecksums, id)
+					drop = true
 				}
-				resItem.data = nil
 			} else if resItem.space != nil {
 				if len(resItem.data) != 0 || resItem.space.Profile != "" {
+					id := resItem.space.ID
 					if clearedIDs == nil {
 						clearedIDs = make(map[string]bool)
 					}
-					clearedIDs[resItem.space.ID] = true
+					clearedIDs[id] = true
 					clearedSpace = true
+					drop = true
 				}
-				resItem.data = nil
+			} else if resItem.composite != "" {
+				id := resItem.composite
+				if clearedIDs == nil {
+					clearedIDs = make(map[string]bool)
+				}
+				clearedIDs[id] = true
+				clearedComposite = true
+				delete(workerImporter.formRecords, id)
+				drop = true
+			} else if resItem.draw == nil && len(resItem.data) != 0 {
+				drop = true
 			}
+			if !drop {
+				workerEditor.resources[writeIdx] = resItem
+				writeIdx++
+			}
+		}
+		if writeIdx < len(workerEditor.resources) {
+			clear(workerEditor.resources[writeIdx:])
+			workerEditor.resources = workerEditor.resources[:writeIdx]
+			workerEditor.nameCache = nil
+			workerEditor.fontByID = nil
+			workerEditor.fontByIDBase = nil
+			workerEditor.fontByIDLen = 0
+			workerEditor.fontByIDFirstID = ""
+			workerEditor.fontByIDLastID = ""
+			clear(workerEditor.pendingFonts)
 		}
 		if len(clearedIDs) != 0 {
 			for k, id := range workerEditor.resourceID {
@@ -4098,11 +4133,14 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 				clear(workerImporter.imageIDs)
 				workerImporter.imageContents = nil
 				clear(workerImporter.isolatedGroupImages)
+				clear(workerEditor.optimizedImages)
 			}
 			if clearedSpace {
 				clear(workerImporter.iccSpaces)
 			}
-			workerImporter.formResources = nil
+			if clearedImage || clearedSpace || clearedComposite || len(clearedIDs) != 0 {
+				workerImporter.formResources = nil
+			}
 		}
 	}
 	res.objects = objects

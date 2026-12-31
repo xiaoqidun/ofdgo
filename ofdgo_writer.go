@@ -2900,6 +2900,9 @@ func (e *Editor) writePagesTo(writer io.Writer, indexes []int) (int64, error) {
 		subsetPages := make(map[string]*editorSourcePage, len(indexes))
 		source.basePages = subsetPages
 		source.pageOverrides = make(map[string]*editorSourcePage)
+		source.loadedPages = maps.Clone(source.loadedPages)
+		source.origins = maps.Clone(source.origins)
+		source.objectPage = maps.Clone(source.objectPage)
 		source.annotationPages = nil
 		for _, index := range indexes {
 			id := e.pages[index].ID

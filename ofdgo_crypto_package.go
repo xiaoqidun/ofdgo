@@ -1595,6 +1595,7 @@ func (s *encryptedPackageSource) materializeArchive(ctx context.Context, limit i
 	var count int64
 	archive := zip.NewWriter(convertWriter{ctx: ctx, writer: data, count: &count})
 	buffer := make([]byte, 32*1024)
+	defer clear(buffer)
 	for _, name := range s.names() {
 		if err := ctx.Err(); err != nil {
 			return nil, err

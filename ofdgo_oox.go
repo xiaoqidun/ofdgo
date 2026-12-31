@@ -33,7 +33,9 @@ import (
 	"io"
 	"math"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
@@ -77,6 +79,7 @@ const (
 	ooxMaxColumnBins            = 8192
 	ooxMaxOffscreenRasterDim    = 16384
 	ooxMaxOffscreenRasterPixels = 64 << 20
+	ooxXLSXPageLinkPrefix       = "__OFDGO_PAGE_LINK_"
 )
 
 // ErrOOXPassword 表示受加密保护的Office文档需要正确的解密口令
@@ -285,6 +288,12 @@ type ooxSVGTarget struct {
 	objects   []GraphicObject
 }
 
+// ooxSVGFontCall 记录SVG文本轮廓字体并发加载时的单飞去重状态
+type ooxSVGFontCall struct {
+	done     chan struct{}
+	outliner FontOutlines
+}
+
 // ooxImportSession 实现DOCX/XLSX/PPTX按页渐进导入与懒加载编辑会话
 type ooxImportSession struct {
 	input             *Input
@@ -326,6 +335,7 @@ type ooxImportSession struct {
 	imagesByHash      map[[32]byte]ooxCachedImage
 	svgFontMu         *sync.Mutex
 	svgFontOutlines   map[ooxExtFontKey]FontOutlines
+	svgFontFlight     map[ooxExtFontKey]*ooxSVGFontCall
 	svgTextResolver   func(context.Context, svg.TextSpan) (gfxgo.Path, error)
 	shared            *ooxSharedImportCache
 	stage             *ooxPageStage
@@ -362,6 +372,7 @@ type ooxExportTable struct {
 	objectIDs          map[string]bool
 	fontNames          map[string]string
 	runEmbedKeys       map[[2]int][]ooxTableRunEmbedKey
+	runLinkURIs        map[[2]int][]string
 	anchors            [][]int
 	cellImages         map[[2]int][]ooxExtractedImage
 	order              int
@@ -1453,6 +1464,7 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 		imagesByHash:    make(map[[32]byte]ooxCachedImage),
 		svgFontMu:       &sync.Mutex{},
 		svgFontOutlines: make(map[ooxExtFontKey]FontOutlines),
+		svgFontFlight:   make(map[ooxExtFontKey]*ooxSVGFontCall),
 		shared:          newOOXSharedImportCache(),
 		ooxWarnings:     warnings,
 		report:          ImportReport{InputFormat: actualFormat, Documents: 1, Signatures: importedSigs},
@@ -6868,6 +6880,11 @@ func ooxExtractPageWithCache(ctx context.Context, r *Renderer, page *PageContent
 			}
 		}
 	}
+	if len(linksPt) > 0 {
+		for ti := range collector.tables {
+			ooxPopulateTableLinksFromPage(&collector.tables[ti], linksPt)
+		}
+	}
 	ep := &ooxExtractedPage{
 		originX:     pageBox.X,
 		originY:     pageBox.Y,
@@ -7321,19 +7338,205 @@ func ooxExtractPathGridPrimitives(ep *ooxExtractedPage) ([]ooxGridSeg, []gfxgo.R
 	return segs, fillRects, fillColors, fillPathIDs, pathSubTotal
 }
 
-// ooxPopulateTableCellsContent 根据网格行列坐标把单元格文本与底纹填充写入TableCell并推导水平与垂直对齐、真实表头特征及Run级嵌入字体键
+// ooxReadFontSourceKeyContext 按显式取消上下文并发安全读取字体源字节与内容摘要，避免无锁读取Renderer.pageContext
+// 入参: ctx 取消上下文, r 渲染器, key 规范字体缓存键
+// 返回: []byte 字体字节, [32]byte 内容摘要, error 读取或取消错误
+func ooxReadFontSourceKeyContext(ctx context.Context, r *Renderer, key fontSourceKey) ([]byte, [32]byte, error) {
+	if cached, ok := r.fontSourcesCache.data.get(key); ok {
+		return cached.data, cached.digest, cached.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	loaded, err := r.fontSourcesCache.data.load(ctx, key, func() (fontSourceData, int, error) {
+		var procKey processFontKey
+		var dirDigest [32]byte
+		useProcCache := false
+		hasDirDigest := false
+		if key.kind == fontSourceFile {
+			if fp, fileSize, modTime, fpErr := basefont.FileFaceFingerprint(key.name, key.face); fpErr == nil {
+				procKey = processFontKey{path: filepath.Clean(key.name), size: fileSize, modTime: modTime, face: key.face}
+				dirDigest = fp
+				useProcCache = true
+				hasDirDigest = true
+				if cached, digest, ok := getProcessFontCache(procKey); ok {
+					return fontSourceData{data: cached, digest: digest}, len(cached) + 256, nil
+				}
+			} else if info, statErr := os.Stat(key.name); statErr == nil && info.Mode().IsRegular() {
+				procKey = processFontKey{path: filepath.Clean(key.name), size: info.Size(), modTime: info.ModTime().UnixNano(), face: key.face}
+				useProcCache = true
+				if cached, digest, ok := getProcessFontCache(procKey); ok {
+					return fontSourceData{data: cached, digest: digest}, len(cached) + 256, nil
+				}
+			}
+		}
+		var data []byte
+		var readErr error
+		if key.face > 0 || isFontCollectionPath(key.name) {
+			if key.kind == fontSourceFile {
+				data, readErr = basefont.ExtractFaceFile(key.name, key.face)
+			} else if key.kind == fontSourceFS {
+				extracted := false
+				if file, openErr := r.fontFS[key.index].Open(key.name); openErr == nil {
+					if ra, ok := file.(io.ReaderAt); ok {
+						if info, statErr := file.Stat(); statErr == nil && info.Size() >= 12 {
+							data, readErr = basefont.ExtractFaceAt(ra, info.Size(), key.face)
+							extracted = true
+						}
+					}
+					_ = file.Close()
+				}
+				if !extracted {
+					fileKey := key
+					fileKey.face = 0
+					data, readErr = r.fontSourcesCache.collections.load(ctx, fileKey, func() ([]byte, int, error) {
+						raw, rawErr := r.readRawFontSource(key)
+						if rawErr != nil {
+							return nil, 0, rawErr
+						}
+						return raw, len(raw) + 256, nil
+					})
+				}
+			}
+		} else {
+			data, readErr = r.readRawFontSource(key)
+			if readErr == nil && bytes.HasPrefix(data, []byte("ttcf")) {
+				fileKey := key
+				fileKey.face = 0
+				r.fontSourcesCache.collections.put(fileKey, data, len(data)+256)
+			}
+		}
+		if readErr == nil && bytes.HasPrefix(data, []byte("ttcf")) {
+			data, readErr = extractCollectionFontCached(data, key.face)
+		}
+		symbolChanged := false
+		if readErr == nil {
+			orig := data
+			data, _, readErr = basefont.SymbolProgram(ctx, data, "")
+			if readErr == nil && (len(data) != len(orig) || (len(orig) > 0 && &data[0] != &orig[0])) {
+				symbolChanged = true
+			}
+		}
+		if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+			return fontSourceData{}, 0, readErr
+		}
+		var digest [32]byte
+		if readErr == nil && len(data) > 0 {
+			if hasDirDigest && !symbolChanged {
+				digest = dirDigest
+			} else {
+				digest = sha256.Sum256(data)
+			}
+			if useProcCache {
+				putProcessFontCache(procKey, data, digest)
+			}
+		}
+		return fontSourceData{data: data, digest: digest, err: readErr}, len(data) + 256, nil
+	})
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	return loaded.data, loaded.digest, loaded.err
+}
+
+// ooxPopulateTableLinksFromPage 按页面链接热区坐标为原生结构化表格的各单元格补齐超链接映射
+// 入参: et 目标导出表格指针, links 本页提取的链接热区切片
+func ooxPopulateTableLinksFromPage(et *ooxExportTable, links []ooxLinkPt) {
+	if et == nil || len(links) == 0 || et.framePt.Empty() || len(et.table.Rows) == 0 || len(et.table.Columns) == 0 {
+		return
+	}
+	nRows := len(et.table.Rows)
+	nCols := len(et.table.Columns)
+	xs := make([]float64, nCols+1)
+	xs[0] = et.framePt.Min.X
+	totalColW := 0.0
+	for _, col := range et.table.Columns {
+		totalColW += max(col.Width*ooxPtPerMM, 0.5)
+	}
+	colScale := 1.0
+	if totalColW > 0 && et.framePt.Width() > 0 {
+		colScale = et.framePt.Width() / totalColW
+	}
+	for c, col := range et.table.Columns {
+		xs[c+1] = xs[c] + max(col.Width*ooxPtPerMM, 0.5)*colScale
+	}
+	ys := make([]float64, nRows+1)
+	ys[0] = et.framePt.Min.Y
+	totalRowH := 0.0
+	for _, row := range et.table.Rows {
+		totalRowH += max(row.Height*ooxPtPerMM, 0.5)
+	}
+	rowScale := 1.0
+	if totalRowH > 0 && et.framePt.Height() > 0 {
+		rowScale = et.framePt.Height() / totalRowH
+	}
+	for r, row := range et.table.Rows {
+		ys[r+1] = ys[r] + max(row.Height*ooxPtPerMM, 0.5)*rowScale
+	}
+	for r := 0; r < nRows && r < len(et.table.Cells); r++ {
+		for c := 0; c < nCols && c < len(et.table.Cells[r]); c++ {
+			cell := et.table.Cells[r][c]
+			if cell.Covered || len(cell.Content.Runs) == 0 {
+				continue
+			}
+			rs := min(max(cell.RowSpan, 1), nRows-r)
+			cs := min(max(cell.ColSpan, 1), nCols-c)
+			cb := gfxgo.Rect{Min: gfxgo.Pt(xs[c], ys[r]), Max: gfxgo.Pt(xs[c+cs], ys[r+rs])}
+			matchedURI := ""
+			bestArea := 0.0
+			for _, lk := range links {
+				if lk.uri == "" || lk.rect.Empty() {
+					continue
+				}
+				inter := cb.Intersect(lk.rect)
+				if inter.Empty() {
+					continue
+				}
+				area := inter.Width() * inter.Height()
+				lkArea := lk.rect.Width() * lk.rect.Height()
+				if area >= lkArea*0.5 || ooxBoxCenterInRect(cb, lk.rect) || ooxBoxCenterInRect(lk.rect, cb) {
+					if area > bestArea {
+						bestArea = area
+						matchedURI = lk.uri
+					}
+				}
+			}
+			if matchedURI == "" {
+				continue
+			}
+			if et.runLinkURIs == nil {
+				et.runLinkURIs = make(map[[2]int][]string)
+			}
+			existing := et.runLinkURIs[[2]int{r, c}]
+			if len(existing) < len(cell.Content.Runs) {
+				grown := make([]string, len(cell.Content.Runs))
+				copy(grown, existing)
+				existing = grown
+			}
+			for ri, run := range cell.Content.Runs {
+				if existing[ri] == "" && strings.TrimSpace(run.Text) != "" {
+					existing[ri] = matchedURI
+				}
+			}
+			et.runLinkURIs[[2]int{r, c}] = existing
+		}
+	}
+}
+
+// ooxPopulateTableCellsContent 根据网格行列坐标把单元格文本与底纹填充写入TableCell并推导水平与垂直对齐、真实表头特征、Run级嵌入字体键与超链接映射
 // 入参: cells 目标二维单元格切片, cellTexts 每格提取文本, xs 列边界pt, ys 行边界pt, fnames 输出字体族映射
-// 返回: bool 首行是否具备真实表头特征（底纹差异或原稿显著加粗）, map[[2]int][]ooxTableRunEmbedKey 单元格Run嵌入字体归属映射
-func ooxPopulateTableCellsContent(cells [][]TableCell, cellTexts [][][]ooxExtractedText, xs, ys []float64, fnames map[string]string) (bool, map[[2]int][]ooxTableRunEmbedKey) {
+// 返回: bool 首行是否具备真实表头特征（底纹差异或原稿显著加粗）, map[[2]int][]ooxTableRunEmbedKey 单元格Run嵌入字体归属映射, map[[2]int][]string 单元格Run超链接URI映射
+func ooxPopulateTableCellsContent(cells [][]TableCell, cellTexts [][][]ooxExtractedText, xs, ys []float64, fnames map[string]string) (bool, map[[2]int][]ooxTableRunEmbedKey, map[[2]int][]string) {
 	nRows := len(cells)
 	if nRows == 0 {
-		return false, nil
+		return false, nil, nil
 	}
 	nCols := len(cells[0])
 	firstShaded, bodyShaded := false, false
 	firstBoldChars, firstTotalChars := 0, 0
 	bodyBoldChars, bodyTotalChars := 0, 0
 	var runEmbedKeys map[[2]int][]ooxTableRunEmbedKey
+	var runLinkURIs map[[2]int][]string
 	for r := 0; r < nRows; r++ {
 		for c := 0; c < nCols; c++ {
 			if cells[r][c].Covered {
@@ -7356,7 +7559,9 @@ func ooxPopulateTableCellsContent(cells [][]TableCell, cellTexts [][][]ooxExtrac
 			vLines := ooxClusterTextLinesSorted(items)
 			var runs []RichTextRun
 			var cellKeys []ooxTableRunEmbedKey
+			var cellLinks []string
 			cellHasEmbed := false
+			cellHasLink := false
 			align := "left"
 			if len(vLines) > 0 {
 				lGap := vLines[0].bounds.Min.X - cb.Min.X
@@ -7396,6 +7601,7 @@ func ooxPopulateTableCellsContent(cells [][]TableCell, cellTexts [][][]ooxExtrac
 					if !naturalWrap {
 						runs = append(runs, RichTextRun{Text: "\n", Format: TextFormat{Size: ln.fontSize * ooxMMPerPt}})
 						cellKeys = append(cellKeys, ooxTableRunEmbedKey{})
+						cellLinks = append(cellLinks, "")
 					} else if len(runs) > 0 && len(ln.items) > 0 {
 						lastRunText := runs[len(runs)-1].Text
 						nextFirstText := ln.items[0].text
@@ -7405,6 +7611,7 @@ func ooxPopulateTableCellsContent(cells [][]TableCell, cellTexts [][][]ooxExtrac
 							if lr < 128 && fr < 128 && !unicode.IsSpace(lr) && !unicode.IsSpace(fr) && lr != '-' && lr != '/' && lr != '_' {
 								runs = append(runs, RichTextRun{Text: " ", Format: TextFormat{Size: ln.fontSize * ooxMMPerPt}})
 								cellKeys = append(cellKeys, ooxTableRunEmbedKey{})
+								cellLinks = append(cellLinks, "")
 							}
 						}
 					}
@@ -7462,6 +7669,10 @@ func ooxPopulateTableCellsContent(cells [][]TableCell, cellTexts [][][]ooxExtrac
 					if it.hasEmbedFont {
 						cellHasEmbed = true
 					}
+					cellLinks = append(cellLinks, it.linkURI)
+					if it.linkURI != "" {
+						cellHasLink = true
+					}
 				}
 			}
 			cells[r][c].Content = RichText{Layout: TextLayout{Align: align, Wrap: true}, Runs: runs}
@@ -7471,17 +7682,23 @@ func ooxPopulateTableCellsContent(cells [][]TableCell, cellTexts [][][]ooxExtrac
 				}
 				runEmbedKeys[[2]int{r, c}] = cellKeys
 			}
+			if cellHasLink {
+				if runLinkURIs == nil {
+					runLinkURIs = make(map[[2]int][]string)
+				}
+				runLinkURIs[[2]int{r, c}] = cellLinks
+			}
 		}
 	}
 	if firstShaded && !bodyShaded {
-		return true, runEmbedKeys
+		return true, runEmbedKeys, runLinkURIs
 	}
 	if firstTotalChars > 0 && float64(firstBoldChars)/float64(firstTotalChars) >= 0.7 {
 		if bodyTotalChars == 0 || float64(bodyBoldChars)/float64(bodyTotalChars) < 0.5 {
-			return true, runEmbedKeys
+			return true, runEmbedKeys, runLinkURIs
 		}
 	}
-	return false, runEmbedKeys
+	return false, runEmbedKeys, runLinkURIs
 }
 
 // ooxClusterSpanColumns 将一组视觉行拆分为列片段并通过X区间投影聚类出稳定的列边界
@@ -8216,7 +8433,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 					}
 				}
 				fnames := make(map[string]string)
-				isHeader, runEmbedKeys := ooxPopulateTableCellsContent(cells, cellTexts, xs, ys, fnames)
+				isHeader, runEmbedKeys, runLinkURIs := ooxPopulateTableCellsContent(cells, cellTexts, xs, ys, fnames)
 				if !isHeader && nRows >= 2 {
 					headerSepW, bodySepW := 0.0, 0.0
 					bodyCnt := 0
@@ -8352,6 +8569,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 					framePt:      framePt,
 					fontNames:    fnames,
 					runEmbedKeys: runEmbedKeys,
+					runLinkURIs:  runLinkURIs,
 					cellImages:   cellImgs,
 					order:        comp.minOrder,
 				})
@@ -8536,7 +8754,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 			}
 		}
 		fnames := make(map[string]string)
-		hasHeaderFeat, runEmbedKeys := ooxPopulateTableCellsContent(cells, cellTexts, xs, ys, fnames)
+		hasHeaderFeat, runEmbedKeys, runLinkURIs := ooxPopulateTableCellsContent(cells, cellTexts, xs, ys, fnames)
 		for r := 0; r < nRows; r++ {
 			for c := 0; c < nCols; c++ {
 				if cells[r][c].Covered || len(cellTexts[r][c]) == 0 {
@@ -8595,6 +8813,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 			framePt:      framePt,
 			fontNames:    fnames,
 			runEmbedKeys: runEmbedKeys,
+			runLinkURIs:  runLinkURIs,
 			order:        minOrd,
 		})
 	}
@@ -8687,7 +8906,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 				}
 			}
 			fnames := make(map[string]string)
-			hasHeaderFeat, runEmbedKeys := ooxPopulateTableCellsContent(cells, cellTexts, xs, ys, fnames)
+			hasHeaderFeat, runEmbedKeys, runLinkURIs := ooxPopulateTableCellsContent(cells, cellTexts, xs, ys, fnames)
 			cols := make([]TableColumn, nCols)
 			for c := range nCols {
 				cols[c] = TableColumn{Width: max((xs[c+1]-xs[c])*ooxMMPerPt, 1.0)}
@@ -8710,7 +8929,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 				usedTexts[ti] = true
 				hasUsedTexts = true
 			}
-			ep.tables = append(ep.tables, ooxExportTable{table: tbl, framePt: frameZ, fontNames: fnames, runEmbedKeys: runEmbedKeys, order: minOrd})
+			ep.tables = append(ep.tables, ooxExportTable{table: tbl, framePt: frameZ, fontNames: fnames, runEmbedKeys: runEmbedKeys, runLinkURIs: runLinkURIs, order: minOrd})
 		}
 	}
 	var remTexts []ooxExtractedText
@@ -8824,7 +9043,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 			}
 		}
 		fnames := make(map[string]string)
-		hasHeaderFeat, runEmbedKeys := ooxPopulateTableCellsContent(cells, cellTexts, xs, ys, fnames)
+		hasHeaderFeat, runEmbedKeys, runLinkURIs := ooxPopulateTableCellsContent(cells, cellTexts, xs, ys, fnames)
 		for r := 0; r < nRows; r++ {
 			for c := 0; c < nCols; c++ {
 				if cells[r][c].Covered || len(cellTexts[r][c]) == 0 {
@@ -8890,6 +9109,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 			framePt:      gfxgo.Rect{Min: gfxgo.Pt(xs[0], ys[0]), Max: gfxgo.Pt(xs[nCols], ys[nRows])},
 			fontNames:    fnames,
 			runEmbedKeys: runEmbedKeys,
+			runLinkURIs:  runLinkURIs,
 			order:        minOrd,
 		})
 	}
@@ -11058,6 +11278,7 @@ func ooxBuildPPTXSlideContext(ctx context.Context, slide *ooxgo.Slide, ep *ooxEx
 					var paras []ooxgo.SlideParagraph
 					var curRuns []ooxgo.SlideRun
 					cellKeys := et.runEmbedKeys[[2]int{rIdx, cIdx}]
+					cellLinks := et.runLinkURIs[[2]int{rIdx, cIdx}]
 					for runIdx, run := range src.Content.Runs {
 						if run.Text == "" {
 							continue
@@ -11072,6 +11293,13 @@ func ooxBuildPPTXSlideContext(ctx context.Context, slide *ooxgo.Slide, ep *ooxEx
 						}
 						fam := ooxResolveTableFontFamily(et.fontNames, run.Format.Font)
 						runEmbed := runIdx < len(cellKeys) && cellKeys[runIdx].has
+						runLink := ""
+						if runIdx < len(cellLinks) {
+							runLink = cellLinks[runIdx]
+						}
+						if runLink != "" {
+							usedLinks[runLink] = true
+						}
 						parts := strings.Split(run.Text, "\n")
 						for pi, part := range parts {
 							if pi > 0 {
@@ -11091,6 +11319,7 @@ func ooxBuildPPTXSlideContext(ctx context.Context, slide *ooxgo.Slide, ep *ooxEx
 								Underline:      run.Format.Underline,
 								Strikeout:      run.Format.Strikeout,
 								Color:          clr,
+								LinkURI:        runLink,
 							}
 							if runEmbed {
 								ooxApplySlideRunFonts(&sr, fam, fam, fam)
@@ -11690,6 +11919,22 @@ func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skip
 					sh.SetCellValue(outR, cIdx, text)
 				}
 				sh.SetCellStyle(outR, cIdx, st)
+				if cellLinks := et.runLinkURIs[[2]int{srcRow, cIdx}]; len(cellLinks) > 0 {
+					cellLinkURI := ""
+					for _, u := range cellLinks {
+						if u != "" {
+							cellLinkURI = u
+							break
+						}
+					}
+					if cellLinkURI != "" {
+						if strings.HasPrefix(cellLinkURI, "#") {
+							sh.SetInternalLink(outR, cIdx, strings.TrimPrefix(cellLinkURI, "#"), "")
+						} else {
+							sh.SetHyperlink(outR, cIdx, cellLinkURI, "")
+						}
+					}
+				}
 				if rs > 1 || cs > 1 {
 					_ = sh.MergeCells(outR, cIdx, outR+rs-1, cIdx+cs-1)
 					ooxApplyMergeBorders(sh, outR, cIdx, outR+rs-1, cIdx+cs-1, st)
@@ -12487,6 +12732,7 @@ func ooxBuildWordTable(et ooxExportTable, maxW, colLeftEdge, colRightEdge float6
 				var blocks []ooxgo.WordBlock
 				var curRuns []ooxgo.WordRun
 				cellKeys := et.runEmbedKeys[[2]int{rIdx, cIdx}]
+				cellLinks := et.runLinkURIs[[2]int{rIdx, cIdx}]
 				for runIdx, run := range src.Content.Runs {
 					if run.Text == "" {
 						continue
@@ -12501,6 +12747,10 @@ func ooxBuildWordTable(et ooxExportTable, maxW, colLeftEdge, colRightEdge float6
 					}
 					fam := ooxResolveTableFontFamily(et.fontNames, run.Format.Font)
 					runEmbed := runIdx < len(cellKeys) && cellKeys[runIdx].has
+					runLink := ""
+					if runIdx < len(cellLinks) {
+						runLink = cellLinks[runIdx]
+					}
 					parts := strings.Split(run.Text, "\n")
 					for pi, part := range parts {
 						if pi > 0 {
@@ -12520,6 +12770,7 @@ func ooxBuildWordTable(et ooxExportTable, maxW, colLeftEdge, colRightEdge float6
 							Underline:      run.Format.Underline,
 							Strikeout:      run.Format.Strikeout,
 							Color:          clr,
+							LinkURI:        runLink,
 						}
 						if runEmbed {
 							ooxApplyWordRunFonts(&wr, fam, fam, fam)
@@ -12662,9 +12913,10 @@ func ooxRasterizePathClusterWithInfo(ctx context.Context, ep *ooxExtractedPage, 
 		}
 	}
 	dpi := ooxRasterDPIForCompression(comp, fallbackDPI)
-	scale := dpi / 72.0
-	pxW := min(max(1, int(math.Ceil(rBounds.Width()*scale))), 2800)
-	pxH := min(max(1, int(math.Ceil(rBounds.Height()*scale))), 2800)
+	pxW, pxH, _, okSize := ooxClampRasterSize(rBounds.Width(), rBounds.Height(), dpi)
+	if !okSize {
+		return nil, "", false, nil
+	}
 	rec := gfxgo.NewRecorder()
 	for _, p := range paths {
 		path := p.path
@@ -13451,6 +13703,14 @@ func ooxWriteExtractedXLSXWithOutlines(ctx context.Context, writer io.Writer, ex
 		hf = ooxDetectDocxHeadersFooters(subExtracted, rawPageLines)
 		hf, _ = ooxPostProcessHeadersFooters(subExtracted, rawPageLines, bodySize, hf)
 	}
+	pageSheetName := make(map[int]string, len(extracted))
+	pageSheetRow := make(map[int]int, len(extracted))
+	if hasInvoiceSheet && len(wb.Sheets) > 0 {
+		for idx := range extracted {
+			pageSheetName[idx] = wb.Sheets[0].Name
+			pageSheetRow[idx] = 0
+		}
+	}
 	var activeSheet *ooxgo.Sheet
 	activeRow := 0
 	var activeAnchors []ooxXLSXRowAnchor
@@ -13559,6 +13819,8 @@ func ooxWriteExtractedXLSXWithOutlines(ctx context.Context, writer io.Writer, ex
 		sort.SliceStable(blocks, func(a, b int) bool { return blocks[a].y < blocks[b].y })
 		canMergePrevSheet := i > 0 && activeSheet != nil && activeTableStart >= 0 && activeTableEnd == activeRow && len(ep.tables) > 0 && ep.tables[0].continuedFromPrev && len(blocks) > 0 && blocks[0].isTable
 		if canMergePrevSheet {
+			pageSheetName[pageNum-1] = activeSheet.Name
+			pageSheetRow[pageNum-1] = activeRow
 			prevAnchorLen := len(activeAnchors)
 			for bi, blk := range blocks {
 				if blk.isTable {
@@ -13608,6 +13870,8 @@ func ooxWriteExtractedXLSXWithOutlines(ctx context.Context, writer io.Writer, ex
 		finalizeActiveTable()
 		sheetName := ooxInferXLSXSheetName(ep, lines, pageNum, pageOutlineTitles[pageNum-1], usedSheetNames)
 		sh := wb.AddSheet(sheetName)
+		pageSheetName[pageNum-1] = sh.Name
+		pageSheetRow[pageNum-1] = 0
 		row := 0
 		var anchors []ooxXLSXRowAnchor
 		headerRow := -1
@@ -13716,6 +13980,36 @@ func ooxWriteExtractedXLSXWithOutlines(ctx context.Context, writer io.Writer, ex
 		rawPageLines[i] = nil
 	}
 	finalizeActiveTable()
+	if len(wb.Sheets) > 0 {
+		resolvePageTarget := func(targetIdx int) (string, int) {
+			if name, ok := pageSheetName[targetIdx]; ok && name != "" {
+				return name, pageSheetRow[targetIdx] + 1
+			}
+			for d := 1; d < len(extracted); d++ {
+				if name, ok := pageSheetName[targetIdx-d]; ok && name != "" {
+					return name, pageSheetRow[targetIdx-d] + 1
+				}
+				if name, ok := pageSheetName[targetIdx+d]; ok && name != "" {
+					return name, pageSheetRow[targetIdx+d] + 1
+				}
+			}
+			return wb.Sheets[0].Name, 1
+		}
+		for _, sh := range wb.Sheets {
+			for rIdx, rowMap := range sh.Rows {
+				for cIdx, cell := range rowMap {
+					if strings.HasPrefix(cell.LinkLocation, ooxXLSXPageLinkPrefix) && strings.HasSuffix(cell.LinkLocation, "__") {
+						rawNum := strings.TrimSuffix(strings.TrimPrefix(cell.LinkLocation, ooxXLSXPageLinkPrefix), "__")
+						if pIdx, pErr := strconv.Atoi(rawNum); pErr == nil && pIdx >= 0 {
+							targetSheet, targetRow := resolvePageTarget(pIdx)
+							sh.SetInternalLink(rIdx, cIdx, fmt.Sprintf("'%s'!A%d", strings.ReplaceAll(targetSheet, "'", "''"), targetRow), cell.LinkTooltip)
+						}
+					}
+				}
+				sh.Rows[rIdx] = rowMap
+			}
+		}
+	}
 	_, err := wb.WriteToContext(ctx, writer, writeOpts...)
 	return err
 }
@@ -20426,7 +20720,9 @@ func (s *ooxImportSession) forkWorkerSession(forked *ooxgo.Renderer) *ooxImportS
 		imagesByHash:    make(map[[32]byte]ooxCachedImage),
 		svgFontMu:       s.svgFontMu,
 		svgFontOutlines: s.svgFontOutlines,
+		svgFontFlight:   s.svgFontFlight,
 		shared:          s.shared,
+		ooxWarnings:     s.ooxWarnings,
 		stage:           &ooxPageStage{},
 	}
 }
@@ -21192,9 +21488,13 @@ func (s *ooxImportSession) recordScenePathToGFX(ctx context.Context, rec *gfxgo.
 
 // recordSceneImageToGFX 将单个SceneImage（含裁剪、颜色特效、平铺与视觉效果）录制到世界pt空间的gfxgo.Recorder
 // 入参: ctx 取消上下文, rec 录制器, img 场景图像, matPt 局部到页面pt矩阵, opacity 元素不透明度, filterScale 滤镜像素倍率, eff 生效特效, includeBody 是否绘制图像本体
-func (s *ooxImportSession) recordSceneImageToGFX(ctx context.Context, rec *gfxgo.Recorder, img *ooxgo.SceneImage, matPt gfxgo.Matrix, opacity, filterScale float64, eff *ooxgo.SceneEffects, includeBody bool) {
+// 返回: error 取消、解码或渲染错误
+func (s *ooxImportSession) recordSceneImageToGFX(ctx context.Context, rec *gfxgo.Recorder, img *ooxgo.SceneImage, matPt gfxgo.Matrix, opacity, filterScale float64, eff *ooxgo.SceneEffects, includeBody bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if img == nil || len(img.Data) == 0 || img.Bounds.Empty() {
-		return
+		return nil
 	}
 	if img.Scene3D != nil || img.Shape3D != nil {
 		rb := ooxImage3DBoundsPt(img, matPt, eff)
@@ -21205,17 +21505,31 @@ func (s *ooxImportSession) recordSceneImageToGFX(ctx context.Context, rec *gfxgo
 			icopy.Opacity = opacity
 			tr := gfxgo.Transparent
 			opts := ooxgo.RenderOptions{DPI: effScale * 72.0, Background: &tr, FontCache: s.ooxFontCache}
-			if rgba, rErr := ooxgo.RenderSubScene(ctx, []ooxgo.SceneElement{{Kind: ooxgo.SceneElementImage, Image: &icopy}}, rb, opts); rErr == nil && rgba != nil {
-				if surf, sErr := gfxgo.SurfaceFromImage(rgba, gfxgo.SRGB()); sErr == nil && surf != nil {
+			if s.ooxWarnings != nil {
+				opts.Warning = s.ooxWarnings.add
+			}
+			rgba, rErr := ooxgo.RenderSubScene(ctx, []ooxgo.SceneElement{{Kind: ooxgo.SceneElementImage, Image: &icopy}}, rb, opts)
+			if rErr != nil {
+				return rErr
+			}
+			if rgba != nil {
+				surf, sErr := gfxgo.SurfaceFromImage(rgba, gfxgo.SRGB())
+				if sErr != nil {
+					return sErr
+				}
+				if surf != nil {
 					rec.DrawImage(surf, rb, gfxgo.FilterBilinear, 1.0)
 				}
 			}
 		}
-		return
+		return nil
 	}
 	dec, _, err := baseimage.DecodePixelsContext(ctx, img.Data)
-	if err != nil || dec == nil {
-		return
+	if err != nil {
+		return err
+	}
+	if dec == nil {
+		return nil
 	}
 	if baseimage.IsJPEG(img.Data) {
 		if ori, _, _ := ooxDirectInspectJPEG(img.Data); ori >= 2 && ori <= 8 {
@@ -21225,13 +21539,19 @@ func (s *ooxImportSession) recordSceneImageToGFX(ctx context.Context, rec *gfxgo
 	if ooxHasImageColorEffects(img.ImageEffects) {
 		var effErr error
 		dec, effErr = ooxApplyImageColorEffectsContext(ctx, dec, img.ImageEffects)
-		if effErr != nil || dec == nil {
-			return
+		if effErr != nil {
+			return effErr
+		}
+		if dec == nil {
+			return nil
 		}
 	}
 	surf, err := gfxgo.SurfaceFromImage(dec, gfxgo.SRGB())
-	if err != nil || surf == nil {
-		return
+	if err != nil {
+		return err
+	}
+	if surf == nil {
+		return nil
 	}
 	visRect := img.Bounds
 	fullRect, hasCrop := ooxCropFullRect(visRect, img.Crop)
@@ -21291,6 +21611,7 @@ func (s *ooxImportSession) recordSceneImageToGFX(ctx context.Context, rec *gfxgo
 	if useOp {
 		rec.PopLayer()
 	}
+	return nil
 }
 
 // buildSceneTextGFXPlan 预构建SceneText离屏特效所需的字形矢量轮廓、彩色层、位图表面与世界包围盒
@@ -21490,12 +21811,16 @@ func (s *ooxImportSession) emitGroupOffscreen(ctx context.Context, elems []ooxgo
 		return nil, links, nil
 	}
 	renderBounds := ooxEstimateEffectBoundsPt(unionBounds, grpEff, grpMat)
+	var recErr error
 	objs, err := s.renderOffscreenToImageObject(ctx, renderBounds, grpOp, clips, func(rec *gfxgo.Recorder, filterScale float64) {
 		drawGroup := func(r *gfxgo.Recorder) {
 			gStack := []ooxGroupFrame{{matrix: grpMat, opacity: 1.0}}
 			var layerDepth []bool
 			var cDepth []int
 			for idx, el := range elems {
+				if recErr != nil {
+					break
+				}
 				cur := gStack[len(gStack)-1]
 				switch el.Kind {
 				case ooxgo.SceneElementGroupPush:
@@ -21571,7 +21896,13 @@ func (s *ooxImportSession) emitGroupOffscreen(ctx context.Context, elems []ooxgo
 						if useBlend {
 							r.PushLayer(gfxgo.LayerSpec{Blend: el.BlendMode})
 						}
-						s.recordSceneImageToGFX(ctx, r, el.Image, mp, op, filterScale, eff, true)
+						if errImg := s.recordSceneImageToGFX(ctx, r, el.Image, mp, op, filterScale, eff, true); errImg != nil {
+							if xpsContextError(ctx, errImg) || s.options.Strict {
+								recErr = errImg
+							} else {
+								s.report.Warnings = append(s.report.Warnings, Diagnostic{Element: "Image", Message: errImg.Error()})
+							}
+						}
 						if useBlend {
 							r.PopLayer()
 						}
@@ -21609,6 +21940,9 @@ func (s *ooxImportSession) emitGroupOffscreen(ctx context.Context, elems []ooxgo
 		}
 		ooxRecordWithEffects(rec, grpEff, unionBounds, grpMat, filterScale, true, drawGroup)
 	})
+	if recErr != nil {
+		return nil, nil, recErr
+	}
 	return objs, links, err
 }
 
@@ -21688,24 +22022,55 @@ func (s *ooxImportSession) emitSceneElements(ctx context.Context, elems []ooxgo.
 		if len(prefix) == 0 {
 			return nil, nil
 		}
-		if (!initState.matrix.IsZero() && !initState.matrix.IsIdentity()) || (initState.opacity > 0 && initState.opacity < 1-1e-4) {
+		if (!initState.matrix.IsZero() && !initState.matrix.IsIdentity()) || (initState.opacity > 0 && initState.opacity < 1-1e-4) || ooxHasActiveEffects(initState.effects) {
 			wrapped := make([]ooxgo.SceneElement, 0, len(prefix)+2)
 			wrapped = append(wrapped, ooxgo.SceneElement{
 				Kind: ooxgo.SceneElementGroupPush,
 				Group: &ooxgo.SceneGroup{
 					Matrix:  initState.matrix,
 					Opacity: ooxClampOpacity(initState.opacity),
+					Effects: initState.effects,
 				},
 			})
 			wrapped = append(wrapped, prefix...)
 			wrapped = append(wrapped, ooxgo.SceneElement{Kind: ooxgo.SceneElementGroupPop})
 			prefix = wrapped
 		}
-		bg := s.curSceneBg
-		if bg.A <= 1e-6 {
-			bg = gfxgo.White
+		if len(initClips) > 0 {
+			toPt := gfxgo.Scale(ooxPtPerMM, ooxPtPerMM)
+			wrapped := make([]ooxgo.SceneElement, 0, len(prefix)+len(initClips)*2)
+			pushed := 0
+			for _, ic := range initClips {
+				if ic.path.Empty() {
+					continue
+				}
+				rule := gfxgo.FillNonZero
+				if ic.evenOdd {
+					rule = gfxgo.FillEvenOdd
+				}
+				wrapped = append(wrapped, ooxgo.SceneElement{
+					Kind: ooxgo.SceneElementClipPush,
+					Clip: &ooxgo.SceneClip{
+						Path: ic.path.Transform(toPt),
+						Rule: rule,
+					},
+				})
+				pushed++
+			}
+			if pushed > 0 {
+				wrapped = append(wrapped, prefix...)
+				for range pushed {
+					wrapped = append(wrapped, ooxgo.SceneElement{Kind: ooxgo.SceneElementClipPop})
+				}
+				prefix = wrapped
+			}
 		}
-		return s.renderSubSceneToImageObject(ctx, targetBoundsPt, 1.0, curClips, &bg, prefix)
+		var bgPtr *gfxgo.Color
+		if s.curSceneBg.A > 1e-6 {
+			bg := s.curSceneBg
+			bgPtr = &bg
+		}
+		return s.renderSubSceneToImageObject(ctx, targetBoundsPt, 1.0, curClips, bgPtr, prefix)
 	}
 	collectSubTextLinks := func(sub []ooxgo.SceneElement, baseMat gfxgo.Matrix) {
 		mStack := []gfxgo.Matrix{baseMat}
@@ -22411,8 +22776,8 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 	if t.Vertical && vMode == "" {
 		vMode = "eavert"
 	}
-	isStackVert := t.Vertical && (vMode == "eavert" || vMode == "wordartvert")
-	isRotVert := t.Vertical && (vMode == "vert" || vMode == "vert270")
+	isStackVert := t.Vertical && !t.Kumimoji && (vMode == "eavert" || vMode == "wordartvert" || vMode == "mongolianvert")
+	isRotVert := t.Vertical && !t.Kumimoji && (vMode == "vert" || vMode == "vert270")
 	hasExplicitGlyphs := len(t.Glyphs) > 0
 	srcGlyphs := t.Glyphs
 	defaultVertStep := sizePt * 1.12
@@ -23443,7 +23808,11 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 	}
 	hasUnderline := t.Underline || (t.UnderlineStyle != "" && t.UnderlineStyle != "none")
 	thick := max(sizePt*0.065, 0.5)
-	uClr := t.Color
+	baseDecorColor := t.Color
+	if t.Fill != nil && t.Fill.Kind == ooxgo.ScenePaintSolid && t.Fill.Color.A > 1e-6 {
+		baseDecorColor = t.Fill.Color
+	}
+	uClr := baseDecorColor
 	if t.UnderlineColor != nil && t.UnderlineColor.A > 0 {
 		uClr = *t.UnderlineColor
 	}
@@ -23478,7 +23847,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 				for _, dx := range [2]float64{-thick * 1.3, thick * 0.45} {
 					var pb gfxgo.PathBuilder
 					pb.AddRect(gfxgo.RectXYWH(sx+dx, colTop, thick*0.85, colH))
-					stObjs, sErr := s.emitScenePath(ctx, &ooxgo.ScenePath{Path: pb.Build(), Fill: ooxgo.SolidScenePaint(t.Color), FillRule: gfxgo.FillNonZero, Matrix: textLocalMat, Opacity: 1.0}, plainState, clips)
+					stObjs, sErr := s.emitScenePath(ctx, &ooxgo.ScenePath{Path: pb.Build(), Fill: ooxgo.SolidScenePaint(baseDecorColor), FillRule: gfxgo.FillNonZero, Matrix: textLocalMat, Opacity: 1.0}, plainState, clips)
 					if sErr != nil {
 						return nil, nil, sErr
 					}
@@ -23488,7 +23857,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 				sx := t.X + colW*0.5 - thick*0.5
 				var pb gfxgo.PathBuilder
 				pb.AddRect(gfxgo.RectXYWH(sx, colTop, thick, colH))
-				stObjs, sErr := s.emitScenePath(ctx, &ooxgo.ScenePath{Path: pb.Build(), Fill: ooxgo.SolidScenePaint(t.Color), FillRule: gfxgo.FillNonZero, Matrix: textLocalMat, Opacity: 1.0}, plainState, clips)
+				stObjs, sErr := s.emitScenePath(ctx, &ooxgo.ScenePath{Path: pb.Build(), Fill: ooxgo.SolidScenePaint(baseDecorColor), FillRule: gfxgo.FillNonZero, Matrix: textLocalMat, Opacity: 1.0}, plainState, clips)
 				if sErr != nil {
 					return nil, nil, sErr
 				}
@@ -23508,7 +23877,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 					centers = append(centers, gfxgo.Pt(ex, sl.centerY))
 				}
 			}
-			emObjs, emErr := s.emitTextEmphasisMarks(ctx, em, centers, sizePt, t.Color, textLocalMat, plainState, clips)
+			emObjs, emErr := s.emitTextEmphasisMarks(ctx, em, centers, sizePt, baseDecorColor, textLocalMat, plainState, clips)
 			if emErr != nil {
 				return nil, nil, emErr
 			}
@@ -23555,7 +23924,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 				for _, sy := range [2]float64{baseY - sizePt*0.36, baseY - sizePt*0.21} {
 					var pb gfxgo.PathBuilder
 					pb.AddRect(gfxgo.RectXYWH(t.X, sy, lineW, thick*0.85))
-					stObjs, sErr := s.emitScenePath(ctx, &ooxgo.ScenePath{Path: pb.Build(), Fill: ooxgo.SolidScenePaint(t.Color), FillRule: gfxgo.FillNonZero, Matrix: textLocalMat, Opacity: 1.0}, plainState, clips)
+					stObjs, sErr := s.emitScenePath(ctx, &ooxgo.ScenePath{Path: pb.Build(), Fill: ooxgo.SolidScenePaint(baseDecorColor), FillRule: gfxgo.FillNonZero, Matrix: textLocalMat, Opacity: 1.0}, plainState, clips)
 					if sErr != nil {
 						return nil, nil, sErr
 					}
@@ -23564,7 +23933,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 			} else if t.Strikeout {
 				var pb gfxgo.PathBuilder
 				pb.AddRect(gfxgo.RectXYWH(t.X, baseY-sizePt*0.30, lineW, thick))
-				stObjs, sErr := s.emitScenePath(ctx, &ooxgo.ScenePath{Path: pb.Build(), Fill: ooxgo.SolidScenePaint(t.Color), FillRule: gfxgo.FillNonZero, Matrix: textLocalMat, Opacity: 1.0}, plainState, clips)
+				stObjs, sErr := s.emitScenePath(ctx, &ooxgo.ScenePath{Path: pb.Build(), Fill: ooxgo.SolidScenePaint(baseDecorColor), FillRule: gfxgo.FillNonZero, Matrix: textLocalMat, Opacity: 1.0}, plainState, clips)
 				if sErr != nil {
 					return nil, nil, sErr
 				}
@@ -23584,7 +23953,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 					centers = append(centers, gfxgo.Pt(cx, ey))
 				}
 			}
-			emObjs, emErr := s.emitTextEmphasisMarks(ctx, em, centers, sizePt, t.Color, textLocalMat, plainState, clips)
+			emObjs, emErr := s.emitTextEmphasisMarks(ctx, em, centers, sizePt, baseDecorColor, textLocalMat, plainState, clips)
 			if emErr != nil {
 				return nil, nil, emErr
 			}
@@ -23858,29 +24227,87 @@ func (s *ooxImportSession) makeSVGTextResolver() func(context.Context, svg.TextS
 		cacheKey := ooxExtFontKey{family: fam, weight: wBucket, bold: effBold, italic: italic}
 		s.svgFontMu.Lock()
 		outliner, cached := s.svgFontOutlines[cacheKey]
+		var flightCall *ooxSVGFontCall
+		isFlightOwner := false
 		if !cached {
-			def := &Font{FontName: fam, FamilyName: fam, Bold: effBold, Italic: italic}
-			for _, src := range s.renderer.fontSources("", def) {
-				key, ok := fontSourceCacheKey(src, def)
-				if !ok {
-					continue
+			if existing, ok := s.svgFontFlight[cacheKey]; ok {
+				flightCall = existing
+			} else {
+				if s.svgFontFlight == nil {
+					s.svgFontFlight = make(map[ooxExtFontKey]*ooxSVGFontCall)
 				}
-				data, err := s.renderer.readFontSourceKey(key)
-				if err != nil || len(data) == 0 {
-					continue
-				}
-				m, mErr := openFontWithDigest(s.editor.backends.Fonts, data, sha256.Sum256(data), true)
-				if mErr != nil {
-					continue
-				}
-				if fo, ok := m.(FontOutlines); ok {
-					outliner = fo
-					break
-				}
+				flightCall = &ooxSVGFontCall{done: make(chan struct{})}
+				s.svgFontFlight[cacheKey] = flightCall
+				isFlightOwner = true
 			}
-			s.svgFontOutlines[cacheKey] = outliner
 		}
 		s.svgFontMu.Unlock()
+		if !cached {
+			if !isFlightOwner {
+				if ctx != nil {
+					select {
+					case <-flightCall.done:
+						outliner = flightCall.outliner
+					case <-ctx.Done():
+						return gfxgo.Path{}, ctx.Err()
+					}
+				} else {
+					<-flightCall.done
+					outliner = flightCall.outliner
+				}
+			} else {
+				resolveCtx := ctx
+				if resolveCtx == nil {
+					resolveCtx = context.Background()
+				}
+				cancelled := false
+				func() {
+					defer func() {
+						flightCall.outliner = outliner
+						s.svgFontMu.Lock()
+						delete(s.svgFontFlight, cacheKey)
+						if !cancelled {
+							s.svgFontOutlines[cacheKey] = outliner
+						}
+						s.svgFontMu.Unlock()
+						close(flightCall.done)
+					}()
+					def := &Font{FontName: fam, FamilyName: fam, Bold: effBold, Italic: italic}
+					for _, src := range s.renderer.fontSources("", def) {
+						if resolveCtx.Err() != nil {
+							cancelled = true
+							return
+						}
+						key, ok := fontSourceCacheKey(src, def)
+						if !ok {
+							continue
+						}
+						data, digest, err := ooxReadFontSourceKeyContext(resolveCtx, s.renderer, key)
+						if err != nil {
+							if resolveCtx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+								cancelled = true
+								return
+							}
+							continue
+						}
+						if len(data) == 0 {
+							continue
+						}
+						m, mErr := openFontWithDigest(s.editor.backends.Fonts, data, digest, true)
+						if mErr != nil {
+							continue
+						}
+						if fo, ok := m.(FontOutlines); ok {
+							outliner = fo
+							break
+						}
+					}
+				}()
+				if cancelled && ctx != nil && ctx.Err() != nil {
+					return gfxgo.Path{}, ctx.Err()
+				}
+			}
+		}
 		if outliner == nil {
 			return gfxgo.Path{}, nil
 		}
@@ -24135,9 +24562,13 @@ func (s *ooxImportSession) emitSceneImage(ctx context.Context, img *ooxgo.SceneI
 	if ooxHasBodyFilterEffects(eff) {
 		wb := img.Bounds.Transform(matPt)
 		renderBounds := ooxEstimateEffectBoundsPt(wb, eff, matPt)
+		var recErr error
 		objs, err := s.renderOffscreenToImageObject(ctx, renderBounds, effOp, clips, func(rec *gfxgo.Recorder, filterScale float64) {
-			s.recordSceneImageToGFX(ctx, rec, img, matPt, 1.0, filterScale, eff, true)
+			recErr = s.recordSceneImageToGFX(ctx, rec, img, matPt, 1.0, filterScale, eff, true)
 		})
+		if err == nil && recErr != nil {
+			err = recErr
+		}
 		if err != nil {
 			if xpsContextError(ctx, err) || s.options.Strict {
 				return nil, nil, err
@@ -24151,9 +24582,13 @@ func (s *ooxImportSession) emitSceneImage(ctx context.Context, img *ooxgo.SceneI
 	if ooxHasBackEffects(eff) {
 		wb := img.Bounds.Transform(matPt)
 		renderBounds := ooxEstimateEffectBoundsPt(wb, eff, matPt)
+		var recErr error
 		backObjs, err := s.renderOffscreenToImageObject(ctx, renderBounds, effOp, clips, func(rec *gfxgo.Recorder, filterScale float64) {
-			s.recordSceneImageToGFX(ctx, rec, img, matPt, 1.0, filterScale, eff, false)
+			recErr = s.recordSceneImageToGFX(ctx, rec, img, matPt, 1.0, filterScale, eff, false)
 		})
+		if err == nil && recErr != nil {
+			err = recErr
+		}
 		if err != nil {
 			if xpsContextError(ctx, err) || s.options.Strict {
 				return nil, nil, err
@@ -25839,9 +26274,11 @@ func (c *ooxPageCollector) collectPathObject(obj PathObject, state RenderState) 
 	if !ok {
 		return
 	}
-	if clipPt, hasClip, emptyClip := c.effectiveClipRectPt(state, obj.Clips, obj.Boundary, local); emptyClip {
+	clipPt, hasClip, emptyClip := c.effectiveClipRectPt(state, obj.Clips, obj.Boundary, local)
+	if emptyClip {
 		return
-	} else if hasClip {
+	}
+	if hasClip {
 		if boundsPt.Max.X < clipPt.Min.X-0.5 || boundsPt.Min.X > clipPt.Max.X+0.5 || boundsPt.Max.Y < clipPt.Min.Y-0.5 || boundsPt.Min.Y > clipPt.Max.Y+0.5 {
 			return
 		}
@@ -25869,18 +26306,6 @@ func (c *ooxPageCollector) collectPathObject(obj PathObject, state RenderState) 
 			}
 		}
 	}
-	if needsRasterPaint && boundsPt.Width() >= 2.0 && boundsPt.Height() >= 2.0 && c.renderer != nil {
-		if imgData, imgFmt, okR := c.rasterizeComplexPathObject(obj, state, boundsPt); okR {
-			c.order++
-			c.images = append(c.images, ooxExtractedImage{
-				bounds: boundsPt,
-				data:   imgData,
-				format: imgFmt,
-				order:  c.order,
-			})
-			return
-		}
-	}
 	var stroke *ooxgo.SceneStroke
 	if shouldStroke {
 		sp := Paint{Kind: PaintSolid, Color: color.RGBA{A: fillAlphaByte(obj.Alpha)}}
@@ -25902,6 +26327,33 @@ func (c *ooxPageCollector) collectPathObject(obj PathObject, state RenderState) 
 				MiterLimit: style.options.MiterLimit,
 				Dash:       dashes,
 				DashOffset: style.options.DashOffset * ooxPtPerMM,
+			}
+		} else if sp.Kind == PaintPattern || sp.Kind == PaintMesh {
+			needsRasterPaint = true
+		}
+	}
+	if needsRasterPaint && c.renderer != nil {
+		rasterBoundsPt := boundsPt
+		if shouldStroke {
+			halfStrokePt := max(style.options.Width*ooxPtPerMM*0.5, 0.5)
+			rasterBoundsPt = gfxgo.Rect{
+				Min: gfxgo.Pt(rasterBoundsPt.Min.X-halfStrokePt, rasterBoundsPt.Min.Y-halfStrokePt),
+				Max: gfxgo.Pt(rasterBoundsPt.Max.X+halfStrokePt, rasterBoundsPt.Max.Y+halfStrokePt),
+			}
+			if hasClip {
+				rasterBoundsPt = rasterBoundsPt.Intersect(clipPt)
+			}
+		}
+		if rasterBoundsPt.Width() >= 1.0 && rasterBoundsPt.Height() >= 1.0 {
+			if imgData, imgFmt, okR := c.rasterizeComplexPathObject(obj, state, rasterBoundsPt); okR {
+				c.order++
+				c.images = append(c.images, ooxExtractedImage{
+					bounds: rasterBoundsPt,
+					data:   imgData,
+					format: imgFmt,
+					order:  c.order,
+				})
+				return
 			}
 		}
 	}

@@ -1626,8 +1626,12 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 		owners = append(owners, p.resourceOwners...)
 		local.resourceOwners = owners
 		liveIDs, hasClearedImage := collectLiveOwnerResourceIDs(owners)
-		local.cmykSpace = p.cmykSpace
-		local.rgbSpace = p.rgbSpace
+		if p.cmykSpace != "" && liveIDs[p.cmykSpace] {
+			local.cmykSpace = p.cmykSpace
+		}
+		if p.rgbSpace != "" && liveIDs[p.rgbSpace] {
+			local.rgbSpace = p.rgbSpace
+		}
 		if len(p.iccSpaces) != 0 {
 			local.iccSpaces = make(map[pdfICCKey]string, len(p.iccSpaces))
 			for k, id := range p.iccSpaces {

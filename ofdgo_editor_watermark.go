@@ -53,10 +53,19 @@ func layoutWatermark(ctx context.Context, base GraphicObject, bounds, box Box, o
 		bounds = matrix.TransformBox(bounds)
 	}
 	var extent Box
-	if base.Type == "TextObject" {
+	switch base.Type {
+	case "TextObject":
+		if base.TextObject == nil {
+			return Annotation{}, fmt.Errorf("invalid watermark object")
+		}
 		extent, _ = ParseBox(base.TextObject.Boundary)
-	} else {
+	case "ImageObject":
+		if base.ImageObject == nil {
+			return Annotation{}, fmt.Errorf("invalid watermark object")
+		}
 		extent, _ = ParseBox(base.ImageObject.Boundary)
+	default:
+		return Annotation{}, fmt.Errorf("invalid watermark object")
 	}
 	columns, rows := 1.0, 1.0
 	if options.Tile {
@@ -72,16 +81,30 @@ func layoutWatermark(ctx context.Context, base GraphicObject, bounds, box Box, o
 	} else {
 		area = Box{X: area.X + (area.W-bounds.W)/2, Y: area.Y + (area.H-bounds.H)/2, W: bounds.W, H: bounds.H}
 	}
-	if !finite(columns) || !finite(rows) || !finite(columns*rows) || columns < 1 || rows < 1 || columns*rows > float64(math.MaxInt) {
+	maxCount := float64(math.MaxInt)
+	if uint64(math.MaxInt) >= 1<<53 {
+		maxCount = math.Nextafter(maxCount, 0)
+	}
+	if !finite(columns) || !finite(rows) || columns < 1 || rows < 1 || columns > maxCount || rows > maxCount {
 		return Annotation{}, fmt.Errorf("invalid watermark tile count")
 	}
+	colCount, rowCount := int(columns), int(rows)
+	if colCount < 1 || rowCount < 1 || colCount > math.MaxInt/rowCount {
+		return Annotation{}, fmt.Errorf("invalid watermark tile count")
+	}
+	total := colCount * rowCount
 	annotation := Annotation{Type: "Watermark", Creator: options.Creator, Appearance: &Appearance{Boundary: editorBoxString(area)}}
-	annotation.Appearance.Objects = make([]GraphicObject, 0, int(columns*rows))
-	for row := 0; row < int(rows); row++ {
+	annotation.Appearance.Objects = make([]GraphicObject, 0, min(total, 1024))
+	for row := 0; row < rowCount; row++ {
 		if err := ctx.Err(); err != nil {
 			return Annotation{}, err
 		}
-		for column := 0; column < int(columns); column++ {
+		for column := 0; column < colCount; column++ {
+			if column&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return Annotation{}, err
+				}
+			}
 			x := (float64(column)+0.5)*area.W/columns - bounds.X - bounds.W/2
 			y := (float64(row)+0.5)*area.H/rows - bounds.Y - bounds.H/2
 			object := base
@@ -135,8 +158,14 @@ func (e *Editor) AddWatermarks(ctx context.Context, indexes []int, object Graphi
 	var boundary, ctm *string
 	switch object.Type {
 	case "TextObject":
+		if object.TextObject == nil {
+			return nil, fmt.Errorf("watermark requires text or image")
+		}
 		boundary, ctm = &object.TextObject.Boundary, &object.TextObject.CTM
 	case "ImageObject":
+		if object.ImageObject == nil {
+			return nil, fmt.Errorf("watermark requires text or image")
+		}
 		boundary, ctm = &object.ImageObject.Boundary, &object.ImageObject.CTM
 	default:
 		return nil, fmt.Errorf("watermark requires text or image")

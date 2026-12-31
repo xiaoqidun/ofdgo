@@ -1516,6 +1516,9 @@ func (c *pdfSharedImageCache) evictCompLocked(limit int) {
 // 入参: ctx 取消Context, img PDF源图像, allowRefKey 是否允许按主文档对象引用去重
 // 返回: *pdfgo.ImageComponents 只读颜色分量视图, error 解码或取消错误
 func (c *pdfSharedImageCache) decodeComponents(ctx context.Context, img *pdfgo.Image, allowRefKey bool) (*pdfgo.ImageComponents, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if c == nil || !allowRefKey || img == nil || img.Stream == nil || img.Stream.Reference == (pdfgo.Reference{}) || !c.shouldCache(img.Stream.Reference) {
 		return img.DecodeComponentsViewContext(ctx)
 	}
@@ -1528,37 +1531,49 @@ func (c *pdfSharedImageCache) decodeComponents(ctx context.Context, img *pdfgo.I
 		intent:  img.Intent,
 		strict:  img.Warning == nil,
 	}
-	c.mu.Lock()
-	for _, item := range c.compEntries[key] {
-		if pdfgo.EqualObject(item.colorSpace, img.ColorSpace) && pdfgo.EqualObject(item.decode, img.Decode) && pdfgo.EqualObject(item.mask, img.Mask) && pdfgo.EqualObject(item.softMask, img.SoftMask) {
-			if item.elem != nil {
-				c.compOrder.MoveToFront(item.elem)
+	var entry *pdfSharedCompEntry
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		var existing *pdfSharedCompEntry
+		for _, item := range c.compEntries[key] {
+			if pdfgo.EqualObject(item.colorSpace, img.ColorSpace) && pdfgo.EqualObject(item.decode, img.Decode) && pdfgo.EqualObject(item.mask, img.Mask) && pdfgo.EqualObject(item.softMask, img.SoftMask) {
+				if item.elem != nil {
+					c.compOrder.MoveToFront(item.elem)
+				}
+				existing = item
+				break
 			}
+		}
+		if existing != nil {
 			c.mu.Unlock()
 			select {
-			case <-item.done:
-				if item.err != nil && (errors.Is(item.err, context.Canceled) || errors.Is(item.err, context.DeadlineExceeded)) && ctx.Err() == nil {
-					return img.DecodeComponentsViewContext(ctx)
+			case <-existing.done:
+				if existing.err != nil && (errors.Is(existing.err, context.Canceled) || errors.Is(existing.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+					continue
 				}
-				return item.comp, item.err
+				return existing.comp, existing.err
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
 		}
+		entry = &pdfSharedCompEntry{
+			key:        key,
+			colorSpace: img.ColorSpace,
+			decode:     img.Decode,
+			mask:       img.Mask,
+			softMask:   img.SoftMask,
+			done:       make(chan struct{}),
+		}
+		if c.compEntries == nil {
+			c.compEntries = make(map[pdfSharedCompKey][]*pdfSharedCompEntry)
+		}
+		c.compEntries[key] = append(c.compEntries[key], entry)
+		c.mu.Unlock()
+		break
 	}
-	entry := &pdfSharedCompEntry{
-		key:        key,
-		colorSpace: img.ColorSpace,
-		decode:     img.Decode,
-		mask:       img.Mask,
-		softMask:   img.SoftMask,
-		done:       make(chan struct{}),
-	}
-	if c.compEntries == nil {
-		c.compEntries = make(map[pdfSharedCompKey][]*pdfSharedCompEntry)
-	}
-	c.compEntries[key] = append(c.compEntries[key], entry)
-	c.mu.Unlock()
 	completed := false
 	defer func() {
 		if !completed {
@@ -1576,17 +1591,29 @@ func (c *pdfSharedImageCache) decodeComponents(ctx context.Context, img *pdfgo.I
 	if err != nil || comp == nil || limit <= 0 {
 		c.removeCompEntryLocked(entry)
 	} else {
-		cost := max(4096, img.Width*img.Height*4)
-		if len(comp.Pix) > 0 {
-			cost = max(cost, len(comp.Pix)*2)
+		var cost64 uint64 = 4096
+		if img.Width > 0 && img.Height > 0 {
+			w64, h64 := uint64(img.Width), uint64(img.Height)
+			if w64 > math.MaxUint64/4 || h64 > (math.MaxUint64/4)/w64 {
+				cost64 = math.MaxUint64
+			} else if pxCost := w64 * h64 * 4; pxCost > cost64 {
+				cost64 = pxCost
+			}
 		}
-		if cost > limit {
+		if len(comp.Pix) > 0 {
+			pixCost := uint64(len(comp.Pix)) * 2
+			if pixCost > cost64 {
+				cost64 = pixCost
+			}
+		}
+		if cost64 > uint64(limit) {
 			c.removeCompEntryLocked(entry)
 		} else {
+			cost := int(cost64)
+			c.evictCompLocked(limit - cost)
 			entry.cost = cost
 			entry.elem = c.compOrder.PushFront(entry)
 			c.compUsed += cost
-			c.evictCompLocked(limit)
 		}
 	}
 	completed = true

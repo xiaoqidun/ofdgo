@@ -771,14 +771,14 @@ func buildToUnicodeCMapForEntry(parsed *basefont.SFNT, glyphIDs []uint16, entry 
 	}
 	var ranges []bfRangeItem
 	var chars []bfCharItem
-	startGID := uint16(0)
+	startGID := uint32(0)
 	startUni := uint32('\uFFFD')
-	length := uint16(1)
+	length := uint32(1)
 	flush := func() {
 		if length > 1 {
-			ranges = append(ranges, bfRangeItem{start: startGID, end: startGID + length - 1, unicode: startUni})
+			ranges = append(ranges, bfRangeItem{start: uint16(startGID), end: uint16(startGID + length - 1), unicode: startUni})
 		} else {
-			chars = append(chars, bfCharItem{cid: startGID, unicode: startUni})
+			chars = append(chars, bfCharItem{cid: uint16(startGID), unicode: startUni})
 		}
 	}
 	if len(glyphIDs) > 1 {
@@ -810,6 +810,9 @@ func buildToUnicodeCMapForEntry(parsed *basefont.SFNT, glyphIDs []uint16, entry 
 			localRev, useLocalRev = buildLocalGlyphUnicodeMap(parsed, missing)
 		}
 		for subsetIdx, gid := range glyphIDs[1:] {
+			if subsetIdx+1 > 0xFFFF {
+				break
+			}
 			var r rune
 			ok := false
 			if entry != nil {
@@ -830,8 +833,8 @@ func buildToUnicodeCMapForEntry(parsed *basefont.SFNT, glyphIDs []uint16, entry 
 				uni -= 0x10000
 				uni = (0xD800+(uni>>10)&0x3FF)<<16 + 0xDC00 + uni&0x3FF
 			}
-			cid := uint16(subsetIdx + 1)
-			if cid == startGID+length && (startGID>>8) == (cid>>8) && uni == startUni+uint32(length) && (startUni>>8) == (uni>>8) {
+			cid := uint32(subsetIdx + 1)
+			if cid == startGID+length && (startGID>>8) == (cid>>8) && uni == startUni+length && (startUni>>8) == (uni>>8) {
 				length++
 			} else {
 				flush()

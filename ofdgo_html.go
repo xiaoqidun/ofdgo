@@ -35,7 +35,7 @@ import (
 	"github.com/xiaoqidun/ooxgo"
 )
 
-// HTML导出模式枚举与默认配置常量
+// HTML导出模式枚举常量
 const (
 	// HTMLModeAuto 根据源文档自动选择最佳HTML模式（多页PPTX或含动画、页面切换效果的PPTX选演示模式，其余DOCX、XLSX、单页静态PPTX与OFD选固定版式）
 	HTMLModeAuto HTMLMode = iota
@@ -45,6 +45,10 @@ const (
 	HTMLModeFlow
 	// HTMLModeSlides 动态交互幻灯片HTML
 	HTMLModeSlides
+)
+
+// HTML默认语言与内置图标SVG常量
+const (
 	htmlDefaultLang = "zh-CN"
 	htmlIconSide    = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M5.8 2.5v11"/></svg>`
 	htmlIconPrev    = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg>`
@@ -644,7 +648,15 @@ func htmlRegisterDestAnchor(pageIdx int, dest *Dest, byPage map[int][]htmlDestAn
 	if !hasLeft && !hasTop {
 		return baseID
 	}
-	id := "dest-p" + strconv.Itoa(pageIdx+1) + "-" + strconv.Itoa(int(math.Round(leftMM*10))) + "-" + strconv.Itoa(int(math.Round(topMM*10)))
+	leftPart := "x"
+	if hasLeft {
+		leftPart = strconv.Itoa(int(math.Round(leftMM * 10)))
+	}
+	topPart := "x"
+	if hasTop {
+		topPart = strconv.Itoa(int(math.Round(topMM * 10)))
+	}
+	id := "dest-p" + strconv.Itoa(pageIdx+1) + "-" + leftPart + "-" + topPart
 	if byPage != nil && !seen[id] {
 		seen[id] = true
 		byPage[pageIdx] = append(byPage[pageIdx], htmlDestAnchor{id: id, pageIdx: pageIdx, hasLeft: hasLeft, leftMM: leftMM, hasTop: hasTop, topMM: topMM})
@@ -1213,7 +1225,7 @@ func htmlInlineSVGExternalImages(svgRaw string, assets map[string]*htmlSharedIma
 	return htmlRewriteSVGImages(svgRaw, assets, false)
 }
 
-// htmlRewriteSVGImages 扫描SVG中的image标签并按需重写为跨页共享symbol或内联Data URI，跳过引号内尖括号
+// htmlRewriteSVGImages 扫描SVG中的image标签并按需重写为跨页共享symbol或内联Data URI，跳过注释、CDATA与引号内尖括号
 // 入参: svgRaw 页面原始SVG字符串, assets 图像资产表, allowSymbol 是否允许复用跨页symbol
 // 返回: string 重写后的SVG字符串
 func htmlRewriteSVGImages(svgRaw string, assets map[string]*htmlSharedImageAsset, allowSymbol bool) string {
@@ -1223,20 +1235,47 @@ func htmlRewriteSVGImages(svgRaw string, assets map[string]*htmlSharedImageAsset
 	var out strings.Builder
 	out.Grow(len(svgRaw))
 	pos := 0
-	for {
-		idx := strings.Index(svgRaw[pos:], "<image")
+	for pos < len(svgRaw) {
+		idx := strings.IndexByte(svgRaw[pos:], '<')
 		if idx < 0 {
 			out.WriteString(svgRaw[pos:])
 			break
 		}
 		start := pos + idx
-		out.WriteString(svgRaw[pos:start])
+		if strings.HasPrefix(svgRaw[start:], "<!--") {
+			end := strings.Index(svgRaw[start+4:], "-->")
+			if end < 0 {
+				out.WriteString(svgRaw[pos:])
+				break
+			}
+			nextPos := start + 4 + end + 3
+			out.WriteString(svgRaw[pos:nextPos])
+			pos = nextPos
+			continue
+		}
+		if strings.HasPrefix(svgRaw[start:], "<![CDATA[") {
+			end := strings.Index(svgRaw[start+9:], "]]>")
+			if end < 0 {
+				out.WriteString(svgRaw[pos:])
+				break
+			}
+			nextPos := start + 9 + end + 3
+			out.WriteString(svgRaw[pos:nextPos])
+			pos = nextPos
+			continue
+		}
+		if !strings.HasPrefix(svgRaw[start:], "<image") {
+			out.WriteString(svgRaw[pos : start+1])
+			pos = start + 1
+			continue
+		}
 		nextIdx := start + len("<image")
 		if nextIdx < len(svgRaw) && svgRaw[nextIdx] != ' ' && svgRaw[nextIdx] != '\t' && svgRaw[nextIdx] != '\n' && svgRaw[nextIdx] != '\r' && svgRaw[nextIdx] != '/' && svgRaw[nextIdx] != '>' {
-			out.WriteString("<image")
+			out.WriteString(svgRaw[pos:nextIdx])
 			pos = nextIdx
 			continue
 		}
+		out.WriteString(svgRaw[pos:start])
 		inQuote := byte(0)
 		tagClose := -1
 		for i := nextIdx; i < len(svgRaw); i++ {
@@ -1270,16 +1309,35 @@ func htmlRewriteSVGImages(svgRaw string, assets map[string]*htmlSharedImageAsset
 		attrs := htmlParseTagAttrs(tag[len("<image"):bodyEnd])
 		name := ""
 		hasHref := false
+		hasXLinkHref := false
+		hasPreserve := false
+		preserveNone := false
+		attrW := 0.0
+		attrH := 0.0
+		hasW := false
+		hasH := false
 		for _, attr := range attrs {
 			low := strings.ToLower(attr[0])
 			if low == "xlink:href" {
+				if !hasXLinkHref {
+					name = attr[1]
+					hasHref = true
+					hasXLinkHref = true
+				}
+			} else if low == "href" && !hasHref {
 				name = attr[1]
 				hasHref = true
-				break
-			}
-			if low == "href" && !hasHref {
-				name = attr[1]
-				hasHref = true
+			} else if low == "preserveaspectratio" {
+				hasPreserve = true
+				preserveNone = strings.EqualFold(strings.TrimSpace(attr[1]), "none")
+			} else if low == "width" {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(attr[1]), 64); err == nil && v > 0 {
+					attrW, hasW = v, true
+				}
+			} else if low == "height" {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(attr[1]), 64); err == nil && v > 0 {
+					attrH, hasH = v, true
+				}
 			}
 		}
 		if !hasHref {
@@ -1293,7 +1351,17 @@ func htmlRewriteSVGImages(svgRaw string, assets map[string]*htmlSharedImageAsset
 			pos = tagEnd
 			continue
 		}
-		if allowSymbol && selfClose && asset.useSym {
+		canUseSymbol := preserveNone
+		if !hasPreserve {
+			if !hasW && !hasH {
+				canUseSymbol = true
+			} else if hasW && hasH && asset.width > 0 && asset.height > 0 {
+				lhs := attrW * float64(asset.height)
+				rhs := attrH * float64(asset.width)
+				canUseSymbol = math.Abs(lhs-rhs) <= 1e-6*max(lhs, rhs)
+			}
+		}
+		if allowSymbol && selfClose && asset.useSym && canUseSymbol {
 			out.WriteString(htmlRewriteSVGTagHref(tag, "use", "#"+asset.id))
 		} else {
 			out.WriteString(htmlRewriteSVGTagHref(tag, "image", asset.dataURI))

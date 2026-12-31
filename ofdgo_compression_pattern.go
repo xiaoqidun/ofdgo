@@ -168,7 +168,7 @@ func (e *Editor) compressPatternPaints() error {
 	}
 	if e.source != nil {
 		source := *e.source
-		source.pageOverrides, source.origins = maps.Clone(source.pageOverrides), maps.Clone(source.origins)
+		source.pageOverrides, source.loadedPages, source.origins, source.objectPage = maps.Clone(source.pageOverrides), maps.Clone(source.loadedPages), maps.Clone(source.origins), maps.Clone(source.objectPage)
 		e.source = &source
 		e.pages = slices.Clone(e.pages)
 		for index := range e.pages {

@@ -305,7 +305,8 @@ func (i applicationIntelligence) normalizeWithExisting(existing applicationIntel
 		key := strings.TrimSpace(src.Key)
 		if prevIdx, ok := prevByName[name]; ok {
 			claimed[prevIdx] = true
-			if key == "" && src.HasKey && sameEndpointHost(existing.Profiles[prevIdx].Endpoint, ep) {
+			existingEP := strings.TrimRight(strings.TrimSpace(existing.Profiles[prevIdx].Endpoint), "/")
+			if key == "" && src.HasKey && ((existingEP == "" && ep == "") || sameEndpointHost(existingEP, ep)) {
 				key = existing.Profiles[prevIdx].Key
 			}
 		} else if key == "" && src.HasKey {
@@ -342,9 +343,12 @@ func (i applicationIntelligence) normalizeWithExisting(existing applicationIntel
 			claimed[matchIdx] = true
 			continue
 		}
-		if idx < len(existing.Profiles) && !claimed[idx] && existing.Profiles[idx].Key != "" && sameEndpointHost(existing.Profiles[idx].Endpoint, cur.Endpoint) {
-			cur.Key = existing.Profiles[idx].Key
-			claimed[idx] = true
+		if idx < len(existing.Profiles) && !claimed[idx] && existing.Profiles[idx].Key != "" {
+			existingEP := strings.TrimRight(strings.TrimSpace(existing.Profiles[idx].Endpoint), "/")
+			if (existingEP == "" && cur.Endpoint == "") || sameEndpointHost(existingEP, cur.Endpoint) {
+				cur.Key = existing.Profiles[idx].Key
+				claimed[idx] = true
+			}
 		}
 	}
 	current := strings.TrimSpace(i.Current)
@@ -464,9 +468,16 @@ func (h *host) saveConfigLocked(cfg applicationConfig) error {
 	defer os.Remove(tmpPath)
 	_ = file.Chmod(0600)
 	_, writeErr := file.Write(data)
+	var syncErr error
+	if writeErr == nil {
+		syncErr = file.Sync()
+	}
 	closeErr := file.Close()
 	if writeErr != nil {
 		return writeErr
+	}
+	if syncErr != nil {
+		return syncErr
 	}
 	if closeErr != nil {
 		return closeErr

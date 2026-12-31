@@ -15,8 +15,10 @@
 package ofdgo
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image/color"
@@ -493,6 +495,106 @@ func xpsResolveGlyphID(metrics FontMetrics, numGlyphs int, glyph textGlyph) (uin
 		}
 	}
 	return 0, false
+}
+
+// xpsSFNTChecksum 计算OpenType表或整文件按大端32位字累加的校验和，末尾不足四字节补零
+// 入参: data 表数据或字体字节
+// 返回: uint32 32位校验和
+func xpsSFNTChecksum(data []byte) uint32 {
+	var sum uint32
+	i := 0
+	for ; i+4 <= len(data); i += 4 {
+		sum += binary.BigEndian.Uint32(data[i : i+4])
+	}
+	if i < len(data) {
+		var tail [4]byte
+		copy(tail[:], data[i:])
+		sum += binary.BigEndian.Uint32(tail[:])
+	}
+	return sum
+}
+
+// xpsClearFontRestrictions 复制SFNT或TTC字体字节并清除各字面OS/2表的fsType嵌入限制标志，同步重算表校验和与head校验调整值
+// 入参: data 原始只读字体字节
+// 返回: []byte 清除限制标志后的字体副本, bool 是否实际修改了任意fsType
+func xpsClearFontRestrictions(data []byte) ([]byte, bool) {
+	if len(data) < 12 {
+		return nil, false
+	}
+	var faceOffsets []uint64
+	isTTC := string(data[:4]) == "ttcf"
+	if isTTC {
+		numFonts := uint64(binary.BigEndian.Uint32(data[8:12]))
+		if numFonts == 0 || 12+numFonts*4 > uint64(len(data)) {
+			return nil, false
+		}
+		faceOffsets = make([]uint64, numFonts)
+		for i := range numFonts {
+			faceOffsets[i] = uint64(binary.BigEndian.Uint32(data[12+i*4 : 16+i*4]))
+		}
+	} else {
+		faceOffsets = []uint64{0}
+	}
+	cloned := bytes.Clone(data)
+	type headEntry struct {
+		recOff uint64
+		tblOff uint64
+		tblLen uint64
+	}
+	var heads []headEntry
+	uniqueHeads := make(map[uint64]struct{}, len(faceOffsets))
+	modified := false
+	for _, faceOff := range faceOffsets {
+		if faceOff+12 > uint64(len(cloned)) {
+			return nil, false
+		}
+		numTables := uint64(binary.BigEndian.Uint16(cloned[faceOff+4 : faceOff+6]))
+		if faceOff+12+numTables*16 > uint64(len(cloned)) {
+			return nil, false
+		}
+		for t := range numTables {
+			recOff := faceOff + 12 + t*16
+			tag := string(cloned[recOff : recOff+4])
+			tblOff := uint64(binary.BigEndian.Uint32(cloned[recOff+8 : recOff+12]))
+			tblLen := uint64(binary.BigEndian.Uint32(cloned[recOff+12 : recOff+16]))
+			if tblOff > uint64(len(cloned)) || tblLen > uint64(len(cloned))-tblOff {
+				continue
+			}
+			switch tag {
+			case "OS/2":
+				if tblLen >= 10 {
+					if binary.BigEndian.Uint16(cloned[tblOff+8:tblOff+10]) != 0 {
+						cloned[tblOff+8] = 0
+						cloned[tblOff+9] = 0
+						modified = true
+					}
+					sum := xpsSFNTChecksum(cloned[tblOff : tblOff+tblLen])
+					if binary.BigEndian.Uint32(cloned[recOff+4:recOff+8]) != sum {
+						binary.BigEndian.PutUint32(cloned[recOff+4:recOff+8], sum)
+					}
+				}
+			case "head":
+				if tblLen >= 12 {
+					heads = append(heads, headEntry{recOff: recOff, tblOff: tblOff, tblLen: tblLen})
+					uniqueHeads[tblOff] = struct{}{}
+				}
+			}
+		}
+	}
+	if !modified {
+		return nil, false
+	}
+	if !isTTC && len(uniqueHeads) == 1 && len(heads) > 0 {
+		h := heads[0]
+		clear(cloned[h.tblOff+8 : h.tblOff+12])
+		headSum := xpsSFNTChecksum(cloned[h.tblOff : h.tblOff+h.tblLen])
+		for _, item := range heads {
+			binary.BigEndian.PutUint32(cloned[item.recOff+4:item.recOff+8], headSum)
+		}
+		total := xpsSFNTChecksum(cloned)
+		binary.BigEndian.PutUint32(cloned[h.tblOff+8:h.tblOff+12], 0xB1B0AFBA-total)
+	}
+	return cloned, true
 }
 
 // xpsCapFromString 将OFD线帽字符串映射为XPS LineCap
@@ -2598,11 +2700,26 @@ func (s *xpsStreamSession) registerSFNTData(ctx context.Context, data []byte, ke
 			uri, regErr := s.writer.RegisterDeferredFont(ctx, data, &xpsgo.AddFontOptions{
 				Obfuscate: &obfuscate,
 			})
+			if regErr != nil && errors.Is(regErr, xpsgo.ErrRestricted) && ctx.Err() == nil {
+				if sanitized, changed := xpsClearFontRestrictions(data); changed {
+					if retryURI, retryErr := s.writer.RegisterDeferredFont(ctx, sanitized, &xpsgo.AddFontOptions{
+						Obfuscate: &obfuscate,
+					}); retryErr == nil {
+						if parsedSanitized, parseErr := xpsgo.ParseFontResource(ctx, sanitized, 0); parseErr == nil && parsedSanitized != nil {
+							parsed = parsedSanitized
+						}
+						uri = retryURI
+						regErr = nil
+					} else {
+						regErr = retryErr
+					}
+				}
+			}
 			if regErr != nil {
 				if ctx.Err() != nil {
 					canceled = true
 					s.recordErr(ctx.Err())
-				} else if errors.Is(regErr, xpsgo.ErrRestricted) || errors.Is(regErr, xpsgo.ErrUnsupported) {
+				} else if errors.Is(regErr, xpsgo.ErrUnsupported) {
 					cacheNeg = true
 				} else {
 					s.recordErr(regErr)

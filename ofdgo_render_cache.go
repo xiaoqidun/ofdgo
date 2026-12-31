@@ -2373,11 +2373,18 @@ func (c *ooxFontDigestCache) sum(data []byte) [32]byte {
 	if storeAllowed && r != nil {
 		r.reserve(cost)
 	}
-	var delta int64
+	var total, limit int64
+	updated := false
 	c.mu.Lock()
 	delete(c.inflight, key)
-	if storeAllowed {
+	canStore := storeAllowed
+	if r != nil {
+		limit = r.limit.Load()
+		canStore = limit > 0 && cost <= limit
+	}
+	if canStore {
 		if _, exists := c.entries[key]; !exists {
+			var delta int64
 			if len(c.order) >= ooxFontDigestCacheLimit {
 				oldest := c.order[0]
 				copy(c.order, c.order[1:])
@@ -2394,15 +2401,16 @@ func (c *ooxFontDigestCache) sum(data []byte) [32]byte {
 			c.order = append(c.order, key)
 			c.used.Add(cost)
 			delta += cost
+			if r != nil && delta != 0 {
+				total = r.used.Add(delta)
+				updated = true
+			}
 		}
 	}
 	c.mu.Unlock()
 	close(call.done)
-	if r != nil && delta != 0 {
-		total := r.used.Add(delta)
-		if limit := r.limit.Load(); total > limit {
-			r.trim(limit)
-		}
+	if r != nil && updated && total > limit {
+		r.trim(limit)
 	}
 	return sum
 }
@@ -2413,7 +2421,6 @@ func (c *ooxFontDigestCache) evictOldest() bool {
 	if c == nil {
 		return false
 	}
-	var freed int64
 	c.mu.Lock()
 	if len(c.order) == 0 {
 		c.mu.Unlock()
@@ -2425,13 +2432,13 @@ func (c *ooxFontDigestCache) evictOldest() bool {
 	c.order = c.order[:len(c.order)-1]
 	if evicted, ok := c.entries[oldest]; ok {
 		delete(c.entries, oldest)
-		freed = int64(len(evicted.raw)) + 128
+		freed := int64(len(evicted.raw)) + 128
 		c.used.Add(-freed)
+		if c.runtime != nil && freed > 0 {
+			c.runtime.used.Add(-freed)
+		}
 	}
 	c.mu.Unlock()
-	if c.runtime != nil && freed > 0 {
-		c.runtime.used.Add(-freed)
-	}
 	return true
 }
 
@@ -2445,8 +2452,8 @@ func (c *ooxFontDigestCache) clear() {
 	clear(c.entries)
 	clear(c.order)
 	c.order = nil
-	c.mu.Unlock()
 	if c.runtime != nil && freed > 0 {
 		c.runtime.used.Add(-freed)
 	}
+	c.mu.Unlock()
 }

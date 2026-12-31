@@ -455,6 +455,38 @@ func normalizeFlowText(raw string, singleLine bool) string {
 	return s
 }
 
+// richTextSplitPoint 根据切分位置判断是否位于段尾换行符处或紧跟换行符后，返回续段起始偏移与是否清除首行缩进
+// 入参: rt 原富文本, splitPos 逻辑rune切分位置
+// 返回: int 续段起始rune索引, bool 续段是否需清除首行缩进
+func richTextSplitPoint(rt RichText, splitPos int) (int, bool) {
+	pos := 0
+	var prevR, curR rune
+	hasPrev, hasCur := false, false
+	for _, run := range rt.Runs {
+		for _, r := range run.Text {
+			if pos == splitPos-1 {
+				prevR = r
+				hasPrev = true
+			} else if pos == splitPos {
+				curR = r
+				hasCur = true
+				break
+			}
+			pos++
+		}
+		if hasCur {
+			break
+		}
+	}
+	if hasCur && curR == '\n' {
+		return splitPos + 1, false
+	}
+	if hasPrev && prevR == '\n' {
+		return splitPos, false
+	}
+	return splitPos, true
+}
+
 // sliceRichText 按逻辑rune偏移截取富文本片段区间并同步切分段落选项，可选清除续段首行缩进
 // 入参: rt 原富文本, from 起始rune索引, to 结束rune索引, dropIndent 是否清除首行缩进
 // 返回: RichText 截取后的富文本片段
@@ -478,11 +510,9 @@ func sliceRichText(rt RichText, from, to int, dropIndent bool) RichText {
 			lo := max(from, pos) - pos
 			hi := min(to, end) - pos
 			if hi > lo {
-				if len(rt.Paragraphs) > 0 {
-					for i := lo; i < hi; i++ {
-						if runes[i] == '\n' {
-							insideNL++
-						}
+				for i := lo; i < hi; i++ {
+					if runes[i] == '\n' {
+						insideNL++
 					}
 				}
 				out.Runs = append(out.Runs, RichTextRun{Text: string(runes[lo:hi]), Format: run.Format})
@@ -498,12 +528,17 @@ func sliceRichText(rt RichText, from, to int, dropIndent bool) RichText {
 		}
 	}
 	if dropIndent {
-		if len(out.Paragraphs) > 1 {
+		if insideNL > 0 {
+			if len(out.Paragraphs) < insideNL+1 {
+				grown := make([]RichTextParagraph, insideNL+1)
+				copy(grown, out.Paragraphs)
+				out.Paragraphs = grown
+			}
 			zero := 0.0
 			out.Paragraphs[0].FirstLineIndent = &zero
 		} else {
 			out.Layout.FirstLineIndent = 0
-			if len(out.Paragraphs) == 1 {
+			if len(out.Paragraphs) > 0 {
 				out.Paragraphs[0].FirstLineIndent = nil
 			}
 		}
@@ -1039,11 +1074,12 @@ func (s *flowLayoutState) placeRichTextWithLinks(rt RichText, links []flowRunLin
 		}
 		splitPos := layoutRes.lines[fitLines-1].end
 		totalRunes := current.Len()
-		if splitPos <= 0 || splitPos >= totalRunes {
+		tailStart, dropIndent := richTextSplitPoint(current, splitPos)
+		if splitPos <= 0 || tailStart >= totalRunes {
 			return commit(current, layoutRes)
 		}
 		head := sliceRichText(current, 0, splitPos, false)
-		tail := sliceRichText(current, splitPos, totalRunes, true)
+		tail := sliceRichText(current, tailStart, totalRunes, dropIndent)
 		headLayout, _, err := s.layoutRich(head, curW)
 		if err != nil {
 			return firstPage, firstY, err
@@ -1057,7 +1093,7 @@ func (s *flowLayoutState) placeRichTextWithLinks(rt RichText, links []flowRunLin
 			return firstPage, firstY, err
 		}
 		s.collectLayoutLinks(s.curPage, drawX, drawY, headLayout, links, runeOffset)
-		runeOffset += splitPos
+		runeOffset += tailStart
 		if err := s.nextPage(); err != nil {
 			return firstPage, firstY, err
 		}
@@ -2127,10 +2163,11 @@ func (s *flowLayoutState) appendCalloutBlock(blk FlowBlock) error {
 						if fitVis < len(it.layout.lines) {
 							splitPos := it.layout.lines[fitVis-1].end
 							totalRunes := it.rt.Len()
-							if splitPos > 0 && splitPos < totalRunes {
+							tailStart, dropIndent := richTextSplitPoint(it.rt, splitPos)
+							if splitPos > 0 && tailStart < totalRunes {
 								innerW := max(10.0, s.contentW-accentW-pad*2)
 								headRT := sliceRichText(it.rt, 0, splitPos, false)
-								tailRT := sliceRichText(it.rt, splitPos, totalRunes, true)
+								tailRT := sliceRichText(it.rt, tailStart, totalRunes, dropIndent)
 								headL, headH, err := s.layoutRich(headRT, innerW)
 								if err != nil {
 									return err
@@ -2144,8 +2181,8 @@ func (s *flowLayoutState) appendCalloutBlock(blk FlowBlock) error {
 									if lr.start < splitPos {
 										headLinks = append(headLinks, flowRunLinkRange{start: lr.start, end: min(lr.end, splitPos), link: lr.link})
 									}
-									if lr.end > splitPos {
-										tailLinks = append(tailLinks, flowRunLinkRange{start: max(0, lr.start-splitPos), end: lr.end - splitPos, link: lr.link})
+									if lr.end > tailStart {
+										tailLinks = append(tailLinks, flowRunLinkRange{start: max(0, lr.start-tailStart), end: lr.end - tailStart, link: lr.link})
 									}
 								}
 								headItem := flowMeasuredRich{rt: headRT, layout: headL, h: headH, links: headLinks}
@@ -2401,10 +2438,11 @@ func (s *flowLayoutState) appendCodeBlock(blk FlowBlock) error {
 						if fitVis < len(ln.layout.lines) {
 							splitPos := ln.layout.lines[fitVis-1].end
 							totalRunes := ln.rt.Len()
-							if splitPos > 0 && splitPos < totalRunes {
+							tailStart, _ := richTextSplitPoint(ln.rt, splitPos)
+							if splitPos > 0 && tailStart < totalRunes {
 								innerW := max(10.0, s.contentW-measured.accentW-measured.pad*2)
 								headRT := sliceRichText(ln.rt, 0, splitPos, false)
-								tailRT := sliceRichText(ln.rt, splitPos, totalRunes, false)
+								tailRT := sliceRichText(ln.rt, tailStart, totalRunes, false)
 								headL, headH, err := s.layoutRich(headRT, innerW)
 								if err != nil {
 									return err

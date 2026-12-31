@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -68,130 +69,212 @@ const (
 	FormatJXR = "jxr"
 )
 
-// 纸张预设与方向常量，与新建文档规范保持一致
+// 纸张规格预设常量，与新建文档规范保持一致
 const (
 	// PaperKeep 表示保持原页或原图物理尺寸
-	PaperKeep = "keep"
+	PaperKeep PaperPreset = "keep"
 	// PaperImage 表示按图像自身尺寸随图适配
-	PaperImage = "image"
+	PaperImage PaperPreset = "image"
 	// PaperA4 表示标准A4纸张(210x297mm)
-	PaperA4 = "a4"
+	PaperA4 PaperPreset = "a4"
 	// PaperA3 表示标准A3纸张(297x420mm)
-	PaperA3 = "a3"
+	PaperA3 PaperPreset = "a3"
 	// PaperA5 表示标准A5纸张(148x210mm)
-	PaperA5 = "a5"
+	PaperA5 PaperPreset = "a5"
 	// PaperCustom 表示自定义毫米宽高纸张
-	PaperCustom = "custom"
+	PaperCustom PaperPreset = "custom"
+)
+
+// 纸张方向常量
+const (
 	// PaperDirectionAuto 表示按每页或每图宽高自动匹配横竖方向
-	PaperDirectionAuto = "auto"
+	PaperDirectionAuto PaperDirection = "auto"
 	// PaperDirectionPortrait 表示固定竖向纸张
-	PaperDirectionPortrait = "portrait"
+	PaperDirectionPortrait PaperDirection = "portrait"
 	// PaperDirectionLandscape 表示固定横向纸张
-	PaperDirectionLandscape = "landscape"
+	PaperDirectionLandscape PaperDirection = "landscape"
 )
 
 // 图像输出色彩处理模式常量
 const (
 	// ImageColorOriginal 保持原色输出
-	ImageColorOriginal = "color"
+	ImageColorOriginal ImageColorMode = "color"
 	// ImageColorGray 转为灰度图像输出
-	ImageColorGray = "gray"
+	ImageColorGray ImageColorMode = "gray"
 	// ImageColorMono 转为黑白二值图像输出
-	ImageColorMono = "mono"
+	ImageColorMono ImageColorMode = "mono"
 	// ImageColorTransparent 保留或透明化纯白页面底色输出
-	ImageColorTransparent = "alpha"
+	ImageColorTransparent ImageColorMode = "alpha"
 )
 
 // 合并文档结构模式常量
 const (
 	// MergeStructureSingle 将全部来源页面融合为单个连续文档
-	MergeStructureSingle = "single"
+	MergeStructureSingle MergeStructure = "single"
 	// MergeStructureMulti 将OFD源按原生多文档结构并入同一包以保留各自签章
-	MergeStructureMulti = "multi"
+	MergeStructureMulti MergeStructure = "multi"
 )
 
 // 合并目录生成策略常量
 const (
 	// MergeOutlineFilename 按各源文件名自动生成一级目录节点
-	MergeOutlineFilename = "filename"
+	MergeOutlineFilename MergeOutlineMode = "filename"
 	// MergeOutlineKeep 保留并按页偏移汇总各源文档原有目录树
-	MergeOutlineKeep = "keep"
+	MergeOutlineKeep MergeOutlineMode = "keep"
 	// MergeOutlineNone 不生成目录
-	MergeOutlineNone = "none"
+	MergeOutlineNone MergeOutlineMode = "none"
 )
 
 // 拆分策略常量
 const (
 	// SplitModeRanges 按自定义页码分段或可视化切刀点拆分
-	SplitModeRanges = "ranges"
+	SplitModeRanges SplitMode = "ranges"
 	// SplitModePages 按固定每份页数拆分
-	SplitModePages = "pages"
+	SplitModePages SplitMode = "pages"
 	// SplitModeParts 按均匀目标份数拆分
-	SplitModeParts = "parts"
+	SplitModeParts SplitMode = "parts"
 	// SplitModeOutline 按指定层级书签目录拆分并按章节标题命名
-	SplitModeOutline = "outline"
+	SplitModeOutline SplitMode = "outline"
 	// SplitModeSize 按单份体积字节上限自动拆分
-	SplitModeSize = "size"
+	SplitModeSize SplitMode = "size"
 	// SplitModeParity 按奇数页与偶数页拆分为两卷
-	SplitModeParity = "parity"
+	SplitModeParity SplitMode = "parity"
 	// SplitModeTile 按单页幅面（双联中切、长图切纸、宫格切图）拆分
-	SplitModeTile = "tile"
+	SplitModeTile SplitMode = "tile"
 	// SplitModeDocs 按多文档OFD或XPS包内子文档拆分为独立单文档
-	SplitModeDocs = "docs"
+	SplitModeDocs SplitMode = "docs"
 )
 
-// 拼图排布方向、基准与裁线常量
+// 按幅面切分预设常量
+const (
+	// SplitTile2x1 左右二等分双联中切
+	SplitTile2x1 SplitTilePreset = "2x1"
+	// SplitTile1x2 上下二等分切分
+	SplitTile1x2 SplitTilePreset = "1x2"
+	// SplitTile2x2 四宫格2x2切分
+	SplitTile2x2 SplitTilePreset = "2x2"
+	// SplitTile3x3 九宫格3x3切分
+	SplitTile3x3 SplitTilePreset = "3x3"
+	// SplitTileA4 按A4纸张比例自动切分长页
+	SplitTileA4 SplitTilePreset = "a4"
+	// SplitTileA3 按A3纸张比例自动切分长页
+	SplitTileA3 SplitTilePreset = "a3"
+)
+
+// 拼图排布方向常量
 const (
 	// StitchLayoutVertical 竖向拼接长图
-	StitchLayoutVertical = "vertical"
+	StitchLayoutVertical StitchLayout = "vertical"
 	// StitchLayoutHorizontal 横向拼接长图
-	StitchLayoutHorizontal = "horizontal"
+	StitchLayoutHorizontal StitchLayout = "horizontal"
 	// StitchLayoutGrid 宫格或N-Up拼版
-	StitchLayoutGrid = "grid"
+	StitchLayoutGrid StitchLayout = "grid"
+)
+
+// 长图拼接尺寸基准模式常量
+const (
 	// StitchSizeFirst 按首项尺寸对齐长图基准边
-	StitchSizeFirst = "first"
+	StitchSizeFirst StitchLongSizeMode = "first"
 	// StitchSizeMax 按全部素材最大边对齐
-	StitchSizeMax = "max"
+	StitchSizeMax StitchLongSizeMode = "max"
 	// StitchSizeMin 按全部素材最小边对齐
-	StitchSizeMin = "min"
+	StitchSizeMin StitchLongSizeMode = "min"
 	// StitchSizeCustom 按自定义像素值对齐
-	StitchSizeCustom = "custom"
+	StitchSizeCustom StitchLongSizeMode = "custom"
+)
+
+// 长图拼接对齐方式常量
+const (
 	// StitchAlignCenter 居中对齐
-	StitchAlignCenter = "center"
+	StitchAlignCenter StitchAlign = "center"
 	// StitchAlignStart 靠前对齐
-	StitchAlignStart = "start"
+	StitchAlignStart StitchAlign = "start"
 	// StitchAlignEnd 靠后对齐
-	StitchAlignEnd = "end"
+	StitchAlignEnd StitchAlign = "end"
+)
+
+// 宫格拼版图像缩放策略常量
+const (
 	// StitchScaleContain 等比完整适应单元格不裁边
-	StitchScaleContain = "contain"
+	StitchScaleContain StitchScaleMode = "contain"
 	// StitchScaleCover 等比居中铺满单元格
-	StitchScaleCover = "cover"
+	StitchScaleCover StitchScaleMode = "cover"
+)
+
+// 宫格拼版裁切线样式常量
+const (
 	// StitchCutNone 不绘制裁切线
-	StitchCutNone = "none"
+	StitchCutNone StitchCutLine = "none"
 	// StitchCutDashed 绘制中缝虚线裁切线
-	StitchCutDashed = "dashed"
+	StitchCutDashed StitchCutLine = "dashed"
 	// StitchCutBorder 绘制每个单元格细边框
-	StitchCutBorder = "border"
+	StitchCutBorder StitchCutLine = "border"
+)
+
+// 拼图与拼版分页模式常量
+const (
 	// StitchPagingAuto 超出单页网格容量时自动多页续排或超长分段
-	StitchPagingAuto = "auto"
+	StitchPagingAuto StitchPaging = "auto"
 	// StitchPagingSingle 全部素材强制排入单张输出
-	StitchPagingSingle = "single"
+	StitchPagingSingle StitchPaging = "single"
 )
 
 // 图像提取模式常量
 const (
 	// ImageExtractEmbedded 从文档内无损抽离内嵌原始图片资源
-	ImageExtractEmbedded = "embedded"
+	ImageExtractEmbedded ImageExtractMode = "embedded"
 	// ImageExtractPages 将文档页面、多页图像或专业图像按指定格式与色彩模式批量出图
-	ImageExtractPages = "pages"
+	ImageExtractPages ImageExtractMode = "pages"
 )
+
+// PaperPreset 纸张规格预设
+type PaperPreset string
+
+// PaperDirection 纸张方向策略
+type PaperDirection string
+
+// ImageColorMode 图像输出色彩模式
+type ImageColorMode string
+
+// MergeStructure 合并文档结构模式
+type MergeStructure string
+
+// MergeOutlineMode 合并目录生成策略
+type MergeOutlineMode string
+
+// SplitMode 文档与图像拆分模式
+type SplitMode string
+
+// SplitTilePreset 按幅面切分预设
+type SplitTilePreset string
+
+// StitchLayout 拼图与拼版布局方向
+type StitchLayout string
+
+// StitchLongSizeMode 长图拼接横截面基准模式
+type StitchLongSizeMode string
+
+// StitchAlign 长图拼接对齐方式
+type StitchAlign string
+
+// StitchScaleMode 宫格单元格缩放模式
+type StitchScaleMode string
+
+// StitchCutLine 宫格裁切线样式
+type StitchCutLine string
+
+// StitchPaging 拼图与拼版分页模式
+type StitchPaging string
+
+// ImageExtractMode 图像提取与出图模式
+type ImageExtractMode string
 
 // PaperOptions 配置拼拆合并与拼版的纸张规格、方向、边距与毫米宽高
 // Preset支持keep/image/a4/a3/a5/custom，Direction支持auto/portrait/landscape
 // Width、Height与Margin单位均为毫米，DPI为空时默认按96计算图像默认物理尺寸
 type PaperOptions struct {
-	Preset    string
-	Direction string
+	Preset    PaperPreset
+	Direction PaperDirection
 	Width     float64
 	Height    float64
 	Margin    float64
@@ -212,30 +295,30 @@ type ProbeOptions struct {
 
 // OutlineNode 描述源文档探测到的扁平或树形目录节点
 type OutlineNode struct {
-	Title    string
-	Page     int
-	Level    int
-	Children []OutlineNode
+	Title    string        `json:"title"`
+	Page     int           `json:"page"`
+	Level    int           `json:"level"`
+	Children []OutlineNode `json:"children,omitempty"`
 }
 
 // PageSizeInfo 描述单个页面的物理宽高（毫米）与可选像素尺寸
 type PageSizeInfo struct {
-	WidthMM     float64
-	HeightMM    float64
-	PixelWidth  int
-	PixelHeight int
+	WidthMM     float64 `json:"widthMM"`
+	HeightMM    float64 `json:"heightMM"`
+	PixelWidth  int     `json:"pixelWidth,omitempty"`
+	PixelHeight int     `json:"pixelHeight,omitempty"`
 }
 
 // SourceInfo 汇总拼拆源文件的格式、总页数、子文档数、字节大小、目录树与逐页尺寸
 type SourceInfo struct {
-	Format        string
-	IsImage       bool
-	Pages         int
-	DocumentCount int
-	Bytes         int64
-	Encrypted     bool
-	PageSizes     []PageSizeInfo
-	Outlines      []OutlineNode
+	Format        string         `json:"format"`
+	IsImage       bool           `json:"isImage"`
+	Pages         int            `json:"pages"`
+	DocumentCount int            `json:"documentCount"`
+	Bytes         int64          `json:"bytes"`
+	Encrypted     bool           `json:"encrypted"`
+	PageSizes     []PageSizeInfo `json:"pageSizes,omitempty"`
+	Outlines      []OutlineNode  `json:"outlines,omitempty"`
 }
 
 // ThumbOptions 配置拼拆工作台按需缩略图渲染的尺寸与读取参数
@@ -252,12 +335,12 @@ type ThumbOptions struct {
 	OOXImport       OOXImportOptions
 }
 
-// ImageEncodeOptions 配置单帧或多页图像编码的目标格式、无损模式、质量、色彩模式与物理DPI
-type ImageEncodeOptions struct {
+// imageEncodeOptions 配置单帧或多页图像编码的目标格式、无损模式、质量、色彩模式与物理DPI
+type imageEncodeOptions struct {
 	Format    string
 	Lossless  bool
 	Quality   int
-	ColorMode string
+	ColorMode ImageColorMode
 	DPI       float64
 }
 
@@ -298,8 +381,8 @@ type MergePageSpec struct {
 // MergeOptions 配置全格式文档与图像合并的编排、纸张、目录、页码、压缩、字体与输出选项
 type MergeOptions struct {
 	OutputFormat          string
-	Structure             string
-	OutlineMode           string
+	Structure             MergeStructure
+	OutlineMode           MergeOutlineMode
 	Paper                 PaperOptions
 	PadEvenPages          bool
 	ContinuousPageNumbers bool
@@ -322,12 +405,12 @@ type MergeOptions struct {
 
 // MergeReport 汇总拼拆合并后的格式、总页数、总文档数、写出字节数、警告及字体变更
 type MergeReport struct {
-	OutputFormat string
-	Pages        int
-	Documents    int
-	Bytes        int64
-	Warnings     []Diagnostic
-	FontChanges  []FontChange
+	OutputFormat string       `json:"outputFormat"`
+	Pages        int          `json:"pages"`
+	Documents    int          `json:"documents"`
+	Bytes        int64        `json:"bytes"`
+	Warnings     []Diagnostic `json:"warnings,omitempty"`
+	FontChanges  []FontChange `json:"fontChanges,omitempty"`
 }
 
 // preparedMergeSource 缓存合并阶段已归一化的单个输入来源（图像帧或OFD中间字节快照）
@@ -346,34 +429,34 @@ type preparedMergeSource struct {
 
 // SplitPlan 描述预算阶段生成的单个输出分卷计划
 type SplitPlan struct {
-	Index          int
-	Name           string
-	Title          string
-	Pages          []int
-	RangeText      string
-	DocumentIndex  int
-	EstimatedBytes int64
-	TileRow        int
-	TileCol        int
-	TileRows       int
-	TileCols       int
+	Index          int    `json:"index"`
+	Name           string `json:"name"`
+	Title          string `json:"title,omitempty"`
+	Pages          []int  `json:"pages,omitempty"`
+	RangeText      string `json:"rangeText,omitempty"`
+	DocumentIndex  int    `json:"documentIndex,omitempty"`
+	EstimatedBytes int64  `json:"estimatedBytes"`
+	TileRow        int    `json:"tileRow,omitempty"`
+	TileCol        int    `json:"tileCol,omitempty"`
+	TileRows       int    `json:"tileRows,omitempty"`
+	TileCols       int    `json:"tileCols,omitempty"`
 }
 
 // SplitPartInfo 描述实际写出回调交付的单个分卷元信息
 type SplitPartInfo struct {
-	Index     int
-	Name      string
-	Title     string
-	Extension string
-	MIME      string
-	Pages     []int
-	RangeText string
-	Bytes     int64
+	Index     int    `json:"index"`
+	Name      string `json:"name"`
+	Title     string `json:"title,omitempty"`
+	Extension string `json:"extension"`
+	MIME      string `json:"mime"`
+	Pages     []int  `json:"pages,omitempty"`
+	RangeText string `json:"rangeText,omitempty"`
+	Bytes     int64  `json:"bytes"`
 }
 
 // SplitOptions 配置文档与图像8模式拆分的策略、命名模板、压缩与输出方式
 type SplitOptions struct {
-	Mode            string
+	Mode            SplitMode
 	Name            string
 	InputFormat     string
 	OutputFormat    string
@@ -384,7 +467,7 @@ type SplitOptions struct {
 	PartCount       int
 	OutlineLevel    int
 	MaxBytes        int64
-	TilePreset      string
+	TilePreset      SplitTilePreset
 	TileCols        int
 	TileRows        int
 	NamingPattern   string
@@ -403,18 +486,17 @@ type SplitOptions struct {
 	Backends        *RenderBackends
 	ReaderOptions   []ReaderOption
 	RendererOptions []RendererOption
-	Output          io.Writer
 	PartOutput      func(part SplitPartInfo, export func(io.Writer) error) error
 	OnProgress      func(ConvertProgress) error
 }
 
 // SplitReport 汇总拆分后的总分卷数、总字节数、分卷清单与诊断提示
 type SplitReport struct {
-	InputFormat  string
-	OutputFormat string
-	Parts        []SplitPartInfo
-	TotalBytes   int64
-	Warnings     []Diagnostic
+	InputFormat  string          `json:"inputFormat"`
+	OutputFormat string          `json:"outputFormat"`
+	Parts        []SplitPartInfo `json:"parts,omitempty"`
+	TotalBytes   int64           `json:"totalBytes"`
+	Warnings     []Diagnostic    `json:"warnings,omitempty"`
 }
 
 // splitOutlineAnchor 保存目录拆章时解析出的零基起始页与章节标题
@@ -438,40 +520,41 @@ type StitchItem struct {
 
 // StitchPartInfo 描述多段拼图输出时的单段文件信息
 type StitchPartInfo struct {
-	Index     int
-	Name      string
-	Extension string
-	MIME      string
-	Width     int
-	Height    int
-	Bytes     int64
+	Index     int    `json:"index"`
+	Name      string `json:"name"`
+	Extension string `json:"extension"`
+	MIME      string `json:"mime"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	Bytes     int64  `json:"bytes"`
 }
 
 // StitchOptions 配置长图拼接与多页合一宫格拼版的全套几何、纸张与输出选项
 type StitchOptions struct {
-	Name           string
-	Layout         string
-	OutputFormat   string
-	Columns        int
-	Rows           int
-	LongSizeMode   string
-	LongTargetPx   int
-	MaxSegmentPx   int
-	Gap            int
-	Margin         int
-	Background     string
-	Align          string
-	ScaleMode      string
-	CutLine        string
-	Paging         string
-	Paper          PaperOptions
-	DPI            float64
-	Quality        int
-	Compression    CompressionOptions
-	OutputPassword []byte
+	Name            string
+	Layout          StitchLayout
+	OutputFormat    string
+	Columns         int
+	Rows            int
+	LongSizeMode    StitchLongSizeMode
+	LongTargetPx    int
+	MaxSegmentPx    int
+	Gap             int
+	Margin          int
+	Background      string
+	Align           StitchAlign
+	ScaleMode       StitchScaleMode
+	CutLine         StitchCutLine
+	Paging          StitchPaging
+	Paper           PaperOptions
+	DPI             float64
+	Quality         int
+	Compression     CompressionOptions
+	OutputPassword  []byte
 	Compatibility   CompatibilityOptions
 	OOXImport       OOXImportOptions
 	Runtime         *Runtime
+	Backends        *RenderBackends
 	ReaderOptions   []ReaderOption
 	RendererOptions []RendererOption
 	PartOutput      func(part StitchPartInfo, export func(io.Writer) error) error
@@ -480,12 +563,12 @@ type StitchOptions struct {
 
 // StitchReport 汇总拼图或拼版生成的格式、页数、输出尺寸与字节数
 type StitchReport struct {
-	OutputFormat string
-	Pages        int
-	Width        int
-	Height       int
-	Bytes        int64
-	Parts        []StitchPartInfo
+	OutputFormat string           `json:"outputFormat"`
+	Pages        int              `json:"pages"`
+	Width        int              `json:"width"`
+	Height       int              `json:"height"`
+	Bytes        int64            `json:"bytes"`
+	Parts        []StitchPartInfo `json:"parts,omitempty"`
 }
 
 // ImageInspectOptions 配置扫描文档内嵌原始图像资源的去重、尺寸过滤与预览缩略图选项
@@ -508,69 +591,69 @@ type ImageInspectOptions struct {
 
 // EmbeddedImageInfo 描述从文档中扫描到的单个内嵌原始图像资源详情
 type EmbeddedImageInfo struct {
-	ID           string
-	Name         string
-	Format       string
-	MIME         string
-	Extension    string
-	Width        int
-	Height       int
-	Bytes        int64
-	SHA256       string
-	Pages        []int
-	Occurrences  int
-	ThumbnailPNG []byte
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Format       string `json:"format"`
+	MIME         string `json:"mime"`
+	Extension    string `json:"extension"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	Bytes        int64  `json:"bytes"`
+	SHA256       string `json:"sha256"`
+	Pages        []int  `json:"pages,omitempty"`
+	Occurrences  int    `json:"occurrences"`
+	ThumbnailPNG []byte `json:"thumbnailPNG,omitempty"`
 }
 
 // ExtractedImageInfo 描述实际写出回调交付的单张图像信息
 type ExtractedImageInfo struct {
-	Index     int
-	ID        string
-	Name      string
-	Format    string
-	Extension string
-	MIME      string
-	Width     int
-	Height    int
-	Bytes     int64
+	Index     int    `json:"index"`
+	ID        string `json:"id,omitempty"`
+	Name      string `json:"name"`
+	Format    string `json:"format"`
+	Extension string `json:"extension"`
+	MIME      string `json:"mime"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	Bytes     int64  `json:"bytes"`
 }
 
 // ImageExtractOptions 配置无损原图提取或页面高精度出图/专业图像批量转码的完整参数
 type ImageExtractOptions struct {
-	Mode          string
-	Name          string
-	InputFormat   string
-	OutputFormat  string
-	NamingPattern string
-	PageRange     string
-	Pages         []int
-	SelectedIDs   []string
-	Deduplicate   bool
-	MinWidth      int
-	MinHeight     int
-	DPI           float64
-	Quality       int
-	ColorMode     string
-	Credentials   *Credentials
-	PasswordUTF8  bool
+	Mode            ImageExtractMode
+	Name            string
+	InputFormat     string
+	OutputFormat    string
+	NamingPattern   string
+	PageRange       string
+	Pages           []int
+	SelectedIDs     []string
+	Deduplicate     bool
+	MinWidth        int
+	MinHeight       int
+	DPI             float64
+	Quality         int
+	ColorMode       ImageColorMode
+	Credentials     *Credentials
+	PasswordUTF8    bool
 	DocumentIndex   int
 	Compatibility   CompatibilityOptions
 	OOXImport       OOXImportOptions
 	Runtime         *Runtime
+	Backends        *RenderBackends
 	ReaderOptions   []ReaderOption
 	RendererOptions []RendererOption
-	Output          io.Writer
 	ImageOutput     func(info ExtractedImageInfo, export func(io.Writer) error) error
-	OnProgress    func(ConvertProgress) error
+	OnProgress      func(ConvertProgress) error
 }
 
 // ImageExtractReport 汇总提取或出图的总张数、总字节数与各图像清单
 type ImageExtractReport struct {
-	Mode         string
-	InputFormat  string
-	OutputFormat string
-	Images       []ExtractedImageInfo
-	TotalBytes   int64
+	Mode         ImageExtractMode     `json:"mode"`
+	InputFormat  string               `json:"inputFormat"`
+	OutputFormat string               `json:"outputFormat"`
+	Images       []ExtractedImageInfo `json:"images,omitempty"`
+	TotalBytes   int64                `json:"totalBytes"`
 }
 
 // embeddedImageEntry 在内部收集原始图像字节及元信息用于资产检视或写出
@@ -587,6 +670,8 @@ func NormalizeFormat(raw string) string {
 	switch s {
 	case "openxps":
 		return FormatOXPS
+	case "htm":
+		return FormatHTML
 	case "jpeg":
 		return FormatJPG
 	case "tif":
@@ -653,6 +738,10 @@ func toolFormatExtension(format string) string {
 		return "xlsx"
 	case FormatPPTX:
 		return "pptx"
+	case FormatHTML:
+		return "html"
+	case FormatTXT:
+		return "txt"
 	case FormatPNG:
 		return "png"
 	case FormatJPG:
@@ -699,6 +788,10 @@ func toolFormatMIME(format string) string {
 		return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 	case FormatPPTX:
 		return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+	case FormatHTML:
+		return "text/html"
+	case FormatTXT:
+		return "text/plain"
 	case FormatPNG:
 		return "image/png"
 	case FormatJPG:
@@ -858,14 +951,52 @@ func detectToolFormatContext(ctx context.Context, input *Input, hint string, rea
 	return DetectFormatContext(ctx, input, readerOpts...)
 }
 
-// validateToolPaperOptions 校验纸张参数中全部浮点字段均为有限值
+// validateToolPaperOptions 校验纸张参数中全部浮点字段均为有限值且纸张预设与方向枚举合法
 // 入参: opts 纸张配置
 // 返回: error 参数错误
 func validateToolPaperOptions(opts PaperOptions) error {
 	if !finite(opts.Width) || !finite(opts.Height) || !finite(opts.Margin) || !finite(opts.DPI) {
 		return fmt.Errorf("paper options must be finite")
 	}
+	switch PaperPreset(strings.ToLower(strings.TrimSpace(string(opts.Preset)))) {
+	case "", PaperKeep, PaperImage, PaperA4, PaperA3, PaperA5, PaperCustom:
+	default:
+		return fmt.Errorf("unsupported paper preset %q", opts.Preset)
+	}
+	switch PaperDirection(strings.ToLower(strings.TrimSpace(string(opts.Direction)))) {
+	case "", PaperDirectionAuto, PaperDirectionPortrait, PaperDirectionLandscape:
+	default:
+		return fmt.Errorf("unsupported paper direction %q", opts.Direction)
+	}
 	return nil
+}
+
+// validateToolColorMode 校验图像色彩处理模式枚举是否合法
+// 入参: mode 色彩模式
+// 返回: error 非法模式错误
+func validateToolColorMode(mode ImageColorMode) error {
+	switch ImageColorMode(strings.ToLower(strings.TrimSpace(string(mode)))) {
+	case "", ImageColorOriginal, ImageColorGray, ImageColorMono, ImageColorTransparent:
+		return nil
+	default:
+		return fmt.Errorf("unsupported image color mode %q", mode)
+	}
+}
+
+// applyToolEditorRendererOptions 将RendererOptions中的字体目录与字体文件系统透传至目标编辑器
+// 入参: ed 目标编辑器, runtime 运行时, rendererOpts 渲染器选项列表
+func applyToolEditorRendererOptions(ed *Editor, runtime *Runtime, rendererOpts []RendererOption) {
+	if ed == nil || len(rendererOpts) == 0 {
+		return
+	}
+	cfgRen := NewRenderer(&Reader{runtime: runtime}, rendererOpts...)
+	if len(cfgRen.fontDirs) > 0 {
+		ed.SetFontDirs(cfgRen.fontDirs...)
+	}
+	if len(cfgRen.fontFS) > 0 {
+		ed.SetFontFS(cfgRen.fontFS...)
+	}
+	_ = cfgRen.Close()
 }
 
 // resolveToolPaperMM 按新建文档规则解析纸张预设、方向与自定义宽高，返回目标纸张物理毫米尺寸
@@ -875,7 +1006,7 @@ func resolveToolPaperMM(opts PaperOptions, srcWidthMM, srcHeightMM float64) (flo
 	if !finite(srcWidthMM) || srcWidthMM <= 0 || !finite(srcHeightMM) || srcHeightMM <= 0 {
 		srcWidthMM, srcHeightMM = 210, 297
 	}
-	preset := strings.ToLower(strings.TrimSpace(opts.Preset))
+	preset := PaperPreset(strings.ToLower(strings.TrimSpace(string(opts.Preset))))
 	if preset == "" || preset == PaperKeep || preset == PaperImage {
 		return srcWidthMM, srcHeightMM, false
 	}
@@ -895,7 +1026,7 @@ func resolveToolPaperMM(opts PaperOptions, srcWidthMM, srcHeightMM float64) (flo
 	default:
 		return srcWidthMM, srcHeightMM, false
 	}
-	dir := strings.ToLower(strings.TrimSpace(opts.Direction))
+	dir := PaperDirection(strings.ToLower(strings.TrimSpace(string(opts.Direction))))
 	switch dir {
 	case PaperDirectionLandscape:
 		if w < h {
@@ -1056,7 +1187,7 @@ func imageHasAlpha(src image.Image) bool {
 // applyImageColorMode 按色彩模式将图像转换为灰度、黑白二值或纯白透明化结果
 // 入参: ctx 取消上下文, src 源图像, mode 目标色彩模式
 // 返回: image.Image 处理后的图像, error 取消错误
-func applyImageColorMode(ctx context.Context, src image.Image, mode string) (image.Image, error) {
+func applyImageColorMode(ctx context.Context, src image.Image, mode ImageColorMode) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1064,7 +1195,7 @@ func applyImageColorMode(ctx context.Context, src image.Image, mode string) (ima
 		return nil, fmt.Errorf("nil source image")
 	}
 	white := color.RGBA{R: 255, G: 255, B: 255, A: 255}
-	switch strings.ToLower(strings.TrimSpace(mode)) {
+	switch ImageColorMode(strings.ToLower(strings.TrimSpace(string(mode)))) {
 	case "", ImageColorOriginal:
 		return src, nil
 	case ImageColorGray:
@@ -1157,9 +1288,9 @@ func isMultiPageToolImageFormat(format string) bool {
 
 // resolveToolImageEncodeOptions 综合压缩档位、显式质量、色彩模式与DPI生成统一图像编码选项
 // 入参: format 目标格式, comp 压缩配置, quality 显式质量(0使用默认), colorMode 色彩模式, dpi 物理DPI
-// 返回: ImageEncodeOptions 规范化图像编码选项
-func resolveToolImageEncodeOptions(format string, comp CompressionOptions, quality int, colorMode string, dpi float64) ImageEncodeOptions {
-	opts := ImageEncodeOptions{
+// 返回: imageEncodeOptions 规范化图像编码选项
+func resolveToolImageEncodeOptions(format string, comp CompressionOptions, quality int, colorMode ImageColorMode, dpi float64) imageEncodeOptions {
+	opts := imageEncodeOptions{
 		Format:    NormalizeFormat(format),
 		Quality:   quality,
 		ColorMode: colorMode,
@@ -1185,7 +1316,7 @@ func resolveToolImageEncodeOptions(format string, comp CompressionOptions, quali
 // jxrEncodeOptionsForTool 将通用图像编码选项映射为jxrgo无损或有损编码参数、物理DPI与无限额配置
 // 入参: opts 通用图像编码选项
 // 返回: *jxrgo.EncodeOptions JPEG XR编码参数
-func jxrEncodeOptionsForTool(opts ImageEncodeOptions) *jxrgo.EncodeOptions {
+func jxrEncodeOptionsForTool(opts imageEncodeOptions) *jxrgo.EncodeOptions {
 	const unlimited = ^uint64(0)
 	out := &jxrgo.EncodeOptions{
 		Limits: jxrgo.Limits{
@@ -1214,7 +1345,7 @@ func jxrEncodeOptionsForTool(opts ImageEncodeOptions) *jxrgo.EncodeOptions {
 // j2kEncodeOptionsForTool 将通用图像编码选项映射为j2kgo无损5/3或有损9/7码率分层编码参数与无限额配置
 // 入参: opts 通用图像编码选项
 // 返回: *j2kgo.EncodeOptions JPEG 2000编码参数
-func j2kEncodeOptionsForTool(opts ImageEncodeOptions) *j2kgo.EncodeOptions {
+func j2kEncodeOptionsForTool(opts imageEncodeOptions) *j2kgo.EncodeOptions {
 	const unlimited = ^uint64(0)
 	limits := j2kgo.Limits{
 		MaxInputBytes:  unlimited,
@@ -1272,8 +1403,9 @@ func jbig2EncodeOptionsForTool(dpi float64) *jbig2.Options {
 // tryToolLosslessTranscode 在原色模式下对JPG与JXL执行比特级无损互转，不可无损直转时返回false由像素路径兜底
 // 入参: ctx 取消上下文, w 输出目标流, rawData 源图像字节, srcFmt 源规范格式, dstFmt 目标规范格式, opts 编码选项
 // 返回: int64 写出字节数, bool 是否完成无损直转, error 取消或写入错误
-func tryToolLosslessTranscode(ctx context.Context, w io.Writer, rawData []byte, srcFmt, dstFmt string, opts ImageEncodeOptions) (int64, bool, error) {
-	if len(rawData) == 0 || (opts.ColorMode != "" && opts.ColorMode != ImageColorOriginal) {
+func tryToolLosslessTranscode(ctx context.Context, w io.Writer, rawData []byte, srcFmt, dstFmt string, opts imageEncodeOptions) (int64, bool, error) {
+	colorMode := ImageColorMode(strings.ToLower(strings.TrimSpace(string(opts.ColorMode))))
+	if len(rawData) == 0 || (colorMode != "" && colorMode != ImageColorOriginal) {
 		return 0, false, nil
 	}
 	if !opts.Lossless && opts.Quality > 0 && opts.Quality < 90 {
@@ -1309,7 +1441,7 @@ func tryToolLosslessTranscode(ctx context.Context, w io.Writer, rawData []byte, 
 // encodeToolMultiPageImageContext 将多页图像编码为原生多页TIFF、多页JPEG XR或多页JBIG2容器
 // 入参: ctx 取消上下文, w 输出目标流, pages 图像页列表, opts 编码选项
 // 返回: error 编码、写入或取消错误
-func encodeToolMultiPageImageContext(ctx context.Context, w io.Writer, pages []image.Image, opts ImageEncodeOptions) error {
+func encodeToolMultiPageImageContext(ctx context.Context, w io.Writer, pages []image.Image, opts imageEncodeOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1320,7 +1452,7 @@ func encodeToolMultiPageImageContext(ctx context.Context, w io.Writer, pages []i
 		return fmt.Errorf("empty multi-page images")
 	}
 	format := NormalizeFormat(opts.Format)
-	colorMode := strings.ToLower(strings.TrimSpace(opts.ColorMode))
+	colorMode := ImageColorMode(strings.ToLower(strings.TrimSpace(string(opts.ColorMode))))
 	switch format {
 	case FormatTIFF, FormatJXR:
 		processed := pages
@@ -1356,7 +1488,7 @@ func encodeToolMultiPageImageContext(ctx context.Context, w io.Writer, pages []i
 // encodeToolImageContext 将单帧像素图像编码为指定全格式目标字节流，联动四款自研库的无损/有损与分辨率参数
 // 入参: ctx 取消上下文, w 输出目标流, src 源图像, opts 编码选项
 // 返回: error 编码、写入或取消错误
-func encodeToolImageContext(ctx context.Context, w io.Writer, src image.Image, opts ImageEncodeOptions) error {
+func encodeToolImageContext(ctx context.Context, w io.Writer, src image.Image, opts imageEncodeOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1366,7 +1498,7 @@ func encodeToolImageContext(ctx context.Context, w io.Writer, src image.Image, o
 	if src == nil {
 		return fmt.Errorf("nil image")
 	}
-	colorMode := strings.ToLower(strings.TrimSpace(opts.ColorMode))
+	colorMode := ImageColorMode(strings.ToLower(strings.TrimSpace(string(opts.ColorMode))))
 	img, err := applyImageColorMode(ctx, src, colorMode)
 	if err != nil {
 		return err
@@ -2025,12 +2157,21 @@ func ProbeSource(ctx context.Context, input *Input, options ProbeOptions) (Sourc
 				}
 				return info, nil
 			}
+			wPx, hPx := jxlInfo.Width, jxlInfo.Height
+			if wPx <= 0 || hPx <= 0 {
+				wPx, hPx = jxlInfo.CodedWidth, jxlInfo.CodedHeight
+				if jxlInfo.Orientation >= jxlgo.OrientationTranspose {
+					wPx, hPx = hPx, wPx
+				}
+			} else if jxlInfo.Orientation >= jxlgo.OrientationTranspose && jxlInfo.CodedWidth > 0 && jxlInfo.CodedHeight > 0 && jxlInfo.CodedWidth != jxlInfo.CodedHeight && wPx == jxlInfo.CodedWidth && hPx == jxlInfo.CodedHeight {
+				wPx, hPx = hPx, wPx
+			}
 			info.Pages = 1
 			info.PageSizes = []PageSizeInfo{{
-				WidthMM:     float64(jxlInfo.Width) * 25.4 / xdpi,
-				HeightMM:    float64(jxlInfo.Height) * 25.4 / ydpi,
-				PixelWidth:  jxlInfo.Width,
-				PixelHeight: jxlInfo.Height,
+				WidthMM:     float64(wPx) * 25.4 / xdpi,
+				HeightMM:    float64(hPx) * 25.4 / ydpi,
+				PixelWidth:  wPx,
+				PixelHeight: hPx,
 			}}
 			return info, nil
 		}
@@ -2126,7 +2267,7 @@ func ProbeSource(ctx context.Context, input *Input, options ProbeOptions) (Sourc
 		}
 		rd, err := pdfgo.NewReaderWithOptions(input, input.Size(), pdfOpts)
 		if err != nil {
-			return SourceInfo{}, err
+			return SourceInfo{}, wrapPDFOpenError(err, len(password) > 0)
 		}
 		defer rd.Close()
 		info.Encrypted = rd.Encryption() != nil
@@ -2268,8 +2409,13 @@ func ProbeSource(ctx context.Context, input *Input, options ProbeOptions) (Sourc
 		return info, ctx.Err()
 	case FormatDOCX, FormatXLSX, FormatPPTX:
 		encInfo, encErr := ooxgo.DetectEncryptionContext(ctx, input, input.Size())
-		if encErr != nil && ctx.Err() != nil {
-			return SourceInfo{}, ctx.Err()
+		if encErr != nil {
+			if ctx.Err() != nil {
+				return SourceInfo{}, ctx.Err()
+			}
+			if errors.Is(encErr, context.Canceled) || errors.Is(encErr, context.DeadlineExceeded) {
+				return SourceInfo{}, encErr
+			}
 		}
 		if encErr == nil && encInfo != nil {
 			info.Encrypted = encInfo.PasswordProtected || encInfo.CertificateProtected
@@ -2376,9 +2522,9 @@ func nestFlatOutlines(flat []OutlineNode) []OutlineNode {
 	return roots
 }
 
-// RenderThumbnail 按需渲染任意文档或图像源指定页的缩略图（PNG字节），供页面编排与可视化切分视图使用
+// RenderThumbnail 按需渲染任意文档或图像源指定页的缩略图，返回PNG字节与固定image/png MIME类型
 // 入参: ctx 取消上下文, input 源输入, pageIndex 零基页码, options 缩略图与解码参数
-// 返回: []byte PNG缩略图字节, string MIME类型, error 渲染或取消错误
+// 返回: []byte PNG缩略图字节, string MIME类型("image/png"), error 渲染或取消错误
 func RenderThumbnail(ctx context.Context, input *Input, pageIndex int, options ThumbOptions) ([]byte, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2441,7 +2587,7 @@ func RenderThumbnail(ctx context.Context, input *Input, pageIndex int, options T
 			rendered = frames[pageIndex].image
 		}
 	} else {
-		rendered, err = renderToolDocumentPageImage(ctx, input, format, pageIndex, 72, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.RendererOptions, options.OOXImport)
+		rendered, err = renderToolDocumentPageImage(ctx, input, format, pageIndex, 72, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, nil, options.ReaderOptions, options.RendererOptions, options.OOXImport)
 		if err != nil {
 			return nil, "", err
 		}
@@ -2458,9 +2604,9 @@ func RenderThumbnail(ctx context.Context, input *Input, pageIndex int, options T
 }
 
 // renderToolDocumentPagesContext 单次打开或转换源文档并复用渲染器按序渲染所选页面，消除多页重复转换开销
-// 入参: ctx 取消上下文, input 源输入, format 规范化文档格式, indices 零基页码列表, dpi 目标DPI, docIdx 文档索引, cred 凭据, pwdUTF8 PDF UTF-8口令, compat 兼容配置, runtime 运行时, readerOpts 附加阅读器选项, rendererOpts 附加渲染器选项, ooxImport Office导入选项, onPage 每页渲染回调
+// 入参: ctx 取消上下文, input 源输入, format 规范化文档格式, indices 零基页码列表, dpi 目标DPI, docIdx 文档索引, cred 凭据, pwdUTF8 PDF UTF-8口令, compat 兼容配置, runtime 运行时, backends 可选渲染后端, readerOpts 附加阅读器选项, rendererOpts 附加渲染器选项, ooxImport Office导入选项, onPage 每页渲染回调
 // 返回: error 渲染、回调或取消错误
-func renderToolDocumentPagesContext(ctx context.Context, input *Input, format string, indices []int, dpi float64, docIdx int, cred *Credentials, pwdUTF8 bool, compat CompatibilityOptions, runtime *Runtime, readerOpts []ReaderOption, rendererOpts []RendererOption, ooxImport OOXImportOptions, onPage func(pos, pageIndex int, img image.Image) error) error {
+func renderToolDocumentPagesContext(ctx context.Context, input *Input, format string, indices []int, dpi float64, docIdx int, cred *Credentials, pwdUTF8 bool, compat CompatibilityOptions, runtime *Runtime, backends *RenderBackends, readerOpts []ReaderOption, rendererOpts []RendererOption, ooxImport OOXImportOptions, onPage func(pos, pageIndex int, img image.Image) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -2487,7 +2633,7 @@ func renderToolDocumentPagesContext(ctx context.Context, input *Input, format st
 		}
 		rd, err := pdfgo.NewReaderWithOptions(input, input.Size(), pdfOpts)
 		if err != nil {
-			return err
+			return wrapPDFOpenError(err, len(password) > 0)
 		}
 		defer rd.Close()
 		var pages []*pdfgo.Page
@@ -2527,8 +2673,11 @@ func renderToolDocumentPagesContext(ctx context.Context, input *Input, format st
 			return err
 		}
 		defer rd.Close()
-		renOpts := make([]RendererOption, 0, len(rendererOpts)+1)
+		renOpts := make([]RendererOption, 0, len(rendererOpts)+2)
 		renOpts = append(renOpts, rendererOpts...)
+		if backends != nil {
+			renOpts = append(renOpts, WithRenderBackends(*backends))
+		}
 		renOpts = append(renOpts, WithDPI(dpi))
 		ren := NewRenderer(rd, renOpts...)
 		defer ren.Close()
@@ -2571,6 +2720,7 @@ func renderToolDocumentPagesContext(ctx context.Context, input *Input, format st
 		PasswordUTF8:    pwdUTF8,
 		Compatibility:   effCompat,
 		OOXImport:       ooxImport,
+		Backends:        backends,
 		ReaderOptions:   readerOpts,
 		RendererOptions: rendererOpts,
 	}
@@ -2587,8 +2737,11 @@ func renderToolDocumentPagesContext(ctx context.Context, input *Input, format st
 		return err
 	}
 	defer rd.Close()
-	renOpts := make([]RendererOption, 0, len(rendererOpts)+1)
+	renOpts := make([]RendererOption, 0, len(rendererOpts)+2)
 	renOpts = append(renOpts, rendererOpts...)
+	if backends != nil {
+		renOpts = append(renOpts, WithRenderBackends(*backends))
+	}
 	renOpts = append(renOpts, WithDPI(dpi))
 	ren := NewRenderer(rd, renOpts...)
 	defer ren.Close()
@@ -2608,11 +2761,11 @@ func renderToolDocumentPagesContext(ctx context.Context, input *Input, format st
 }
 
 // renderToolDocumentPageImage 将文档源指定页按目标DPI渲染为像素图像，支持OFD/PDF/XPS/Office全格式
-// 入参: ctx 取消上下文, input 源输入, format 规范化文档格式, pageIndex 零基页码, dpi 目标DPI, docIdx 文档索引, cred 凭据, pwdUTF8 PDF UTF-8口令, compat 兼容配置, runtime 运行时, readerOpts 附加阅读器选项, rendererOpts 附加渲染器选项, ooxImport Office导入选项
+// 入参: ctx 取消上下文, input 源输入, format 规范化文档格式, pageIndex 零基页码, dpi 目标DPI, docIdx 文档索引, cred 凭据, pwdUTF8 PDF UTF-8口令, compat 兼容配置, runtime 运行时, backends 可选渲染后端, readerOpts 附加阅读器选项, rendererOpts 附加渲染器选项, ooxImport Office导入选项
 // 返回: image.Image 渲染像素图像, error 渲染或取消错误
-func renderToolDocumentPageImage(ctx context.Context, input *Input, format string, pageIndex int, dpi float64, docIdx int, cred *Credentials, pwdUTF8 bool, compat CompatibilityOptions, runtime *Runtime, readerOpts []ReaderOption, rendererOpts []RendererOption, ooxImport OOXImportOptions) (image.Image, error) {
+func renderToolDocumentPageImage(ctx context.Context, input *Input, format string, pageIndex int, dpi float64, docIdx int, cred *Credentials, pwdUTF8 bool, compat CompatibilityOptions, runtime *Runtime, backends *RenderBackends, readerOpts []ReaderOption, rendererOpts []RendererOption, ooxImport OOXImportOptions) (image.Image, error) {
 	var result image.Image
-	err := renderToolDocumentPagesContext(ctx, input, format, []int{pageIndex}, dpi, docIdx, cred, pwdUTF8, compat, runtime, readerOpts, rendererOpts, ooxImport, func(_, _ int, img image.Image) error {
+	err := renderToolDocumentPagesContext(ctx, input, format, []int{pageIndex}, dpi, docIdx, cred, pwdUTF8, compat, runtime, backends, readerOpts, rendererOpts, ooxImport, func(_, _ int, img image.Image) error {
 		result = img
 		return nil
 	})
@@ -2623,15 +2776,12 @@ func renderToolDocumentPageImage(ctx context.Context, input *Input, format strin
 // 入参: ext 原始扩展名
 // 返回: bool 是否为已知后缀
 func isKnownToolFileExtension(ext string) bool {
-	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ext)), ".")
-	switch s {
-	case "ofd", "pdf", "xps", "oxps", "openxps",
-		"docx", "docm", "dotx", "dotm",
-		"xlsx", "xlsm", "xltx", "xltm",
-		"pptx", "pptm", "potx", "potm", "ppsx", "ppsm",
-		"html", "htm", "txt", "zip",
-		"png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff", "svg",
-		"jb2", "jbig2", "gbig2", "jp2", "j2k", "jpx", "j2c", "jxl", "jxr", "wdp", "hdp":
+	switch NormalizeFormat(ext) {
+	case FormatOFD, FormatPDF, FormatXPS, FormatOXPS,
+		FormatDOCX, FormatXLSX, FormatPPTX,
+		FormatHTML, FormatTXT, "zip",
+		FormatPNG, FormatJPG, FormatBMP, FormatGIF, FormatWebP, FormatTIFF, FormatSVG,
+		FormatJB2, FormatJP2, FormatJXL, FormatJXR:
 		return true
 	default:
 		return false
@@ -2735,6 +2885,27 @@ func Merge(ctx context.Context, items []MergeItem, output io.Writer, options Mer
 	if len(options.OutputPassword) > 0 && !formatSupportsPasswordEncryption(outFmt) {
 		return MergeReport{}, fmt.Errorf("output format %s does not support encryption: %w", outFmt, ErrEncryptionPolicyRequired)
 	}
+	if options.FontMode > FontExternal || (options.FontMode != FontKeep && outFmt != FormatOFD) {
+		return MergeReport{}, fmt.Errorf("font processing requires OFD output with a valid mode")
+	}
+	structure := MergeStructure(strings.ToLower(strings.TrimSpace(string(options.Structure))))
+	switch structure {
+	case "", MergeStructureSingle:
+	case MergeStructureMulti:
+		if outFmt != FormatOFD {
+			return MergeReport{}, fmt.Errorf("multi-document merge structure requires OFD output")
+		}
+	default:
+		return MergeReport{}, fmt.Errorf("unsupported merge structure %q", options.Structure)
+	}
+	outlineMode := MergeOutlineMode(strings.ToLower(strings.TrimSpace(string(options.OutlineMode))))
+	switch outlineMode {
+	case "", MergeOutlineFilename, MergeOutlineKeep, MergeOutlineNone:
+	default:
+		return MergeReport{}, fmt.Errorf("unsupported merge outline mode %q", options.OutlineMode)
+	}
+	options.Structure = structure
+	options.OutlineMode = outlineMode
 	if err := options.Compression.Validate(); err != nil {
 		return MergeReport{}, err
 	}
@@ -2776,7 +2947,7 @@ func Merge(ctx context.Context, items []MergeItem, output io.Writer, options Mer
 	if err := emitProgress("open", 0, len(items)); err != nil {
 		return MergeReport{}, err
 	}
-	if strings.EqualFold(strings.TrimSpace(options.Structure), MergeStructureMulti) && outFmt == FormatOFD {
+	if options.Structure == MergeStructureMulti && outFmt == FormatOFD {
 		return mergeMultiDocOFD(ctx, items, output, options, emitProgress)
 	}
 	sources := make([]*preparedMergeSource, len(items))
@@ -2806,7 +2977,7 @@ func Merge(ctx context.Context, items []MergeItem, output io.Writer, options Mer
 		return MergeReport{}, fmt.Errorf("no pages selected for merge")
 	}
 	if isMultiPageToolImageFormat(outFmt) {
-		return mergeToMultiPageImage(ctx, outFmt, sources, plan, output, options, emitProgress)
+		return mergeToMultiPageImage(ctx, outFmt, sources, plan, sourceFirstPage, sourcePageMap, output, options, emitProgress)
 	}
 	if err := emitProgress("pages", 0, len(plan)); err != nil {
 		return MergeReport{}, err
@@ -2876,16 +3047,7 @@ func newMergeToolEditor(options MergeOptions) *Editor {
 	if options.Backends != nil {
 		ed.SetRenderBackends(*options.Backends)
 	}
-	if len(options.RendererOptions) > 0 {
-		cfgRen := NewRenderer(&Reader{runtime: options.Runtime}, options.RendererOptions...)
-		if len(cfgRen.fontDirs) > 0 {
-			ed.SetFontDirs(cfgRen.fontDirs...)
-		}
-		if len(cfgRen.fontFS) > 0 {
-			ed.SetFontFS(cfgRen.fontFS...)
-		}
-		_ = cfgRen.Close()
-	}
+	applyToolEditorRendererOptions(ed, options.Runtime, options.RendererOptions)
 	return ed
 }
 
@@ -2963,7 +3125,7 @@ func buildMergeDocEditor(ctx context.Context, sources []*preparedMergeSource, pl
 // 入参: item 单个合并项, options 全局合并选项
 // 返回: bool 是否可直接整包导入
 func canDirectImportMultiOFDItem(item MergeItem, options MergeOptions) bool {
-	if len(options.PagePlan) > 0 || len(item.Pages) > 0 {
+	if len(options.PagePlan) > 0 || item.Pages != nil {
 		return false
 	}
 	trimmedRange := strings.TrimSpace(item.PageRange)
@@ -2973,7 +3135,7 @@ func canDirectImportMultiOFDItem(item MergeItem, options MergeOptions) bool {
 	if normalizeRotationDegrees(item.Rotate) != 0 {
 		return false
 	}
-	preset := strings.ToLower(strings.TrimSpace(options.Paper.Preset))
+	preset := PaperPreset(strings.ToLower(strings.TrimSpace(string(options.Paper.Preset))))
 	if preset != "" && preset != PaperKeep && preset != PaperImage {
 		return false
 	}
@@ -3119,18 +3281,47 @@ func mergeMultiDocOFD(ctx context.Context, items []MergeItem, output io.Writer, 
 					_ = rd.Close()
 					return MergeReport{}, ErrEncryptionPolicyRequired
 				}
+				startDoc := 0
 				if ed == nil {
 					firstEd, eErr := rd.EditorContext(ctx)
 					_ = rd.Close()
 					if eErr != nil {
 						return MergeReport{}, fmt.Errorf("merge document %d: %w", i+1, eErr)
 					}
+					if options.Runtime != nil {
+						firstEd.SetRuntime(options.Runtime)
+					}
+					if options.Compatibility != (CompatibilityOptions{}) {
+						firstEd.SetCompatibility(options.Compatibility)
+					}
+					if options.Backends != nil {
+						firstEd.SetRenderBackends(*options.Backends)
+					}
+					applyToolEditorRendererOptions(firstEd, options.Runtime, options.RendererOptions)
 					ed = firstEd
 				} else {
-					_, impErr := ed.ImportDocumentsContext(ctx, rd, nil, ed.DocumentCount(), DocumentImportOptions{AllowDecrypted: allowDecrypted})
+					startDoc = ed.DocumentCount()
+					_, impErr := ed.ImportDocumentsContext(ctx, rd, nil, startDoc, DocumentImportOptions{AllowDecrypted: allowDecrypted})
 					_ = rd.Close()
 					if impErr != nil {
 						return MergeReport{}, fmt.Errorf("merge document %d: %w", i+1, impErr)
+					}
+				}
+				if options.OutlineMode == MergeOutlineNone || options.OutlineMode == MergeOutlineFilename {
+					stem := sanitizeToolFileStem(item.Name, "document")
+					for d := startDoc; d < ed.DocumentCount(); d++ {
+						if err := ed.SelectDocumentContext(ctx, d); err != nil {
+							return MergeReport{}, err
+						}
+						if options.OutlineMode == MergeOutlineNone {
+							if err := ed.SetOutlines(nil); err != nil {
+								return MergeReport{}, err
+							}
+						} else if ed.PageCount() > 0 {
+							if err := ed.SetOutlines([]OutlineInfo{{Title: stem, Page: 1, Expanded: true}}); err != nil {
+								return MergeReport{}, err
+							}
+						}
 					}
 				}
 				if err := emitProgress("pages", i+1, len(items)); err != nil {
@@ -3302,7 +3493,7 @@ func prepareMergeSource(ctx context.Context, item MergeItem, options MergeOption
 			}
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(options.OutlineMode), MergeOutlineKeep) {
+	if MergeOutlineMode(strings.ToLower(strings.TrimSpace(string(options.OutlineMode)))) == MergeOutlineKeep {
 		probeInfo, pErr := ProbeSource(ctx, item.Input, ProbeOptions{
 			InputFormat:   format,
 			Credentials:   item.Credentials,
@@ -3419,30 +3610,15 @@ func buildEffectiveMergePlan(items []MergeItem, sources []*preparedMergeSource, 
 		if total <= 0 {
 			continue
 		}
-		var pageIndexes []int
-		switch {
-		case len(item.Pages) > 0:
-			pageIndexes = slices.Clone(item.Pages)
-		case strings.TrimSpace(item.PageRange) != "" && strings.TrimSpace(item.PageRange) != "全部":
-			parsed, err := ParsePageRange(item.PageRange, total)
-			if err != nil {
-				return nil, nil, nil, fmt.Errorf("merge item %d page range: %w", i+1, err)
-			}
-			pageIndexes = parsed
-		default:
-			pageIndexes = make([]int, total)
-			for p := range total {
-				pageIndexes[p] = p
-			}
+		pageIndexes, idxErr := resolveItemPageIndices(item.Pages, item.PageRange, total)
+		if idxErr != nil {
+			return nil, nil, nil, fmt.Errorf("merge item %d page range: %w", i+1, idxErr)
 		}
 		if len(pageIndexes) == 0 {
 			continue
 		}
 		rot := normalizeRotationDegrees(item.Rotate)
 		for _, pi := range pageIndexes {
-			if pi < 0 || pi >= total {
-				return nil, nil, nil, fmt.Errorf("merge item %d page %d out of range (%d)", i+1, pi+1, total)
-			}
 			recordMapping(i, pi, len(plan)+1)
 			plan = append(plan, MergePageSpec{ItemIndex: i, PageIndex: pi, Rotate: rot})
 		}
@@ -3609,14 +3785,15 @@ func appendMergeDocumentPage(ctx context.Context, ed *Editor, src *preparedMerge
 			if err := ed.ResizePagesContext(ctx, []int{targetIdx}, targetW, targetH); err != nil {
 				return 0, 0, err
 			}
-			pw, ph = targetW, targetH
 		}
+		newBox := editorPageBoxRect(ed, targetIdx)
+		pw, ph = newBox.W, newBox.H
 		margin := max(0, paper.Margin)
 		availW := max(1.0, pw-2*margin)
 		availH := max(1.0, ph-2*margin)
 		scale := min(availW/max(origW, 1), availH/max(origH, 1))
-		tx := (pw-origW*scale)/2 - origBox.X*scale
-		ty := (ph-origH*scale)/2 - origBox.Y*scale
+		tx := newBox.X + (pw-origW*scale)/2 - origBox.X*scale
+		ty := newBox.Y + (ph-origH*scale)/2 - origBox.Y*scale
 		if math.Abs(scale-1) > 1e-4 || math.Abs(tx) > 1e-4 || math.Abs(ty) > 1e-4 {
 			mat := Matrix{a: scale, d: scale, e: tx, f: ty}
 			destTargets := make(map[string]Matrix)
@@ -3648,9 +3825,9 @@ func editorPageBoxRect(ed *Editor, pageIdx int) Box {
 // applyMergeOutlines 根据目录策略为合并后文档写入按文件名生成或按入选页精确重映射的目录树
 // 入参: ed 目标编辑器, sources 来源列表, firstPageByItem 各来源首个输出页(1基), pageMapByItem 各来源页码到输出页码映射(均1基), mode 目录策略
 // 返回: error 设置目录错误
-func applyMergeOutlines(ed *Editor, sources []*preparedMergeSource, firstPageByItem map[int]int, pageMapByItem map[int]map[int]int, mode string) error {
+func applyMergeOutlines(ed *Editor, sources []*preparedMergeSource, firstPageByItem map[int]int, pageMapByItem map[int]map[int]int, mode MergeOutlineMode) error {
 	maxPage := ed.PageCount()
-	switch strings.ToLower(strings.TrimSpace(mode)) {
+	switch MergeOutlineMode(strings.ToLower(strings.TrimSpace(string(mode)))) {
 	case MergeOutlineNone:
 		return nil
 	case MergeOutlineKeep:
@@ -3723,19 +3900,63 @@ func remapToolOutlines(nodes []OutlineNode, pageMap map[int]int, maxPage int) []
 	return out
 }
 
-// resolveToolPageNumberFont 为合并连续页码选取文档已有字体或跨平台可用的安全回退字体
+// fontMetricsCoversPageNumbers 校验字体度量是否完整覆盖页码常用字符集"0123456789/ "
+// 入参: metrics 字体度量接口
+// 返回: bool 是否全部包含有效字形
+func fontMetricsCoversPageNumbers(metrics FontMetrics) bool {
+	if metrics == nil || metrics.UnitsPerEm() == 0 {
+		return false
+	}
+	for _, r := range "0123456789/ " {
+		if metrics.GlyphIndex(r) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveToolPageNumberFont 为合并连续页码选取覆盖"0123456789/ "全部字形的文档已有字体或跨平台安全回退字体
 // 入参: ed 目标编辑器
 // 返回: string 可用字体资源标识, error 字体解析错误
 func resolveToolPageNumberFont(ed *Editor) (string, error) {
-	if existing := ed.defaultHeaderFooterFont(); existing != "" {
-		if _, err := ed.editorFont(existing); err == nil {
-			return existing, nil
+	seenIDs := make(map[string]bool)
+	checkDocFont := func(id string) bool {
+		key := editorResourceID(id)
+		if id == "" || seenIDs[key] {
+			return false
+		}
+		seenIDs[key] = true
+		metrics, err := ed.editorFont(id)
+		return err == nil && fontMetricsCoversPageNumbers(metrics)
+	}
+	for _, res := range ed.resources {
+		if res.font != nil && checkDocFont(res.font.ID) {
+			return res.font.ID, nil
+		}
+	}
+	if ed.source != nil && ed.source.reader != nil {
+		if fonts, err := ed.source.reader.DocumentFonts(); err == nil {
+			for _, f := range fonts {
+				if checkDocFont(f.ID) {
+					return f.ID, nil
+				}
+			}
 		}
 	}
 	candidates := []string{
 		"SimSun", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC",
 		"Noto Sans", "DejaVu Sans", "Liberation Sans", "Helvetica",
 		"Arial", "Times New Roman", "Segoe UI",
+	}
+	checkResolved := func(ren *Renderer, resolved ResolvedFont) bool {
+		if resolved.lazyMetrics != nil {
+			return fontMetricsCoversPageNumbers(resolved.lazyMetrics)
+		}
+		if len(resolved.Data) == 0 {
+			return false
+		}
+		metrics, err := ren.preparedMetrics(&PreparedFont{ResolvedFont: resolved})
+		return err == nil && fontMetricsCoversPageNumbers(metrics)
 	}
 	for _, name := range candidates {
 		probeReader := &Reader{
@@ -3744,9 +3965,10 @@ func resolveToolPageNumberFont(ed *Editor) (string, error) {
 			fontCache:         map[string]*Font{"1": {ID: "1", FontName: name, FamilyName: name}},
 		}
 		ren := ed.newRenderer(probeReader)
-		_, err := ren.ResolveFont("1", true)
+		resolved, err := ren.ResolveFont("1", true)
+		ok := err == nil && checkResolved(ren, resolved)
 		_ = ren.Close()
-		if err == nil {
+		if ok {
 			return ed.AddExternalFont(name)
 		}
 	}
@@ -3757,8 +3979,9 @@ func resolveToolPageNumberFont(ed *Editor) (string, error) {
 	}
 	ren := ed.newRenderer(probeReader)
 	resolved, err := ren.ResolveFont("1", false)
+	ok := err == nil && len(resolved.Data) > 0 && checkResolved(ren, resolved)
 	_ = ren.Close()
-	if err == nil && len(resolved.Data) > 0 {
+	if ok {
 		fontName := strings.TrimSpace(resolved.Source)
 		fontIndex := 0
 		if resolved.Face != nil {
@@ -3812,9 +4035,9 @@ func applyMergeContinuousPageNumbers(ctx context.Context, ed *Editor, pageStart,
 }
 
 // mergeToMultiPageImage 将合并页面编排结果渲染并编码为标准多页TIFF、多页JPEG XR或多页JBIG2文件
-// 入参: ctx 取消上下文, outFmt 目标多页图像格式, sources 来源列表, plan 逐页计划, output 目标输出流, options 合并选项, emitProgress 进度回调
+// 入参: ctx 取消上下文, outFmt 目标多页图像格式, sources 来源列表, plan 逐页计划, sourceFirstPage 来源首输出页映射, sourcePageMap 来源页码映射, output 目标输出流, options 合并选项, emitProgress 进度回调
 // 返回: MergeReport 合并报告, error 渲染或编码错误
-func mergeToMultiPageImage(ctx context.Context, outFmt string, sources []*preparedMergeSource, plan []MergePageSpec, output io.Writer, options MergeOptions, emitProgress func(string, int, int) error) (MergeReport, error) {
+func mergeToMultiPageImage(ctx context.Context, outFmt string, sources []*preparedMergeSource, plan []MergePageSpec, sourceFirstPage map[int]int, sourcePageMap map[int]map[int]int, output io.Writer, options MergeOptions, emitProgress func(string, int, int) error) (MergeReport, error) {
 	if err := validateToolPaperOptions(options.Paper); err != nil {
 		return MergeReport{}, err
 	}
@@ -3826,82 +4049,128 @@ func mergeToMultiPageImage(ctx context.Context, outFmt string, sources []*prepar
 		dpi = 150
 	}
 	pages := make([]image.Image, 0, len(plan))
-	lastW, lastH := 210.0, 297.0
-	for i, sp := range plan {
-		if err := ctx.Err(); err != nil {
+	if options.ContinuousPageNumbers {
+		ed, err := buildMergeDocEditor(ctx, sources, plan, sourceFirstPage, sourcePageMap, "", options, nil)
+		if err != nil {
 			return MergeReport{}, err
 		}
-		if sp.Blank {
-			bw, bh := sp.WidthMM, sp.HeightMM
-			if bw <= 0 || bh <= 0 {
-				bw, bh = lastW, lastH
+		defer ed.Close()
+		if err := applyMergeContinuousPageNumbers(ctx, ed, 1, 0); err != nil {
+			return MergeReport{}, err
+		}
+		var ofdBuf bytes.Buffer
+		if _, err := ed.WriteToWithOptions(ctx, &ofdBuf, WriteOptions{Format: FormatOFD, AllowDecrypted: true}); err != nil {
+			return MergeReport{}, err
+		}
+		in, err := toolBytesInput(ofdBuf.Bytes())
+		if err != nil {
+			return MergeReport{}, err
+		}
+		defer in.Close()
+		rd, err := NewReaderContext(ctx, in, WithRuntime(options.Runtime), WithCompatibility(options.Compatibility))
+		if err != nil {
+			return MergeReport{}, err
+		}
+		defer rd.Close()
+		renOpts := make([]RendererOption, 0, len(options.RendererOptions)+2)
+		renOpts = append(renOpts, options.RendererOptions...)
+		if options.Backends != nil {
+			renOpts = append(renOpts, WithRenderBackends(*options.Backends))
+		}
+		renOpts = append(renOpts, WithDPI(dpi))
+		ren := NewRenderer(rd, renOpts...)
+		defer ren.Close()
+		for i := range ed.PageCount() {
+			if err := ctx.Err(); err != nil {
+				return MergeReport{}, err
 			}
-			bw, bh, _ = resolveToolPaperMM(options.Paper, bw, bh)
-			wPx := max(1, int(math.Round(bw*dpi/25.4)))
-			hPx := max(1, int(math.Round(bh*dpi/25.4)))
-			blank := image.NewRGBA(image.Rect(0, 0, wPx, hPx))
-			for p := 0; p < len(blank.Pix); p++ {
-				blank.Pix[p] = 255
-			}
-			pages = append(pages, blank)
-			lastW, lastH = bw, bh
-		} else {
-			src := sources[sp.ItemIndex]
-			deg := normalizeRotationDegrees(sp.Rotate)
-			var img image.Image
-			var err error
-			if src.isImage {
-				img, err = rotateImagePixelsContext(ctx, src.frames[sp.PageIndex].image, deg)
-				if err != nil {
-					return MergeReport{}, err
-				}
-				lastW, lastH = toolImagePageSizeMM(src.frames[sp.PageIndex], dpi)
-				if deg == 90 || deg == 270 {
-					lastW, lastH = lastH, lastW
-				}
-			} else {
-				ren, rErr := src.ensureOFDRenderer(ctx, options.Runtime, options.Compatibility, dpi)
-				if rErr != nil {
-					return MergeReport{}, rErr
-				}
-				rendered, rErr := ren.RenderPageToImageContext(ctx, sp.PageIndex)
-				if rErr != nil {
-					return MergeReport{}, rErr
-				}
-				img, err = rotateImagePixelsContext(ctx, rendered, deg)
-				if err != nil {
-					return MergeReport{}, err
-				}
-				b := img.Bounds().Size()
-				lastW, lastH = float64(b.X)*25.4/dpi, float64(b.Y)*25.4/dpi
-			}
-			if pw, ph, fixed := resolveToolPaperMM(options.Paper, lastW, lastH); fixed {
-				wPx := max(1, int(math.Round(pw*dpi/25.4)))
-				hPx := max(1, int(math.Round(ph*dpi/25.4)))
-				marginPx := max(0, int(math.Round(max(0, options.Paper.Margin)*dpi/25.4)))
-				availW := max(1, wPx-2*marginPx)
-				availH := max(1, hPx-2*marginPx)
-				srcSz := img.Bounds().Size()
-				scale := min(float64(availW)/float64(max(1, srcSz.X)), float64(availH)/float64(max(1, srcSz.Y)))
-				dstW := max(1, int(math.Round(float64(srcSz.X)*scale)))
-				dstH := max(1, int(math.Round(float64(srcSz.Y)*scale)))
-				scaledImg, sErr := gfxgo.ResizeImageContext(ctx, img, dstW, dstH, gfxgo.FilterBilinear)
-				if sErr != nil {
-					return MergeReport{}, sErr
-				}
-				canvas := image.NewRGBA(image.Rect(0, 0, wPx, hPx))
-				for p := 0; p < len(canvas.Pix); p++ {
-					canvas.Pix[p] = 255
-				}
-				ox, oy := (wPx-dstW)/2, (hPx-dstH)/2
-				draw.Draw(canvas, image.Rect(ox, oy, ox+dstW, oy+dstH), scaledImg, scaledImg.Bounds().Min, draw.Over)
-				img = canvas
-				lastW, lastH = pw, ph
+			img, rErr := ren.RenderPageToImageContext(ctx, i)
+			if rErr != nil {
+				return MergeReport{}, rErr
 			}
 			pages = append(pages, img)
+			if err := emitProgress("pages", i+1, len(plan)); err != nil {
+				return MergeReport{}, err
+			}
 		}
-		if err := emitProgress("pages", i+1, len(plan)); err != nil {
-			return MergeReport{}, err
+	} else {
+		lastW, lastH := 210.0, 297.0
+		for i, sp := range plan {
+			if err := ctx.Err(); err != nil {
+				return MergeReport{}, err
+			}
+			if sp.Blank {
+				bw, bh := sp.WidthMM, sp.HeightMM
+				if bw <= 0 || bh <= 0 {
+					bw, bh = lastW, lastH
+				}
+				bw, bh, _ = resolveToolPaperMM(options.Paper, bw, bh)
+				wPx := max(1, int(math.Round(bw*dpi/25.4)))
+				hPx := max(1, int(math.Round(bh*dpi/25.4)))
+				blank := image.NewRGBA(image.Rect(0, 0, wPx, hPx))
+				for p := 0; p < len(blank.Pix); p++ {
+					blank.Pix[p] = 255
+				}
+				pages = append(pages, blank)
+				lastW, lastH = bw, bh
+			} else {
+				src := sources[sp.ItemIndex]
+				deg := normalizeRotationDegrees(sp.Rotate)
+				var img image.Image
+				var err error
+				if src.isImage {
+					img, err = rotateImagePixelsContext(ctx, src.frames[sp.PageIndex].image, deg)
+					if err != nil {
+						return MergeReport{}, err
+					}
+					lastW, lastH = toolImagePageSizeMM(src.frames[sp.PageIndex], dpi)
+					if deg == 90 || deg == 270 {
+						lastW, lastH = lastH, lastW
+					}
+				} else {
+					ren, rErr := src.ensureOFDRenderer(ctx, options.Runtime, options.Compatibility, dpi, options.Backends, options.RendererOptions)
+					if rErr != nil {
+						return MergeReport{}, rErr
+					}
+					rendered, rErr := ren.RenderPageToImageContext(ctx, sp.PageIndex)
+					if rErr != nil {
+						return MergeReport{}, rErr
+					}
+					img, err = rotateImagePixelsContext(ctx, rendered, deg)
+					if err != nil {
+						return MergeReport{}, err
+					}
+					b := img.Bounds().Size()
+					lastW, lastH = float64(b.X)*25.4/dpi, float64(b.Y)*25.4/dpi
+				}
+				if pw, ph, fixed := resolveToolPaperMM(options.Paper, lastW, lastH); fixed {
+					wPx := max(1, int(math.Round(pw*dpi/25.4)))
+					hPx := max(1, int(math.Round(ph*dpi/25.4)))
+					marginPx := max(0, int(math.Round(max(0, options.Paper.Margin)*dpi/25.4)))
+					availW := max(1, wPx-2*marginPx)
+					availH := max(1, hPx-2*marginPx)
+					srcSz := img.Bounds().Size()
+					scale := min(float64(availW)/float64(max(1, srcSz.X)), float64(availH)/float64(max(1, srcSz.Y)))
+					dstW := max(1, int(math.Round(float64(srcSz.X)*scale)))
+					dstH := max(1, int(math.Round(float64(srcSz.Y)*scale)))
+					scaledImg, sErr := gfxgo.ResizeImageContext(ctx, img, dstW, dstH, gfxgo.FilterBilinear)
+					if sErr != nil {
+						return MergeReport{}, sErr
+					}
+					canvas := image.NewRGBA(image.Rect(0, 0, wPx, hPx))
+					for p := 0; p < len(canvas.Pix); p++ {
+						canvas.Pix[p] = 255
+					}
+					ox, oy := (wPx-dstW)/2, (hPx-dstH)/2
+					draw.Draw(canvas, image.Rect(ox, oy, ox+dstW, oy+dstH), scaledImg, scaledImg.Bounds().Min, draw.Over)
+					img = canvas
+					lastW, lastH = pw, ph
+				}
+				pages = append(pages, img)
+			}
+			if err := emitProgress("pages", i+1, len(plan)); err != nil {
+				return MergeReport{}, err
+			}
 		}
 	}
 	if err := emitProgress("write", 0, 1); err != nil {
@@ -3969,6 +4238,32 @@ func PlanSplit(ctx context.Context, input *Input, options SplitOptions) ([]Split
 	return planSplitFromInfo(info, options)
 }
 
+// resolveSplitOutputFormat 解析拆分目标输出格式，空值或same沿用源格式且将不支持编码的SVG/GIF/WebP回退为PNG
+// 入参: info 源文件元信息, raw 原始输出格式配置
+// 返回: string 规范化输出格式标识
+func resolveSplitOutputFormat(info SourceInfo, raw string) string {
+	outFmt := NormalizeFormat(raw)
+	if outFmt == "" || outFmt == "same" {
+		if info.IsImage && (info.Format == FormatWebP || info.Format == FormatGIF || info.Format == FormatSVG) {
+			return FormatPNG
+		}
+		return info.Format
+	}
+	return outFmt
+}
+
+// validateSplitTilePreset 校验按幅面切分预设枚举是否合法
+// 入参: preset 切分预设
+// 返回: error 非法预设错误
+func validateSplitTilePreset(preset SplitTilePreset) error {
+	switch SplitTilePreset(strings.ToLower(strings.TrimSpace(string(preset)))) {
+	case "", SplitTile2x1, SplitTile1x2, SplitTile2x2, SplitTile3x3, SplitTileA4, SplitTileA3, "spread", "double":
+		return nil
+	default:
+		return fmt.Errorf("unsupported split tile preset %q", preset)
+	}
+}
+
 // planSplitFromInfo 基于已探测源文件元信息生成分卷计划
 // 入参: info 源文件元信息, options 拆分配置
 // 返回: []SplitPlan 分卷计划, error 校验错误
@@ -3982,7 +4277,7 @@ func planSplitFromInfo(info SourceInfo, options SplitOptions) ([]SplitPlan, erro
 	if err := options.Compression.Validate(); err != nil {
 		return nil, err
 	}
-	mode := strings.ToLower(strings.TrimSpace(options.Mode))
+	mode := SplitMode(strings.ToLower(strings.TrimSpace(string(options.Mode))))
 	if mode == "" {
 		if len(options.Groups) > 0 || len(options.Ranges) > 0 || strings.TrimSpace(options.RangeExpr) != "" {
 			mode = SplitModeRanges
@@ -4003,6 +4298,9 @@ func planSplitFromInfo(info SourceInfo, options SplitOptions) ([]SplitPlan, erro
 	var plans []SplitPlan
 	switch mode {
 	case SplitModeDocs:
+		if info.IsImage {
+			return nil, fmt.Errorf("split mode docs is not supported for image input")
+		}
 		docCount := max(1, info.DocumentCount)
 		for d := range docCount {
 			title := fmt.Sprintf("文档%02d", d+1)
@@ -4015,9 +4313,34 @@ func planSplitFromInfo(info SourceInfo, options SplitOptions) ([]SplitPlan, erro
 			})
 		}
 	case SplitModeTile:
-		cols, rows := resolveSplitTileGrid(info, options)
+		if err := validateSplitTilePreset(options.TilePreset); err != nil {
+			return nil, err
+		}
+		outFmt := resolveSplitOutputFormat(info, options.OutputFormat)
+		if !isToolImageFormat(outFmt) {
+			totalTiles := 0
+			allPages := make([]int, totalPages)
+			for p := range totalPages {
+				allPages[p] = p
+				cols, rows := resolveSplitTileGridForPage(info, p, options)
+				totalTiles += cols * rows
+			}
+			rangeText := "1"
+			if totalTiles > 1 {
+				rangeText = fmt.Sprintf("1-%d", totalTiles)
+			}
+			plans = append(plans, SplitPlan{
+				Index:          0,
+				Title:          "切页",
+				Pages:          allPages,
+				RangeText:      rangeText,
+				EstimatedBytes: max(int64(1), info.Bytes),
+			})
+			break
+		}
 		seq := 0
 		for p := range totalPages {
+			cols, rows := resolveSplitTileGridForPage(info, p, options)
 			for r := range rows {
 				for c := range cols {
 					title := fmt.Sprintf("切块%02d", seq+1)
@@ -4128,14 +4451,7 @@ func planSplitFromInfo(info SourceInfo, options SplitOptions) ([]SplitPlan, erro
 		if limit <= 0 {
 			limit = 10 << 20
 		}
-		outFmt := NormalizeFormat(options.OutputFormat)
-		if outFmt == "" || outFmt == "same" {
-			if info.IsImage && (info.Format == FormatWebP || info.Format == FormatGIF) {
-				outFmt = FormatPNG
-			} else {
-				outFmt = info.Format
-			}
-		}
+		outFmt := resolveSplitOutputFormat(info, options.OutputFormat)
 		estPerPart := max(1, int(limit/max(int64(1), avgPageBytes)))
 		if isToolImageFormat(outFmt) && !isMultiPageToolImageFormat(outFmt) {
 			estPerPart = 1
@@ -4202,27 +4518,40 @@ func planSplitFromInfo(info SourceInfo, options SplitOptions) ([]SplitPlan, erro
 	return plans, nil
 }
 
-// resolveSplitTileGrid 根据按幅面切分预设或自定义行列计算最终切分网格(cols, rows)
+// resolveSplitTileGrid 根据按幅面切分预设或自定义行列计算首页切分网格(cols, rows)
 // 入参: info 源文件元信息, options 拆分配置
 // 返回: int 列数, int 行数
 func resolveSplitTileGrid(info SourceInfo, options SplitOptions) (int, int) {
-	preset := strings.ToLower(strings.TrimSpace(options.TilePreset))
+	return resolveSplitTileGridForPage(info, 0, options)
+}
+
+// resolveSplitTileGridForPage 根据指定页物理尺寸与按幅面切分预设或自定义行列计算切分网格(cols, rows)
+// 入参: info 源文件元信息, pageIdx 零基页码, options 拆分配置
+// 返回: int 列数, int 行数
+func resolveSplitTileGridForPage(info SourceInfo, pageIdx int, options SplitOptions) (int, int) {
+	preset := SplitTilePreset(strings.ToLower(strings.TrimSpace(string(options.TilePreset))))
 	switch preset {
-	case "2x1", "spread", "double":
+	case SplitTile2x1, "spread", "double":
 		return 2, 1
-	case "1x2":
+	case SplitTile1x2:
 		return 1, 2
-	case "2x2":
+	case SplitTile2x2:
 		return 2, 2
-	case "3x3":
+	case SplitTile3x3:
 		return 3, 3
-	case "a4", "a3":
+	case SplitTileA4, SplitTileA3:
 		targetRatio := 297.0 / 210.0
-		if preset == "a3" {
+		if preset == SplitTileA3 {
 			targetRatio = 420.0 / 297.0
 		}
-		if len(info.PageSizes) > 0 && info.PageSizes[0].WidthMM > 0 && info.PageSizes[0].HeightMM > 0 {
-			w, h := info.PageSizes[0].WidthMM, info.PageSizes[0].HeightMM
+		var sz PageSizeInfo
+		if pageIdx >= 0 && pageIdx < len(info.PageSizes) {
+			sz = info.PageSizes[pageIdx]
+		} else if len(info.PageSizes) > 0 {
+			sz = info.PageSizes[0]
+		}
+		if sz.WidthMM > 0 && sz.HeightMM > 0 {
+			w, h := sz.WidthMM, sz.HeightMM
 			if h >= w {
 				rows := max(1, int(math.Ceil(h/(w*targetRatio))))
 				return 1, rows
@@ -4326,11 +4655,11 @@ func formatSplitPartName(pattern, stem string, seq int, rangeText, title string)
 	return sanitizeToolFileStem(name, fmt.Sprintf("%s_%02d", stem, seq))
 }
 
-// Split 执行文档或全格式图像的8模式拆分，通过PartOutput流式交付各分卷或自动打包输出ZIP
+// Split 执行文档或全格式图像的8模式拆分，通过PartOutput流式交付各分卷或自动打包输出至output
 // 支持PDF原生对象级直通拆分、OFD矢量直通拆分、按体积上限二分收敛及按幅面无损裁剪
-// 入参: ctx 取消上下文, input 源输入, options 拆分选项
+// 入参: ctx 取消上下文, input 源输入, output ZIP打包输出流（与PartOutput二选一）, options 拆分选项
 // 返回: SplitReport 拆分报告, error 拆分、写出或取消错误
-func Split(ctx context.Context, input *Input, options SplitOptions) (SplitReport, error) {
+func Split(ctx context.Context, input *Input, output io.Writer, options SplitOptions) (SplitReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -4340,7 +4669,10 @@ func Split(ctx context.Context, input *Input, options SplitOptions) (SplitReport
 	if input == nil {
 		return SplitReport{}, fmt.Errorf("missing input")
 	}
-	if options.PartOutput == nil && options.Output == nil {
+	if output != nil && options.PartOutput != nil {
+		return SplitReport{}, fmt.Errorf("conflicting split output writer and part output callback")
+	}
+	if options.PartOutput == nil && output == nil {
 		return SplitReport{}, fmt.Errorf("missing split output target")
 	}
 	if len(options.Groups) > 0 && (len(options.Ranges) > 0 || strings.TrimSpace(options.RangeExpr) != "") {
@@ -4375,19 +4707,11 @@ func Split(ctx context.Context, input *Input, options SplitOptions) (SplitReport
 	if err != nil {
 		return SplitReport{}, err
 	}
-	outFmt := NormalizeFormat(options.OutputFormat)
-	if outFmt == "" || outFmt == "same" {
-		if info.IsImage {
-			if info.Format == FormatWebP || info.Format == FormatGIF {
-				outFmt = FormatPNG
-			} else {
-				outFmt = info.Format
-			}
-		} else {
-			outFmt = info.Format
-		}
+	if info.Pages <= 0 {
+		return SplitReport{}, fmt.Errorf("source contains no pages")
 	}
-	if !info.IsImage && (outFmt == FormatSVG || outFmt == FormatGIF || outFmt == FormatWebP) {
+	outFmt := resolveSplitOutputFormat(info, options.OutputFormat)
+	if outFmt == FormatSVG || outFmt == FormatGIF || outFmt == FormatWebP {
 		return SplitReport{}, fmt.Errorf("unsupported split output format %q", options.OutputFormat)
 	}
 	if len(options.OutputPassword) > 0 && !formatSupportsPasswordEncryption(outFmt) {
@@ -4401,7 +4725,7 @@ func Split(ctx context.Context, input *Input, options SplitOptions) (SplitReport
 	if len(keptOutPwd) > 0 {
 		options.OutputPassword = keptOutPwd
 	}
-	mode := strings.ToLower(strings.TrimSpace(options.Mode))
+	mode := SplitMode(strings.ToLower(strings.TrimSpace(string(options.Mode))))
 	if mode == "" {
 		if len(options.Groups) > 0 || len(options.Ranges) > 0 || strings.TrimSpace(options.RangeExpr) != "" {
 			mode = SplitModeRanges
@@ -4413,10 +4737,10 @@ func Split(ctx context.Context, input *Input, options SplitOptions) (SplitReport
 	var zipCount int64
 	emitPart := options.PartOutput
 	if emitPart == nil {
-		if err := sameOutputFile(input.info, options.Output); err != nil {
+		if err := sameOutputFile(input.info, output); err != nil {
 			return SplitReport{}, err
 		}
-		cw := &convertWriter{ctx: ctx, writer: options.Output, count: &zipCount}
+		cw := &convertWriter{ctx: ctx, writer: output, count: &zipCount}
 		zw = zip.NewWriter(cw)
 		emitPart = func(part SplitPartInfo, export func(io.Writer) error) error {
 			entry, zErr := zw.Create(part.Name + "." + part.Extension)
@@ -4429,6 +4753,9 @@ func Split(ctx context.Context, input *Input, options SplitOptions) (SplitReport
 		rawEmit := emitPart
 		emitPart = func(part SplitPartInfo, export func(io.Writer) error) error {
 			return rawEmit(part, func(w io.Writer) error {
+				if w == nil {
+					return fmt.Errorf("missing output writer")
+				}
 				if err := sameOutputFile(input.info, w); err != nil {
 					return err
 				}
@@ -4484,6 +4811,9 @@ func Split(ctx context.Context, input *Input, options SplitOptions) (SplitReport
 // 入参: ctx 取消上下文, input 源输入, info 元信息, outFmt 目标格式, options 配置, emitPart 写出回调, emitProgress 进度回调, report 输出报告指针
 // 返回: error 执行错误
 func executeSplitByDocument(ctx context.Context, input *Input, info SourceInfo, outFmt string, options SplitOptions, emitPart func(SplitPartInfo, func(io.Writer) error) error, emitProgress func(string, int, int) error, report *SplitReport) error {
+	if info.IsImage {
+		return fmt.Errorf("split mode docs is not supported for image input")
+	}
 	if isToolImageFormat(outFmt) {
 		return fmt.Errorf("split mode docs requires document output format, got %q", outFmt)
 	}
@@ -4492,19 +4822,60 @@ func executeSplitByDocument(ctx context.Context, input *Input, info SourceInfo, 
 	if err != nil {
 		return err
 	}
+	docPageCounts := make([]int, docCount)
+	switch info.Format {
+	case FormatOFD:
+		rdOpts := buildToolReaderOptions(options.Compatibility, options.Runtime, options.Credentials, options.ReaderOptions)
+		if rd, rErr := NewReaderContext(ctx, input, rdOpts...); rErr == nil {
+			for d := range docCount {
+				if cnt, cErr := rd.DocumentPageCountContext(ctx, d); cErr == nil && cnt > 0 {
+					docPageCounts[d] = cnt
+				}
+			}
+			_ = rd.Close()
+		}
+	case FormatXPS, FormatOXPS:
+		xpsOpts := xpsgo.DefaultReaderOptions()
+		options.Runtime.applyXPSLimits(&xpsOpts.Limits)
+		if pkg, pErr := xpsgo.NewReader(ctx, input, input.Size(), &xpsOpts); pErr == nil {
+			for d := range docCount {
+				if doc, dErr := pkg.Document(d); dErr == nil && len(doc.Pages) > 0 {
+					docPageCounts[d] = len(doc.Pages)
+				}
+			}
+			_ = pkg.Close()
+		}
+	default:
+		if docCount == 1 && info.Pages > 0 {
+			docPageCounts[0] = info.Pages
+		}
+	}
+	renOpts := slices.Clone(options.RendererOptions)
+	if options.DPI > 0 {
+		renOpts = append(renOpts, WithDPI(options.DPI))
+	}
 	ext := toolFormatExtension(outFmt)
 	mime := toolFormatMIME(outFmt)
 	for i, pl := range plans {
 		if err := emitProgress("pages", i, docCount); err != nil {
 			return err
 		}
+		var partPages []int
+		if pl.DocumentIndex >= 0 && pl.DocumentIndex < len(docPageCounts) && docPageCounts[pl.DocumentIndex] > 0 {
+			partPages = make([]int, docPageCounts[pl.DocumentIndex])
+			for p := range partPages {
+				partPages[p] = p
+			}
+		}
 		var partBytes int64
+		var actualPages int
 		partInfo := SplitPartInfo{
 			Index:     i,
 			Name:      pl.Name,
 			Title:     pl.Title,
 			Extension: ext,
 			MIME:      mime,
+			Pages:     partPages,
 			RangeText: pl.RangeText,
 		}
 		err := emitPart(partInfo, func(w io.Writer) error {
@@ -4523,7 +4894,7 @@ func executeSplitByDocument(ctx context.Context, input *Input, info SourceInfo, 
 				OOXImport:       options.OOXImport,
 				Backends:        options.Backends,
 				ReaderOptions:   options.ReaderOptions,
-				RendererOptions: options.RendererOptions,
+				RendererOptions: renOpts,
 			}
 			if info.Format == FormatOFD && outFmt == FormatOFD && options.AllowDecrypted && len(options.OutputPassword) == 0 {
 				rdOpts := buildToolReaderOptions(options.Compatibility, options.Runtime, options.Credentials, options.ReaderOptions)
@@ -4545,9 +4916,14 @@ func executeSplitByDocument(ctx context.Context, input *Input, info SourceInfo, 
 					return eErr
 				}
 				defer ed.Close()
+				if options.Compatibility != (CompatibilityOptions{}) {
+					ed.SetCompatibility(options.Compatibility)
+				}
 				if options.Backends != nil {
 					ed.SetRenderBackends(*options.Backends)
 				}
+				applyToolEditorRendererOptions(ed, options.Runtime, options.RendererOptions)
+				actualPages = ed.PageCount()
 				n, wErr := ed.WriteToWithOptions(ctx, w, WriteOptions{
 					Format:         FormatOFD,
 					Compression:    options.Compression,
@@ -4564,10 +4940,17 @@ func executeSplitByDocument(ctx context.Context, input *Input, info SourceInfo, 
 				return cErr
 			}
 			partBytes = rep.Bytes
+			actualPages = rep.Pages
 			return nil
 		})
 		if err != nil {
 			return err
+		}
+		if len(partInfo.Pages) == 0 && actualPages > 0 {
+			partInfo.Pages = make([]int, actualPages)
+			for p := range partInfo.Pages {
+				partInfo.Pages[p] = p
+			}
 		}
 		partInfo.Bytes = partBytes
 		report.Parts = append(report.Parts, partInfo)
@@ -4684,7 +5067,7 @@ func executeSplitPDFDirect(ctx context.Context, input *Input, plans []SplitPlan,
 	}
 	rd, err := pdfgo.NewReaderWithOptions(input, input.Size(), pdfOpts)
 	if err != nil {
-		return err
+		return wrapPDFOpenError(err, len(password) > 0)
 	}
 	defer rd.Close()
 	usedNames := make(map[string]bool, len(plans))
@@ -4828,6 +5211,7 @@ func executeSplitImagePlans(ctx context.Context, input *Input, info SourceInfo, 
 			if options.Backends != nil {
 				ed.SetRenderBackends(*options.Backends)
 			}
+			applyToolEditorRendererOptions(ed, options.Runtime, options.RendererOptions)
 			for _, pi := range pl.Pages {
 				if _, _, aErr := appendMergeImagePage(ctx, ed, frames[pi], 0, PaperOptions{Preset: PaperKeep}, options.DPI); aErr != nil {
 					return aErr
@@ -4854,7 +5238,13 @@ func executeSplitImagePlans(ctx context.Context, input *Input, info SourceInfo, 
 // 入参: ctx 取消上下文, input 源输入, info 元信息, outFmt 目标格式, options 配置, emitPart 写出回调, emitProgress 进度回调, report 报告指针
 // 返回: error 执行错误
 func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outFmt string, options SplitOptions, emitPart func(SplitPartInfo, func(io.Writer) error) error, emitProgress func(string, int, int) error, report *SplitReport) error {
-	cols, rows := resolveSplitTileGrid(info, options)
+	if err := validateSplitTilePreset(options.TilePreset); err != nil {
+		return err
+	}
+	plans, err := planSplitFromInfo(info, options)
+	if err != nil {
+		return err
+	}
 	stem := sanitizeToolFileStem(options.Name, "document")
 	pattern := strings.TrimSpace(options.NamingPattern)
 	if pattern == "" {
@@ -4872,11 +5262,18 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 		if err != nil {
 			return err
 		}
-		var tiles []image.Image
-		for _, frame := range frames {
+		type splitTileFrame struct {
+			img     image.Image
+			xdpi    float64
+			ydpi    float64
+			pageIdx int
+		}
+		var tiles []splitTileFrame
+		for p, frame := range frames {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			cols, rows := resolveSplitTileGridForPage(info, p, options)
 			b := frame.image.Bounds()
 			w, h := b.Dx(), b.Dy()
 			for r := range rows {
@@ -4890,12 +5287,26 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 					x1 := b.Min.X + (c+1)*w/cols
 					sub := image.NewNRGBA(image.Rect(0, 0, max(1, x1-x0), max(1, y1-y0)))
 					draw.Draw(sub, sub.Bounds(), frame.image, image.Pt(x0, y0), draw.Src)
-					tiles = append(tiles, sub)
+					tiles = append(tiles, splitTileFrame{img: sub, xdpi: frame.xdpi, ydpi: frame.ydpi, pageIdx: p})
 				}
 			}
 		}
 		if !isToolImageFormat(outFmt) {
-			partInfo := SplitPartInfo{Index: 0, Name: dedupToolFileName(usedNames, stem+"_分页"), Extension: ext, MIME: mime, RangeText: fmt.Sprintf("1-%d", len(tiles))}
+			rangeText := "1"
+			if len(tiles) > 1 {
+				rangeText = fmt.Sprintf("1-%d", len(tiles))
+			}
+			partName := formatSplitPartName(pattern, stem, 1, rangeText, "切页")
+			partPages := make([]int, len(frames))
+			for p := range frames {
+				partPages[p] = p
+			}
+			if len(plans) == 1 {
+				partName = plans[0].Name
+				partPages = slices.Clone(plans[0].Pages)
+				rangeText = plans[0].RangeText
+			}
+			partInfo := SplitPartInfo{Index: 0, Name: dedupToolFileName(usedNames, partName), Title: "切页", Extension: ext, MIME: mime, Pages: partPages, RangeText: rangeText}
 			var written int64
 			err := emitPart(partInfo, func(w io.Writer) error {
 				ed := NewEditor()
@@ -4909,16 +5320,17 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 				if options.Backends != nil {
 					ed.SetRenderBackends(*options.Backends)
 				}
+				applyToolEditorRendererOptions(ed, options.Runtime, options.RendererOptions)
 				for idx, tile := range tiles {
 					if err := emitProgress("pages", idx, len(tiles)); err != nil {
 						return err
 					}
 					tileDPI := max(96, options.DPI)
-					if len(frames) > 0 && frames[0].xdpi > 0 && frames[0].ydpi > 0 {
-						if _, _, aErr := appendMergeImagePage(ctx, ed, decodedToolImage{image: tile, format: FormatPNG, xdpi: frames[0].xdpi, ydpi: frames[0].ydpi}, 0, PaperOptions{Preset: PaperKeep}, tileDPI); aErr != nil {
-							return aErr
-						}
-					} else if _, _, aErr := appendMergeImagePage(ctx, ed, decodedToolImage{image: tile, format: FormatPNG, xdpi: tileDPI, ydpi: tileDPI}, 0, PaperOptions{Preset: PaperKeep}, tileDPI); aErr != nil {
+					xdpi, ydpi := tile.xdpi, tile.ydpi
+					if xdpi <= 0 || ydpi <= 0 || !finite(xdpi) || !finite(ydpi) {
+						xdpi, ydpi = tileDPI, tileDPI
+					}
+					if _, _, aErr := appendMergeImagePage(ctx, ed, decodedToolImage{image: tile.img, format: FormatPNG, xdpi: xdpi, ydpi: ydpi}, 0, PaperOptions{Preset: PaperKeep}, tileDPI); aErr != nil {
 						return aErr
 					}
 				}
@@ -4938,19 +5350,33 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 			if err := emitProgress("pages", i, len(tiles)); err != nil {
 				return err
 			}
+			partName := formatSplitPartName(pattern, stem, i+1, fmt.Sprintf("%02d", i+1), fmt.Sprintf("切块%02d", i+1))
+			partTitle := fmt.Sprintf("切块%02d", i+1)
+			rangeText := fmt.Sprintf("%d", i+1)
+			if i < len(plans) {
+				partName = plans[i].Name
+				partTitle = plans[i].Title
+				rangeText = plans[i].RangeText
+			}
 			partInfo := SplitPartInfo{
 				Index:     i,
-				Name:      dedupToolFileName(usedNames, formatSplitPartName(pattern, stem, i+1, fmt.Sprintf("%02d", i+1), fmt.Sprintf("切块%02d", i+1))),
+				Name:      dedupToolFileName(usedNames, partName),
+				Title:     partTitle,
 				Extension: ext,
 				MIME:      mime,
-				RangeText: fmt.Sprintf("%d", i+1),
+				Pages:     []int{tile.pageIdx},
+				RangeText: rangeText,
 			}
 			var written int64
 			err := emitPart(partInfo, func(w io.Writer) error {
 				var count int64
 				cw := &convertWriter{ctx: ctx, writer: w, count: &count}
-				encOpts := resolveToolImageEncodeOptions(outFmt, options.Compression, options.Quality, "", options.DPI)
-				if eErr := encodeToolImageContext(ctx, cw, tile, encOpts); eErr != nil {
+				tileDPI := options.DPI
+				if tileDPI <= 0 && tile.xdpi > 0 && finite(tile.xdpi) {
+					tileDPI = tile.xdpi
+				}
+				encOpts := resolveToolImageEncodeOptions(outFmt, options.Compression, options.Quality, "", tileDPI)
+				if eErr := encodeToolImageContext(ctx, cw, tile.img, encOpts); eErr != nil {
 					return eErr
 				}
 				written = count
@@ -4995,11 +5421,23 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 	if options.Backends != nil {
 		outEd.SetRenderBackends(*options.Backends)
 	}
+	applyToolEditorRendererOptions(outEd, options.Runtime, options.RendererOptions)
+	if docInfo, infoErr := baseRd.DocInfoContext(ctx); infoErr == nil && docInfo != nil {
+		outEd.SetInfo(*docInfo)
+	}
 	srcPages := ed.PageCount()
-	totalTiles := srcPages * cols * rows
+	totalTiles := 0
+	pageGrids := make([][2]int, srcPages)
+	for p := range srcPages {
+		cols, rows := resolveSplitTileGridForPage(info, p, options)
+		pageGrids[p] = [2]int{cols, rows}
+		totalTiles += cols * rows
+	}
+	tileSrcPages := make([]int, 0, totalTiles)
 	done := 0
 	for p := range srcPages {
 		pBox := editorPageBoxRect(ed, p)
+		cols, rows := pageGrids[p][0], pageGrids[p][1]
 		cw, ch := pBox.W/float64(cols), pBox.H/float64(rows)
 		for r := range rows {
 			for c := range cols {
@@ -5014,6 +5452,7 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 				if cErr := outEd.CropPagesContext(ctx, []int{newIdx}, cropBox); cErr != nil {
 					return cErr
 				}
+				tileSrcPages = append(tileSrcPages, p)
 				done++
 			}
 		}
@@ -5049,7 +5488,19 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 			if rErr != nil {
 				return rErr
 			}
-			partInfo := SplitPartInfo{Index: i, Name: dedupToolFileName(usedNames, formatSplitPartName(pattern, stem, i+1, strconv.Itoa(i+1), fmt.Sprintf("切块%02d", i+1))), Extension: ext, MIME: mime, RangeText: strconv.Itoa(i + 1)}
+			partName := formatSplitPartName(pattern, stem, i+1, strconv.Itoa(i+1), fmt.Sprintf("切块%02d", i+1))
+			partTitle := fmt.Sprintf("切块%02d", i+1)
+			rangeText := strconv.Itoa(i + 1)
+			var pagesRef []int
+			if i < len(tileSrcPages) {
+				pagesRef = []int{tileSrcPages[i]}
+			}
+			if i < len(plans) {
+				partName = plans[i].Name
+				partTitle = plans[i].Title
+				rangeText = plans[i].RangeText
+			}
+			partInfo := SplitPartInfo{Index: i, Name: dedupToolFileName(usedNames, partName), Title: partTitle, Extension: ext, MIME: mime, Pages: pagesRef, RangeText: rangeText}
 			var written int64
 			err := emitPart(partInfo, func(w io.Writer) error {
 				var count int64
@@ -5070,7 +5521,21 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 		}
 		return emitProgress("pages", totalTiles, totalTiles)
 	}
-	partInfo := SplitPartInfo{Index: 0, Name: dedupToolFileName(usedNames, stem+"_切页"), Extension: ext, MIME: mime, RangeText: fmt.Sprintf("1-%d", outEd.PageCount())}
+	rangeText := "1"
+	if outEd.PageCount() > 1 {
+		rangeText = fmt.Sprintf("1-%d", outEd.PageCount())
+	}
+	partName := formatSplitPartName(pattern, stem, 1, rangeText, "切页")
+	partPages := make([]int, srcPages)
+	for p := range srcPages {
+		partPages[p] = p
+	}
+	if len(plans) == 1 {
+		partName = plans[0].Name
+		partPages = slices.Clone(plans[0].Pages)
+		rangeText = plans[0].RangeText
+	}
+	partInfo := SplitPartInfo{Index: 0, Name: dedupToolFileName(usedNames, partName), Title: "切页", Extension: ext, MIME: mime, Pages: partPages, RangeText: rangeText}
 	var written int64
 	err = emitPart(partInfo, func(w io.Writer) error {
 		n, wErr := outEd.WriteToWithOptions(ctx, w, WriteOptions{Format: outFmt, Compression: options.Compression, OutputPassword: options.OutputPassword, AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0})
@@ -5126,7 +5591,7 @@ func executeSplitByMaxBytes(ctx context.Context, input *Input, info SourceInfo, 
 		}
 		rd, err := pdfgo.NewReaderWithOptions(input, input.Size(), pdfOpts)
 		if err != nil {
-			return err
+			return wrapPDFOpenError(err, len(password) > 0)
 		}
 		defer rd.Close()
 		pdfRd = rd
@@ -5190,6 +5655,7 @@ func executeSplitByMaxBytes(ctx context.Context, input *Input, info SourceInfo, 
 			if options.Backends != nil {
 				ed.SetRenderBackends(*options.Backends)
 			}
+			applyToolEditorRendererOptions(ed, options.Runtime, options.RendererOptions)
 			for _, pi := range pages {
 				if _, _, aErr := appendMergeImagePage(ctx, ed, imageFrames[pi], 0, PaperOptions{Preset: PaperKeep}, options.DPI); aErr != nil {
 					return nil, aErr
@@ -5505,6 +5971,7 @@ func openToolDocumentAsEditor(ctx context.Context, input *Input, format string, 
 	if backends != nil {
 		ed.SetRenderBackends(*backends)
 	}
+	applyToolEditorRendererOptions(ed, runtime, rendererOpts)
 	extOpts := ExternalImportOptions{
 		InputFormat:     format,
 		DocumentIndex:   docIdx,
@@ -5516,7 +5983,7 @@ func openToolDocumentAsEditor(ctx context.Context, input *Input, format string, 
 		Backends:        backends,
 		ReaderOptions:   readerOpts,
 		RendererOptions: rendererOpts,
-		PageOptions:     PageImportOptions{AllowDecrypted: true},
+		PageOptions:     PageImportOptions{AllowDecrypted: true, Outlines: true},
 	}
 	if _, err := ed.ImportPagesFromInput(ctx, input, nil, 0, extOpts); err != nil {
 		_ = ed.Close()
@@ -5586,8 +6053,35 @@ func writeOFDSubsetFromReaderToFormat(ctx context.Context, rd *Reader, pages []i
 	if options.Backends != nil {
 		ed.SetRenderBackends(*options.Backends)
 	}
+	applyToolEditorRendererOptions(ed, options.Runtime, options.RendererOptions)
+	if docInfo, infoErr := rd.DocInfoContext(ctx); infoErr == nil && docInfo != nil {
+		ed.SetInfo(*docInfo)
+	}
 	if _, err := ed.ImportPagesContext(ctx, rd, pages, 0, PageImportOptions{AllowDecrypted: true}); err != nil {
 		return 0, err
+	}
+	if srcOutlines, oErr := rd.OutlinesContext(ctx); oErr != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+	} else if len(srcOutlines) > 0 {
+		if doc, dErr := rd.docStructureContext(ctx); dErr == nil && doc != nil {
+			dstPageByID := make(map[string]int, len(pages))
+			for dstIdx, srcIdx := range pages {
+				if srcIdx >= 0 && srcIdx < len(doc.Pages.Page) {
+					if key := editorResourceID(doc.Pages.Page[srcIdx].ID); key != "" {
+						if _, exists := dstPageByID[key]; !exists {
+							dstPageByID[key] = dstIdx + 1
+						}
+					}
+				}
+			}
+			if mapped := remapOFDOutlinesByPageID(srcOutlines, dstPageByID); len(mapped) > 0 {
+				if err := ed.SetOutlines(mapped); err != nil {
+					return 0, err
+				}
+			}
+		}
 	}
 	return ed.WriteToWithOptions(ctx, w, WriteOptions{
 		Format:         outFmt,
@@ -5611,6 +6105,9 @@ func Stitch(ctx context.Context, items []StitchItem, output io.Writer, options S
 	if len(items) == 0 {
 		return StitchReport{}, fmt.Errorf("at least one stitch item is required")
 	}
+	if output != nil && options.PartOutput != nil {
+		return StitchReport{}, fmt.Errorf("conflicting stitch output writer and part output callback")
+	}
 	if output == nil && options.PartOutput == nil {
 		return StitchReport{}, fmt.Errorf("missing output target")
 	}
@@ -5622,6 +6119,38 @@ func Stitch(ctx context.Context, items []StitchItem, output io.Writer, options S
 	}
 	if err := options.Compression.Validate(); err != nil {
 		return StitchReport{}, err
+	}
+	layout := StitchLayout(strings.ToLower(strings.TrimSpace(string(options.Layout))))
+	if layout == "" {
+		layout = StitchLayoutVertical
+	}
+	if layout != StitchLayoutVertical && layout != StitchLayoutHorizontal && layout != StitchLayoutGrid {
+		return StitchReport{}, fmt.Errorf("unsupported stitch layout %q", options.Layout)
+	}
+	switch StitchLongSizeMode(strings.ToLower(strings.TrimSpace(string(options.LongSizeMode)))) {
+	case "", StitchSizeFirst, StitchSizeMax, StitchSizeMin, StitchSizeCustom:
+	default:
+		return StitchReport{}, fmt.Errorf("unsupported stitch long size mode %q", options.LongSizeMode)
+	}
+	switch StitchAlign(strings.ToLower(strings.TrimSpace(string(options.Align)))) {
+	case "", StitchAlignCenter, StitchAlignStart, StitchAlignEnd:
+	default:
+		return StitchReport{}, fmt.Errorf("unsupported stitch align %q", options.Align)
+	}
+	switch StitchScaleMode(strings.ToLower(strings.TrimSpace(string(options.ScaleMode)))) {
+	case "", StitchScaleContain, StitchScaleCover:
+	default:
+		return StitchReport{}, fmt.Errorf("unsupported stitch scale mode %q", options.ScaleMode)
+	}
+	switch StitchCutLine(strings.ToLower(strings.TrimSpace(string(options.CutLine)))) {
+	case "", StitchCutNone, StitchCutDashed, StitchCutBorder:
+	default:
+		return StitchReport{}, fmt.Errorf("unsupported stitch cut line %q", options.CutLine)
+	}
+	switch StitchPaging(strings.ToLower(strings.TrimSpace(string(options.Paging)))) {
+	case "", StitchPagingAuto, StitchPagingSingle:
+	default:
+		return StitchReport{}, fmt.Errorf("unsupported stitch paging %q", options.Paging)
 	}
 	effRuntime, effCompat, _, _, cleanupOpts, err := resolveToolExecutionOptions(options.Runtime, options.Compatibility, nil, options.ReaderOptions)
 	if err != nil {
@@ -5647,13 +6176,6 @@ func Stitch(ctx context.Context, items []StitchItem, output io.Writer, options S
 	if len(options.OutputPassword) > 0 && !formatSupportsPasswordEncryption(outFmt) {
 		return StitchReport{}, fmt.Errorf("output format %s does not support encryption: %w", outFmt, ErrEncryptionPolicyRequired)
 	}
-	layout := strings.ToLower(strings.TrimSpace(options.Layout))
-	if layout == "" {
-		layout = StitchLayoutVertical
-	}
-	if layout != StitchLayoutVertical && layout != StitchLayoutHorizontal && layout != StitchLayoutGrid {
-		return StitchReport{}, fmt.Errorf("unsupported stitch layout %q", options.Layout)
-	}
 	for idx, item := range items {
 		if item.Input == nil {
 			return StitchReport{}, fmt.Errorf("stitch item %d has nil input", idx)
@@ -5676,6 +6198,9 @@ func Stitch(ctx context.Context, items []StitchItem, output io.Writer, options S
 		rawPartOut := options.PartOutput
 		options.PartOutput = func(part StitchPartInfo, export func(io.Writer) error) error {
 			return rawPartOut(part, func(w io.Writer) error {
+				if w == nil {
+					return fmt.Errorf("missing output writer")
+				}
 				if err := checkOutputWriter(w); err != nil {
 					return err
 				}
@@ -5892,7 +6417,7 @@ func loadStitchItemImages(ctx context.Context, item StitchItem, dpi float64, opt
 		return nil, err
 	}
 	out := make([]image.Image, 0, len(indices))
-	err = renderToolDocumentPagesContext(ctx, item.Input, format, indices, dpi, item.DocumentIndex, item.Credentials, item.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.RendererOptions, options.OOXImport, func(_, _ int, img image.Image) error {
+	err = renderToolDocumentPagesContext(ctx, item.Input, format, indices, dpi, item.DocumentIndex, item.Credentials, item.PasswordUTF8, options.Compatibility, options.Runtime, options.Backends, options.ReaderOptions, options.RendererOptions, options.OOXImport, func(_, _ int, img image.Image) error {
 		out = append(out, img)
 		return nil
 	})
@@ -5902,14 +6427,22 @@ func loadStitchItemImages(ctx context.Context, item StitchItem, dpi float64, opt
 	return out, nil
 }
 
-// resolveItemPageIndices 解析显式页码数组或一基范围字符串为有效的零基页码列表
+// resolveItemPageIndices 解析显式页码数组或一基范围字符串为有效的零基页码列表，冲突报错且显式非nil空切片返回空
 // 入参: explicit 零基页码切片, rangeExpr 一基范围表达式, total 总页数
 // 返回: []int 零基页码列表, error 校验错误
 func resolveItemPageIndices(explicit []int, rangeExpr string, total int) ([]int, error) {
+	trimmed := strings.TrimSpace(rangeExpr)
+	hasRange := trimmed != "" && trimmed != "全部"
+	if explicit != nil && hasRange {
+		return nil, fmt.Errorf("conflicting page selections")
+	}
 	if total <= 0 {
 		return nil, nil
 	}
-	if len(explicit) > 0 {
+	if explicit != nil {
+		if len(explicit) == 0 {
+			return []int{}, nil
+		}
 		for _, p := range explicit {
 			if p < 0 || p >= total {
 				return nil, fmt.Errorf("page %d out of range (%d)", p+1, total)
@@ -5917,8 +6450,7 @@ func resolveItemPageIndices(explicit []int, rangeExpr string, total int) ([]int,
 		}
 		return explicit, nil
 	}
-	trimmed := strings.TrimSpace(rangeExpr)
-	if trimmed != "" && trimmed != "全部" {
+	if hasRange {
 		return ParsePageRange(trimmed, total)
 	}
 	all := make([]int, total)
@@ -5951,24 +6483,42 @@ func parseToolBackground(raw string) (color.RGBA, bool) {
 	return color.RGBA{R: 255, G: 255, B: 255, A: 255}, false
 }
 
-// renderLinearStitchCanvases 将图像列表按竖向或横向长图规则等比缩放、对齐并按需自动分段合成
+// renderLinearStitchCanvases 将图像列表按竖向或横向长图规则缩放、对齐并按需自动分段合成
 // 入参: ctx 取消上下文, images 源图像切片, vertical 是否竖向拼接, bgColor 背景色, transparentBg 是否透明背景, options 拼图选项, emitProgress 进度回调
 // 返回: []image.Image 合成画布列表, error 合成错误
 func renderLinearStitchCanvases(ctx context.Context, images []image.Image, vertical bool, bgColor color.RGBA, transparentBg bool, options StitchOptions, emitProgress func(string, int, int) error) ([]image.Image, error) {
-	targetCross := resolveLinearCrossSize(images, vertical, options.LongSizeMode, options.LongTargetPx)
+	sizeMode := StitchLongSizeMode(strings.ToLower(strings.TrimSpace(string(options.LongSizeMode))))
+	align := StitchAlign(strings.ToLower(strings.TrimSpace(string(options.Align))))
+	hasExplicitScale := sizeMode != "" || options.LongTargetPx > 0
+	targetCross := 0
+	if hasExplicitScale {
+		if sizeMode == "" && options.LongTargetPx > 0 {
+			sizeMode = StitchSizeCustom
+		}
+		targetCross = resolveLinearCrossSize(images, vertical, sizeMode, options.LongTargetPx)
+	}
 	scaled := make([]image.Image, len(images))
 	for i, img := range images {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		b := img.Bounds().Size()
-		var dw, dh int
-		if vertical {
-			dw = targetCross
-			dh = max(1, int(math.Round(float64(b.Y)*float64(targetCross)/float64(max(1, b.X)))))
-		} else {
-			dh = targetCross
-			dw = max(1, int(math.Round(float64(b.X)*float64(targetCross)/float64(max(1, b.Y)))))
+		dw, dh := b.X, b.Y
+		if hasExplicitScale {
+			curCross := b.X
+			if !vertical {
+				curCross = b.Y
+			}
+			needScale := align == "" || curCross > targetCross
+			if needScale {
+				if vertical {
+					dw = targetCross
+					dh = max(1, int(math.Round(float64(b.Y)*float64(targetCross)/float64(max(1, b.X)))))
+				} else {
+					dh = targetCross
+					dw = max(1, int(math.Round(float64(b.X)*float64(targetCross)/float64(max(1, b.Y)))))
+				}
+			}
 		}
 		if dw == b.X && dh == b.Y {
 			scaled[i] = img
@@ -5986,7 +6536,7 @@ func renderLinearStitchCanvases(ctx context.Context, images []image.Image, verti
 	gap := max(0, options.Gap)
 	margin := max(0, options.Margin)
 	maxSeg := options.MaxSegmentPx
-	if strings.EqualFold(strings.TrimSpace(options.Paging), StitchPagingSingle) {
+	if StitchPaging(strings.ToLower(strings.TrimSpace(string(options.Paging)))) == StitchPagingSingle {
 		maxSeg = 0
 	}
 	var groups [][]image.Image
@@ -6019,7 +6569,6 @@ func renderLinearStitchCanvases(ctx context.Context, images []image.Image, verti
 		groups = [][]image.Image{scaled}
 	}
 	canvases := make([]image.Image, 0, len(groups))
-	align := strings.ToLower(strings.TrimSpace(options.Align))
 	for _, grp := range groups {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -6089,7 +6638,7 @@ func renderLinearStitchCanvases(ctx context.Context, images []image.Image, verti
 // resolveLinearCrossSize 根据首图、最大、最小或指定模式计算长图拼接的统一横截面像素
 // 入参: images 图像列表, vertical 是否竖向, mode 基准模式, customPx 自定义像素
 // 返回: int 目标横截面像素
-func resolveLinearCrossSize(images []image.Image, vertical bool, mode string, customPx int) int {
+func resolveLinearCrossSize(images []image.Image, vertical bool, mode StitchLongSizeMode, customPx int) int {
 	crossOf := func(img image.Image) int {
 		sz := img.Bounds().Size()
 		if vertical {
@@ -6097,7 +6646,7 @@ func resolveLinearCrossSize(images []image.Image, vertical bool, mode string, cu
 		}
 		return max(1, sz.Y)
 	}
-	switch strings.ToLower(strings.TrimSpace(mode)) {
+	switch StitchLongSizeMode(strings.ToLower(strings.TrimSpace(string(mode)))) {
 	case StitchSizeCustom:
 		if customPx > 0 {
 			return customPx
@@ -6129,13 +6678,24 @@ func renderGridStitchCanvases(ctx context.Context, images []image.Image, dpi flo
 	gap := max(0, options.Gap)
 	margin := max(0, options.Margin)
 	perPage := cols * rows
-	singlePage := strings.EqualFold(strings.TrimSpace(options.Paging), StitchPagingSingle)
+	singlePage := StitchPaging(strings.ToLower(strings.TrimSpace(string(options.Paging)))) == StitchPagingSingle
 	if singlePage && len(images) > perPage {
 		rows = (len(images) + cols - 1) / cols
 		perPage = cols * rows
 	}
+	maxCellW, maxCellH := 0, 0
+	for _, img := range images {
+		sz := img.Bounds().Size()
+		maxCellW = max(maxCellW, sz.X)
+		maxCellH = max(maxCellH, sz.Y)
+	}
+	gridWMM, gridHMM := 210.0, 297.0
+	if maxCellW > 0 && maxCellH > 0 {
+		gridWMM = float64(cols*maxCellW+(cols-1)*gap) * 25.4 / dpi
+		gridHMM = float64(rows*maxCellH+(rows-1)*gap) * 25.4 / dpi
+	}
 	var canvasW, canvasH int
-	pwMM, phMM, fixedPaper := resolveToolPaperMM(options.Paper, 210, 297)
+	pwMM, phMM, fixedPaper := resolveToolPaperMM(options.Paper, gridWMM, gridHMM)
 	if fixedPaper {
 		canvasW = max(1, int(math.Round(pwMM*dpi/25.4)))
 		canvasH = max(1, int(math.Round(phMM*dpi/25.4)))
@@ -6143,21 +6703,15 @@ func renderGridStitchCanvases(ctx context.Context, images []image.Image, dpi flo
 			margin += int(math.Round(options.Paper.Margin * dpi / 25.4))
 		}
 	} else {
-		cellW, cellH := 0, 0
-		for _, img := range images {
-			sz := img.Bounds().Size()
-			cellW = max(cellW, sz.X)
-			cellH = max(cellH, sz.Y)
-		}
-		canvasW = margin*2 + cols*cellW + (cols-1)*gap
-		canvasH = margin*2 + rows*cellH + (rows-1)*gap
+		canvasW = margin*2 + cols*maxCellW + (cols-1)*gap
+		canvasH = margin*2 + rows*maxCellH + (rows-1)*gap
 	}
 	cellW := max(1, (canvasW-margin*2-(cols-1)*gap)/cols)
 	cellH := max(1, (canvasH-margin*2-(rows-1)*gap)/rows)
 	pageCount := (len(images) + perPage - 1) / perPage
 	canvases := make([]image.Image, 0, pageCount)
-	coverMode := strings.EqualFold(strings.TrimSpace(options.ScaleMode), StitchScaleCover)
-	cutMode := strings.ToLower(strings.TrimSpace(options.CutLine))
+	coverMode := StitchScaleMode(strings.ToLower(strings.TrimSpace(string(options.ScaleMode)))) == StitchScaleCover
+	cutMode := StitchCutLine(strings.ToLower(strings.TrimSpace(string(options.CutLine))))
 	for p := range pageCount {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -6309,7 +6863,7 @@ func cropImageCoverContext(ctx context.Context, src image.Image, cellW, cellH fl
 // stitchToDocument 将长图拼接或宫格拼版构建为OFD或PDF文档，支持ScaleContain/ScaleCover、矢量裁切线与PartOutput交付
 // 入参: ctx 取消上下文, images 素材列表, layout 布局模式, outFmt 目标文档格式(ofd/pdf), dpi 精度, bgColor 底色, transparentBg 是否透明, output 输出流, options 拼图选项, emitProgress 进度回调
 // 返回: StitchReport 输出报告, error 构建或写出错误
-func stitchToDocument(ctx context.Context, images []image.Image, layout, outFmt string, dpi float64, bgColor color.RGBA, transparentBg bool, output io.Writer, options StitchOptions, emitProgress func(string, int, int) error) (StitchReport, error) {
+func stitchToDocument(ctx context.Context, images []image.Image, layout StitchLayout, outFmt string, dpi float64, bgColor color.RGBA, transparentBg bool, output io.Writer, options StitchOptions, emitProgress func(string, int, int) error) (StitchReport, error) {
 	ed := NewEditor()
 	defer ed.Close()
 	if options.Runtime != nil {
@@ -6318,6 +6872,10 @@ func stitchToDocument(ctx context.Context, images []image.Image, layout, outFmt 
 	if options.Compatibility != (CompatibilityOptions{}) {
 		ed.SetCompatibility(options.Compatibility)
 	}
+	if options.Backends != nil {
+		ed.SetRenderBackends(*options.Backends)
+	}
+	applyToolEditorRendererOptions(ed, options.Runtime, options.RendererOptions)
 	deliverDoc := func(widthPx, heightPx int) (StitchReport, error) {
 		if err := emitProgress("write", 0, 1); err != nil {
 			return StitchReport{}, err
@@ -6349,7 +6907,9 @@ func stitchToDocument(ctx context.Context, images []image.Image, layout, outFmt 
 				return StitchReport{}, err
 			}
 			part.Bytes = written
-			_ = emitProgress("write", 1, 1)
+			if err := emitProgress("write", 1, 1); err != nil {
+				return StitchReport{}, err
+			}
 			return StitchReport{
 				OutputFormat: outFmt,
 				Pages:        ed.PageCount(),
@@ -6363,7 +6923,9 @@ func stitchToDocument(ctx context.Context, images []image.Image, layout, outFmt 
 		if err != nil {
 			return StitchReport{}, err
 		}
-		_ = emitProgress("write", 1, 1)
+		if err := emitProgress("write", 1, 1); err != nil {
+			return StitchReport{}, err
+		}
 		return StitchReport{
 			OutputFormat: outFmt,
 			Pages:        ed.PageCount(),
@@ -6388,21 +6950,35 @@ func stitchToDocument(ctx context.Context, images []image.Image, layout, outFmt 
 	cols := max(1, options.Columns)
 	rows := max(1, options.Rows)
 	perPage := cols * rows
-	if strings.EqualFold(strings.TrimSpace(options.Paging), StitchPagingSingle) && len(images) > perPage {
+	if StitchPaging(strings.ToLower(strings.TrimSpace(string(options.Paging)))) == StitchPagingSingle && len(images) > perPage {
 		rows = (len(images) + cols - 1) / cols
 		perPage = cols * rows
 	}
-	pwMM, phMM, fixedPaper := resolveToolPaperMM(options.Paper, 210, 297)
-	if !fixedPaper {
-		pwMM, phMM = 210, 297
+	maxCellW, maxCellH := 0, 0
+	for _, img := range images {
+		sz := img.Bounds().Size()
+		maxCellW = max(maxCellW, sz.X)
+		maxCellH = max(maxCellH, sz.Y)
 	}
-	marginMM := float64(max(0, options.Margin))*25.4/dpi + max(0, options.Paper.Margin)
-	gapMM := float64(max(0, options.Gap)) * 25.4 / dpi
+	marginPx := max(0, options.Margin)
+	gapPx := max(0, options.Gap)
+	marginMM := float64(marginPx)*25.4/dpi + max(0, options.Paper.Margin)
+	gapMM := float64(gapPx) * 25.4 / dpi
+	gridWMM, gridHMM := 210.0, 297.0
+	if maxCellW > 0 && maxCellH > 0 {
+		gridWMM = float64(cols*maxCellW+(cols-1)*gapPx) * 25.4 / dpi
+		gridHMM = float64(rows*maxCellH+(rows-1)*gapPx) * 25.4 / dpi
+	}
+	pwMM, phMM, fixedPaper := resolveToolPaperMM(options.Paper, gridWMM, gridHMM)
+	if !fixedPaper {
+		pwMM = max(1.0, gridWMM+marginMM*2)
+		phMM = max(1.0, gridHMM+marginMM*2)
+	}
 	cellW := max(1.0, (pwMM-marginMM*2-float64(cols-1)*gapMM)/float64(cols))
 	cellH := max(1.0, (phMM-marginMM*2-float64(rows-1)*gapMM)/float64(rows))
 	pageCount := (len(images) + perPage - 1) / perPage
-	coverMode := strings.EqualFold(strings.TrimSpace(options.ScaleMode), StitchScaleCover)
-	cutMode := strings.ToLower(strings.TrimSpace(options.CutLine))
+	coverMode := StitchScaleMode(strings.ToLower(strings.TrimSpace(string(options.ScaleMode)))) == StitchScaleCover
+	cutMode := StitchCutLine(strings.ToLower(strings.TrimSpace(string(options.CutLine))))
 	for p := range pageCount {
 		if err := ctx.Err(); err != nil {
 			return StitchReport{}, err
@@ -6572,10 +7148,10 @@ func InspectImages(ctx context.Context, input *Input, options ImageInspectOption
 	return out, nil
 }
 
-// ExtractImages 执行内嵌原图无损提取或页面出图/专业图像批量转码，支持流式回调或自动打包ZIP
-// 入参: ctx 取消上下文, input 源文档或图像输入, options 提取或出图选项
+// ExtractImages 执行内嵌原图无损提取或页面出图/专业图像批量转码，支持流式回调或自动打包输出至output
+// 入参: ctx 取消上下文, input 源文档或图像输入, output ZIP打包输出流（与ImageOutput二选一）, options 提取或出图选项
 // 返回: ImageExtractReport 提取报告, error 执行或取消错误
-func ExtractImages(ctx context.Context, input *Input, options ImageExtractOptions) (ImageExtractReport, error) {
+func ExtractImages(ctx context.Context, input *Input, output io.Writer, options ImageExtractOptions) (ImageExtractReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -6585,13 +7161,19 @@ func ExtractImages(ctx context.Context, input *Input, options ImageExtractOption
 	if input == nil {
 		return ImageExtractReport{}, fmt.Errorf("missing input")
 	}
-	if options.ImageOutput == nil && options.Output == nil {
+	if output != nil && options.ImageOutput != nil {
+		return ImageExtractReport{}, fmt.Errorf("conflicting extract output writer and image output callback")
+	}
+	if options.ImageOutput == nil && output == nil {
 		return ImageExtractReport{}, fmt.Errorf("missing extract output target")
 	}
 	if !finite(options.DPI) {
 		return ImageExtractReport{}, fmt.Errorf("DPI must be finite")
 	}
-	mode := strings.ToLower(strings.TrimSpace(options.Mode))
+	if err := validateToolColorMode(options.ColorMode); err != nil {
+		return ImageExtractReport{}, err
+	}
+	mode := ImageExtractMode(strings.ToLower(strings.TrimSpace(string(options.Mode))))
 	switch mode {
 	case "", ImageExtractEmbedded:
 		mode = ImageExtractEmbedded
@@ -6603,10 +7185,10 @@ func ExtractImages(ctx context.Context, input *Input, options ImageExtractOption
 	var zipCount int64
 	emitImage := options.ImageOutput
 	if emitImage == nil {
-		if err := sameOutputFile(input.info, options.Output); err != nil {
+		if err := sameOutputFile(input.info, output); err != nil {
 			return ImageExtractReport{}, err
 		}
-		cw := &convertWriter{ctx: ctx, writer: options.Output, count: &zipCount}
+		cw := &convertWriter{ctx: ctx, writer: output, count: &zipCount}
 		zw = zip.NewWriter(cw)
 		emitImage = func(info ExtractedImageInfo, export func(io.Writer) error) error {
 			entry, zErr := zw.Create(info.Name + "." + info.Extension)
@@ -6619,6 +7201,9 @@ func ExtractImages(ctx context.Context, input *Input, options ImageExtractOption
 		rawEmit := emitImage
 		emitImage = func(info ExtractedImageInfo, export func(io.Writer) error) error {
 			return rawEmit(info, func(w io.Writer) error {
+				if w == nil {
+					return fmt.Errorf("missing output writer")
+				}
 				if err := sameOutputFile(input.info, w); err != nil {
 					return err
 				}
@@ -6661,6 +7246,17 @@ func ExtractImages(ctx context.Context, input *Input, options ImageExtractOption
 // 入参: ctx 取消上下文, input 源输入, options 选项, emitImage 写出回调, emitProgress 进度回调
 // 返回: ImageExtractReport 提取报告, error 错误
 func runExtractEmbeddedImages(ctx context.Context, input *Input, options ImageExtractOptions, emitImage func(ExtractedImageInfo, func(io.Writer) error) error, emitProgress func(string, int, int) error) (ImageExtractReport, error) {
+	targetFmt := NormalizeFormat(options.OutputFormat)
+	if targetFmt == "raw" || targetFmt == "same" {
+		targetFmt = ""
+	}
+	if targetFmt != "" {
+		switch targetFmt {
+		case FormatPNG, FormatJPG, FormatBMP, FormatTIFF, FormatJXL, FormatJXR, FormatJP2, FormatJB2:
+		default:
+			return ImageExtractReport{}, fmt.Errorf("unsupported extract output format %q", options.OutputFormat)
+		}
+	}
 	inspectOpts := ImageInspectOptions{
 		InputFormat:   options.InputFormat,
 		Credentials:   options.Credentials,
@@ -6679,20 +7275,19 @@ func runExtractEmbeddedImages(ctx context.Context, input *Input, options ImageEx
 	if err != nil {
 		return ImageExtractReport{}, err
 	}
-	selectedSet := make(map[string]bool, len(options.SelectedIDs))
-	for _, id := range options.SelectedIDs {
-		selectedSet[id] = true
-	}
 	var filtered []embeddedImageEntry
-	for _, entry := range entries {
-		if len(selectedSet) > 0 && !selectedSet[entry.info.ID] {
-			continue
+	if options.SelectedIDs != nil {
+		selectedSet := make(map[string]bool, len(options.SelectedIDs))
+		for _, id := range options.SelectedIDs {
+			selectedSet[id] = true
 		}
-		filtered = append(filtered, entry)
-	}
-	targetFmt := NormalizeFormat(options.OutputFormat)
-	if targetFmt == "raw" || targetFmt == "same" {
-		targetFmt = ""
+		for _, entry := range entries {
+			if selectedSet[entry.info.ID] {
+				filtered = append(filtered, entry)
+			}
+		}
+	} else {
+		filtered = entries
 	}
 	stem := sanitizeToolFileStem(options.Name, "image")
 	pattern := strings.TrimSpace(options.NamingPattern)
@@ -6701,6 +7296,7 @@ func runExtractEmbeddedImages(ctx context.Context, input *Input, options ImageEx
 	}
 	usedNames := make(map[string]bool, len(filtered))
 	report := ImageExtractReport{Mode: ImageExtractEmbedded, InputFormat: inFmt, OutputFormat: targetFmt}
+	colorMode := ImageColorMode(strings.ToLower(strings.TrimSpace(string(options.ColorMode))))
 	for i, entry := range filtered {
 		if err := emitProgress("pages", i, len(filtered)); err != nil {
 			return ImageExtractReport{}, err
@@ -6729,12 +7325,12 @@ func runExtractEmbeddedImages(ctx context.Context, input *Input, options ImageEx
 		var written int64
 		err := emitImage(info, func(w io.Writer) error {
 			sameLossyQuality := options.Quality > 0 && (targetFmt == FormatJPG || targetFmt == FormatJXL || targetFmt == FormatJXR)
-			if targetFmt == "" || (targetFmt == entry.info.Format && !sameLossyQuality && (options.ColorMode == "" || options.ColorMode == ImageColorOriginal)) {
+			if targetFmt == "" || (targetFmt == entry.info.Format && !sameLossyQuality && (colorMode == "" || colorMode == ImageColorOriginal)) {
 				n, wErr := w.Write(entry.data)
 				written = int64(n)
 				return wErr
 			}
-			encOpts := ImageEncodeOptions{Format: targetFmt, Quality: options.Quality, ColorMode: options.ColorMode, DPI: options.DPI}
+			encOpts := imageEncodeOptions{Format: targetFmt, Quality: options.Quality, ColorMode: colorMode, DPI: options.DPI}
 			if n, handled, tErr := tryToolLosslessTranscode(ctx, w, entry.data, entry.info.Format, targetFmt, encOpts); tErr != nil {
 				return tErr
 			} else if handled {
@@ -6781,6 +7377,15 @@ func runExtractEmbeddedImages(ctx context.Context, input *Input, options ImageEx
 // 入参: ctx 取消上下文, input 源输入, options 选项, emitImage 写出回调, emitProgress 进度回调
 // 返回: ImageExtractReport 提取报告, error 错误
 func runExtractPageImages(ctx context.Context, input *Input, options ImageExtractOptions, emitImage func(ExtractedImageInfo, func(io.Writer) error) error, emitProgress func(string, int, int) error) (ImageExtractReport, error) {
+	outFmt := NormalizeFormat(options.OutputFormat)
+	if outFmt == "" || outFmt == "raw" || outFmt == "same" {
+		outFmt = FormatPNG
+	}
+	switch outFmt {
+	case FormatPNG, FormatJPG, FormatBMP, FormatTIFF, FormatSVG, FormatJXL, FormatJXR, FormatJP2, FormatJB2:
+	default:
+		return ImageExtractReport{}, fmt.Errorf("unsupported extract output format %q", options.OutputFormat)
+	}
 	effRuntime, effCompat, _, _, cleanupOpts, err := resolveToolExecutionOptions(options.Runtime, options.Compatibility, options.Credentials, options.ReaderOptions)
 	if err != nil {
 		return ImageExtractReport{}, err
@@ -6792,10 +7397,6 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 	inFmt, err := detectToolFormatContext(ctx, input, options.InputFormat, readerOpts...)
 	if err != nil {
 		return ImageExtractReport{}, err
-	}
-	outFmt := NormalizeFormat(options.OutputFormat)
-	if outFmt == "" || outFmt == "raw" || outFmt == "same" {
-		outFmt = FormatPNG
 	}
 	dpi := options.DPI
 	if dpi <= 0 {
@@ -6816,7 +7417,13 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 			return ImageExtractReport{}, err
 		}
 		if inFmt == FormatSVG && outFmt == FormatSVG {
-			info := ExtractedImageInfo{Index: 0, Name: dedupToolFileName(usedNames, formatExtractImageName(pattern, stem, 1, 1)), Format: FormatSVG, Extension: "svg", MIME: "image/svg+xml", Bytes: int64(len(data))}
+			if err := emitProgress("pages", 0, 1); err != nil {
+				return ImageExtractReport{}, err
+			}
+			wMM, hMM := measureSVGDimensionsMM(data)
+			wPx := max(1, int(math.Round(wMM*dpi/25.4)))
+			hPx := max(1, int(math.Round(hMM*dpi/25.4)))
+			info := ExtractedImageInfo{Index: 0, Name: dedupToolFileName(usedNames, formatExtractImageName(pattern, stem, 1, 1)), Format: FormatSVG, Extension: "svg", MIME: "image/svg+xml", Width: wPx, Height: hPx, Bytes: int64(len(data))}
 			err := emitImage(info, func(w io.Writer) error {
 				_, wErr := w.Write(data)
 				return wErr
@@ -6826,6 +7433,9 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 			}
 			report.Images = append(report.Images, info)
 			report.TotalBytes = info.Bytes
+			if err := emitProgress("pages", 1, 1); err != nil {
+				return ImageExtractReport{}, err
+			}
 			return report, nil
 		}
 		frames, err := decodeToolImagePagesContext(ctx, data, inFmt, dpi, options.Runtime)
@@ -6844,7 +7454,7 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 			info := ExtractedImageInfo{Index: i, Name: dedupToolFileName(usedNames, formatExtractImageName(pattern, stem, i+1, pi+1)), Format: outFmt, Extension: ext, MIME: mime, Width: sz.X, Height: sz.Y}
 			var written int64
 			err := emitImage(info, func(w io.Writer) error {
-				encOpts := ImageEncodeOptions{Format: outFmt, Quality: options.Quality, ColorMode: options.ColorMode, DPI: dpi}
+				encOpts := imageEncodeOptions{Format: outFmt, Quality: options.Quality, ColorMode: options.ColorMode, DPI: dpi}
 				if frames[pi].singlePage {
 					if n, handled, tErr := tryToolLosslessTranscode(ctx, w, frames[pi].rawData, frames[pi].format, outFmt, encOpts); tErr != nil {
 						return tErr
@@ -6868,7 +7478,9 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 			report.Images = append(report.Images, info)
 			report.TotalBytes += written
 		}
-		_ = emitProgress("pages", len(indices), len(indices))
+		if err := emitProgress("pages", len(indices), len(indices)); err != nil {
+			return ImageExtractReport{}, err
+		}
 		return report, nil
 	}
 	if outFmt == FormatSVG {
@@ -6889,7 +7501,7 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 		if err != nil {
 			return ImageExtractReport{}, err
 		}
-		ed, cleanup, err := openToolDocumentAsEditor(ctx, input, inFmt, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.OOXImport, nil, options.RendererOptions)
+		ed, cleanup, err := openToolDocumentAsEditor(ctx, input, inFmt, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.OOXImport, options.Backends, options.RendererOptions)
 		if err != nil {
 			return ImageExtractReport{}, err
 		}
@@ -6908,7 +7520,13 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 			return ImageExtractReport{}, err
 		}
 		defer rd.Close()
-		ren := NewRenderer(rd, WithDPI(dpi))
+		renOpts := make([]RendererOption, 0, len(options.RendererOptions)+2)
+		renOpts = append(renOpts, options.RendererOptions...)
+		if options.Backends != nil {
+			renOpts = append(renOpts, WithRenderBackends(*options.Backends))
+		}
+		renOpts = append(renOpts, WithDPI(dpi))
+		ren := NewRenderer(rd, renOpts...)
 		defer ren.Close()
 		for i, pi := range indices {
 			if err := emitProgress("pages", i, len(indices)); err != nil {
@@ -6918,7 +7536,15 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 			if pErr != nil {
 				return ImageExtractReport{}, pErr
 			}
-			imgInfo := ExtractedImageInfo{Index: i, Name: dedupToolFileName(usedNames, formatExtractImageName(pattern, stem, i+1, pi+1)), Format: FormatSVG, Extension: "svg", MIME: "image/svg+xml"}
+			wPx, hPx := 0, 0
+			if box, bErr := ren.PageBoxContext(ctx, page); bErr == nil && box.W > 0 && box.H > 0 {
+				wPx = max(1, int(math.Round(box.W*dpi/25.4)))
+				hPx = max(1, int(math.Round(box.H*dpi/25.4)))
+			} else if pi >= 0 && pi < len(info.PageSizes) && info.PageSizes[pi].WidthMM > 0 && info.PageSizes[pi].HeightMM > 0 {
+				wPx = max(1, int(math.Round(info.PageSizes[pi].WidthMM*dpi/25.4)))
+				hPx = max(1, int(math.Round(info.PageSizes[pi].HeightMM*dpi/25.4)))
+			}
+			imgInfo := ExtractedImageInfo{Index: i, Name: dedupToolFileName(usedNames, formatExtractImageName(pattern, stem, i+1, pi+1)), Format: FormatSVG, Extension: "svg", MIME: "image/svg+xml", Width: wPx, Height: hPx}
 			var written int64
 			err := emitImage(imgInfo, func(w io.Writer) error {
 				var c int64
@@ -6936,7 +7562,9 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 			report.Images = append(report.Images, imgInfo)
 			report.TotalBytes += written
 		}
-		_ = emitProgress("pages", len(indices), len(indices))
+		if err := emitProgress("pages", len(indices), len(indices)); err != nil {
+			return ImageExtractReport{}, err
+		}
 		return report, nil
 	}
 	probe, err := ProbeSource(ctx, input, ProbeOptions{
@@ -6956,7 +7584,7 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 	if err != nil {
 		return ImageExtractReport{}, err
 	}
-	err = renderToolDocumentPagesContext(ctx, input, inFmt, indices, dpi, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.RendererOptions, options.OOXImport, func(pos, pi int, rendered image.Image) error {
+	err = renderToolDocumentPagesContext(ctx, input, inFmt, indices, dpi, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.Backends, options.ReaderOptions, options.RendererOptions, options.OOXImport, func(pos, pi int, rendered image.Image) error {
 		if err := emitProgress("pages", pos, len(indices)); err != nil {
 			return err
 		}
@@ -6966,7 +7594,7 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 		if err := emitImage(imgInfo, func(w io.Writer) error {
 			var c int64
 			cw := &convertWriter{ctx: ctx, writer: w, count: &c}
-			if eErr := encodeToolImageContext(ctx, cw, rendered, ImageEncodeOptions{Format: outFmt, Quality: options.Quality, ColorMode: options.ColorMode, DPI: dpi}); eErr != nil {
+			if eErr := encodeToolImageContext(ctx, cw, rendered, imageEncodeOptions{Format: outFmt, Quality: options.Quality, ColorMode: options.ColorMode, DPI: dpi}); eErr != nil {
 				return eErr
 			}
 			written = c
@@ -6982,7 +7610,9 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 	if err != nil {
 		return ImageExtractReport{}, err
 	}
-	_ = emitProgress("pages", len(indices), len(indices))
+	if err := emitProgress("pages", len(indices), len(indices)); err != nil {
+		return ImageExtractReport{}, err
+	}
 	return report, nil
 }
 
@@ -7049,10 +7679,10 @@ func collectEmbeddedImageEntries(ctx context.Context, input *Input, options Imag
 	return finalized, format, fErr
 }
 
-// collectOFDPageImageRefs 扫描单个OFD页面及其模板与复合图元，记录引用的图片资源标识与频次
-// 入参: ctx 取消上下文, rd OFD阅读器, doc 文档结构, pageIdx 零基页码, templatesByID 模板页索引, docResLoaded 是否已加载文档级资源指针, onRef 引用回调
+// collectOFDPageImageRefs 扫描单个OFD页面、嵌套模板、复合图元、图案底纹、绘制参数、图像蒙版及批注外观中的全部图片引用
+// 入参: ctx 取消上下文, rd OFD阅读器, doc 文档结构, pageIdx 零基页码, templatesByID 模板页索引, docResLoaded 是否已加载文档级资源指针, onRef 引用回调（含当前页级资源作用域）
 // 返回: error 读取或取消错误
-func collectOFDPageImageRefs(ctx context.Context, rd *Reader, doc *Document, pageIdx int, templatesByID map[string]TemplatePage, docResLoaded *bool, onRef func(resID string)) error {
+func collectOFDPageImageRefs(ctx context.Context, rd *Reader, doc *Document, pageIdx int, templatesByID map[string]TemplatePage, docResLoaded *bool, onRef func(pageResources []*parsedRes, resID string)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -7074,9 +7704,81 @@ func collectOFDPageImageRefs(ctx context.Context, rd *Reader, doc *Document, pag
 		}
 		return ctx.Err()
 	}
-	var walkComposite func(pageResources []*parsedRes, resID string, visited map[string]bool) error
-	var walkObjects func(pageResources []*parsedRes, objects []GraphicObject, images []ImageObject, composites []CompositeObject, blocks []PageBlock, visited map[string]bool) error
-	walkComposite = func(pageResources []*parsedRes, resID string, visited map[string]bool) error {
+	resolveDrawParam := func(pageResources []*parsedRes, id string) (*DrawParam, bool) {
+		for i := len(pageResources) - 1; i >= 0; i-- {
+			if dp, ok := pageResources[i].drawParams.get(id); ok && dp != nil {
+				return dp, true
+			}
+		}
+		if rd.docDrawParams != nil {
+			if dp, ok := rd.docDrawParams.get(id); ok && dp != nil {
+				return dp, true
+			}
+		}
+		if dp, ok := resourceValue(rd.drawParamCache, id); ok && dp != nil {
+			return dp, true
+		}
+		return nil, false
+	}
+	var walkComposite func(pageResources []*parsedRes, resID string, visited map[string]bool, visitedPat map[*Pattern]bool, visitedDP map[string]bool) error
+	var walkPattern func(pageResources []*parsedRes, pat *Pattern, visited map[string]bool, visitedPat map[*Pattern]bool, visitedDP map[string]bool) error
+	var walkDrawParam func(pageResources []*parsedRes, dpID string, visited map[string]bool, visitedPat map[*Pattern]bool, visitedDP map[string]bool) error
+	var walkObjects func(pageResources []*parsedRes, objects []GraphicObject, texts []TextObject, paths []PathObject, images []ImageObject, composites []CompositeObject, blocks []PageBlock, visited map[string]bool, visitedPat map[*Pattern]bool, visitedDP map[string]bool) error
+	walkColor := func(pageResources []*parsedRes, fc *FillColor, sc *StrokeColor, visited map[string]bool, visitedPat map[*Pattern]bool, visitedDP map[string]bool) error {
+		if fc != nil && fc.Pattern != nil {
+			if err := walkPattern(pageResources, fc.Pattern, visited, visitedPat, visitedDP); err != nil {
+				return err
+			}
+		}
+		if sc != nil && sc.Pattern != nil {
+			if err := walkPattern(pageResources, sc.Pattern, visited, visitedPat, visitedDP); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	walkPattern = func(pageResources []*parsedRes, pat *Pattern, visited map[string]bool, visitedPat map[*Pattern]bool, visitedDP map[string]bool) error {
+		if pat == nil || visitedPat[pat] {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		visitedPat[pat] = true
+		defer delete(visitedPat, pat)
+		if pat.CellContent.Thumbnail != "" {
+			onRef(pageResources, pat.CellContent.Thumbnail)
+		}
+		return walkObjects(pageResources, pat.CellContent.Objects, pat.CellContent.TextObject, pat.CellContent.PathObject, pat.CellContent.ImageObject, pat.CellContent.CompositeObject, pat.CellContent.PageBlock, visited, visitedPat, visitedDP)
+	}
+	walkDrawParam = func(pageResources []*parsedRes, dpID string, visited map[string]bool, visitedPat map[*Pattern]bool, visitedDP map[string]bool) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		key := imageResourceKey(dpID)
+		if key == "" || visitedDP[key] {
+			return nil
+		}
+		visitedDP[key] = true
+		defer delete(visitedDP, key)
+		dp, ok := resolveDrawParam(pageResources, dpID)
+		if !ok {
+			if err := ensureDocRes(); err != nil {
+				return err
+			}
+			dp, ok = resolveDrawParam(pageResources, dpID)
+		}
+		if !ok || dp == nil {
+			return nil
+		}
+		if dp.Relative != "" {
+			if err := walkDrawParam(pageResources, dp.Relative, visited, visitedPat, visitedDP); err != nil {
+				return err
+			}
+		}
+		return walkColor(pageResources, dp.FillColor, dp.StrokeColor, visited, visitedPat, visitedDP)
+	}
+	walkComposite = func(pageResources []*parsedRes, resID string, visited map[string]bool, visitedPat map[*Pattern]bool, visitedDP map[string]bool) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -7096,9 +7798,12 @@ func collectOFDPageImageRefs(ctx context.Context, rd *Reader, doc *Document, pag
 		if !ok || unit == nil {
 			return nil
 		}
-		return walkObjects(pageResources, unit.Objects, unit.ImageObject, unit.CompositeObject, unit.PageBlock, visited)
+		if unit.Thumbnail != "" {
+			onRef(pageResources, unit.Thumbnail)
+		}
+		return walkObjects(pageResources, unit.Objects, unit.TextObject, unit.PathObject, unit.ImageObject, unit.CompositeObject, unit.PageBlock, visited, visitedPat, visitedDP)
 	}
-	walkObjects = func(pageResources []*parsedRes, objects []GraphicObject, images []ImageObject, composites []CompositeObject, blocks []PageBlock, visited map[string]bool) error {
+	walkObjects = func(pageResources []*parsedRes, objects []GraphicObject, texts []TextObject, paths []PathObject, images []ImageObject, composites []CompositeObject, blocks []PageBlock, visited map[string]bool, visitedPat map[*Pattern]bool, visitedDP map[string]bool) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -7108,11 +7813,36 @@ func collectOFDPageImageRefs(ctx context.Context, rd *Reader, doc *Document, pag
 				if len(obj.pageBlocks) > 0 {
 					hasBlock = true
 				}
-				if obj.ImageObject != nil && obj.ImageObject.ResourceID != "" {
-					onRef(obj.ImageObject.ResourceID)
+				if obj.ImageObject != nil {
+					if obj.ImageObject.ResourceID != "" {
+						onRef(pageResources, obj.ImageObject.ResourceID)
+					}
+					if obj.ImageObject.ImageMask != "" {
+						onRef(pageResources, obj.ImageObject.ImageMask)
+					}
+				}
+				if obj.PathObject != nil {
+					if obj.PathObject.DrawParam != "" {
+						if err := walkDrawParam(pageResources, obj.PathObject.DrawParam, visited, visitedPat, visitedDP); err != nil {
+							return err
+						}
+					}
+					if err := walkColor(pageResources, obj.PathObject.FillColor, obj.PathObject.StrokeColor, visited, visitedPat, visitedDP); err != nil {
+						return err
+					}
+				}
+				if obj.TextObject != nil {
+					if obj.TextObject.DrawParam != "" {
+						if err := walkDrawParam(pageResources, obj.TextObject.DrawParam, visited, visitedPat, visitedDP); err != nil {
+							return err
+						}
+					}
+					if err := walkColor(pageResources, obj.TextObject.FillColor, obj.TextObject.StrokeColor, visited, visitedPat, visitedDP); err != nil {
+						return err
+					}
 				}
 				if obj.CompositeObject != nil && obj.CompositeObject.ResourceID != "" {
-					if err := walkComposite(pageResources, obj.CompositeObject.ResourceID, visited); err != nil {
+					if err := walkComposite(pageResources, obj.CompositeObject.ResourceID, visited, visitedPat, visitedDP); err != nil {
 						return err
 					}
 				}
@@ -7123,19 +7853,42 @@ func collectOFDPageImageRefs(ctx context.Context, rd *Reader, doc *Document, pag
 		} else {
 			for _, img := range images {
 				if img.ResourceID != "" {
-					onRef(img.ResourceID)
+					onRef(pageResources, img.ResourceID)
+				}
+				if img.ImageMask != "" {
+					onRef(pageResources, img.ImageMask)
+				}
+			}
+			for _, p := range paths {
+				if p.DrawParam != "" {
+					if err := walkDrawParam(pageResources, p.DrawParam, visited, visitedPat, visitedDP); err != nil {
+						return err
+					}
+				}
+				if err := walkColor(pageResources, p.FillColor, p.StrokeColor, visited, visitedPat, visitedDP); err != nil {
+					return err
+				}
+			}
+			for _, t := range texts {
+				if t.DrawParam != "" {
+					if err := walkDrawParam(pageResources, t.DrawParam, visited, visitedPat, visitedDP); err != nil {
+						return err
+					}
+				}
+				if err := walkColor(pageResources, t.FillColor, t.StrokeColor, visited, visitedPat, visitedDP); err != nil {
+					return err
 				}
 			}
 			for _, comp := range composites {
 				if comp.ResourceID != "" {
-					if err := walkComposite(pageResources, comp.ResourceID, visited); err != nil {
+					if err := walkComposite(pageResources, comp.ResourceID, visited, visitedPat, visitedDP); err != nil {
 						return err
 					}
 				}
 			}
 		}
 		for _, blk := range blocks {
-			if err := walkObjects(pageResources, blk.Objects, blk.ImageObject, blk.CompositeObject, blk.PageBlock, visited); err != nil {
+			if err := walkObjects(pageResources, blk.Objects, blk.TextObject, blk.PathObject, blk.ImageObject, blk.CompositeObject, blk.PageBlock, visited, visitedPat, visitedDP); err != nil {
 				return err
 			}
 		}
@@ -7146,8 +7899,15 @@ func collectOFDPageImageRefs(ctx context.Context, rd *Reader, doc *Document, pag
 			return nil
 		}
 		visited := make(map[string]bool)
+		visitedPat := make(map[*Pattern]bool)
+		visitedDP := make(map[string]bool)
 		for _, layer := range content.Content.Layer {
-			if err := walkObjects(content.pageResources, layer.Objects, layer.ImageObject, layer.CompositeObject, layer.PageBlock, visited); err != nil {
+			if layer.DrawParam != "" {
+				if err := walkDrawParam(content.pageResources, layer.DrawParam, visited, visitedPat, visitedDP); err != nil {
+					return err
+				}
+			}
+			if err := walkObjects(content.pageResources, layer.Objects, layer.TextObject, layer.PathObject, layer.ImageObject, layer.CompositeObject, layer.PageBlock, visited, visitedPat, visitedDP); err != nil {
 				return err
 			}
 		}
@@ -7156,29 +7916,71 @@ func collectOFDPageImageRefs(ctx context.Context, rd *Reader, doc *Document, pag
 	if err := walkPageContent(pc); err != nil {
 		return err
 	}
-	for _, tplRef := range pc.Template {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		tpl, ok := templatesByID[imageResourceKey(tplRef.TemplateID)]
-		if !ok || tpl.BaseLoc == "" {
-			continue
-		}
-		tplContent, tErr := rd.readPageContentReadOnly(ctx, Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc}, false, true)
-		if tErr != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+	visitedTemplates := make(map[string]bool)
+	var walkTemplates func(refs []Template) error
+	walkTemplates = func(refs []Template) error {
+		for _, tplRef := range refs {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			continue
+			key := imageResourceKey(tplRef.TemplateID)
+			if key == "" || visitedTemplates[key] {
+				continue
+			}
+			tpl, ok := templatesByID[key]
+			if !ok || tpl.BaseLoc == "" {
+				continue
+			}
+			visitedTemplates[key] = true
+			tplContent, tErr := rd.readPageContentReadOnly(ctx, Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc}, false, true)
+			if tErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				continue
+			}
+			if err := walkPageContent(tplContent); err != nil {
+				return err
+			}
+			if len(tplContent.Template) > 0 {
+				if err := walkTemplates(tplContent.Template); err != nil {
+					return err
+				}
+			}
 		}
-		if err := walkPageContent(tplContent); err != nil {
+		return nil
+	}
+	if len(pc.Template) > 0 {
+		if err := walkTemplates(pc.Template); err != nil {
 			return err
+		}
+	}
+	if err := rd.ensureAnnotationIndexContext(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	} else if annots, aErr := rd.pageAnnotationsContext(ctx, pc.ID); aErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	} else if len(annots) > 0 {
+		visited := make(map[string]bool)
+		visitedPat := make(map[*Pattern]bool)
+		visitedDP := make(map[string]bool)
+		for _, annot := range annots {
+			if annot.Appearance == nil {
+				continue
+			}
+			app := annot.Appearance
+			if err := walkObjects(pc.pageResources, app.Objects, app.TextObject, app.PathObject, app.ImageObject, app.CompositeObject, app.PageBlock, visited, visitedPat, visitedDP); err != nil {
+				return err
+			}
 		}
 	}
 	return ctx.Err()
 }
 
-// collectOFDEmbeddedImages 收集OFD文档内声明的图片资源原始字节、尺寸与按页引用映射，支持按DocumentIndex与页码筛选
+// collectOFDEmbeddedImages 收集OFD文档内声明的图片资源原始字节、尺寸与按页级作用域解析的引用映射，支持按DocumentIndex与页码筛选
 // 入参: ctx 取消上下文, input OFD输入, options 扫描选项
 // 返回: []embeddedImageEntry 原始条目列表, error 读取错误
 func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageInspectOptions) ([]embeddedImageEntry, error) {
@@ -7202,26 +8004,58 @@ func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 	if err != nil {
 		return nil, err
 	}
-	hasPageFilter := len(options.Pages) > 0 || (strings.TrimSpace(options.PageRange) != "" && strings.TrimSpace(options.PageRange) != "全部")
+	hasPageFilter := options.Pages != nil || (strings.TrimSpace(options.PageRange) != "" && strings.TrimSpace(options.PageRange) != "全部")
 	templatesByID := make(map[string]TemplatePage, len(doc.CommonData.TemplatePage))
 	for _, tpl := range doc.CommonData.TemplatePage {
 		if key := imageResourceKey(tpl.ID); key != "" {
 			templatesByID[key] = tpl
 		}
 	}
-	pagesByResID := make(map[string][]int)
-	occurrencesByResID := make(map[string]int)
+	pagesByLoc := make(map[string][]int)
+	occurrencesByLoc := make(map[string]int)
+	pagesByID := make(map[string][]int)
+	occurrencesByID := make(map[string]int)
 	docResLoaded := false
+	ensureDocRes := func() error {
+		if docResLoaded {
+			return nil
+		}
+		docResLoaded = true
+		for _, rawName := range append(slices.Clone(doc.CommonData.PublicRes), doc.CommonData.DocumentRes...) {
+			if rErr := rd.loadResContext(ctx, rawName, nil); rErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+			}
+		}
+		return ctx.Err()
+	}
 	for _, pi := range indices {
 		pageNo := pi + 1
-		if err := collectOFDPageImageRefs(ctx, rd, doc, pi, templatesByID, &docResLoaded, func(resID string) {
+		if err := collectOFDPageImageRefs(ctx, rd, doc, pi, templatesByID, &docResLoaded, func(pageResources []*parsedRes, resID string) {
+			media, ok := rd.resolveMediaScoped(pageResources, resID)
+			if !ok {
+				if ensureDocRes() == nil {
+					media, ok = rd.resolveMediaScoped(pageResources, resID)
+				}
+			}
+			if ok && media.MediaFile != "" {
+				loc := cleanPackagePath(rd.ResPath(media.MediaFile))
+				if loc != "" {
+					occurrencesByLoc[loc]++
+					if !slices.Contains(pagesByLoc[loc], pageNo) {
+						pagesByLoc[loc] = append(pagesByLoc[loc], pageNo)
+					}
+					return
+				}
+			}
 			key := imageResourceKey(resID)
 			if key == "" {
 				return
 			}
-			occurrencesByResID[key]++
-			if !slices.Contains(pagesByResID[key], pageNo) {
-				pagesByResID[key] = append(pagesByResID[key], pageNo)
+			occurrencesByID[key]++
+			if !slices.Contains(pagesByID[key], pageNo) {
+				pagesByID[key] = append(pagesByID[key], pageNo)
 			}
 		}); err != nil {
 			if ctx.Err() != nil {
@@ -7238,8 +8072,14 @@ func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		key := imageResourceKey(imgInfo.ID)
-		refPages := pagesByResID[key]
+		loc := cleanPackagePath(imgInfo.Location)
+		refPages := pagesByLoc[loc]
+		occ := occurrencesByLoc[loc]
+		if len(refPages) == 0 && occ == 0 {
+			key := imageResourceKey(imgInfo.ID)
+			refPages = pagesByID[key]
+			occ = occurrencesByID[key]
+		}
 		if hasPageFilter && len(refPages) == 0 {
 			continue
 		}
@@ -7279,7 +8119,7 @@ func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 				Bytes:       int64(len(copied)),
 				SHA256:      hex.EncodeToString(sum[:]),
 				Pages:       slices.Clone(refPages),
-				Occurrences: max(1, occurrencesByResID[key]),
+				Occurrences: occ,
 			},
 			data: copied,
 		})
@@ -7299,7 +8139,7 @@ func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 	}
 	rd, err := pdfgo.NewReaderWithOptions(input, input.Size(), pdfOpts)
 	if err != nil {
-		return nil, err
+		return nil, wrapPDFOpenError(err, len(password) > 0)
 	}
 	defer rd.Close()
 	var pages []*pdfgo.Page
@@ -7323,6 +8163,7 @@ func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 		if pg == nil {
 			continue
 		}
+		pageSeq := 0
 		walkErr := rd.WalkPage(ctx, pg, pdfgo.Visitor{
 			Image: func(mark pdfgo.ImageMark) error {
 				if err := ctx.Err(); err != nil {
@@ -7331,6 +8172,7 @@ func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 				if mark.Image == nil {
 					return nil
 				}
+				pageSeq++
 				key := mark.Image.ResourceKey()
 				if key != "" {
 					if existIdx, ok := byKey[key]; ok {
@@ -7349,6 +8191,7 @@ func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 					return nil
 				}
 				sum := sha256.Sum256(rawData)
+				hashHex := hex.EncodeToString(sum[:])
 				w, h := mark.Image.Width, mark.Image.Height
 				if w <= 0 || h <= 0 {
 					w, h = probeImagePixelSize(ctx, rawData, rawFmt)
@@ -7359,7 +8202,7 @@ func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 				seq := len(out) + 1
 				entry := embeddedImageEntry{
 					info: EmbeddedImageInfo{
-						ID:          fmt.Sprintf("pdf-%d", seq),
+						ID:          fmt.Sprintf("pdf-p%d-%d-%s", pi+1, pageSeq, hashHex[:8]),
 						Name:        fmt.Sprintf("图像_%02d", seq),
 						Format:      rawFmt,
 						MIME:        toolFormatMIME(rawFmt),
@@ -7367,7 +8210,7 @@ func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 						Width:       w,
 						Height:      h,
 						Bytes:       int64(len(rawData)),
-						SHA256:      hex.EncodeToString(sum[:]),
+						SHA256:      hashHex,
 						Pages:       []int{pi + 1},
 						Occurrences: 1,
 					},
@@ -7457,7 +8300,7 @@ func readToolBoundedContext(ctx context.Context, r io.Reader, limit int64) ([]by
 		if n > 0 {
 			total += int64(n)
 			if limit > 0 && total > limit {
-				return nil, fmt.Errorf("embedded image exceeds entry size limit (%d bytes)", limit)
+				return nil, fmt.Errorf("embedded image exceeds entry size limit (%d bytes): %w", limit, ErrEntryTooLarge)
 			}
 			buf.Write(chunk[:n])
 		}
@@ -7573,7 +8416,7 @@ func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format s
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				if limit > 0 && strings.Contains(rErr.Error(), "exceeds entry size limit") {
+				if errors.Is(rErr, ErrEntryTooLarge) {
 					return nil, rErr
 				}
 				continue
@@ -7585,7 +8428,7 @@ func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format s
 		return out, ctx.Err()
 	}
 	if limits, ok := ooxContainerLimitsFromRuntime(options.Runtime); ok && limits.MaxEntries > 0 && len(zr.File) > limits.MaxEntries {
-		return nil, fmt.Errorf("archive entry count %d exceeds limit %d", len(zr.File), limits.MaxEntries)
+		return nil, fmt.Errorf("archive entry count %d exceeds limit %d: %w", len(zr.File), limits.MaxEntries, ErrEntryTooLarge)
 	}
 	for _, f := range zr.File {
 		if err := ctx.Err(); err != nil {
@@ -7599,7 +8442,7 @@ func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format s
 			continue
 		}
 		if limit > 0 && f.UncompressedSize64 > uint64(limit) {
-			return nil, fmt.Errorf("embedded image %q exceeds entry size limit (%d bytes)", f.Name, limit)
+			return nil, fmt.Errorf("embedded image %q exceeds entry size limit (%d bytes): %w", f.Name, limit, ErrEntryTooLarge)
 		}
 		rc, err := f.Open()
 		if err != nil {
@@ -7614,7 +8457,7 @@ func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format s
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if limit > 0 && strings.Contains(rErr.Error(), "exceeds entry size limit") {
+			if errors.Is(rErr, ErrEntryTooLarge) {
 				return nil, rErr
 			}
 			continue
@@ -7776,9 +8619,9 @@ func (s *preparedMergeSource) ensureOFDReader(ctx context.Context, runtime *Runt
 }
 
 // ensureOFDRenderer 惰性创建并复用合并来源的中间OFD渲染器
-// 入参: ctx 取消上下文, runtime 运行时, compat 兼容选项, dpi 渲染DPI
+// 入参: ctx 取消上下文, runtime 运行时, compat 兼容选项, dpi 渲染DPI, backends 可选渲染后端, rendererOpts 附加渲染器选项
 // 返回: *Renderer 渲染器, error 打开或取消错误
-func (s *preparedMergeSource) ensureOFDRenderer(ctx context.Context, runtime *Runtime, compat CompatibilityOptions, dpi float64) (*Renderer, error) {
+func (s *preparedMergeSource) ensureOFDRenderer(ctx context.Context, runtime *Runtime, compat CompatibilityOptions, dpi float64, backends *RenderBackends, rendererOpts []RendererOption) (*Renderer, error) {
 	if s.ofdRenderer != nil {
 		return s.ofdRenderer, nil
 	}
@@ -7786,6 +8629,12 @@ func (s *preparedMergeSource) ensureOFDRenderer(ctx context.Context, runtime *Ru
 	if err != nil {
 		return nil, err
 	}
-	s.ofdRenderer = NewRenderer(rd, WithDPI(dpi))
+	renOpts := make([]RendererOption, 0, len(rendererOpts)+2)
+	renOpts = append(renOpts, rendererOpts...)
+	if backends != nil {
+		renOpts = append(renOpts, WithRenderBackends(*backends))
+	}
+	renOpts = append(renOpts, WithDPI(dpi))
+	s.ofdRenderer = NewRenderer(rd, renOpts...)
 	return s.ofdRenderer, nil
 }

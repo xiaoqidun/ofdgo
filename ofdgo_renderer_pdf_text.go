@@ -122,6 +122,7 @@ type pdfCompositeFormKey struct {
 // pdfEncodedImageEntry 保存并发去重编码后的PDF图像XObject待写出状态
 type pdfEncodedImageEntry struct {
 	done       chan struct{}
+	canceled   bool
 	name       pdfgo.Name
 	ref        pdfgo.Reference
 	smaskRef   pdfgo.Reference
@@ -136,6 +137,7 @@ type pdfFormEntry struct {
 	done              chan struct{}
 	waitingOn         *pdfFormEntry
 	finished          bool
+	canceled          bool
 	empty             bool
 	name              pdfgo.Name
 	ref               pdfgo.Reference
@@ -170,6 +172,7 @@ type pdfTilingPatternKey struct {
 // pdfTilingPatternEntry 保存并发去重编译后的原生PDF彩色Tiling Pattern流待写出状态
 type pdfTilingPatternEntry struct {
 	done       chan struct{}
+	canceled   bool
 	empty      bool
 	name       pdfgo.Name
 	ref        pdfgo.Reference
@@ -194,9 +197,10 @@ type pdfStampPageForm struct {
 
 // pdfStampFormGroup 保存整枚OFD印章的多页Form缓存项
 type pdfStampFormGroup struct {
-	done  chan struct{}
-	forms []pdfStampPageForm
-	err   error
+	done     chan struct{}
+	canceled bool
+	forms    []pdfStampPageForm
+	err      error
 }
 
 // pdfFontSourceKey 按字体字节摘要与声明样式去重缓存PDF输出字体来源
@@ -315,7 +319,6 @@ type pdfRawImage struct {
 	refCount  int
 	released  bool
 	sources   []pdfRawSource
-	reload    func(context.Context, *Reader) ([]byte, func(), error)
 	reloadRaw func(context.Context, *Reader) (codecpdf.RawImage, func(), error)
 	decode    func(context.Context, *Reader) (image.Image, error)
 }
@@ -1110,12 +1113,10 @@ func tryPDFRawImageMode(ctx context.Context, data []byte, allowRGBAPNG bool) *pd
 		return nil
 	}
 	if isJP2Container(data) || isJ2KCodestream(data) {
-		decoder, err := j2kgo.NewDecoder(ctx, bytes.NewReader(data), nil)
+		info, err := baseimage.DecodeJ2KInfoContext(ctx, data, nil)
 		if err != nil {
 			return nil
 		}
-		info := decoder.Info()
-		_ = decoder.Close()
 		w, h := info.Bounds.Dx(), info.Bounds.Dy()
 		if w <= 0 || h <= 0 || len(info.Components) == 0 {
 			return nil
@@ -1154,13 +1155,13 @@ func tryPDFRawImageMode(ctx context.Context, data []byte, allowRGBAPNG bool) *pd
 		return &pdfRawImage{raw: raw}
 	}
 	if isJBIG2File(data) {
-		cfg, err := jbig2.DecodeConfig(bytes.NewReader(data))
+		cfg, err := baseimage.DecodeJBIG2ConfigContext(ctx, data)
 		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.ColorModel != color.GrayModel {
 			return nil
 		}
 		embedded, ok := extractEmbeddedJBIG2(data)
 		if !ok {
-			decoded, decErr := jbig2.Decode(bytes.NewReader(data))
+			decoded, decErr := baseimage.DecodeJBIG2Context(ctx, data)
 			if decErr != nil {
 				return nil
 			}
@@ -1315,6 +1316,9 @@ func (p *pdfRawImage) attachSource(reader *Reader, srcPath string, allowRGBAPNG 
 	}
 	if p.reloadRaw == nil {
 		p.reloadRaw = func(rctx context.Context, src *Reader) (codecpdf.RawImage, func(), error) {
+			if src == nil {
+				return codecpdf.RawImage{}, nil, nil
+			}
 			p.mu.Lock()
 			list := slices.Clone(p.sources)
 			p.mu.Unlock()
@@ -1342,18 +1346,9 @@ func (p *pdfRawImage) attachSource(reader *Reader, srcPath string, allowRGBAPNG 
 				}
 				return out, rrel, true
 			}
-			if src != nil {
-				for _, item := range list {
-					if item.reader == src {
-						if out, rel, ok := tryOne(src, item); ok {
-							return out, rel, nil
-						}
-					}
-				}
-			}
 			for _, item := range list {
-				if item.reader != nil && item.reader != src {
-					if out, rel, ok := tryOne(item.reader, item); ok {
+				if item.reader == src {
+					if out, rel, ok := tryOne(src, item); ok {
 						return out, rel, nil
 					}
 				}
@@ -1363,6 +1358,9 @@ func (p *pdfRawImage) attachSource(reader *Reader, srcPath string, allowRGBAPNG 
 	}
 	if p.decode == nil {
 		p.decode = func(rctx context.Context, src *Reader) (image.Image, error) {
+			if src == nil {
+				return nil, fmt.Errorf("PDF raw image source unavailable for pixel fallback")
+			}
 			p.mu.Lock()
 			list := slices.Clone(p.sources)
 			p.mu.Unlock()
@@ -1385,18 +1383,9 @@ func (p *pdfRawImage) attachSource(reader *Reader, srcPath string, allowRGBAPNG 
 				}
 				return pixels, true
 			}
-			if src != nil {
-				for _, item := range list {
-					if item.reader == src {
-						if pixels, ok := tryOne(src, item); ok {
-							return pixels, nil
-						}
-					}
-				}
-			}
 			for _, item := range list {
-				if item.reader != nil && item.reader != src {
-					if pixels, ok := tryOne(item.reader, item); ok {
+				if item.reader == src {
+					if pixels, ok := tryOne(src, item); ok {
 						return pixels, nil
 					}
 				}
@@ -1416,7 +1405,7 @@ func (p *pdfRawImage) canAcquire() bool {
 		return false
 	}
 	p.mu.Lock()
-	ok := (!p.released && len(p.raw.Data) > 0) || p.reloadRaw != nil || p.reload != nil
+	ok := (!p.released && len(p.raw.Data) > 0) || p.reloadRaw != nil
 	p.mu.Unlock()
 	return ok
 }
@@ -1431,9 +1420,11 @@ func (p *pdfRawImage) decodeFallback(ctx context.Context, src *Reader) (image.Im
 	p.mu.Lock()
 	decFn := p.decode
 	var heldData []byte
+	var heldFilter string
 	var releaseHeld func()
 	if !p.released && p.raw != nil && len(p.raw.Data) > 0 && (p.raw.Filter == "DCTDecode" || p.raw.Filter == "JPXDecode" || p.raw.Filter == "JBIG2Decode") {
 		heldData = p.raw.Data
+		heldFilter = p.raw.Filter
 		p.refCount++
 		var once sync.Once
 		releaseHeld = func() {
@@ -1475,6 +1466,20 @@ func (p *pdfRawImage) decodeFallback(ctx context.Context, src *Reader) (image.Im
 		}
 	}
 	if len(heldData) > 0 {
+		if heldFilter == "JBIG2Decode" {
+			dec, err := jbig2.NewDecoderBytesWithGlobalsAndOptions(heldData, nil, baseimage.JBIG2DecodeOptions(ctx))
+			if err != nil {
+				return nil, err
+			}
+			img, err := dec.Decode()
+			if err != nil {
+				return nil, err
+			}
+			if _, isPlaceholder := img.(*pdfRawImage); !isPlaceholder && img != nil {
+				return img, nil
+			}
+			return nil, fmt.Errorf("PDF raw image fallback pixels unavailable")
+		}
 		img, _, err := baseimage.DecodePixelsContext(ctx, heldData)
 		if err != nil {
 			return nil, err
@@ -1517,10 +1522,7 @@ func (p *pdfRawImage) acquireData(ctx context.Context, src *Reader) (codecpdf.Ra
 		}
 		return rawCopy, done, true
 	}
-	rawCopy := *p.raw
-	rawCopy.Data = nil
 	reloadRaw := p.reloadRaw
-	reload := p.reload
 	p.mu.Unlock()
 	if reloadRaw != nil {
 		reloaded, rel, err := reloadRaw(ctx, src)
@@ -1531,18 +1533,7 @@ func (p *pdfRawImage) acquireData(ctx context.Context, src *Reader) (codecpdf.Ra
 			rel()
 		}
 	}
-	if reload == nil {
-		return codecpdf.RawImage{}, nil, false
-	}
-	reloadedBytes, rel, err := reload(ctx, src)
-	if err != nil || len(reloadedBytes) == 0 {
-		if rel != nil {
-			rel()
-		}
-		return codecpdf.RawImage{}, nil, false
-	}
-	rawCopy.Data = reloadedBytes
-	return rawCopy, rel, true
+	return codecpdf.RawImage{}, nil, false
 }
 
 // releaseData 在直通图像完成流式写出后释放原始字节引用并归还池化句柄
@@ -1734,31 +1725,45 @@ func (s *pdfStreamSession) registerImage(ctx context.Context, src *Reader, img i
 		}
 	}
 	cacheKey := pdfImageCacheKey{key: dedupKey, target: target, interpolate: interpKey}
-	s.imgMu.Lock()
-	if existing, ok := s.imgEntries[cacheKey]; ok {
-		s.imgMu.Unlock()
-		select {
-		case <-pdfContextDone(ctx):
-			return "", pdfgo.Reference{}, pdfContextErr(ctx)
-		case <-existing.done:
-			return existing.name, existing.ref, existing.err
+	var entry *pdfEncodedImageEntry
+	for {
+		if err := pdfContextErr(ctx); err != nil {
+			return "", pdfgo.Reference{}, err
 		}
+		s.imgMu.Lock()
+		if existing, ok := s.imgEntries[cacheKey]; ok {
+			s.imgMu.Unlock()
+			select {
+			case <-pdfContextDone(ctx):
+				return "", pdfgo.Reference{}, pdfContextErr(ctx)
+			case <-existing.done:
+				if existing.canceled && pdfContextErr(ctx) == nil {
+					continue
+				}
+				return existing.name, existing.ref, existing.err
+			}
+		}
+		entry = &pdfEncodedImageEntry{
+			done: make(chan struct{}),
+			name: pdfgo.Name("Im" + strconv.Itoa(s.imgSeq)),
+			ref:  s.writer.AllocRef(),
+		}
+		s.imgSeq++
+		s.imgEntries[cacheKey] = entry
+		s.imgMu.Unlock()
+		break
 	}
-	entry := &pdfEncodedImageEntry{
-		done: make(chan struct{}),
-		name: pdfgo.Name("Im" + strconv.Itoa(s.imgSeq)),
-		ref:  s.writer.AllocRef(),
-	}
-	s.imgSeq++
-	s.imgEntries[cacheKey] = entry
-	s.imgMu.Unlock()
 	completed := false
 	var err error
 	defer func() {
+		canceled := isPDFCancelError(ctx, err)
 		if !completed {
 			entry.err = fmt.Errorf("PDF image encoding aborted")
 		}
-		if !completed || isPDFCancelError(ctx, err) {
+		if canceled {
+			entry.canceled = true
+		}
+		if !completed || canceled {
 			s.imgMu.Lock()
 			if s.imgEntries[cacheKey] == entry {
 				delete(s.imgEntries, cacheKey)
@@ -2302,41 +2307,55 @@ func (p *pdfRenderer) renderTemplatePage(template *PageContent, offsetX, offsetY
 		printContents: p.renderer.printContents,
 		highRes:       p.renderer.dpi >= 300,
 	}
-	p.session.formMu.Lock()
-	if existing, ok := p.session.templateForms[key]; ok {
-		p.session.formMu.Unlock()
-		select {
-		case <-pdfContextDone(p.ctx):
-			return true, pdfContextErr(p.ctx)
-		case <-existing.done:
+	var entry *pdfFormEntry
+	for {
+		if err := pdfContextErr(p.ctx); err != nil {
+			return true, err
 		}
-		if existing.err != nil {
-			return true, existing.err
-		}
-		if existing.empty {
+		p.session.formMu.Lock()
+		if existing, ok := p.session.templateForms[key]; ok {
+			p.session.formMu.Unlock()
+			select {
+			case <-pdfContextDone(p.ctx):
+				return true, pdfContextErr(p.ctx)
+			case <-existing.done:
+			}
+			if existing.canceled && pdfContextErr(p.ctx) == nil {
+				continue
+			}
+			if existing.err != nil {
+				return true, existing.err
+			}
+			if existing.empty {
+				return true, nil
+			}
+			inv := 1.0 / codecpdf.PtPerMM
+			p.content.DrawForm(existing.name, existing.ref, gfxgo.Scale(inv, inv), gfxgo.Path{}, 255)
 			return true, nil
 		}
-		inv := 1.0 / codecpdf.PtPerMM
-		p.content.DrawForm(existing.name, existing.ref, gfxgo.Scale(inv, inv), gfxgo.Path{}, 255)
-		return true, nil
+		name, ref := p.session.allocFormNameRefUnlocked()
+		entry = &pdfFormEntry{
+			done:   make(chan struct{}),
+			name:   name,
+			ref:    ref,
+			width:  p.width,
+			height: p.height,
+		}
+		p.session.templateForms[key] = entry
+		p.session.formMu.Unlock()
+		break
 	}
-	name, ref := p.session.allocFormNameRefUnlocked()
-	entry := &pdfFormEntry{
-		done:   make(chan struct{}),
-		name:   name,
-		ref:    ref,
-		width:  p.width,
-		height: p.height,
-	}
-	p.session.templateForms[key] = entry
-	p.session.formMu.Unlock()
 	var walkErr error
 	completed := false
 	defer func() {
+		canceled := isPDFCancelError(p.ctx, walkErr)
 		if !completed {
 			entry.err = fmt.Errorf("PDF template form aborted")
 		}
-		if !completed || isPDFCancelError(p.ctx, walkErr) {
+		if canceled {
+			entry.canceled = true
+		}
+		if !completed || canceled {
 			p.session.formMu.Lock()
 			if p.session.templateForms[key] == entry {
 				delete(p.session.templateForms, key)
@@ -2436,73 +2455,93 @@ func (p *pdfRenderer) renderCompositeForm(ref *CompositeGraphicUnit, object Comp
 		key.hasPatternPage = true
 		key.patternPage = p.renderer.patternPage.Values()
 	}
-	p.session.formMu.Lock()
-	key.pageScope = p.session.internPageScopeUnlocked(p.renderer.pageResources)
-	if existing, ok := p.session.compForms[key]; ok {
-		waitingSet := false
-		if !existing.finished && p.activeComp != nil {
-			for cur := existing; cur != nil; cur = cur.waitingOn {
-				if cur == p.activeComp {
-					p.session.formMu.Unlock()
-					return true, fmt.Errorf("cyclic composite resource %q", ref.ID)
+	var entry *pdfFormEntry
+	var prevWaiting *pdfFormEntry
+	pageScopeSet := false
+	for {
+		if err := pdfContextErr(p.ctx); err != nil {
+			return true, err
+		}
+		p.session.formMu.Lock()
+		if !pageScopeSet {
+			key.pageScope = p.session.internPageScopeUnlocked(p.renderer.pageResources)
+			pageScopeSet = true
+		}
+		if existing, ok := p.session.compForms[key]; ok {
+			waitingSet := false
+			var savedWaiting *pdfFormEntry
+			if !existing.finished && p.activeComp != nil {
+				for cur := existing; cur != nil; cur = cur.waitingOn {
+					if cur == p.activeComp {
+						p.session.formMu.Unlock()
+						return true, fmt.Errorf("cyclic composite resource %q", ref.ID)
+					}
 				}
-			}
-			p.activeComp.waitingOn = existing
-			waitingSet = true
-		}
-		p.session.formMu.Unlock()
-		var waitErr error
-		select {
-		case <-pdfContextDone(p.ctx):
-			waitErr = pdfContextErr(p.ctx)
-		case <-existing.done:
-		}
-		if waitingSet {
-			p.session.formMu.Lock()
-			if p.activeComp.waitingOn == existing {
-				p.activeComp.waitingOn = nil
+				savedWaiting = p.activeComp.waitingOn
+				p.activeComp.waitingOn = existing
+				waitingSet = true
 			}
 			p.session.formMu.Unlock()
+			var waitErr error
+			select {
+			case <-pdfContextDone(p.ctx):
+				waitErr = pdfContextErr(p.ctx)
+			case <-existing.done:
+			}
+			if waitingSet {
+				p.session.formMu.Lock()
+				if p.activeComp.waitingOn == existing {
+					p.activeComp.waitingOn = savedWaiting
+				}
+				p.session.formMu.Unlock()
+			}
+			if waitErr != nil {
+				return true, waitErr
+			}
+			if existing.canceled && pdfContextErr(p.ctx) == nil {
+				continue
+			}
+			if existing.err != nil {
+				return true, existing.err
+			}
+			inv := 1.0 / codecpdf.PtPerMM
+			m := gfxgo.Affine(matrix.a*inv, -matrix.b*inv, -matrix.c*inv, matrix.d*inv, matrix.e+matrix.c*ref.Height, p.height-matrix.f-matrix.d*ref.Height)
+			p.content.DrawForm(existing.name, existing.ref, m, pdfClip, alpha)
+			return true, nil
 		}
-		if waitErr != nil {
-			return true, waitErr
+		name, formRef := p.session.allocFormNameRefUnlocked()
+		entry = &pdfFormEntry{
+			done:              make(chan struct{}),
+			name:              name,
+			ref:               formRef,
+			width:             ref.Width,
+			height:            ref.Height,
+			transparencyGroup: needGroup,
 		}
-		if existing.err != nil {
-			return true, existing.err
+		p.session.compForms[key] = entry
+		if p.activeComp != nil {
+			prevWaiting = p.activeComp.waitingOn
+			p.activeComp.waitingOn = entry
 		}
-		inv := 1.0 / codecpdf.PtPerMM
-		m := gfxgo.Affine(matrix.a*inv, -matrix.b*inv, -matrix.c*inv, matrix.d*inv, matrix.e+matrix.c*ref.Height, p.height-matrix.f-matrix.d*ref.Height)
-		p.content.DrawForm(existing.name, existing.ref, m, pdfClip, alpha)
-		return true, nil
+		p.session.formMu.Unlock()
+		break
 	}
-	name, formRef := p.session.allocFormNameRefUnlocked()
-	entry := &pdfFormEntry{
-		done:              make(chan struct{}),
-		name:              name,
-		ref:               formRef,
-		width:             ref.Width,
-		height:            ref.Height,
-		transparencyGroup: needGroup,
-	}
-	p.session.compForms[key] = entry
-	var prevWaiting *pdfFormEntry
-	if p.activeComp != nil {
-		prevWaiting = p.activeComp.waitingOn
-		p.activeComp.waitingOn = entry
-	}
-	p.session.formMu.Unlock()
 	var walkErr error
 	completed := false
 	defer func() {
+		canceled := isPDFCancelError(p.ctx, walkErr)
 		if !completed {
 			entry.err = fmt.Errorf("PDF composite form aborted")
+		}
+		if canceled {
+			entry.canceled = true
 		}
 		p.session.formMu.Lock()
 		entry.finished = true
 		if p.activeComp != nil && p.activeComp.waitingOn == entry {
 			p.activeComp.waitingOn = prevWaiting
 		}
-		if (!completed || isPDFCancelError(p.ctx, walkErr)) && p.session.compForms[key] == entry {
+		if (!completed || canceled) && p.session.compForms[key] == entry {
 			delete(p.session.compForms, key)
 		}
 		p.session.formMu.Unlock()
@@ -2736,9 +2775,26 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 		transparentWhite: p.renderer.compatibility.TransparentStampBackground,
 		group:            needGroup,
 	}
-	p.session.formMu.Lock()
-	group, exists := p.session.stampForms[key]
-	if !exists {
+	var group *pdfStampFormGroup
+	for {
+		if err := pdfContextErr(ctx); err != nil {
+			return err
+		}
+		p.session.formMu.Lock()
+		existing, exists := p.session.stampForms[key]
+		if exists {
+			p.session.formMu.Unlock()
+			select {
+			case <-pdfContextDone(ctx):
+				return pdfContextErr(ctx)
+			case <-existing.done:
+			}
+			if existing.canceled && pdfContextErr(ctx) == nil {
+				continue
+			}
+			group = existing
+			break
+		}
 		group = &pdfStampFormGroup{done: make(chan struct{})}
 		p.session.stampForms[key] = group
 		p.session.formMu.Unlock()
@@ -2746,6 +2802,7 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 			var compileErr error
 			completed := false
 			defer func() {
+				canceled := isPDFCancelError(ctx, compileErr)
 				if !completed {
 					if compileErr != nil {
 						group.err = compileErr
@@ -2753,7 +2810,10 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 						group.err = fmt.Errorf("PDF stamp form aborted")
 					}
 				}
-				if !completed || isPDFCancelError(ctx, compileErr) {
+				if canceled {
+					group.canceled = true
+				}
+				if !completed || canceled {
 					p.session.formMu.Lock()
 					if p.session.stampForms[key] == group {
 						delete(p.session.stampForms, key)
@@ -2838,13 +2898,7 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 			group.err = compileErr
 			completed = true
 		}()
-	} else {
-		p.session.formMu.Unlock()
-		select {
-		case <-pdfContextDone(ctx):
-			return pdfContextErr(ctx)
-		case <-group.done:
-		}
+		break
 	}
 	if group.err != nil {
 		return group.err
@@ -3668,43 +3722,61 @@ func (p *pdfRenderer) tryFillTilingPattern(path GeometryPath, evenOdd bool, clip
 		relaxMask:        p.renderer.compatibility.RelaxImageMask,
 		transparentWhite: p.renderer.compatibility.TransparentStampBackground,
 	}
-	p.session.formMu.Lock()
-	key.pageScope = p.session.internPageScopeUnlocked(p.renderer.pageResources)
-	if existing, ok := p.session.tilingPatterns[key]; ok {
+	var entry *pdfTilingPatternEntry
+	pageScopeSet := false
+	for {
+		if err := pdfContextErr(p.ctx); err != nil {
+			return true, err
+		}
+		p.session.formMu.Lock()
+		if !pageScopeSet {
+			key.pageScope = p.session.internPageScopeUnlocked(p.renderer.pageResources)
+			pageScopeSet = true
+		}
+		if existing, ok := p.session.tilingPatterns[key]; ok {
+			p.session.formMu.Unlock()
+			select {
+			case <-pdfContextDone(p.ctx):
+				return true, pdfContextErr(p.ctx)
+			case <-existing.done:
+			}
+			if existing.canceled && pdfContextErr(p.ctx) == nil {
+				continue
+			}
+			if existing.err != nil {
+				return true, existing.err
+			}
+			if existing.empty {
+				return true, nil
+			}
+			return p.emitTilingPatternFill(existing, gfxPath, evenOdd, pdfClip, pattern, patternAlpha)
+		}
+		name, patRef := p.session.allocTilingPatternNameRefUnlocked()
+		entry = &pdfTilingPatternEntry{
+			done:   make(chan struct{}),
+			name:   name,
+			ref:    patRef,
+			width:  superW,
+			height: superH,
+			xstep:  superXStep,
+			ystep:  superYStep,
+			matrix: patMat,
+		}
+		p.session.tilingPatterns[key] = entry
 		p.session.formMu.Unlock()
-		select {
-		case <-pdfContextDone(p.ctx):
-			return true, pdfContextErr(p.ctx)
-		case <-existing.done:
-		}
-		if existing.err != nil {
-			return true, existing.err
-		}
-		if existing.empty {
-			return true, nil
-		}
-		return p.emitTilingPatternFill(existing, gfxPath, evenOdd, pdfClip, pattern, patternAlpha)
+		break
 	}
-	name, patRef := p.session.allocTilingPatternNameRefUnlocked()
-	entry := &pdfTilingPatternEntry{
-		done:   make(chan struct{}),
-		name:   name,
-		ref:    patRef,
-		width:  superW,
-		height: superH,
-		xstep:  superXStep,
-		ystep:  superYStep,
-		matrix: patMat,
-	}
-	p.session.tilingPatterns[key] = entry
-	p.session.formMu.Unlock()
 	var walkErr error
 	completed := false
 	defer func() {
+		canceled := isPDFCancelError(p.ctx, walkErr)
 		if !completed {
 			entry.err = fmt.Errorf("PDF tiling pattern aborted")
 		}
-		if !completed || isPDFCancelError(p.ctx, walkErr) {
+		if canceled {
+			entry.canceled = true
+		}
+		if !completed || canceled {
 			p.session.formMu.Lock()
 			if p.session.tilingPatterns[key] == entry {
 				delete(p.session.tilingPatterns, key)
@@ -5811,6 +5883,61 @@ func (p *pdfRenderer) rawImageResource(renderer *Renderer, obj ImageObject) *pdf
 		return nil
 	}
 	clean := renderer.reader.resolvePackagePath(renderer.reader.ResPath(resPath))
+	allowRGBAPNG := p.session.compression.Mode != CompressionLossy && p.session.compression.ImageDPI() == 0
+	if renderer.renderingStamp {
+		ctx := renderer.pageContext
+		if ctx == nil {
+			ctx = renderer.outputContext()
+		}
+		data, release, err := renderer.reader.readFileViewPooledDetachedContext(ctx, clean)
+		if err != nil {
+			release()
+			return nil
+		}
+		if p.session.compression.Mode == CompressionLossy && baseimage.IsPNG(data) {
+			release()
+			return nil
+		}
+		owned := bytes.Clone(data)
+		release()
+		raw := tryPDFRawImageMode(ctx, owned, allowRGBAPNG)
+		if raw == nil {
+			return nil
+		}
+		raw.raw.Key = raw
+		raw.release = func() {
+			raw.mu.Lock()
+			owned = nil
+			raw.mu.Unlock()
+		}
+		raw.decode = func(rctx context.Context, _ *Reader) (image.Image, error) {
+			raw.mu.Lock()
+			buf := owned
+			if raw.released || len(buf) == 0 {
+				raw.mu.Unlock()
+				return nil, fmt.Errorf("PDF stamp raw image pixels unavailable")
+			}
+			raw.refCount++
+			raw.mu.Unlock()
+			defer func() {
+				raw.mu.Lock()
+				raw.refCount--
+				var rel func()
+				if raw.released && raw.refCount == 0 {
+					raw.raw.Data = nil
+					rel = raw.release
+					raw.release = nil
+				}
+				raw.mu.Unlock()
+				if rel != nil {
+					rel()
+				}
+			}()
+			pixels, _, err := baseimage.DecodePixelsContext(rctx, buf)
+			return pixels, err
+		}
+		return raw
+	}
 	var cacheKey pdfRawCacheKey
 	if memData, inMem := renderer.reader.files[clean]; inMem {
 		if len(memData) == 0 {
@@ -5828,7 +5955,6 @@ func (p *pdfRenderer) rawImageResource(renderer *Renderer, obj ImageObject) *pdf
 	} else {
 		cacheKey = pdfRawCacheKey{reader: renderer.reader, path: clean}
 	}
-	allowRGBAPNG := p.session.compression.Mode != CompressionLossy && p.session.compression.ImageDPI() == 0
 	p.session.rawMu.Lock()
 	if cached, found := p.session.rawCache[cacheKey]; found {
 		p.session.rawMu.Unlock()

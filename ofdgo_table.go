@@ -21,6 +21,7 @@ import (
 	"strings"
 )
 
+// 表格边框线型常量
 const (
 	// TableBorderNone 无边框
 	TableBorderNone TableBorderStyle = "none"
@@ -30,12 +31,20 @@ const (
 	TableBorderDashed TableBorderStyle = "dashed"
 	// TableBorderDotted 点线边框
 	TableBorderDotted TableBorderStyle = "dotted"
+)
+
+// 单元格垂直对齐方式常量
+const (
 	// TableVAlignTop 单元格顶部对齐
 	TableVAlignTop TableVerticalAlign = "top"
 	// TableVAlignMiddle 单元格垂直居中
 	TableVAlignMiddle TableVerticalAlign = "middle"
 	// TableVAlignBottom 单元格底部对齐
 	TableVAlignBottom TableVerticalAlign = "bottom"
+)
+
+// 表格边框作用范围常量
+const (
 	// TableBorderScopeAll 全部框线
 	TableBorderScopeAll TableBorderScope = "all"
 	// TableBorderScopeOuter 外侧框线
@@ -54,6 +63,10 @@ const (
 	TableBorderScopeNone TableBorderScope = "none"
 	// TableBorderScopeThreeLine 公文三线表
 	TableBorderScopeThreeLine TableBorderScope = "three-line"
+)
+
+// 表格快速样式预设常量
+const (
 	// TablePresetGrid 标准网格样式
 	TablePresetGrid TablePreset = "grid"
 	// TablePresetThreeLine 公文三线表样式

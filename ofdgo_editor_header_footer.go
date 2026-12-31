@@ -629,6 +629,9 @@ func (e *Editor) transformPageContentExcluding(page int, matrix Matrix, excluded
 			return err
 		}
 	}
+	if err := e.transformPageSignatureStamps(context.Background(), page, matrix, nil); err != nil {
+		return err
+	}
 	if targetID := editorResourceID(content.ID); targetID != "" && matrix != IdentityMatrix() {
 		destTargets[targetID] = matrix
 	}

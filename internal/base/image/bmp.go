@@ -54,12 +54,29 @@ func DecodeConfig(input io.Reader) (image.Config, string, error) {
 		}
 		if IsJ2K(data) {
 			format, _ := j2kFormat(data)
-			cfg, err := j2kgo.DecodeConfigContext(context.Background(), bytes.NewReader(data), nil)
+			cfg, err := j2kgo.DecodeConfigContext(context.Background(), bytes.NewReader(data), j2kDecodeOptions(context.Background(), nil))
 			return cfg, format, err
 		}
 		if IsJBIG2(data) {
 			cfg, err := DecodeJBIG2ConfigContext(context.Background(), data)
 			return cfg, "jbig2", err
+		}
+	}
+	if seeker, ok := input.(io.Seeker); ok {
+		if start, seekErr := seeker.Seek(0, io.SeekCurrent); seekErr == nil && start == 0 {
+			var head [4]byte
+			n, _ := io.ReadFull(input, head[:])
+			if _, resetErr := seeker.Seek(0, io.SeekStart); resetErr != nil {
+				return image.Config{}, "", resetErr
+			}
+			if IsTIFF(head[:n]) {
+				layout, err := ReadTIFFLayoutContext(context.Background(), input)
+				if err != nil {
+					return image.Config{}, "tiff", err
+				}
+				size := layout.DisplaySize()
+				return image.Config{Width: size.X, Height: size.Y}, "tiff", nil
+			}
 		}
 	}
 	buffer := bufio.NewReader(input)
@@ -98,11 +115,11 @@ func DecodeConfig(input io.Reader) (image.Config, string, error) {
 	}
 	if IsJ2K(prefix) {
 		format, _ := j2kFormat(prefix)
-		cfg, err := j2kgo.DecodeConfigContext(context.Background(), buffer, nil)
+		cfg, err := j2kgo.DecodeConfigContext(context.Background(), buffer, j2kDecodeOptions(context.Background(), nil))
 		return cfg, format, err
 	}
 	if IsJBIG2(prefix) {
-		cfg, err := jbig2.DecodeConfigWithOptions(buffer, &jbig2.DecodeOptions{Context: context.Background()})
+		cfg, err := jbig2.DecodeConfigWithOptions(buffer, jbig2DecodeOptions(context.Background()))
 		return cfg, "jbig2", err
 	}
 	if len(prefix) == 34 && string(prefix[:2]) == "BM" {

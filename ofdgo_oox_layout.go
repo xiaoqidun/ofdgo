@@ -62,9 +62,7 @@ const (
 	ooxAtomMath
 	ooxAtomChart
 
-	ooxStreamPageThreshold    = 24
-	ooxMaxChartCandidatePaths = 4096
-	ooxMaxChartPairSteps      = 250000
+	ooxStreamPageThreshold = 24
 )
 
 // ooxMathAllowedFuncs 保存数学公式合法英文字母函数名只读查表
@@ -197,6 +195,7 @@ type ooxDocxBookmarkIndex struct {
 	byHeading           map[string]string
 	byHeadingOrder      []string
 	byPage              map[int]string
+	bookmarkPage        map[string]int
 	pageTargets         map[int][]ooxDocxBookmarkTarget
 	boundNames          map[string]bool
 	fallbackBound       map[string]bool
@@ -277,6 +276,13 @@ type ooxXLSXStreamSession struct {
 	writtenSheets     int
 	usedSheetNames    map[string]bool
 	pageOutlineTitle  map[int]string
+	fixedSheetNames   map[int]string
+}
+
+// ooxClipPathRule 保存单层离屏矢量裁剪路径及其填充绕数规则
+type ooxClipPathRule struct {
+	path gfxgo.Path
+	rule gfxgo.FillRule
 }
 
 // ooxDocxSink 抽象DOCX内存构建与WordStreamWriter流式写出统一接收目标
@@ -303,11 +309,12 @@ type ooxDocxMemSink struct {
 
 // ooxDocxStreamSink 将DOCX块流通过单块滑窗缓存直连*ooxgo.WordStreamWriter实现O(1)常数内存写出
 type ooxDocxStreamSink struct {
-	sw         *ooxgo.WordStreamWriter
-	curSec     ooxgo.WordSection
-	hasSec     bool
-	pending    *ooxgo.WordBlock
-	nextListID int
+	sw             *ooxgo.WordStreamWriter
+	curSec         ooxgo.WordSection
+	hasSec         bool
+	pending        *ooxgo.WordBlock
+	nextListID     int
+	boundBookmarks map[string]bool
 }
 
 // ooxColorLuminance 计算sRGB颜色的感知亮度值（0黑至1白）
@@ -563,6 +570,93 @@ func ooxApplyClipMaskToTransformedImage(ctx context.Context, src image.Image, un
 	rec.DrawImage(surf, gfxgo.RectXYWH(0, 0, 1, 1), gfxgo.FilterAuto, 1.0)
 	rec.Restore()
 	if !clipPathPt.Empty() {
+		rec.PopClip()
+	}
+	scene := rec.Finish()
+	rgba, err := gfxgo.RenderImage(ctx, scene, pxW, pxH, gfxgo.RenderOptions{
+		Transform: gfxgo.Scale(float64(pxW)/vis.Width(), float64(pxH)/vis.Height()).Mul(gfxgo.Translate(-vis.Min.X, -vis.Min.Y)),
+	})
+	if err != nil || rgba == nil {
+		return nil, "", gfxgo.Rect{}, false
+	}
+	data, format, ok := ooxEncodeExportImage(ctx, rgba, nil, "", vis, comp, true)
+	if !ok || len(data) == 0 {
+		return nil, "", gfxgo.Rect{}, false
+	}
+	return data, format, vis, true
+}
+
+// ooxApplyClipMasksToTransformedImage 对带旋转或翻转的图像依次叠加完整矢量裁剪链并离屏合成导出
+// 入参: ctx 取消上下文, src 源图像, unitToPagePt 单位正方形到页面pt矩阵, clips 完整裁剪路径链, limitRect 矩形交集边界, comp 压缩选项
+// 返回: []byte 裁剪后图像字节, string 图像格式, gfxgo.Rect 最终裁剪可见边界pt, bool 是否合成成功
+func ooxApplyClipMasksToTransformedImage(ctx context.Context, src image.Image, unitToPagePt gfxgo.Matrix, clips []ooxClipPathRule, limitRect gfxgo.Rect, comp CompressionOptions) ([]byte, string, gfxgo.Rect, bool) {
+	if src == nil || unitToPagePt.IsZero() {
+		return nil, "", gfxgo.Rect{}, false
+	}
+	imgWorld := gfxgo.RectXYWH(0, 0, 1, 1).Transform(unitToPagePt)
+	if imgWorld.Empty() {
+		return nil, "", gfxgo.Rect{}, false
+	}
+	vis := imgWorld
+	for _, cl := range clips {
+		if !cl.path.Empty() {
+			vis = vis.Intersect(cl.path.Bounds())
+		}
+	}
+	if !limitRect.Empty() {
+		vis = vis.Intersect(limitRect)
+	}
+	if vis.Empty() || vis.Width() < 1.0 || vis.Height() < 1.0 {
+		return nil, "", gfxgo.Rect{}, false
+	}
+	dpi := ooxRasterDPIForCompression(comp, 150.0)
+	srcSz := src.Bounds().Size()
+	if srcSz.X <= 0 || srcSz.Y <= 0 {
+		return nil, "", gfxgo.Rect{}, false
+	}
+	p := unitToPagePt.AffineParams()
+	imgW := max(math.Hypot(p[0], p[1]), 1.0)
+	imgH := max(math.Hypot(p[2], p[3]), 1.0)
+	natDPI := max(float64(srcSz.X)*72.0/imgW, float64(srcSz.Y)*72.0/imgH)
+	if natDPI < dpi {
+		dpi = max(natDPI, 72.0)
+	}
+	rawW := vis.Width() * dpi / 72.0
+	rawH := vis.Height() * dpi / 72.0
+	const maxClipDim = 2400.0
+	if maxSide := max(rawW, rawH); maxSide > maxClipDim {
+		s := maxClipDim / maxSide
+		rawW *= s
+		rawH *= s
+	}
+	pxW := max(1, int(math.Round(rawW)))
+	pxH := max(1, int(math.Round(rawH)))
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	surf, sErr := gfxgo.SurfaceFromImageContext(ctx, src, gfxgo.SRGB())
+	if sErr != nil || surf == nil {
+		return nil, "", gfxgo.Rect{}, false
+	}
+	rec := gfxgo.NewRecorder()
+	pushed := 0
+	for _, cl := range clips {
+		if !cl.path.Empty() {
+			rec.PushClip(cl.path, cl.rule)
+			pushed++
+		}
+	}
+	if !limitRect.Empty() {
+		var rpb gfxgo.PathBuilder
+		rpb.AddRect(limitRect)
+		rec.PushClip(rpb.Build(), gfxgo.FillNonZero)
+		pushed++
+	}
+	rec.Save()
+	rec.Concat(unitToPagePt)
+	rec.DrawImage(surf, gfxgo.RectXYWH(0, 0, 1, 1), gfxgo.FilterAuto, 1.0)
+	rec.Restore()
+	for range pushed {
 		rec.PopClip()
 	}
 	scene := rec.Finish()
@@ -4651,12 +4745,14 @@ func ooxSanitizeBookmarkName(raw string, used map[string]bool) string {
 		name = "bm_" + name
 	}
 	cand := name
+	low := strings.ToLower(cand)
 	seq := 2
-	for used[cand] {
+	for used[low] {
 		cand = fmt.Sprintf("%s_%d", name, seq)
+		low = strings.ToLower(cand)
 		seq++
 	}
-	used[cand] = true
+	used[low] = true
 	return cand
 }
 
@@ -4668,6 +4764,7 @@ func newOOXDocxBookmarkIndex(outlineLevels map[string]int, bookmarks []ooxDocxBo
 		usedNames:           make(map[string]bool),
 		byHeading:           make(map[string]string),
 		byPage:              make(map[int]string),
+		bookmarkPage:        make(map[string]int),
 		pageTargets:         make(map[int][]ooxDocxBookmarkTarget),
 		boundNames:          make(map[string]bool),
 		fallbackBound:       make(map[string]bool),
@@ -4683,6 +4780,7 @@ func newOOXDocxBookmarkIndex(outlineLevels map[string]int, bookmarks []ooxDocxBo
 		name := ooxSanitizeBookmarkName(bm.name, idx.usedNames)
 		bm.name = name
 		if bm.pageIdx >= 0 {
+			idx.bookmarkPage[name] = bm.pageIdx
 			idx.pageTargets[bm.pageIdx] = append(idx.pageTargets[bm.pageIdx], bm)
 			if _, ok := idx.byPage[bm.pageIdx]; !ok {
 				idx.byPage[bm.pageIdx] = name
@@ -6392,7 +6490,7 @@ func ooxDetectStructuredChartCluster(paths []ooxExtractedPath, allTexts []ooxExt
 	return nil, gfxgo.Rect{}, nil, false
 }
 
-// ooxExtractPageChartsContext 支持上下文取消与大规模路径防线保护的页面矢量聚类原生图表识别
+// ooxExtractPageChartsContext 支持上下文取消与空间网格剪枝的页面矢量聚类原生图表识别
 // 入参: ctx 取消上下文, ep 页面提取结果, texts 待匹配正文文本
 // 返回: []ooxExtractedChart 原生图表切片, map[int]bool 已消费路径下标集, map[int]bool 已消费文本order集
 func ooxExtractPageChartsContext(ctx context.Context, ep *ooxExtractedPage, texts []ooxExtractedText) ([]ooxExtractedChart, map[int]bool, map[int]bool) {
@@ -6417,9 +6515,6 @@ func ooxExtractPageChartsContext(ctx context.Context, ep *ooxExtractedPage, text
 			continue
 		}
 		candIdx = append(candIdx, si)
-		if len(candIdx) > ooxMaxChartCandidatePaths {
-			return nil, nil, nil
-		}
 	}
 	if len(candIdx) < 2 {
 		return nil, nil, nil
@@ -6438,33 +6533,150 @@ func ooxExtractPageChartsContext(ctx context.Context, ep *ooxExtractedPage, text
 		}
 		return x
 	}
+	union := func(a, b int) {
+		ra := find(a)
+		rb := find(b)
+		if ra != rb {
+			parent[ra] = rb
+		}
+	}
 	pad := max(10.0, ep.width*0.018)
-	pairSteps := 0
-	for a := 0; a < len(candIdx); a++ {
-		if a&63 == 0 && ctx != nil && ctx.Err() != nil {
+	cell := pad
+	type gridKey struct{ x, y int }
+	type gridBucket struct {
+		rep     int
+		bounds  gfxgo.Rect
+		members []int
+	}
+	buckets := make(map[gridKey]*gridBucket, len(candIdx))
+	var bucketKeys []gridKey
+	var largeIdxs []int
+	for i, si := range candIdx {
+		if i&1023 == 0 && ctx != nil && ctx.Err() != nil {
 			return nil, nil, nil
 		}
-		ba := ep.paths[candIdx[a]].bounds
-		expA := gfxgo.Rect{Min: gfxgo.Pt(ba.Min.X-pad, ba.Min.Y-pad), Max: gfxgo.Pt(ba.Max.X+pad, ba.Max.Y+pad)}
-		for b := a + 1; b < len(candIdx); b++ {
-			bb := ep.paths[candIdx[b]].bounds
-			if bb.Min.X > expA.Max.X {
-				break
+		b := ep.paths[si].bounds
+		fMinX := math.Floor(b.Min.X / cell)
+		fMaxX := math.Floor(b.Max.X / cell)
+		fMinY := math.Floor(b.Min.Y / cell)
+		fMaxY := math.Floor(b.Max.Y / cell)
+		spanX := fMaxX - fMinX + 1
+		spanY := fMaxY - fMinY + 1
+		if !finite(spanX) || !finite(spanY) || spanX <= 0 || spanY <= 0 || spanX > 64 || spanY > 64 || spanX*spanY > 64 || math.Abs(fMinX) > 1e8 || math.Abs(fMaxX) > 1e8 || math.Abs(fMinY) > 1e8 || math.Abs(fMaxY) > 1e8 {
+			largeIdxs = append(largeIdxs, i)
+			continue
+		}
+		minCX, maxCX := int(fMinX), int(fMaxX)
+		minCY, maxCY := int(fMinY), int(fMaxY)
+		for cx := minCX; cx <= maxCX; cx++ {
+			for cy := minCY; cy <= maxCY; cy++ {
+				gk := gridKey{x: cx, y: cy}
+				bk := buckets[gk]
+				if bk == nil {
+					bk = &gridBucket{rep: i, bounds: b, members: []int{i}}
+					buckets[gk] = bk
+					bucketKeys = append(bucketKeys, gk)
+				} else {
+					union(i, bk.rep)
+					bk.bounds = bk.bounds.Union(b)
+					bk.members = append(bk.members, i)
+				}
 			}
-			pairSteps++
-			if pairSteps&1023 == 0 && ctx != nil && ctx.Err() != nil {
-				return nil, nil, nil
-			}
-			if pairSteps > ooxMaxChartPairSteps {
-				return nil, nil, nil
-			}
-			ra := find(a)
-			rb := find(b)
-			if ra == rb {
+		}
+	}
+	neighborOffsets := [4]gridKey{{1, 0}, {0, 1}, {1, 1}, {-1, 1}}
+	steps := 0
+	for _, gk := range bucketKeys {
+		steps++
+		if steps&1023 == 0 && ctx != nil && ctx.Err() != nil {
+			return nil, nil, nil
+		}
+		bk1 := buckets[gk]
+		exp1 := gfxgo.Rect{Min: gfxgo.Pt(bk1.bounds.Min.X-pad, bk1.bounds.Min.Y-pad), Max: gfxgo.Pt(bk1.bounds.Max.X+pad, bk1.bounds.Max.Y+pad)}
+		for oi, off := range neighborOffsets {
+			bk2 := buckets[gridKey{x: gk.x + off.x, y: gk.y + off.y}]
+			if bk2 == nil || find(bk1.rep) == find(bk2.rep) {
 				continue
 			}
-			if !expA.Intersect(bb).Empty() {
-				parent[ra] = rb
+			if exp1.Intersect(bk2.bounds).Empty() {
+				continue
+			}
+			if oi < 2 {
+				union(bk1.rep, bk2.rep)
+				continue
+			}
+			exp2 := gfxgo.Rect{Min: gfxgo.Pt(bk2.bounds.Min.X-pad, bk2.bounds.Min.Y-pad), Max: gfxgo.Pt(bk2.bounds.Max.X+pad, bk2.bounds.Max.Y+pad)}
+			var near1, near2 []int
+			for _, a := range bk1.members {
+				if !ep.paths[candIdx[a]].bounds.Intersect(exp2).Empty() {
+					near1 = append(near1, a)
+				}
+			}
+			if len(near1) == 0 {
+				continue
+			}
+			for _, b := range bk2.members {
+				if !ep.paths[candIdx[b]].bounds.Intersect(exp1).Empty() {
+					near2 = append(near2, b)
+				}
+			}
+			if len(near2) == 0 {
+				continue
+			}
+			merged := false
+			for _, a := range near1 {
+				ba := ep.paths[candIdx[a]].bounds
+				expA := gfxgo.Rect{Min: gfxgo.Pt(ba.Min.X-pad, ba.Min.Y-pad), Max: gfxgo.Pt(ba.Max.X+pad, ba.Max.Y+pad)}
+				for _, b := range near2 {
+					steps++
+					if steps&1023 == 0 && ctx != nil && ctx.Err() != nil {
+						return nil, nil, nil
+					}
+					if !expA.Intersect(ep.paths[candIdx[b]].bounds).Empty() {
+						union(bk1.rep, bk2.rep)
+						merged = true
+						break
+					}
+				}
+				if merged {
+					break
+				}
+			}
+		}
+	}
+	if len(largeIdxs) > 0 {
+		compBounds := make(map[int]gfxgo.Rect)
+		compMembers := make(map[int][]int)
+		for i, si := range candIdx {
+			r := find(i)
+			b := ep.paths[si].bounds
+			if _, ok := compBounds[r]; !ok {
+				compBounds[r] = b
+			} else {
+				compBounds[r] = compBounds[r].Union(b)
+			}
+			compMembers[r] = append(compMembers[r], i)
+		}
+		for _, li := range largeIdxs {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, nil, nil
+			}
+			ba := ep.paths[candIdx[li]].bounds
+			expA := gfxgo.Rect{Min: gfxgo.Pt(ba.Min.X-pad, ba.Min.Y-pad), Max: gfxgo.Pt(ba.Max.X+pad, ba.Max.Y+pad)}
+			for root, cb := range compBounds {
+				if find(li) == find(root) || expA.Intersect(cb).Empty() {
+					continue
+				}
+				for _, m := range compMembers[root] {
+					steps++
+					if steps&1023 == 0 && ctx != nil && ctx.Err() != nil {
+						return nil, nil, nil
+					}
+					if !expA.Intersect(ep.paths[candIdx[m]].bounds).Empty() {
+						union(li, root)
+						break
+					}
+				}
 			}
 		}
 	}
@@ -7335,6 +7547,14 @@ func (xs *ooxXLSXStreamSession) SetPageOutlineTitles(titles map[int]string) {
 	}
 }
 
+// SetFixedSheetNames 注册各零基页码对应的先决固定工作表名以确保流式跨页链接与实际建表名一致
+// 入参: names 零基页码到规范唯一工作表名映射
+func (xs *ooxXLSXStreamSession) SetFixedSheetNames(names map[int]string) {
+	if xs != nil {
+		xs.fixedSheetNames = names
+	}
+}
+
 // Resolve 综合PDF语义嵌套深度、左缩进阶梯与编号前缀形态计算多级列表ListID与ListLevel并按需注册WordListDef
 // 入参: spec 列表前缀规格, indentPt 相对栏左缘缩进pt, semListLevel PDF语义树L嵌套深度（1起，0未知）, fontSize 字号pt
 // 返回: int 注册的ListID, int 零基嵌套级别(0至8), error 列表注册错误
@@ -7481,7 +7701,7 @@ func (bi *ooxDocxBookmarkIndex) effectivePageOffset() int {
 	return 0
 }
 
-// EnsureHeadingBookmark 为实际出现的标题段落获取或分配全局唯一书签名并记录映射（优先复用未绑定的预留书签）
+// EnsureHeadingBookmark 为实际出现的标题段落获取或分配全局唯一书签名并记录映射（按页码优先精确匹配防跨页重名错绑）
 // 入参: headingText 标题原文, pageIdx 零基页索引
 // 返回: string 绑定书签名
 func (bi *ooxDocxBookmarkIndex) EnsureHeadingBookmark(headingText string, pageIdx int) string {
@@ -7491,6 +7711,20 @@ func (bi *ooxDocxBookmarkIndex) EnsureHeadingBookmark(headingText string, pageId
 	key := ooxNormalizeHeadingKey(headingText)
 	if key == "" {
 		return ""
+	}
+	pageCompatible := func(name string) bool {
+		if pageIdx < 0 {
+			return true
+		}
+		if targetPage, hasPage := bi.bookmarkPage[name]; hasPage && targetPage != pageIdx {
+			return false
+		}
+		if bi.hasCalibratedOffset {
+			if pNum, hasP := bi.reservedPrintedPage[name]; hasP && pNum >= 1 && pNum-1+bi.effectivePageOffset() != pageIdx {
+				return false
+			}
+		}
+		return true
 	}
 	bindHeading := func(name string) string {
 		bi.boundNames[name] = true
@@ -7509,14 +7743,37 @@ func (bi *ooxDocxBookmarkIndex) EnsureHeadingBookmark(headingText string, pageId
 		}
 		return name
 	}
-	if existing, ok := bi.byHeading[key]; ok && !bi.boundNames[existing] {
+	if pageIdx >= 0 {
+		if targets := bi.pageTargets[pageIdx]; len(targets) > 0 {
+			for _, bm := range targets {
+				if bm.name != "" && bm.headingKey == key && !bi.boundNames[bm.name] {
+					return bindHeading(bm.name)
+				}
+			}
+			bestPageBM := ""
+			bestPageDiff := math.MaxInt
+			for _, bm := range targets {
+				if bm.name == "" || bm.headingKey == "" || bi.boundNames[bm.name] {
+					continue
+				}
+				if diff, ok := ooxHeadingKeyFuzzyMatch(bm.headingKey, key); ok && diff < bestPageDiff {
+					bestPageDiff = diff
+					bestPageBM = bm.name
+				}
+			}
+			if bestPageBM != "" {
+				return bindHeading(bestPageBM)
+			}
+		}
+	}
+	if existing, ok := bi.byHeading[key]; ok && !bi.boundNames[existing] && pageCompatible(existing) {
 		return bindHeading(existing)
 	}
 	bestBM := ""
 	bestDiff := math.MaxInt
 	for _, rk := range bi.reservedOrder {
 		bm := bi.reservedHeadings[rk]
-		if bm == "" || bi.boundNames[bm] {
+		if bm == "" || bi.boundNames[bm] || !pageCompatible(bm) {
 			continue
 		}
 		if diff, ok := ooxHeadingKeyFuzzyMatch(rk, key); ok && diff < bestDiff {
@@ -7874,7 +8131,8 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 		}
 		lines = append(lines, ln)
 	}
-	if len(ep.tables) == 0 && len(lines) == 0 && len(ep.images) == 0 && len(ep.paths) == 0 && len(ep.comments) == 0 && len(pageCharts) == 0 && (xs.activeSheet != nil || xs.writtenSheets > 0) {
+	fixedName := xs.fixedSheetNames[pageNum-1]
+	if fixedName == "" && len(ep.tables) == 0 && len(lines) == 0 && len(ep.images) == 0 && len(ep.paths) == 0 && len(ep.comments) == 0 && len(pageCharts) == 0 && (xs.activeSheet != nil || xs.writtenSheets > 0) {
 		return nil
 	}
 	var blocks []ooxXLSXBlock
@@ -7935,7 +8193,7 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 		}
 		ooxApplySheetFreezeAndFilter(sh, headerRow, headerCount, lastRow-1, maxCols)
 	}
-	canMergePrev := xs.activeSheet != nil && xs.activeTableStart >= 0 && xs.activeTableEnd == xs.activeRow && len(ep.tables) > 0 && ep.tables[0].continuedFromPrev && len(blocks) > 0 && blocks[0].isTable
+	canMergePrev := fixedName == "" && xs.activeSheet != nil && xs.activeTableStart >= 0 && xs.activeTableEnd == xs.activeRow && len(ep.tables) > 0 && ep.tables[0].continuedFromPrev && len(blocks) > 0 && blocks[0].isTable
 	if canMergePrev {
 		prevAnchorLen := len(xs.activeAnchors)
 		for bi, blk := range blocks {
@@ -7985,7 +8243,12 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 		return err
 	}
 	tmpWB := ooxgo.NewWorkbook()
-	sheetName := ooxInferXLSXSheetName(ep, lines, pageNum, xs.pageOutlineTitle[pageNum-1], xs.usedSheetNames)
+	sheetName := fixedName
+	if sheetName == "" {
+		sheetName = ooxInferXLSXSheetName(ep, lines, pageNum, xs.pageOutlineTitle[pageNum-1], xs.usedSheetNames)
+	} else {
+		xs.usedSheetNames[strings.ToLower(sheetName)] = true
+	}
 	sh := tmpWB.AddSheet(sheetName)
 	row := 0
 	var anchors []ooxXLSXRowAnchor
@@ -8219,19 +8482,20 @@ func (m *ooxDocxMemSink) AddFootnote(text string, target *ooxgo.WordParagraph) (
 	return m.doc.AddFootnote(text, target)
 }
 
-// BindBookmark 将具名书签绑定到目标段落并登记至文档书签表
+// BindBookmark 将具名书签按大小写不敏感去重绑定到目标段落并登记至文档书签表
 // 入参: name 书签名称, target 目标段落指针
 func (m *ooxDocxMemSink) BindBookmark(name string, target *ooxgo.WordParagraph) {
 	if name == "" || target == nil {
 		return
 	}
-	if !slices.Contains(target.Bookmarks, name) {
-		target.Bookmarks = append(target.Bookmarks, name)
-	}
+	low := strings.ToLower(name)
 	for _, ex := range m.doc.Bookmarks {
-		if ex.Name == name {
+		if strings.ToLower(ex.Name) == low {
 			return
 		}
+	}
+	if !slices.ContainsFunc(target.Bookmarks, func(ex string) bool { return strings.ToLower(ex) == low }) {
+		target.Bookmarks = append(target.Bookmarks, name)
 	}
 	m.doc.Bookmarks = append(m.doc.Bookmarks, ooxgo.WordBookmark{Name: name})
 }
@@ -8369,15 +8633,23 @@ func (s *ooxDocxStreamSink) AddFootnote(text string, target *ooxgo.WordParagraph
 	return id, nil
 }
 
-// BindBookmark 将具名书签绑定到尚未刷盘的目标段落
+// BindBookmark 将具名书签按大小写不敏感去重绑定到尚未刷盘的目标段落
 // 入参: name 书签名称, target 目标段落指针
 func (s *ooxDocxStreamSink) BindBookmark(name string, target *ooxgo.WordParagraph) {
 	if name == "" || target == nil {
 		return
 	}
-	if !slices.Contains(target.Bookmarks, name) {
+	low := strings.ToLower(name)
+	if s.boundBookmarks == nil {
+		s.boundBookmarks = make(map[string]bool)
+	}
+	if s.boundBookmarks[low] {
+		return
+	}
+	if !slices.ContainsFunc(target.Bookmarks, func(ex string) bool { return strings.ToLower(ex) == low }) {
 		target.Bookmarks = append(target.Bookmarks, name)
 	}
+	s.boundBookmarks[low] = true
 }
 
 // Flush 将单块滑窗中残留的末尾块刷写进WordStreamWriter

@@ -36,9 +36,11 @@ const (
 	barcodeClipboardCap = 256
 )
 
-// 条码编辑内部错误与跨删贴剪贴板缓存
+// ErrNotBarcode 表示对象不是可编辑的条码
+var ErrNotBarcode = errors.New("object is not an editable barcode")
+
+// 条码编辑跨删贴剪贴板缓存
 var (
-	errNotBarcode         = errors.New("object is not an editable barcode")
 	barcodeClipboardMu    sync.Mutex
 	barcodeClipboard      = make(map[barcodeClipboardKey]barcodeMetadata)
 	barcodeClipboardOrder []barcodeClipboardKey
@@ -595,18 +597,18 @@ func (e *Editor) barcodeMetadataIndex() *barcodeIndex {
 // 返回: barcodeEntry 标引入口, error 缺失或损坏错误
 func (e *Editor) barcodeEntry(page int, id string) (barcodeEntry, error) {
 	if page < 0 || page >= len(e.pages) {
-		return barcodeEntry{}, errNotBarcode
+		return barcodeEntry{}, ErrNotBarcode
 	}
 	index := e.barcodeMetadataIndex()
 	if index.err != nil {
 		return barcodeEntry{}, index.err
 	}
 	if len(index.entries) == 0 {
-		return barcodeEntry{}, errNotBarcode
+		return barcodeEntry{}, ErrNotBarcode
 	}
 	objKey := editorResourceID(id)
 	if objKey == "" || !index.hasObj[objKey] {
-		return barcodeEntry{}, errNotBarcode
+		return barcodeEntry{}, ErrNotBarcode
 	}
 	if entry, ok := index.entries[editorResourceID(e.pages[page].ID)+"/"+objKey]; ok {
 		return entry, entry.err
@@ -624,7 +626,7 @@ func (e *Editor) barcodeEntry(page int, id string) (barcodeEntry, error) {
 			}
 		}
 	}
-	return barcodeEntry{}, errNotBarcode
+	return barcodeEntry{}, ErrNotBarcode
 }
 
 // loadBarcodeObject 定位条码复合对象并核验标引元数据与复合单元摘要
@@ -637,7 +639,7 @@ func (e *Editor) loadBarcodeObject(page int, id string) (GraphicObject, barcodeE
 	}
 	raw := layer.Objects[idx]
 	if raw.Type != "CompositeObject" || raw.CompositeObject == nil {
-		return GraphicObject{}, barcodeEntry{}, nil, errNotBarcode
+		return GraphicObject{}, barcodeEntry{}, nil, ErrNotBarcode
 	}
 	index := e.barcodeMetadataIndex()
 	if index.err != nil {
@@ -645,7 +647,7 @@ func (e *Editor) loadBarcodeObject(page int, id string) (GraphicObject, barcodeE
 	}
 	entry, ok := index.entries[editorResourceID(e.pages[page].ID)+"/"+editorResourceID(id)]
 	if !ok {
-		return GraphicObject{}, barcodeEntry{}, nil, errNotBarcode
+		return GraphicObject{}, barcodeEntry{}, nil, ErrNotBarcode
 	}
 	if entry.err != nil {
 		return GraphicObject{}, barcodeEntry{}, nil, entry.err
@@ -667,7 +669,7 @@ func (e *Editor) loadBarcodeObject(page int, id string) (GraphicObject, barcodeE
 // 返回: *CompositeGraphicUnit 底层复合单元, error 校验错误
 func (e *Editor) verifyBarcodeObject(object GraphicObject, entry barcodeEntry) (*CompositeGraphicUnit, error) {
 	if object.Type != "CompositeObject" || object.CompositeObject == nil {
-		return nil, errNotBarcode
+		return nil, ErrNotBarcode
 	}
 	def, err := e.compositeDefinition(object.CompositeObject.ResourceID)
 	if err != nil {
@@ -1185,7 +1187,7 @@ func (e *Editor) copiedBarcodeMetadata(objects []GraphicObject) (map[int]barcode
 // 返回: barcodeMetadataItem 待写条目, error 资源读取或编码错误
 func (e *Editor) prepareBarcodeMetadataItem(page int, object GraphicObject, meta barcodeMetadata) (barcodeMetadataItem, error) {
 	if object.Type != "CompositeObject" || object.CompositeObject == nil {
-		return barcodeMetadataItem{}, errNotBarcode
+		return barcodeMetadataItem{}, ErrNotBarcode
 	}
 	def, err := e.compositeDefinition(object.CompositeObject.ResourceID)
 	if err != nil {
@@ -1378,7 +1380,7 @@ func (e *Editor) captureBarcodeSnapshot(page int, object GraphicObject) (*richTe
 			}
 			return &richTextSnapshot{barcode: &meta}, nil
 		}
-		if !errors.Is(err, errNotBarcode) {
+		if !errors.Is(err, ErrNotBarcode) {
 			return nil, err
 		}
 		resID := object.CompositeObject.ResourceID
