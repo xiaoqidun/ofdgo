@@ -77,6 +77,7 @@ const (
 	TablePresetPlain TablePreset = "plain"
 )
 
+// 表格默认排版与配色参数常量
 const (
 	// defaultTableRowHeight 新建表格默认行高（毫米）
 	defaultTableRowHeight = 8.0

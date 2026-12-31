@@ -380,7 +380,7 @@ func optimizePNGResource(ctx context.Context, data []byte, options CompressionOp
 	return optimizeRasterResource(ctx, data, pixels, options, size, density)
 }
 
-// optimizeImageResource 优化可完整保留的BMP、TIFF、JPEG XR、静态GIF及有损JP2，复用图像压缩和降采样策略
+// optimizeImageResource 优化可完整保留的静态GIF、BMP、TIFF、JPEG XR及有损JP2，复用图像压缩和降采样策略
 // 原始模式及无法保留的色彩配置不转换，仅采用小于原始编码的结果
 // 入参: ctx 取消Context, data 图片编码, options 压缩选项, size 像素需求
 // 返回: []byte 图片编码，可能引用输入, error 解码、编码或取消错误

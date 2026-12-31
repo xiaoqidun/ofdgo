@@ -4053,7 +4053,6 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 		var clearedIDs map[string]bool
 		clearedImage := false
 		clearedSpace := false
-		clearedComposite := false
 		writeIdx := resStart
 		for i := resStart; i < len(workerEditor.resources); i++ {
 			resItem := workerEditor.resources[i]
@@ -4096,7 +4095,6 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 					clearedIDs = make(map[string]bool)
 				}
 				clearedIDs[id] = true
-				clearedComposite = true
 				delete(workerImporter.formRecords, id)
 				drop = true
 			} else if resItem.draw == nil && len(resItem.data) != 0 {
@@ -4138,9 +4136,7 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 			if clearedSpace {
 				clear(workerImporter.iccSpaces)
 			}
-			if clearedImage || clearedSpace || clearedComposite || len(clearedIDs) != 0 {
-				workerImporter.formResources = nil
-			}
+			workerImporter.formResources = nil
 		}
 	}
 	res.objects = objects

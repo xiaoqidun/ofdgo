@@ -653,7 +653,7 @@ func fontCleanupDirectory(input io.Reader, size uint64) (bool, error) {
 // 返回: bool 是否可跳过字体头探测
 func isNonFontCleanupExt(name string) bool {
 	switch strings.ToLower(path.Ext(name)) {
-	case ".xml", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".jp2", ".j2k", ".jb2", ".jbig2", ".jxr", ".wdp", ".hdp", ".jxl", ".webp", ".icc", ".icm", ".esl", ".pdf", ".svg", ".txt", ".json":
+	case ".xml", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".jb2", ".jbig2", ".jp2", ".j2k", ".jxl", ".jxr", ".wdp", ".hdp", ".icc", ".icm", ".esl", ".pdf", ".svg", ".txt", ".json":
 		return true
 	}
 	return false

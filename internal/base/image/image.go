@@ -170,14 +170,41 @@ func IsJBIG2(data []byte) bool {
 // 入参: ctx 上下文
 // 返回: DecodeLimits 解码限额配置
 func DecodeLimitsFromContext(ctx context.Context) DecodeLimits {
-	return decodeLimitsFromContext(ctx)
+	if ctx == nil {
+		return DecodeLimits{}
+	}
+	limits, _ := ctx.Value(decodeLimitsCtxKey{}).(DecodeLimits)
+	return limits
 }
 
 // JBIG2DecodeOptions 根据上下文构造JBIG2解码选项，透传取消信号与资源限额且未配置字段保持不限
 // 入参: ctx 取消上下文
 // 返回: *jbig2.DecodeOptions 解码选项
 func JBIG2DecodeOptions(ctx context.Context) *jbig2.DecodeOptions {
-	return jbig2DecodeOptions(ctx)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg := DecodeLimitsFromContext(ctx)
+	const unlimited = ^uint64(0)
+	limits := jbig2.Limits{
+		MaxInputBytes:        unlimited,
+		MaxDecompressedBytes: unlimited,
+		MaxSegmentBytes:      unlimited,
+		MaxPixels:            unlimited,
+		MaxMemoryBytes:       unlimited,
+	}
+	if cfg.MaxInputBytes > 0 {
+		limits.MaxInputBytes = cfg.MaxInputBytes
+	}
+	if cfg.MaxPixels > 0 {
+		limits.MaxPixels = cfg.MaxPixels
+	}
+	if cfg.MaxMemoryBytes > 0 {
+		limits.MaxMemoryBytes = cfg.MaxMemoryBytes
+		limits.MaxDecompressedBytes = cfg.MaxMemoryBytes
+		limits.MaxSegmentBytes = cfg.MaxMemoryBytes
+	}
+	return &jbig2.DecodeOptions{Context: ctx, Limits: limits}
 }
 
 // DecodeJ2KContext 零拷贝直读字节切片解码JPEG 2000图像并响应上下文取消，复用内部池化光栅缓冲
@@ -222,7 +249,7 @@ func DecodeJBIG2Context(ctx context.Context, data []byte) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return jbig2.DecodeBytesWithOptions(data, jbig2DecodeOptions(ctx))
+	return jbig2.DecodeBytesWithOptions(data, JBIG2DecodeOptions(ctx))
 }
 
 // DecodeJBIG2ConfigContext 零拷贝直读字节切片读取JBIG2首页尺寸与颜色模型
@@ -235,7 +262,7 @@ func DecodeJBIG2ConfigContext(ctx context.Context, data []byte) (image.Config, e
 	if err := ctx.Err(); err != nil {
 		return image.Config{}, err
 	}
-	return jbig2.DecodeConfigBytesWithOptions(data, jbig2DecodeOptions(ctx))
+	return jbig2.DecodeConfigBytesWithOptions(data, JBIG2DecodeOptions(ctx))
 }
 
 // DecodeJBIG2PackedContext 零拷贝直读字节切片解码JBIG2黑白首页为只读1位打包位图视图，避免8倍字节展开
@@ -248,7 +275,7 @@ func DecodeJBIG2PackedContext(ctx context.Context, data []byte) (jbig2.PackedBit
 	if err := ctx.Err(); err != nil {
 		return jbig2.PackedBitmap{}, err
 	}
-	return jbig2.DecodePackedBytesWithOptions(data, jbig2DecodeOptions(ctx))
+	return jbig2.DecodePackedBytesWithOptions(data, JBIG2DecodeOptions(ctx))
 }
 
 // DecodeConfigData 解码图片尺寸
@@ -1379,7 +1406,7 @@ func rawImageSourceContext(ctx context.Context, img image.Image) (image.Image, e
 // 入参: ctx 上下文
 // 返回: j2kgo.Limits 解码资源上限
 func j2kLimits(ctx context.Context) j2kgo.Limits {
-	cfg := decodeLimitsFromContext(ctx)
+	cfg := DecodeLimitsFromContext(ctx)
 	const unlimited = ^uint64(0)
 	out := j2kgo.Limits{
 		MaxInputBytes:  unlimited,
@@ -1417,36 +1444,6 @@ func j2kDecodeOptions(ctx context.Context, opts *j2kgo.DecodeOptions) *j2kgo.Dec
 		copied.Limits.MaxMemoryBytes = base.MaxMemoryBytes
 	}
 	return &copied
-}
-
-// jbig2DecodeOptions 根据上下文构造JBIG2解码选项，透传取消信号与资源限额且未配置字段保持不限
-// 入参: ctx 取消上下文
-// 返回: *jbig2.DecodeOptions 解码选项
-func jbig2DecodeOptions(ctx context.Context) *jbig2.DecodeOptions {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	cfg := decodeLimitsFromContext(ctx)
-	const unlimited = ^uint64(0)
-	limits := jbig2.Limits{
-		MaxInputBytes:        unlimited,
-		MaxDecompressedBytes: unlimited,
-		MaxSegmentBytes:      unlimited,
-		MaxPixels:            unlimited,
-		MaxMemoryBytes:       unlimited,
-	}
-	if cfg.MaxInputBytes > 0 {
-		limits.MaxInputBytes = cfg.MaxInputBytes
-	}
-	if cfg.MaxPixels > 0 {
-		limits.MaxPixels = cfg.MaxPixels
-	}
-	if cfg.MaxMemoryBytes > 0 {
-		limits.MaxMemoryBytes = cfg.MaxMemoryBytes
-		limits.MaxDecompressedBytes = cfg.MaxMemoryBytes
-		limits.MaxSegmentBytes = cfg.MaxMemoryBytes
-	}
-	return &jbig2.DecodeOptions{Context: ctx, Limits: limits}
 }
 
 // j2kFormat 根据魔数识别JPEG 2000容器或裸码流格式名

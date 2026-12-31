@@ -58,7 +58,7 @@ func ignoreJXRWarning(_ jxrgo.Diagnostic) {}
 // 入参: ctx 上下文
 // 返回: jxrgo.Limits 解码资源上限
 func jxrLimits(ctx context.Context) jxrgo.Limits {
-	cfg := decodeLimitsFromContext(ctx)
+	cfg := DecodeLimitsFromContext(ctx)
 	const unlimited = ^uint64(0)
 	out := jxrgo.Limits{
 		MaxInputBytes:  unlimited,
@@ -493,13 +493,6 @@ func jxrImageIsOpaque(ctx context.Context, src image.Image) (bool, error) {
 		}
 	}
 	return true, nil
-}
-
-// jxrRasterFromImage 将标准Go图像转换为带指定图像类型标记的JPEG XR原生Raster
-// 入参: ctx 取消上下文, src 源图像, imageType 容器图像类型标记, res 可选物理分辨率
-// 返回: *jxrgo.Raster 原生图像, error 转换或取消错误
-func jxrRasterFromImage(ctx context.Context, src image.Image, imageType jxrgo.ImageType, res *jxrgo.Resolution) (*jxrgo.Raster, error) {
-	return jxrRasterFromImageWithLimits(ctx, src, imageType, res, jxrLimits(ctx))
 }
 
 // jxrRasterFromImageWithLimits 将标准Go图像按指定资源限额转换为保留原生精度的JPEG XR Raster

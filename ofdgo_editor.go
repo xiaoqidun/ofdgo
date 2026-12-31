@@ -1435,7 +1435,7 @@ func (e *Editor) ResizePagesContext(ctx context.Context, indexes []int, width, h
 	return nil
 }
 
-// AddImage 注册PNG、JPEG、BMP、单页TIFF、JBIG2、JPEG XR或JPEG XL图片，重复资源复用标识，引用后写入文档
+// AddImage 注册PNG、JPEG、BMP、单页TIFF、JBIG2、JPEG XL或JPEG XR图片，重复资源复用标识，引用后写入文档
 // 不透明纯黑白PNG仅在不含附加信息且无损JBIG2编码更小时转换，JPEG XR与JPEG XL自动转为无损PNG或JBIG2，其他标准图片保留原始编码
 // 入参: data 图片数据
 // 返回: string 图片资源标识, error 错误信息
@@ -1803,8 +1803,8 @@ func (e *Editor) addImage(ctx context.Context, data []byte, size image.Point, fo
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if (format != "png" && format != "jpeg" && format != "bmp" && format != "tiff" && format != "jbig2" && format != "jxr" && format != "jxl") || size.X <= 0 || size.Y <= 0 {
-		return "", fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF, JBIG2, JPEG XR and JPEG XL images are supported")
+	if (format != "png" && format != "jpeg" && format != "bmp" && format != "tiff" && format != "jbig2" && format != "jxl" && format != "jxr") || size.X <= 0 || size.Y <= 0 {
+		return "", fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF, JBIG2, JPEG XL and JPEG XR images are supported")
 	}
 	key := editorResourceKey{checksum: checksum, index: -1}
 	if id, ok := e.resourceID[key]; ok {

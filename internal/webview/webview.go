@@ -861,7 +861,7 @@ func safeResourceMIME(rawMIME string, data []byte) string {
 	}
 	allowed := func(mt string) bool {
 		switch mt {
-		case "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/x-icon", "image/vnd.microsoft.icon", "image/avif", "image/jxl", "image/tiff", "image/jp2",
+		case "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/tiff", "image/jp2", "image/jxl", "image/x-icon", "image/vnd.microsoft.icon", "image/avif",
 			"font/ttf", "font/otf", "font/woff", "font/woff2", "font/collection",
 			"application/font-woff", "application/font-woff2", "application/x-font-ttf", "application/x-font-opentype", "application/vnd.ms-fontobject", "application/font-sfnt":
 			return true
@@ -1314,7 +1314,7 @@ func handleID(value any) string {
 func dialogMIMEExtensions(mimeType string) []string {
 	switch mimeType {
 	case "image/*":
-		return []string{".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp", ".jb2", ".jbig2", ".jp2", ".j2k", ".wdp", ".hdp", ".jxr", ".jxl"}
+		return []string{".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".jb2", ".jbig2", ".jp2", ".j2k", ".jxl", ".jxr", ".wdp", ".hdp"}
 	case "font/*":
 		return []string{".ttf", ".otf", ".ttc", ".otc"}
 	case "application/ofd":
@@ -1390,7 +1390,10 @@ func compactOpenDialogPattern(items []string) string {
 		"*.jpeg":  "*.jpg",
 		"*.tiff":  "*.tif",
 		"*.jbig2": "*.jb2",
+		"*.gbig2": "*.jb2",
 		"*.j2k":   "*.jp2",
+		"*.jpx":   "*.jp2",
+		"*.j2c":   "*.jp2",
 		"*.wdp":   "*.jxr",
 		"*.hdp":   "*.jxr",
 	}

@@ -51,12 +51,12 @@ import (
 
 // 扩展图像格式标识常量，与文档格式标识共同构成拼拆全格式集合
 const (
-	// FormatBMP 表示BMP位图格式
-	FormatBMP = "bmp"
 	// FormatGIF 表示GIF图像格式
 	FormatGIF = "gif"
 	// FormatWebP 表示WebP图像格式（仅支持解码输入）
 	FormatWebP = "webp"
+	// FormatBMP 表示BMP位图格式
+	FormatBMP = "bmp"
 	// FormatTIFF 表示单页或多页TIFF图像格式
 	FormatTIFF = "tiff"
 	// FormatJB2 表示JBIG2(.jb2)黑白二值图像格式
@@ -185,10 +185,10 @@ const (
 
 // 长图拼接对齐方式常量
 const (
-	// StitchAlignCenter 居中对齐
-	StitchAlignCenter StitchAlign = "center"
 	// StitchAlignStart 靠前对齐
 	StitchAlignStart StitchAlign = "start"
+	// StitchAlignCenter 居中对齐
+	StitchAlignCenter StitchAlign = "center"
 	// StitchAlignEnd 靠后对齐
 	StitchAlignEnd StitchAlign = "end"
 )
@@ -321,8 +321,8 @@ type SourceInfo struct {
 	Outlines      []OutlineNode  `json:"outlines,omitempty"`
 }
 
-// ThumbOptions 配置拼拆工作台按需缩略图渲染的尺寸与读取参数
-type ThumbOptions struct {
+// ThumbnailOptions 配置按需缩略图渲染的最大边长（像素，默认200）与源文档读取参数
+type ThumbnailOptions struct {
 	MaxSide         int
 	InputFormat     string
 	Credentials     *Credentials
@@ -378,7 +378,7 @@ type MergePageSpec struct {
 	HeightMM  float64
 }
 
-// MergeOptions 配置全格式文档与图像合并的编排、纸张、目录、页码、压缩、字体与输出选项
+// MergeOptions 配置全格式文档与图像合并的编排、纸张（Paper.Margin单位毫米）、目录、页码、压缩、字体与输出选项，DPI默认150
 type MergeOptions struct {
 	OutputFormat          string
 	Structure             MergeStructure
@@ -454,7 +454,7 @@ type SplitPartInfo struct {
 	Bytes     int64  `json:"bytes"`
 }
 
-// SplitOptions 配置文档与图像8模式拆分的策略、命名模板、压缩与输出方式
+// SplitOptions 配置文档与图像8模式拆分的策略、命名模板、压缩与输出方式；PartOutput非nil时须将Split的output传nil，DPI默认150
 type SplitOptions struct {
 	Mode            SplitMode
 	Name            string
@@ -529,7 +529,7 @@ type StitchPartInfo struct {
 	Bytes     int64  `json:"bytes"`
 }
 
-// StitchOptions 配置长图拼接与多页合一宫格拼版的全套几何、纸张与输出选项
+// StitchOptions 配置长图拼接与多页合一宫格拼版的几何、纸张与输出选项；Gap/Margin/LongTargetPx/MaxSegmentPx单位为像素，Paper.Margin单位为毫米，DPI默认300，PartOutput非nil时须将Stitch的output传nil
 type StitchOptions struct {
 	Name            string
 	Layout          StitchLayout
@@ -571,7 +571,7 @@ type StitchReport struct {
 	Parts        []StitchPartInfo `json:"parts,omitempty"`
 }
 
-// ImageInspectOptions 配置扫描文档内嵌原始图像资源的去重、尺寸过滤与预览缩略图选项
+// ImageInspectOptions 配置扫描文档内嵌原始图像资源的去重、最小像素宽高过滤与预览缩略图选项（ThumbMaxSide单位像素）
 type ImageInspectOptions struct {
 	InputFormat   string
 	Credentials   *Credentials
@@ -618,7 +618,7 @@ type ExtractedImageInfo struct {
 	Bytes     int64  `json:"bytes"`
 }
 
-// ImageExtractOptions 配置无损原图提取或页面高精度出图/专业图像批量转码的完整参数
+// ImageExtractOptions 配置无损原图提取或页面出图/图像转码参数；MinWidth/MinHeight单位像素，DPI默认300，ImageOutput非nil时须将ExtractImages的output传nil
 type ImageExtractOptions struct {
 	Mode            ImageExtractMode
 	Name            string
@@ -698,31 +698,17 @@ func NormalizeFormat(raw string) string {
 // 返回: bool 是否为图像格式
 func isToolImageFormat(format string) bool {
 	switch NormalizeFormat(format) {
-	case FormatPNG, FormatJPG, FormatBMP, FormatGIF, FormatWebP, FormatTIFF, FormatSVG, FormatJB2, FormatJP2, FormatJXL, FormatJXR:
+	case FormatPNG, FormatJPG, FormatGIF, FormatWebP, FormatBMP, FormatTIFF, FormatJB2, FormatJP2, FormatJXL, FormatJXR, FormatSVG:
 		return true
 	default:
 		return false
 	}
 }
 
-// ToolFormatExtension 返回格式对应的标准文件扩展名（不含前导点）
+// FormatExtension 返回格式对应的标准文件扩展名（不含前导点）
 // 入参: format 规范化格式标识
 // 返回: string 标准扩展名
-func ToolFormatExtension(format string) string {
-	return toolFormatExtension(format)
-}
-
-// ToolFormatMIME 返回格式对应的标准MIME类型
-// 入参: format 规范化格式标识
-// 返回: string MIME类型
-func ToolFormatMIME(format string) string {
-	return toolFormatMIME(format)
-}
-
-// toolFormatExtension 返回格式对应的标准文件扩展名（不含前导点）
-// 入参: format 规范化格式标识
-// 返回: string 标准扩展名
-func toolFormatExtension(format string) string {
+func FormatExtension(format string) string {
 	switch NormalizeFormat(format) {
 	case FormatOFD:
 		return "ofd"
@@ -746,16 +732,14 @@ func toolFormatExtension(format string) string {
 		return "png"
 	case FormatJPG:
 		return "jpg"
-	case FormatBMP:
-		return "bmp"
 	case FormatGIF:
 		return "gif"
 	case FormatWebP:
 		return "webp"
+	case FormatBMP:
+		return "bmp"
 	case FormatTIFF:
 		return "tiff"
-	case FormatSVG:
-		return "svg"
 	case FormatJB2:
 		return "jb2"
 	case FormatJP2:
@@ -764,15 +748,17 @@ func toolFormatExtension(format string) string {
 		return "jxl"
 	case FormatJXR:
 		return "jxr"
+	case FormatSVG:
+		return "svg"
 	default:
 		return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(format)), ".")
 	}
 }
 
-// toolFormatMIME 返回格式对应的标准MIME类型
+// FormatMIME 返回格式对应的标准MIME类型
 // 入参: format 规范化格式标识
 // 返回: string MIME类型
-func toolFormatMIME(format string) string {
+func FormatMIME(format string) string {
 	switch NormalizeFormat(format) {
 	case FormatOFD:
 		return "application/ofd"
@@ -796,16 +782,14 @@ func toolFormatMIME(format string) string {
 		return "image/png"
 	case FormatJPG:
 		return "image/jpeg"
-	case FormatBMP:
-		return "image/bmp"
 	case FormatGIF:
 		return "image/gif"
 	case FormatWebP:
 		return "image/webp"
+	case FormatBMP:
+		return "image/bmp"
 	case FormatTIFF:
 		return "image/tiff"
-	case FormatSVG:
-		return "image/svg+xml"
 	case FormatJB2:
 		return "image/jbig2"
 	case FormatJP2:
@@ -814,6 +798,8 @@ func toolFormatMIME(format string) string {
 		return "image/jxl"
 	case FormatJXR:
 		return "image/vnd.ms-photo"
+	case FormatSVG:
+		return "image/svg+xml"
 	default:
 		return "application/octet-stream"
 	}
@@ -1279,7 +1265,7 @@ func flattenImageOpaque(src image.Image, bg color.RGBA) *image.RGBA {
 // 返回: bool 是否为多页图像格式
 func isMultiPageToolImageFormat(format string) bool {
 	switch NormalizeFormat(format) {
-	case FormatTIFF, FormatJXR, FormatJB2:
+	case FormatTIFF, FormatJB2, FormatJXR:
 		return true
 	default:
 		return false
@@ -1548,6 +1534,17 @@ func encodeToolImageContext(ctx context.Context, w io.Writer, src image.Image, o
 		return bmp.Encode(w, opaque)
 	case FormatTIFF:
 		return tiff.Encode(w, img, &tiff.Options{Compression: tiff.Deflate})
+	case FormatJB2:
+		mono := img
+		if colorMode != ImageColorMono {
+			mono, err = applyImageColorMode(ctx, img, ImageColorMono)
+			if err != nil {
+				return err
+			}
+		}
+		return jbig2.EncodeContext(ctx, w, mono, jbig2EncodeOptionsForTool(opts.DPI))
+	case FormatJP2:
+		return j2kgo.EncodeContext(ctx, w, img, j2kEncodeOptionsForTool(opts))
 	case FormatJXL:
 		jxlOpts := &jxlgo.EncodeOptions{
 			Limits: jxlgo.Limits{
@@ -1565,17 +1562,6 @@ func encodeToolImageContext(ctx context.Context, w io.Writer, src image.Image, o
 		return jxlgo.EncodeContext(ctx, w, img, jxlOpts)
 	case FormatJXR:
 		return jxrgo.EncodeContext(ctx, w, img, jxrEncodeOptionsForTool(opts))
-	case FormatJP2:
-		return j2kgo.EncodeContext(ctx, w, img, j2kEncodeOptionsForTool(opts))
-	case FormatJB2:
-		mono := img
-		if colorMode != ImageColorMono {
-			mono, err = applyImageColorMode(ctx, img, ImageColorMono)
-			if err != nil {
-				return err
-			}
-		}
-		return jbig2.EncodeContext(ctx, w, mono, jbig2EncodeOptionsForTool(opts.DPI))
 	default:
 		return fmt.Errorf("unsupported image output format %q", opts.Format)
 	}
@@ -1795,7 +1781,7 @@ func readTIFFLayoutDPI(data []byte, layout baseimage.TIFFLayout, fallback float6
 	return fallback, fallback
 }
 
-// decodeToolImagePagesContext 解码单页或多页图像输入为有序图像帧切片，支持多页TIFF/JXR/JBIG2、多帧JXL与SVG
+// decodeToolImagePagesContext 解码单页或多页图像输入为有序图像帧切片，支持多页TIFF/JBIG2/JXR、多帧JXL与SVG
 // 入参: ctx 取消上下文, data 图像完整字节, format 规范化图像格式, dpi SVG或无密度图默认DPI, runtime 可选运行时
 // 返回: []decodedToolImage 帧列表, error 解码或取消错误
 func decodeToolImagePagesContext(ctx context.Context, data []byte, format string, dpi float64, runtime *Runtime) ([]decodedToolImage, error) {
@@ -1840,7 +1826,7 @@ func decodeToolImagePagesContext(ctx context.Context, data []byte, format string
 		return frames, nil
 	}
 	if format == FormatJB2 {
-		dec, err := jbig2.NewDecoderBytesWithOptions(data, &jbig2.DecodeOptions{Context: ctx})
+		dec, err := jbig2.NewDecoderBytesWithOptions(data, baseimage.JBIG2DecodeOptions(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -2525,7 +2511,7 @@ func nestFlatOutlines(flat []OutlineNode) []OutlineNode {
 // RenderThumbnail 按需渲染任意文档或图像源指定页的缩略图，返回PNG字节与固定image/png MIME类型
 // 入参: ctx 取消上下文, input 源输入, pageIndex 零基页码, options 缩略图与解码参数
 // 返回: []byte PNG缩略图字节, string MIME类型("image/png"), error 渲染或取消错误
-func RenderThumbnail(ctx context.Context, input *Input, pageIndex int, options ThumbOptions) ([]byte, string, error) {
+func RenderThumbnail(ctx context.Context, input *Input, pageIndex int, options ThumbnailOptions) ([]byte, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2780,8 +2766,8 @@ func isKnownToolFileExtension(ext string) bool {
 	case FormatOFD, FormatPDF, FormatXPS, FormatOXPS,
 		FormatDOCX, FormatXLSX, FormatPPTX,
 		FormatHTML, FormatTXT, "zip",
-		FormatPNG, FormatJPG, FormatBMP, FormatGIF, FormatWebP, FormatTIFF, FormatSVG,
-		FormatJB2, FormatJP2, FormatJXL, FormatJXR:
+		FormatPNG, FormatJPG, FormatGIF, FormatWebP, FormatBMP, FormatTIFF,
+		FormatJB2, FormatJP2, FormatJXL, FormatJXR, FormatSVG:
 		return true
 	default:
 		return false
@@ -2878,7 +2864,7 @@ func Merge(ctx context.Context, items []MergeItem, output io.Writer, options Mer
 		outFmt = FormatOFD
 	}
 	switch outFmt {
-	case FormatOFD, FormatPDF, FormatXPS, FormatOXPS, FormatTIFF, FormatJXR, FormatJB2:
+	case FormatOFD, FormatPDF, FormatXPS, FormatOXPS, FormatTIFF, FormatJB2, FormatJXR:
 	default:
 		return MergeReport{}, fmt.Errorf("unsupported merge output format %q", options.OutputFormat)
 	}
@@ -3390,21 +3376,16 @@ func mergeMultiDocOFD(ctx context.Context, items []MergeItem, output io.Writer, 
 	}
 	var fontChanges []FontChange
 	if options.FontMode != FontKeep && docCount > 0 {
-		if err := emitProgress("fonts", 0, docCount); err != nil {
+		if err := emitProgress("fonts", 0, 1); err != nil {
 			return MergeReport{}, err
 		}
-		for d := range docCount {
-			if err := ed.SelectDocumentContext(ctx, d); err != nil {
-				return MergeReport{}, err
-			}
-			changes, fErr := ed.ProcessFonts(ctx, options.FontMode)
-			if fErr != nil {
-				return MergeReport{}, fErr
-			}
-			fontChanges = append(fontChanges, changes...)
-			if err := emitProgress("fonts", d+1, docCount); err != nil {
-				return MergeReport{}, err
-			}
+		changes, fErr := ed.ProcessFonts(ctx, options.FontMode)
+		if fErr != nil {
+			return MergeReport{}, fErr
+		}
+		fontChanges = changes
+		if err := emitProgress("fonts", 1, 1); err != nil {
+			return MergeReport{}, err
 		}
 	}
 	if docCount > 0 {
@@ -4238,13 +4219,13 @@ func PlanSplit(ctx context.Context, input *Input, options SplitOptions) ([]Split
 	return planSplitFromInfo(info, options)
 }
 
-// resolveSplitOutputFormat 解析拆分目标输出格式，空值或same沿用源格式且将不支持编码的SVG/GIF/WebP回退为PNG
+// resolveSplitOutputFormat 解析拆分目标输出格式，空值或same沿用源格式且将不支持编码的GIF/WebP/SVG回退为PNG
 // 入参: info 源文件元信息, raw 原始输出格式配置
 // 返回: string 规范化输出格式标识
 func resolveSplitOutputFormat(info SourceInfo, raw string) string {
 	outFmt := NormalizeFormat(raw)
 	if outFmt == "" || outFmt == "same" {
-		if info.IsImage && (info.Format == FormatWebP || info.Format == FormatGIF || info.Format == FormatSVG) {
+		if info.IsImage && (info.Format == FormatGIF || info.Format == FormatWebP || info.Format == FormatSVG) {
 			return FormatPNG
 		}
 		return info.Format
@@ -4268,15 +4249,6 @@ func validateSplitTilePreset(preset SplitTilePreset) error {
 // 入参: info 源文件元信息, options 拆分配置
 // 返回: []SplitPlan 分卷计划, error 校验错误
 func planSplitFromInfo(info SourceInfo, options SplitOptions) ([]SplitPlan, error) {
-	if len(options.Groups) > 0 && (len(options.Ranges) > 0 || strings.TrimSpace(options.RangeExpr) != "") {
-		return nil, fmt.Errorf("conflicting split groups and page ranges")
-	}
-	if !finite(options.DPI) {
-		return nil, fmt.Errorf("DPI must be finite")
-	}
-	if err := options.Compression.Validate(); err != nil {
-		return nil, err
-	}
 	mode := SplitMode(strings.ToLower(strings.TrimSpace(string(options.Mode))))
 	if mode == "" {
 		if len(options.Groups) > 0 || len(options.Ranges) > 0 || strings.TrimSpace(options.RangeExpr) != "" {
@@ -4518,13 +4490,6 @@ func planSplitFromInfo(info SourceInfo, options SplitOptions) ([]SplitPlan, erro
 	return plans, nil
 }
 
-// resolveSplitTileGrid 根据按幅面切分预设或自定义行列计算首页切分网格(cols, rows)
-// 入参: info 源文件元信息, options 拆分配置
-// 返回: int 列数, int 行数
-func resolveSplitTileGrid(info SourceInfo, options SplitOptions) (int, int) {
-	return resolveSplitTileGridForPage(info, 0, options)
-}
-
 // resolveSplitTileGridForPage 根据指定页物理尺寸与按幅面切分预设或自定义行列计算切分网格(cols, rows)
 // 入参: info 源文件元信息, pageIdx 零基页码, options 拆分配置
 // 返回: int 列数, int 行数
@@ -4711,7 +4676,7 @@ func Split(ctx context.Context, input *Input, output io.Writer, options SplitOpt
 		return SplitReport{}, fmt.Errorf("source contains no pages")
 	}
 	outFmt := resolveSplitOutputFormat(info, options.OutputFormat)
-	if outFmt == FormatSVG || outFmt == FormatGIF || outFmt == FormatWebP {
+	if outFmt == FormatGIF || outFmt == FormatWebP || outFmt == FormatSVG {
 		return SplitReport{}, fmt.Errorf("unsupported split output format %q", options.OutputFormat)
 	}
 	if len(options.OutputPassword) > 0 && !formatSupportsPasswordEncryption(outFmt) {
@@ -4854,8 +4819,8 @@ func executeSplitByDocument(ctx context.Context, input *Input, info SourceInfo, 
 	if options.DPI > 0 {
 		renOpts = append(renOpts, WithDPI(options.DPI))
 	}
-	ext := toolFormatExtension(outFmt)
-	mime := toolFormatMIME(outFmt)
+	ext := FormatExtension(outFmt)
+	mime := FormatMIME(outFmt)
 	for i, pl := range plans {
 		if err := emitProgress("pages", i, docCount); err != nil {
 			return err
@@ -4966,8 +4931,8 @@ func executeSplitPlans(ctx context.Context, input *Input, info SourceInfo, outFm
 	if len(plans) == 0 {
 		return fmt.Errorf("no split parts generated")
 	}
-	ext := toolFormatExtension(outFmt)
-	mime := toolFormatMIME(outFmt)
+	ext := FormatExtension(outFmt)
+	mime := FormatMIME(outFmt)
 	if info.IsImage {
 		return executeSplitImagePlans(ctx, input, info, outFmt, plans, options, emitPart, emitProgress, report)
 	}
@@ -5111,7 +5076,7 @@ func executeSplitPDFDirect(ctx context.Context, input *Input, plans []SplitPlan,
 	return emitProgress("pages", len(plans), len(plans))
 }
 
-// executeSplitImagePlans 将多页图像（如多页TIFF/JXR/JBIG2与多帧JXL）按分组计划拆分为图像或文档分卷
+// executeSplitImagePlans 将多页图像（如多页TIFF/JBIG2/JXR与多帧JXL）按分组计划拆分为图像或文档分卷
 // 入参: ctx 取消上下文, input 源图像输入, info 元信息, outFmt 目标格式, plans 分卷计划, options 配置, emitPart 写出回调, emitProgress 进度回调, report 报告指针
 // 返回: error 执行错误
 func executeSplitImagePlans(ctx context.Context, input *Input, info SourceInfo, outFmt string, plans []SplitPlan, options SplitOptions, emitPart func(SplitPartInfo, func(io.Writer) error) error, emitProgress func(string, int, int) error, report *SplitReport) error {
@@ -5123,8 +5088,8 @@ func executeSplitImagePlans(ctx context.Context, input *Input, info SourceInfo, 
 	if err != nil {
 		return err
 	}
-	ext := toolFormatExtension(outFmt)
-	mime := toolFormatMIME(outFmt)
+	ext := FormatExtension(outFmt)
+	mime := FormatMIME(outFmt)
 	encOpts := resolveToolImageEncodeOptions(outFmt, options.Compression, options.Quality, "", options.DPI)
 	usedNames := make(map[string]bool, len(plans))
 	for i, pl := range plans {
@@ -5250,8 +5215,8 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 	if pattern == "" {
 		pattern = "{名称}_{序号}"
 	}
-	ext := toolFormatExtension(outFmt)
-	mime := toolFormatMIME(outFmt)
+	ext := FormatExtension(outFmt)
+	mime := FormatMIME(outFmt)
 	usedNames := make(map[string]bool)
 	if info.IsImage {
 		data, err := readInputBytesContext(ctx, input)
@@ -5564,8 +5529,8 @@ func executeSplitByMaxBytes(ctx context.Context, input *Input, info SourceInfo, 
 	if pattern == "" {
 		pattern = "{名称}_{序号}"
 	}
-	ext := toolFormatExtension(outFmt)
-	mime := toolFormatMIME(outFmt)
+	ext := FormatExtension(outFmt)
+	mime := FormatMIME(outFmt)
 	singleFrameOut := isToolImageFormat(outFmt) && !isMultiPageToolImageFormat(outFmt)
 	encOpts := resolveToolImageEncodeOptions(outFmt, options.Compression, options.Quality, "", options.DPI)
 	var imageFrames []decodedToolImage
@@ -6170,7 +6135,7 @@ func Stitch(ctx context.Context, items []StitchItem, output io.Writer, options S
 	if outFmt == "" {
 		outFmt = FormatPNG
 	}
-	if outFmt != FormatOFD && outFmt != FormatPDF && (!isToolImageFormat(outFmt) || outFmt == FormatSVG || outFmt == FormatWebP || outFmt == FormatGIF) {
+	if outFmt != FormatOFD && outFmt != FormatPDF && (!isToolImageFormat(outFmt) || outFmt == FormatGIF || outFmt == FormatWebP || outFmt == FormatSVG) {
 		return StitchReport{}, fmt.Errorf("unsupported stitch output format %q", options.OutputFormat)
 	}
 	if len(options.OutputPassword) > 0 && !formatSupportsPasswordEncryption(outFmt) {
@@ -6251,7 +6216,7 @@ func Stitch(ctx context.Context, items []StitchItem, output io.Writer, options S
 	if outFmt == FormatOFD || outFmt == FormatPDF {
 		return stitchToDocument(ctx, images, layout, outFmt, dpi, bgColor, transparentBg, output, options, emitProgress)
 	}
-	if !isToolImageFormat(outFmt) || outFmt == FormatSVG || outFmt == FormatWebP || outFmt == FormatGIF {
+	if !isToolImageFormat(outFmt) || outFmt == FormatGIF || outFmt == FormatWebP || outFmt == FormatSVG {
 		return StitchReport{}, fmt.Errorf("unsupported stitch output format %q", options.OutputFormat)
 	}
 	var canvases []image.Image
@@ -6271,8 +6236,8 @@ func Stitch(ctx context.Context, items []StitchItem, output io.Writer, options S
 	if len(canvases) == 0 {
 		return StitchReport{}, fmt.Errorf("empty stitch result")
 	}
-	ext := toolFormatExtension(outFmt)
-	mime := toolFormatMIME(outFmt)
+	ext := FormatExtension(outFmt)
+	mime := FormatMIME(outFmt)
 	stem := sanitizeToolFileStem(options.Name, "stitch")
 	if err := emitProgress("write", 0, len(canvases)); err != nil {
 		return StitchReport{}, err
@@ -6890,8 +6855,8 @@ func stitchToDocument(ctx context.Context, images []image.Image, layout StitchLa
 			part := StitchPartInfo{
 				Index:     0,
 				Name:      sanitizeToolFileStem(options.Name, "stitch"),
-				Extension: toolFormatExtension(outFmt),
-				MIME:      toolFormatMIME(outFmt),
+				Extension: FormatExtension(outFmt),
+				MIME:      FormatMIME(outFmt),
 				Width:     widthPx,
 				Height:    heightPx,
 			}
@@ -7252,7 +7217,7 @@ func runExtractEmbeddedImages(ctx context.Context, input *Input, options ImageEx
 	}
 	if targetFmt != "" {
 		switch targetFmt {
-		case FormatPNG, FormatJPG, FormatBMP, FormatTIFF, FormatJXL, FormatJXR, FormatJP2, FormatJB2:
+		case FormatPNG, FormatJPG, FormatBMP, FormatTIFF, FormatJB2, FormatJP2, FormatJXL, FormatJXR:
 		default:
 			return ImageExtractReport{}, fmt.Errorf("unsupported extract output format %q", options.OutputFormat)
 		}
@@ -7305,8 +7270,8 @@ func runExtractEmbeddedImages(ctx context.Context, input *Input, options ImageEx
 		if outFmt == "" {
 			outFmt = entry.info.Format
 		}
-		ext := toolFormatExtension(outFmt)
-		mime := toolFormatMIME(outFmt)
+		ext := FormatExtension(outFmt)
+		mime := FormatMIME(outFmt)
 		pageNo := i + 1
 		if len(entry.info.Pages) > 0 && entry.info.Pages[0] > 0 {
 			pageNo = entry.info.Pages[0]
@@ -7324,7 +7289,7 @@ func runExtractEmbeddedImages(ctx context.Context, input *Input, options ImageEx
 		}
 		var written int64
 		err := emitImage(info, func(w io.Writer) error {
-			sameLossyQuality := options.Quality > 0 && (targetFmt == FormatJPG || targetFmt == FormatJXL || targetFmt == FormatJXR)
+			sameLossyQuality := options.Quality > 0 && (targetFmt == FormatJPG || targetFmt == FormatJP2 || targetFmt == FormatJXL || targetFmt == FormatJXR)
 			if targetFmt == "" || (targetFmt == entry.info.Format && !sameLossyQuality && (colorMode == "" || colorMode == ImageColorOriginal)) {
 				n, wErr := w.Write(entry.data)
 				written = int64(n)
@@ -7382,7 +7347,7 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 		outFmt = FormatPNG
 	}
 	switch outFmt {
-	case FormatPNG, FormatJPG, FormatBMP, FormatTIFF, FormatSVG, FormatJXL, FormatJXR, FormatJP2, FormatJB2:
+	case FormatPNG, FormatJPG, FormatBMP, FormatTIFF, FormatJB2, FormatJP2, FormatJXL, FormatJXR, FormatSVG:
 	default:
 		return ImageExtractReport{}, fmt.Errorf("unsupported extract output format %q", options.OutputFormat)
 	}
@@ -7407,8 +7372,8 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 	if pattern == "" {
 		pattern = "{名称}_{页码}"
 	}
-	ext := toolFormatExtension(outFmt)
-	mime := toolFormatMIME(outFmt)
+	ext := FormatExtension(outFmt)
+	mime := FormatMIME(outFmt)
 	usedNames := make(map[string]bool)
 	report := ImageExtractReport{Mode: ImageExtractPages, InputFormat: inFmt, OutputFormat: outFmt}
 	if isToolImageFormat(inFmt) {
@@ -7647,8 +7612,8 @@ func collectEmbeddedImageEntries(ctx context.Context, input *Input, options Imag
 				ID:          "img-1",
 				Name:        "原图_01",
 				Format:      format,
-				MIME:        toolFormatMIME(format),
-				Extension:   toolFormatExtension(format),
+				MIME:        FormatMIME(format),
+				Extension:   FormatExtension(format),
 				Width:       w,
 				Height:      h,
 				Bytes:       int64(len(data)),
@@ -8112,8 +8077,8 @@ func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 				ID:          fmt.Sprintf("ofd-%s-%d", imgInfo.ID, i+1),
 				Name:        name,
 				Format:      fmtName,
-				MIME:        toolFormatMIME(fmtName),
-				Extension:   toolFormatExtension(fmtName),
+				MIME:        FormatMIME(fmtName),
+				Extension:   FormatExtension(fmtName),
 				Width:       w,
 				Height:      h,
 				Bytes:       int64(len(copied)),
@@ -8205,8 +8170,8 @@ func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 						ID:          fmt.Sprintf("pdf-p%d-%d-%s", pi+1, pageSeq, hashHex[:8]),
 						Name:        fmt.Sprintf("图像_%02d", seq),
 						Format:      rawFmt,
-						MIME:        toolFormatMIME(rawFmt),
-						Extension:   toolFormatExtension(rawFmt),
+						MIME:        FormatMIME(rawFmt),
+						Extension:   FormatExtension(rawFmt),
 						Width:       w,
 						Height:      h,
 						Bytes:       int64(len(rawData)),
@@ -8352,8 +8317,8 @@ func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format s
 				ID:          fmt.Sprintf("%s-%d", format, seq),
 				Name:        sanitizeToolFileStem(path.Base(partName), fmt.Sprintf("图像_%02d", seq)),
 				Format:      detected,
-				MIME:        toolFormatMIME(detected),
-				Extension:   toolFormatExtension(detected),
+				MIME:        FormatMIME(detected),
+				Extension:   FormatExtension(detected),
 				Width:       w,
 				Height:      h,
 				Bytes:       int64(len(data)),

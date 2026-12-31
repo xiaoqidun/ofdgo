@@ -144,7 +144,7 @@ func isKnownBinaryPackageExt(name string) bool {
 		return false
 	}
 	switch strings.ToLower(name[dot+1:]) {
-	case "ttf", "otf", "ttc", "woff", "woff2", "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "jb2", "jbig2", "jp2", "j2k", "jxr", "jxl", "icc", "icm", "dat", "esl", "bin", "mp3", "mp4", "wav", "pdf":
+	case "ttf", "otf", "ttc", "woff", "woff2", "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "jb2", "jbig2", "jp2", "j2k", "jxl", "jxr", "icc", "icm", "dat", "esl", "bin", "mp3", "mp4", "wav", "pdf":
 		return true
 	default:
 		return false

@@ -119,7 +119,7 @@ func DecodeConfig(input io.Reader) (image.Config, string, error) {
 		return cfg, format, err
 	}
 	if IsJBIG2(prefix) {
-		cfg, err := jbig2.DecodeConfigWithOptions(buffer, jbig2DecodeOptions(context.Background()))
+		cfg, err := jbig2.DecodeConfigWithOptions(buffer, JBIG2DecodeOptions(context.Background()))
 		return cfg, "jbig2", err
 	}
 	if len(prefix) == 34 && string(prefix[:2]) == "BM" {

@@ -29,7 +29,7 @@ const VISION_IMAGE_MAX_SIDE = 1800;
 const THUMB_IMAGE_MAX_DIM = 96;
 const MAX_CONSECUTIVE_TOOL_ERRORS = 3;
 const KEEP_IN_TURN_FULL_TOOLS = 3;
-const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
+const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp)$/i;
 const PT_TO_MM = 25.4 / 72;
 const SVG_RENDER_DPI = 300;
 const SVG_MAX_PIXEL_DIM = 2400;
@@ -1093,7 +1093,7 @@ function bytesToBase64(bytes) {
 function isSupportedImageFile(file) {
 	if (!file || typeof file.size !== "number" || file.size <= 0 || file.size > MAX_IMAGE_FILE_BYTES) return false;
 	const t = String(file.type || "").toLowerCase();
-	if (t === "image/png" || t === "image/jpeg" || t === "image/webp" || t === "image/gif" || t === "image/bmp") return true;
+	if (t === "image/png" || t === "image/jpeg" || t === "image/gif" || t === "image/webp" || t === "image/bmp") return true;
 	return !t && IMAGE_FILE_EXT_RE.test(String(file.name || ""));
 }
 
@@ -6055,12 +6055,12 @@ const AI_TOOLS = [
 	{
 		name: "merge_documents",
 		label: () => "合并文档",
-		description: "将当前已打开的多个文档标签（支持OFD/PDF/XPS/Office混排）合并为一个OFD、PDF、XPS、OXPS或多页TIFF/JXR/JB2，支持偶页补白、连续页码、纸张规格、多卷保签及新标签打开。",
+		description: "将当前已打开的多个文档标签（支持OFD/PDF/XPS/Office混排）合并为一个OFD、PDF、XPS、OXPS或多页TIFF/JB2/JXR，支持偶页补白、连续页码、纸张规格、多卷保签及新标签打开。",
 		parameters: {
 			type: "object",
 			properties: {
 				tabIndices: { type: "array", items: { type: "integer" }, description: "可选要合并的已打开标签序号列表（1基），省略合并全部已打开标签" },
-				format: { type: "string", enum: ["ofd", "pdf", "xps", "oxps", "tiff", "jxr", "jb2"], description: "输出格式，默认ofd" },
+				format: { type: "string", enum: ["ofd", "pdf", "xps", "oxps", "tiff", "jb2", "jxr"], description: "输出格式，默认ofd" },
 				structure: { type: "string", enum: ["single", "multi"], description: "OFD输出结构：single单卷、multi多卷（每文件独立子文档，OFD源保签），默认single" },
 				outlineMode: { type: "string", enum: ["filename", "keep", "none"], description: "目录策略：filename按文件名生成、keep保留源目录、none关闭，默认filename" },
 				paper: { type: "string", enum: ["keep", "a4", "a3", "a5"], description: "纸张规格：keep原样、a4、a3、a5，默认keep" },
@@ -6085,7 +6085,7 @@ const AI_TOOLS = [
 				}
 			}
 			const format = String(args.format || "ofd").trim().toLowerCase();
-			if (!["ofd", "pdf", "xps", "oxps", "tiff", "jxr", "jb2"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
+			if (!["ofd", "pdf", "xps", "oxps", "tiff", "jb2", "jxr"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
 			const structure = String(args.structure || "single").trim().toLowerCase();
 			if (!["single", "multi"].includes(structure)) throw new Error(`无效的合并结构：${structure}`);
 			const outlineMode = String(args.outlineMode || "filename").trim().toLowerCase();
@@ -6118,8 +6118,9 @@ const AI_TOOLS = [
 			if (!res?.bytes?.byteLength) throw new Error("合并输出为空");
 			const baseName = String(selected[0].name || "合并文档").replace(/\.[^.]+$/, "");
 			const fileName = `${baseName}_合并.${res.extension || format}`;
-			const openInTab = args.openInTab !== false && ["ofd", "pdf", "xps", "oxps"].includes(res.format || format);
-			if (openInTab) await ctx.openBytesInTab(res.bytes, res.mime, fileName);
+			const wantOpen = outPwd ? args.openInTab === true : args.openInTab !== false;
+			const openInTab = wantOpen && ["ofd", "pdf", "xps", "oxps"].includes(res.format || format);
+			if (openInTab) await ctx.openBytesInTab(res.bytes, res.mime, fileName, { foreground: Boolean(outPwd) });
 			else await ctx.downloadBytes(res.bytes, res.mime, fileName);
 			const outFmt = String(res.format || format).toUpperCase();
 			const detailParts = [outFmt];
@@ -6140,7 +6141,7 @@ const AI_TOOLS = [
 			type: "object",
 			properties: {
 				mode: { type: "string", enum: ["ranges", "pages", "parts", "outline", "size", "parity", "tile", "docs"], description: "拆分方式，默认pages" },
-				format: { type: "string", enum: ["same", "ofd", "pdf", "xps", "oxps", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"], description: "输出格式，默认same随源" },
+				format: { type: "string", enum: ["same", "ofd", "pdf", "xps", "oxps", "png", "jpg", "bmp", "tiff", "jb2", "jp2", "jxl", "jxr"], description: "输出格式，默认same随源" },
 				rangeExpr: { type: "string", description: "mode=ranges时的页段表达式，用分号分隔如1-3;4-6;7" },
 				pageCount: { type: "integer", description: "mode=pages时每份页数，默认1" },
 				partCount: { type: "integer", description: "mode=parts时均分份数，默认2" },
@@ -6158,7 +6159,7 @@ const AI_TOOLS = [
 			const mode = String(args.mode || "pages").trim().toLowerCase();
 			if (!["ranges", "pages", "parts", "outline", "size", "parity", "tile", "docs"].includes(mode)) throw new Error(`无效的拆分方式：${mode}`);
 			const format = String(args.format || "same").trim().toLowerCase();
-			if (!["same", "ofd", "pdf", "xps", "oxps", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
+			if (!["same", "ofd", "pdf", "xps", "oxps", "png", "jpg", "bmp", "tiff", "jb2", "jp2", "jxl", "jxr"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
 			const tilePreset = String(args.tilePreset || "2x1").trim().toLowerCase();
 			if (mode === "tile" && !["2x1", "1x2", "2x2", "3x3", "a4", "a3"].includes(tilePreset)) throw new Error(`无效的切片规格：${tilePreset}`);
 			const rawPageCount = Number(args.pageCount);
@@ -6201,7 +6202,7 @@ const AI_TOOLS = [
 	{
 		name: "stitch_pages",
 		label: () => "拼接页面",
-		description: "将当前文档全部或指定页拼合为竖拼/横拼长图或M×N宫格拼版（N-Up），支持裁切线、纸张尺寸、OFD/PDF矢量及PNG/JPG/TIFF/BMP/JXL/JXR/JP2/JB2输出。",
+		description: "将当前文档全部或指定页拼合为竖拼/横拼长图或M×N宫格拼版（N-Up），支持裁切线、纸张尺寸、OFD/PDF矢量及PNG/JPG/BMP/TIFF/JB2/JP2/JXL/JXR输出。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -6211,7 +6212,7 @@ const AI_TOOLS = [
 				rows: { type: "integer", description: "layout=grid时的行数，默认2" },
 				cutLine: { type: "string", enum: ["none", "dashed", "border"], description: "裁线样式：none关闭、dashed虚线、border边框，默认dashed" },
 				paper: { type: "string", enum: ["image", "a4", "a3", "a5"], description: "纸张规格：image随图、a4、a3、a5，默认a4" },
-				format: { type: "string", enum: ["ofd", "pdf", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"], description: "输出格式，默认ofd" },
+				format: { type: "string", enum: ["ofd", "pdf", "png", "jpg", "bmp", "tiff", "jb2", "jp2", "jxl", "jxr"], description: "输出格式，默认ofd" },
 				dpi: { type: "number", description: "光栅DPI，默认300" },
 				openInTab: { type: "boolean", description: "输出为OFD或PDF时是否直接在新标签页打开" },
 			},
@@ -6223,7 +6224,7 @@ const AI_TOOLS = [
 			const layout = String(args.layout || "grid").trim().toLowerCase();
 			if (!["vertical", "horizontal", "grid"].includes(layout)) throw new Error(`无效的拼版方式：${layout}`);
 			const format = String(args.format || "ofd").trim().toLowerCase();
-			if (!["ofd", "pdf", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
+			if (!["ofd", "pdf", "png", "jpg", "bmp", "tiff", "jb2", "jp2", "jxl", "jxr"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
 			const paper = String(args.paper || "a4").trim().toLowerCase();
 			if (!["image", "a4", "a3", "a5"].includes(paper)) throw new Error(`无效的纸张规格：${paper}`);
 			const cutLine = String(args.cutLine || "dashed").trim().toLowerCase();
@@ -6264,14 +6265,14 @@ const AI_TOOLS = [
 	{
 		name: "extract_images",
 		label: a => a?.mode === "pages" ? "导出图片" : (a?.inspectOnly ? "扫描图片" : "提取图片"),
-		description: "从当前文档无损扫描/提取全部内嵌原始图片（支持去重、最小边长过滤与格式转码），或将指定页面批量渲染出图为PNG/JPG/SVG/TIFF/BMP/JXL/JXR/JP2/JB2并打包下载。",
+		description: "从当前文档无损扫描/提取全部内嵌原始图片（支持去重、最小边长过滤与格式转码），或将指定页面批量渲染出图为PNG/JPG/BMP/TIFF/JB2/JP2/JXL/JXR/SVG并打包下载。",
 		parameters: {
 			type: "object",
 			properties: {
 				mode: { type: "string", enum: ["embedded", "pages"], description: "embedded提取内嵌原图、pages页面出图，默认embedded" },
 				inspectOnly: { type: "boolean", description: "mode=embedded时为true仅扫描原图元数据清单不下载" },
 				pages: { type: "string", description: "可选页码范围如1-5，留空为全部页" },
-				format: { type: "string", enum: ["raw", "png", "jpg", "svg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"], description: "输出格式：原图模式支持raw(默认)及各光栅格式，出图模式支持png(默认)/jpg/svg/tiff/bmp/jxl/jxr/jp2/jb2" },
+				format: { type: "string", enum: ["raw", "png", "jpg", "bmp", "tiff", "jb2", "jp2", "jxl", "jxr", "svg"], description: "输出格式：原图模式支持raw(默认)及各光栅格式，出图模式支持png(默认)/jpg/bmp/tiff/jb2/jp2/jxl/jxr/svg" },
 				deduplicate: { type: "boolean", description: "原图模式是否自动去重，默认true" },
 				minPx: { type: "integer", description: "原图模式过滤小于该像素边长的小图，默认0不过滤" },
 				dpi: { type: "number", description: "出图模式渲染DPI，默认300" },
@@ -6287,8 +6288,8 @@ const AI_TOOLS = [
 			const inspectOnly = mode === "embedded" && Boolean(args.inspectOnly);
 			const format = String(args.format || (mode === "embedded" ? "raw" : "png")).trim().toLowerCase();
 			const allowedFormats = mode === "embedded"
-				? ["raw", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"]
-				: ["png", "jpg", "svg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"];
+				? ["raw", "png", "jpg", "bmp", "tiff", "jb2", "jp2", "jxl", "jxr"]
+				: ["png", "jpg", "bmp", "tiff", "jb2", "jp2", "jxl", "jxr", "svg"];
 			if (!allowedFormats.includes(format)) throw new Error(`不支持的目标格式：${format}`);
 			const rawColorMode = String(args.colorMode || "color").trim().toLowerCase();
 			if (!["color", "gray", "mono", "alpha"].includes(rawColorMode)) throw new Error(`无效的色彩模式：${rawColorMode}`);
@@ -10898,11 +10899,11 @@ export function createAssistantFeature(api) {
 					throw err;
 				}
 			},
-			openBytesInTab: (bytes, mime, name) => {
+			openBytesInTab: (bytes, mime, name, opts = null) => {
 				assertOwnerAlive();
 				if (typeof api.openBytesInTab !== "function") throw new Error("当前环境暂不支持打开文档");
 				if (!bytes?.byteLength) throw new Error("导出内容为空");
-				return raceAbort(api.openBytesInTab(bytes, mime, name, { background: Boolean(controller.running) }), signal);
+				return raceAbort(api.openBytesInTab(bytes, mime, name, { background: !opts?.foreground && Boolean(controller.running) }), signal);
 			},
 			getAttachment: ref => controller.getAttachment(ref, ownerTab?.id),
 		};

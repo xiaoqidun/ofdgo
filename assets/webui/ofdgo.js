@@ -8728,7 +8728,7 @@ async function changeTextFace(font, key, value) {
 async function normalizeImageBytes(file) {
 	const type = (file.type || "").toLowerCase();
 	const name = (file.name || "").toLowerCase();
-	if (type === "image/webp" || type === "image/gif" || /\.(webp|gif)$/.test(name)) {
+	if (type === "image/gif" || type === "image/webp" || /\.(gif|webp)$/.test(name)) {
 		const source = file instanceof Blob
 			? file
 			: new Blob([await file.arrayBuffer()], { type: type || (name.endsWith(".gif") ? "image/gif" : "image/webp") });
@@ -10719,8 +10719,8 @@ async function openOFDFromViewer() {
 }
 
 function isImageFile(file) {
-	return /\.(png|jpe?g|bmp|tiff?|gif|webp|jb2|jbig2|jp2|j2k|wdp|hdp|jxr|jxl)$/i.test(file.name || "")
-		|| /^image\/(png|jpeg|bmp|tiff|webp|gif|jp2|jxr|jxl|vnd\.ms-photo)$/i.test(file.type || "");
+	return /\.(png|jpe?g|gif|webp|bmp|tiff?|jb2|jbig2|jp2|j2k|jxl|jxr|wdp|hdp)$/i.test(file.name || "")
+		|| /^image\/(png|jpeg|gif|webp|bmp|tiff|jp2|jxl|jxr|vnd\.ms-photo)$/i.test(file.type || "");
 }
 
 function canDropInsertImages(index = state.pageIndex) {
@@ -16447,6 +16447,7 @@ function updateResourceControls() {
 	const disabled = resourceManager.busy || !state.doc || document.body.hasAttribute("data-busy");
 	for (const button of resourceElements.Tabs.querySelectorAll("button")) button.disabled = disabled;
 	resourceElements.Page.disabled = resourceElements.Object.disabled = disabled;
+	syncPageSelectJump(resourceElements.Page);
 	const referenceCount = item?.referenceCount || 0;
 	resourceElements.ReferenceGroup.hidden = referenceCount <= 100;
 	resourceElements.ReferenceGroup.disabled = disabled || referenceCount <= 100;
@@ -16625,7 +16626,7 @@ function chooseResourceFile(action) {
 	if (!item) return;
 	resourceManager.fileAction = {action, item, sequence: state.openSeq, scope: documentPanelScope(state)};
 	resourceElements.File.value = "";
-	resourceElements.File.accept = {Audio: "audio/*", Video: "video/*", Image: ".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2,.wdp,.hdp,.jxr,.jxl"}[item.kind] || "";
+	resourceElements.File.accept = {Audio: "audio/*", Video: "video/*", Image: ".png,.jpg,.jpeg,.gif,.webp,.bmp,.tif,.tiff,.jb2,.jbig2,.jp2,.j2k,.jxl,.jxr,.wdp,.hdp"}[item.kind] || "";
 	resourceElements.File.click();
 }
 
@@ -16695,12 +16696,12 @@ async function previewManagedResource() {
 	if (!isForegroundDocument(tab) || previewSequence !== resourceManager.sequence || openSeq !== state.openSeq || !resourceElements.Panel.open) return;
 	const format = item.kind === "Font" ? "svg" : item.format.toLowerCase();
 	let previewBlob;
-	if (item.kind === "Image" && /^(tiff?|jb2|jbig2|gbig2|wdp|hdp|jxr|jxl|jp2|j2k)$/.test(format)) {
+	if (item.kind === "Image" && /^(tiff?|jb2|jbig2|gbig2|jp2|j2k|jxl|jxr|wdp|hdp)$/.test(format)) {
 		const preview = await callTabWASM(tab, "ofdgoImagePreview", new Uint8Array(await result.blob.arrayBuffer()), 1600);
 		if (!isForegroundDocument(tab) || previewSequence !== resourceManager.sequence || openSeq !== state.openSeq || !resourceElements.Panel.open) return;
 		previewBlob = new Blob([preview.bytes], {type: "image/png"});
 	} else {
-		const mime = {svg: "image/svg+xml", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", m4a: "audio/mp4", mp4: "video/mp4", webm: "video/webm", png: "image/png", jpeg: "image/jpeg", jpg: "image/jpeg", bmp: "image/bmp"}[format] || "application/octet-stream";
+		const mime = {svg: "image/svg+xml", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", m4a: "audio/mp4", mp4: "video/mp4", webm: "video/webm", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp"}[format] || "application/octet-stream";
 		previewBlob = new Blob([result.bytes || result.blob], {type: mime});
 	}
 	if (resourceManager.url) URL.revokeObjectURL(resourceManager.url);
@@ -19432,7 +19433,7 @@ async function pasteEditorContent(event) {
 			setStatus("一次粘贴一张图片");
 			return;
 		}
-		if (!/^image\/(png|jpeg|bmp|tiff|webp|gif|jp2|jxr|jxl|vnd\.ms-photo)$/.test(files[0].type) && !/\.(png|jpe?g|bmp|tiff?|webp|gif|jp2|j2k|wdp|hdp|jxr|jxl|jb2|jbig2)$/i.test(files[0].name || "")) {
+		if (!/^image\/(png|jpeg|gif|webp|bmp|tiff|jp2|jxl|jxr|vnd\.ms-photo)$/.test(files[0].type) && !/\.(png|jpe?g|gif|webp|bmp|tiff?|jb2|jbig2|jp2|j2k|jxl|jxr|wdp|hdp)$/i.test(files[0].name || "")) {
 			setStatus("暂不支持该图片格式");
 			return;
 		}
@@ -21458,6 +21459,7 @@ function attachPageSelectJump(select, count, valueOf = index => String(index), i
 	input.placeholder = `1-${count}`;
 	input.title = `输入页码(1-${count})`;
 	const applyJump = () => {
+		if (select.disabled) return;
 		const raw = Number(input.value);
 		const pageNum = Math.trunc(raw);
 		if (!Number.isFinite(raw) || pageNum < 1 || pageNum > count) {

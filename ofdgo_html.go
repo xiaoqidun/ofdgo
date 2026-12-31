@@ -931,7 +931,7 @@ func htmlSanitizeImageMIME(raw string) string {
 	}
 	mime := strings.ToLower(strings.TrimSpace(base))
 	switch mime {
-	case "image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml", "image/bmp", "image/avif":
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/svg+xml", "image/avif":
 		return mime
 	case "image/jpg":
 		return "image/jpeg"

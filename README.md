@@ -7,7 +7,7 @@
 - 矢量格式：[SVG 1.1、SVG 2](https://github.com/xiaoqidun/gfxgo) 静态图形（.svg）
 - 三维格式：U3D（ECMA-363）
 - 条码格式：Code 128、EAN-13、QR Code、PDF417
-- 图像格式：PNG、JPEG、GIF、BMP、TIFF、[JBIG2](https://github.com/xiaoqidun/jbig2)、[JPEG 2000](https://github.com/xiaoqidun/j2kgo)、[JPEG XL](https://github.com/xiaoqidun/jxlgo)、[JPEG XR](https://github.com/xiaoqidun/jxrgo)（.wdp、.jxr）
+- 图像格式：PNG、JPEG、GIF、WebP、BMP、TIFF、[JBIG2](https://github.com/xiaoqidun/jbig2)、[JPEG 2000](https://github.com/xiaoqidun/j2kgo)、[JPEG XL](https://github.com/xiaoqidun/jxlgo)、[JPEG XR](https://github.com/xiaoqidun/jxrgo)（.wdp、.jxr）
 - 色彩空间：Gray、RGB、CMYK（ICC Profile）
 - 字体格式：TrueType（.ttf、.ttc）、CFF1、CFF2（.otf）、Type 1、WOFF
 - 字体排版：OpenType（GDEF、GSUB、GPOS）、Unicode Bidi（UAX #9）
@@ -30,7 +30,7 @@ https://ofdgo.aite.me/#url=<URL编码后的文件地址>
 
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
-| `url` | 是 | 文件地址，支持OFD、PDF、XPS、OpenXPS |
+| `url` | 是 | 文件地址，支持OFD、PDF、XPS、OXPS、DOCX、XLSX、PPTX |
 | `name` | 否 | 文件名称，默认自动获取 |
 | `page` | 否 | 物理页码，默认1，超过总页数取末页 |
 

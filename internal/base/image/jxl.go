@@ -45,17 +45,6 @@ func WithDecodeLimits(ctx context.Context, limits DecodeLimits) context.Context 
 	return context.WithValue(ctx, decodeLimitsCtxKey{}, limits)
 }
 
-// decodeLimitsFromContext 从上下文读取图像解码限额，未配置时返回零值
-// 入参: ctx 上下文
-// 返回: DecodeLimits 解码限额配置
-func decodeLimitsFromContext(ctx context.Context) DecodeLimits {
-	if ctx == nil {
-		return DecodeLimits{}
-	}
-	limits, _ := ctx.Value(decodeLimitsCtxKey{}).(DecodeLimits)
-	return limits
-}
-
 // IsJXL 判断是否为JPEG XL裸码流或容器数据
 // 入参: data 图片数据
 // 返回: bool 是否为JPEG XL图片数据
@@ -253,7 +242,7 @@ func ignoreJXLWarning(_ jxlgo.Diagnostic) {}
 // 入参: ctx 上下文
 // 返回: jxlgo.Limits 解码资源上限
 func jxlLimits(ctx context.Context) jxlgo.Limits {
-	cfg := decodeLimitsFromContext(ctx)
+	cfg := DecodeLimitsFromContext(ctx)
 	out := jxlgo.Limits{
 		MaxInputBytes:  jxlgo.LimitsUnlimited,
 		MaxPixels:      jxlgo.LimitsUnlimited,

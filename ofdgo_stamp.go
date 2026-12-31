@@ -211,7 +211,7 @@ func buildWhiteBgTable(threshold uint8, table *[256]whiteBgEntry) {
 }
 
 // RemoveWhiteBackground 将签名照片或浅色底图的白色背景平滑转为透明Alpha并反混合去白边，输出透明PNG
-// 入参: data 原图字节（PNG/JPEG/BMP/WebP/TIFF）, threshold 白色亮度阈值（0时默认225）
+// 入参: data 原图字节（PNG/JPEG/GIF/WebP/BMP/TIFF）, threshold 白色亮度阈值（0时默认225）
 // 返回: []byte 透明底PNG字节, error 解码或编码错误
 func RemoveWhiteBackground(data []byte, threshold uint8) ([]byte, error) {
 	if len(data) == 0 {

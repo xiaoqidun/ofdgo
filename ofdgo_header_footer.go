@@ -88,6 +88,7 @@ const (
 	PageNumberAlphaLower PageNumberStyle = "alphaLower"
 )
 
+// 页眉页脚与贝茨编号默认排版参数常量
 const (
 	// defaultHeaderFooterSize 页眉页脚默认字号（9pt换算为毫米）
 	defaultHeaderFooterSize = 3.175

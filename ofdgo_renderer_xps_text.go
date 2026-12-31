@@ -2719,7 +2719,7 @@ func (s *xpsStreamSession) registerSFNTData(ctx context.Context, data []byte, ke
 				if ctx.Err() != nil {
 					canceled = true
 					s.recordErr(ctx.Err())
-				} else if errors.Is(regErr, xpsgo.ErrUnsupported) {
+				} else if errors.Is(regErr, xpsgo.ErrRestricted) || errors.Is(regErr, xpsgo.ErrUnsupported) {
 					cacheNeg = true
 				} else {
 					s.recordErr(regErr)

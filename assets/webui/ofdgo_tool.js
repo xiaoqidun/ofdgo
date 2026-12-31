@@ -1,11 +1,11 @@
 import { nativeHost, createEngineWorker, directoryPicker } from "./ofdgo_host.js";
 
-const SPLICE_DOC_ACCEPT = ".ofd,.pdf,.xps,.oxps,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.pptx,.pptm,.potx,.potm,.ppsx,.ppsm";
-const SPLICE_ACCEPT = ".ofd,.pdf,.xps,.oxps,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.pptx,.pptm,.potx,.potm,.ppsx,.ppsm,.png,.jpg,.jpeg,.bmp,.gif,.tif,.tiff,.webp,.jxl,.jxr,.wdp,.hdp,.jp2,.j2k,.jpx,.j2c,.jb2,.jbig2,.gbig2,.svg";
+const SPLICE_DOC_ACCEPT = ".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx";
+const SPLICE_ACCEPT = ".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx,.png,.jpg,.jpeg,.gif,.webp,.bmp,.tif,.tiff,.jb2,.jbig2,.gbig2,.jp2,.j2k,.jpx,.j2c,.jxl,.jxr,.wdp,.hdp,.svg";
 const SPLICE_DOC_EXT_RE = /\.(ofd|pdf|xps|oxps|docx|xlsx|pptx|docm|dotx|dotm|xlsm|xltx|xltm|pptm|potx|potm|ppsx|ppsm)$/i;
-const SPLICE_IMG_EXT_RE = /\.(png|jpe?g|bmp|gif|webp|tiff?|jxl|jxr|wdp|hdp|jp2|j2k|jpx|j2c|jb2|jbig2|gbig2|svg)$/i;
+const SPLICE_IMG_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|tiff?|jb2|jbig2|gbig2|jp2|j2k|jpx|j2c|jxl|jxr|wdp|hdp|svg)$/i;
 const SPLICE_DOC_FORMATS = new Set(["ofd", "pdf", "xps", "oxps"]);
-const SPLICE_RASTER_FORMATS = new Set(["png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"]);
+const SPLICE_RASTER_FORMATS = new Set(["png", "jpg", "bmp", "tiff", "jb2", "jp2", "jxl", "jxr"]);
 const SPLICE_PWD_FORMATS = new Set(["ofd", "pdf"]);
 const SPLICE_LOSSLESS_ONLY_FORMATS = new Set(["png", "bmp", "tiff", "jb2"]);
 const SPLICE_NO_ALPHA_FORMATS = new Set(["jpg", "bmp", "jb2"]);
@@ -20,19 +20,8 @@ const SPLICE_DOC_TYPES = [{
 		"application/vnd.ms-xpsdocument": [".xps"],
 		"application/oxps": [".oxps"],
 		"application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"],
-		"application/vnd.ms-word.document.macroEnabled.12": [".docm"],
-		"application/vnd.openxmlformats-officedocument.wordprocessingml.template": [".dotx"],
-		"application/vnd.ms-word.template.macroEnabled.12": [".dotm"],
 		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"],
-		"application/vnd.ms-excel.sheet.macroEnabled.12": [".xlsm"],
-		"application/vnd.openxmlformats-officedocument.spreadsheetml.template": [".xltx"],
-		"application/vnd.ms-excel.template.macroEnabled.12": [".xltm"],
 		"application/vnd.openxmlformats-officedocument.presentationml.presentation": [".pptx"],
-		"application/vnd.ms-powerpoint.presentation.macroEnabled.12": [".pptm"],
-		"application/vnd.openxmlformats-officedocument.presentationml.template": [".potx"],
-		"application/vnd.ms-powerpoint.template.macroEnabled.12": [".potm"],
-		"application/vnd.openxmlformats-officedocument.presentationml.slideshow": [".ppsx"],
-		"application/vnd.ms-powerpoint.slideshow.macroEnabled.12": [".ppsm"],
 	},
 }];
 const SPLICE_MIXED_TYPES = [{
@@ -41,14 +30,14 @@ const SPLICE_MIXED_TYPES = [{
 		...SPLICE_DOC_TYPES[0].accept,
 		"image/png": [".png"],
 		"image/jpeg": [".jpg", ".jpeg"],
-		"image/bmp": [".bmp"],
 		"image/gif": [".gif"],
-		"image/tiff": [".tif", ".tiff"],
 		"image/webp": [".webp"],
+		"image/bmp": [".bmp"],
+		"image/tiff": [".tif", ".tiff"],
+		"image/jbig2": [".jb2", ".jbig2", ".gbig2"],
+		"image/jp2": [".jp2", ".j2k", ".jpx", ".j2c"],
 		"image/jxl": [".jxl"],
 		"image/vnd.ms-photo": [".jxr", ".wdp", ".hdp"],
-		"image/jp2": [".jp2", ".j2k", ".jpx", ".j2c"],
-		"image/jbig2": [".jb2", ".jbig2", ".gbig2"],
 		"image/svg+xml": [".svg"],
 	},
 }];
@@ -112,6 +101,23 @@ function cloneCredentials(cred) {
 	if (cred.keyPassword instanceof Uint8Array) copy.keyPassword = new Uint8Array(cred.keyPassword);
 	if (cred.certificate instanceof Uint8Array) copy.certificate = new Uint8Array(cred.certificate);
 	return copy;
+}
+
+function wipeCredentialCollection(items) {
+	if (!items) return;
+	if (items instanceof Map) {
+		for (const cred of items.values()) wipeCredentials(cred);
+		items.clear();
+		return;
+	}
+	if (Array.isArray(items)) {
+		for (const cred of items) wipeCredentials(cred);
+		items.length = 0;
+	}
+}
+
+function isEncryptionPolicyError(err) {
+	return err?.code === "encryptionPolicyRequired" || /owner-only|cannot preserve|请设置加密方式/i.test(String(err?.message || ""));
 }
 
 function parseMergeRangeIndices(rangeText, totalPages) {
@@ -650,32 +656,38 @@ export function mountSpliceFeature(deps) {
 		}
 	}
 
-	async function probeSourceFile(file) {
-		let credentials = null;
+	async function runWithSourceCredentials(source, invoke, opts = null) {
+		let credentials = cloneCredentials(opts?.initialCredentials);
+		let allowDecrypted = Boolean(opts?.allowDecrypted !== undefined ? opts.allowDecrypted : source?.allowDecrypted);
+		const isCanceled = opts?.isCanceled || (() => state.canceled);
+		const fileName = source?.name || "";
 		try {
 			for (;;) {
+				if (isCanceled()) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
 				const attemptCred = cloneCredentials(credentials);
 				try {
-					const info = await callTool("ofdgoToolProbe", [file, attemptCred ? { credentials: attemptCred } : {}]);
-					return {
-						id: `f_${++fileSeq}`,
-						file,
-						name: file.name || "未命名.ofd",
-						format: String(info.format || ""),
-						pages: Math.max(1, Number(info.pages) || 1),
-						encrypted: Boolean(info.encrypted),
-						allowDecrypted: false,
-						range: "",
-						rotate: 0,
-					};
+					const result = await invoke(attemptCred, allowDecrypted);
+					return { result, credentials: opts?.returnCredentials ? cloneCredentials(credentials) : null, allowDecrypted };
 				} catch (err) {
-					wipeCredentials(attemptCred);
-					if (!CREDENTIAL_ERROR_CODES.has(err?.code) || typeof deps.requestCredentials !== "function") throw err;
-					const passwordOnly = err.code === "pdfPassword" || /\.pdf$/i.test(file.name || "");
-					const code = err.code === "pdfPassword" ? (credentials ? "invalidCredentials" : "credentialsRequired") : err.code;
-					wipeCredentials(credentials);
-					credentials = await deps.requestCredentials(code, passwordOnly, file.name || "", () => state.canceled);
-					if (!credentials) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+					if (isCanceled() || err?.canceled || err?.name === "AbortError") throw err;
+					if (opts?.confirmDecrypt && isEncryptionPolicyError(err) && !allowDecrypted) {
+						const ok = typeof deps.requestConfirmation === "function"
+							? await deps.requestConfirmation(opts.confirmDecrypt)
+							: false;
+						if (!ok || isCanceled()) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+						allowDecrypted = true;
+						if (source && opts?.persistAllowDecrypted !== false) source.allowDecrypted = true;
+						continue;
+					}
+					if (CREDENTIAL_ERROR_CODES.has(err?.code) && typeof deps.requestCredentials === "function") {
+						const passwordOnly = err.code === "pdfPassword" || /\.pdf$/i.test(fileName);
+						const code = err.code === "pdfPassword" ? (credentials ? "invalidCredentials" : "credentialsRequired") : err.code;
+						wipeCredentials(credentials);
+						credentials = await deps.requestCredentials(code, passwordOnly, fileName, isCanceled);
+						if (!credentials || isCanceled()) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+						continue;
+					}
+					throw err;
 				} finally {
 					wipeCredentials(attemptCred);
 				}
@@ -683,6 +695,82 @@ export function mountSpliceFeature(deps) {
 		} finally {
 			wipeCredentials(credentials);
 		}
+	}
+
+	async function runWithMultiSourceCredentials(sources, invoke, opts = null) {
+		const credMap = new Map();
+		const probedIds = new Set();
+		let allowDecrypted = Boolean(opts?.allowDecrypted);
+		const isCanceled = opts?.isCanceled || (() => state.canceled);
+		const list = Array.isArray(sources) ? sources : [];
+		try {
+			for (;;) {
+				if (isCanceled()) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+				const attemptCreds = list.map(src => cloneCredentials(credMap.get(src.id)));
+				try {
+					return await invoke(attemptCreds, allowDecrypted);
+				} catch (err) {
+					if (isCanceled() || err?.canceled || err?.name === "AbortError") throw err;
+					if (opts?.confirmDecrypt && isEncryptionPolicyError(err) && !allowDecrypted) {
+						const ok = typeof deps.requestConfirmation === "function"
+							? await deps.requestConfirmation(opts.confirmDecrypt)
+							: false;
+						if (!ok || isCanceled()) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+						allowDecrypted = true;
+						continue;
+					}
+					if (CREDENTIAL_ERROR_CODES.has(err?.code) && typeof deps.requestCredentials === "function") {
+						let targets = list.filter(src => src?.encrypted && !probedIds.has(src.id));
+						if (!targets.length) targets = list.filter(src => src && !probedIds.has(src.id));
+						if (!targets.length) throw err;
+						let unlocked = 0;
+						for (const src of targets) {
+							if (isCanceled()) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+							const probed = await runWithSourceCredentials(
+								src,
+								probeCred => callTool("ofdgoToolProbe", [src.file, probeCred ? { credentials: probeCred } : {}], { task: true }),
+								{ returnCredentials: true, isCanceled },
+							);
+							probedIds.add(src.id);
+							if (probed.credentials) {
+								wipeCredentials(credMap.get(src.id));
+								credMap.set(src.id, probed.credentials);
+								src.encrypted = true;
+								unlocked++;
+							}
+						}
+						if (unlocked > 0) continue;
+					}
+					throw err;
+				} finally {
+					wipeCredentialCollection(attemptCreds);
+				}
+			}
+		} finally {
+			wipeCredentialCollection(credMap);
+		}
+	}
+
+	async function probeSourceFile(file, opts = null) {
+		const fileName = file.name || "未命名.ofd";
+		const { result: info, credentials } = await runWithSourceCredentials(
+			{ name: fileName },
+			attemptCred => callTool("ofdgoToolProbe", [file, attemptCred ? { credentials: attemptCred } : {}]),
+			{ returnCredentials: Boolean(opts?.returnCredentials), isCanceled: () => state.running && state.canceled },
+		);
+		const item = {
+			id: `f_${++fileSeq}`,
+			file,
+			name: fileName,
+			format: String(info.format || ""),
+			pages: Math.max(1, Number(info.pages) || 1),
+			encrypted: Boolean(info.encrypted),
+			allowDecrypted: false,
+			range: "",
+			rotate: 0,
+		};
+		if (opts?.returnCredentials) return { item, credentials };
+		return item;
 	}
 
 	function isThumbSourceAlive(sourceId) {
@@ -701,11 +789,10 @@ export function mountSpliceFeature(deps) {
 			if (res?.bytes?.byteLength) {
 				const url = URL.createObjectURL(new Blob([res.bytes], { type: res.mime || "image/png" }));
 				thumbCache.set(key, url);
-				const imgEl = panelBody?.querySelector(`img[data-thumb-key="${CSS.escape(key)}"]`);
-				if (imgEl) {
+				panelBody?.querySelectorAll(`img[data-thumb-key="${CSS.escape(key)}"]`).forEach(imgEl => {
 					imgEl.src = url;
 					imgEl.hidden = false;
-				}
+				});
 				return url;
 			}
 		} catch {}
@@ -792,12 +879,16 @@ export function mountSpliceFeature(deps) {
 		deps.ensureFonts?.();
 		setStatus("正在读取");
 		const probed = [];
+		const tempCreds = [];
 		const consumed = new Set();
 		try {
 			for (const file of list) {
-				probed.push(await probeSourceFile(file));
+				const res = await probeSourceFile(file, { returnCredentials: true });
+				probed.push(res.item);
+				tempCreds.push(res.credentials);
 			}
 			if (state.running) throw new Error("任务运行中");
+			let refreshOk = true;
 			if (targetMode === "merge") {
 				for (const item of probed) {
 					item.color = SOURCE_COLORS[state.mergeFiles.length % SOURCE_COLORS.length];
@@ -815,7 +906,7 @@ export function mountSpliceFeature(deps) {
 				state.splitCuts = new Set();
 				state.splitRangeText = "";
 				state.splitVisualLimit = SPLIT_VISUAL_BATCH;
-				await refreshSplitPlans();
+				refreshOk = await refreshSplitPlans(tempCreds[0], { skipRender: true });
 			} else if (targetMode === "stitch") {
 				for (const item of probed) {
 					state.stitchItems.push({
@@ -824,6 +915,8 @@ export function mountSpliceFeature(deps) {
 						name: item.name,
 						format: item.format,
 						pages: item.pages,
+						encrypted: item.encrypted,
+						allowDecrypted: false,
 						rotate: 0,
 					});
 					consumed.add(item.file);
@@ -835,7 +928,7 @@ export function mountSpliceFeature(deps) {
 					consumed.add(probed[0].file);
 					const extra = list.filter(f => !consumed.has(f));
 					releaseFiles([oldFile, ...extra]);
-					await refreshExtractAssets();
+					refreshOk = await refreshExtractAssets(tempCreds[0], { skipRender: true });
 				} else {
 					for (const item of probed) {
 						state.extractPageFiles.push(item);
@@ -843,12 +936,13 @@ export function mountSpliceFeature(deps) {
 					}
 				}
 			}
-			if (!state.running && state.mode === targetMode) setStatus("");
+			if (refreshOk && !state.running && state.mode === targetMode) setStatus("");
 			render();
 		} catch (err) {
 			releaseFiles(list.filter(f => !consumed.has(f)));
 			if (!state.running) setStatus(formatSpliceError(err, "读取失败"));
 		} finally {
+			wipeCredentialCollection(tempCreds);
 			loadingFiles = false;
 		}
 	}
@@ -928,46 +1022,195 @@ export function mountSpliceFeature(deps) {
 		};
 	}
 
-	async function refreshSplitPlans() {
+	function canUseSplitCuts(src, plans = state.splitPlans) {
+		return Boolean(src)
+			&& state.splitMode !== "parity"
+			&& state.splitMode !== "docs"
+			&& isContiguousSplitPlans(plans, src.pages)
+			&& !(state.splitMode === "ranges" && state.splitRangeText && !isContiguousRangeText(state.splitRangeText, src.pages));
+	}
+
+	function computeSplitVisualMap(plans, allowCuts) {
+		const pageToGroup = new Map();
+		const activeCuts = new Set();
+		plans.forEach((pl, gi) => {
+			const pages = Array.isArray(pl.pages) ? pl.pages : [];
+			for (const p of pages) {
+				if (!pageToGroup.has(p)) pageToGroup.set(p, gi);
+			}
+			if (allowCuts && pages.length && gi < plans.length - 1) {
+				activeCuts.add(pages[pages.length - 1] + 1);
+			}
+		});
+		return { pageToGroup, activeCuts };
+	}
+
+	function buildSplitPlanBarHTML(plans) {
+		if (!plans.length) return "";
+		const hasCuts = state.splitCuts.size > 0 || state.splitRangeText !== "";
+		return `<div class="splice-plan-bar">
+			<span class="splice-muted">预览</span>
+			<div class="splice-plan-tags">
+				${plans.map((pl, idx) => `<span class="splice-plan-tag"><span class="splice-dot" style="background:${SOURCE_COLORS[idx % SOURCE_COLORS.length]}"></span>${escapeHTML(pl.title || `第${pad2(idx + 1)}份`)} · ${escapeHTML(pl.rangeText || "")}</span>`).join("")}
+			</div>
+			${plans.length > 1 ? `<span class="splice-muted">共${plans.length}份</span>` : ""}
+			${hasCuts ? `<button type="button" class="button splice-mini" id="csResetCuts">重置</button>` : ""}
+		</div>`;
+	}
+
+	function bindSplitResetCuts() {
+		const resetCutsBtn = panelBody.querySelector("#csResetCuts");
+		if (resetCutsBtn) resetCutsBtn.onclick = () => {
+			state.splitCuts = new Set();
+			state.splitRangeText = "";
+			setStatus("");
+			void refreshSplitPlans();
+		};
+	}
+
+	function bindSplitRangeInput(rangeEl) {
+		if (!rangeEl) return;
+		rangeEl.onchange = () => {
+			const curSrc = activeSplitSource();
+			state.splitRangeText = rangeEl.value.trim().replace(/；+/g, ";").replace(/，+/g, ",");
+			if (!curSrc) return;
+			const nextCuts = new Set();
+			if (isContiguousRangeText(state.splitRangeText, curSrc.pages)) {
+				for (const seg of state.splitRangeText.split(";")) {
+					const m = seg.trim().match(/(\d+)\s*$/);
+					if (m) {
+						const end = Number(m[1]);
+						if (end >= 1 && end < curSrc.pages) nextCuts.add(end);
+					}
+				}
+			}
+			state.splitCuts = nextCuts;
+			void refreshSplitPlans();
+		};
+	}
+
+	function patchSplitPagesInPlace(src) {
+		if (!src || state.mode !== "split" || state.splitView !== "pages" || state.splitMode === "tile") return false;
+		const splitStrip = panelBody.querySelector(".splice-split-strip");
+		if (!splitStrip) return false;
+		const allowCuts = canUseSplitCuts(src, state.splitPlans);
+		if (splitStrip.dataset.sourceId !== src.id) return false;
+		if (Number(splitStrip.dataset.pageCount) !== src.pages) return false;
+		if (splitStrip.dataset.allowCuts !== (allowCuts ? "1" : "0")) return false;
+		if (splitStrip.dataset.splitMode !== state.splitMode) {
+			if (state.splitMode !== "ranges") return false;
+			const modeSel = panelBody.querySelector("#csMode");
+			if (modeSel) modeSel.value = "ranges";
+			const controls = panelBody.querySelector(".splice-split-controls");
+			if (controls) {
+				let paramWrap = controls.querySelector(".splice-split-param");
+				if (!paramWrap) {
+					paramWrap = document.createElement("div");
+					paramWrap.className = "splice-split-param";
+					controls.append(paramWrap);
+				}
+				paramWrap.innerHTML = `<label>范围</label><input id="csRange" type="text" value="${escapeHTML(state.splitRangeText)}">`;
+				bindSplitRangeInput(paramWrap.querySelector("#csRange"));
+			}
+			splitStrip.dataset.splitMode = "ranges";
+		}
+		const rangeEl = panelBody.querySelector("#csRange");
+		if (rangeEl && state.splitMode === "ranges") rangeEl.value = state.splitRangeText;
+		const plans = state.splitPlans;
+		const { pageToGroup, activeCuts } = computeSplitVisualMap(plans, allowCuts);
+		const items = splitStrip.children;
+		for (let p = 0; p < items.length; p++) {
+			const itemEl = items[p];
+			const gi = pageToGroup.has(p) ? pageToGroup.get(p) : -1;
+			const col = gi >= 0 ? SOURCE_COLORS[gi % SOURCE_COLORS.length] : "#8e969e";
+			const pillText = gi >= 0 ? (plans[gi]?.title || `第${pad2(gi + 1)}份`) : "未选";
+			const pillEl = itemEl.querySelector(".splice-group-pill");
+			if (pillEl) {
+				pillEl.textContent = pillText;
+				pillEl.style.background = `color-mix(in srgb,${col} 15%,transparent)`;
+				pillEl.style.color = col;
+			}
+			const slotEl = itemEl.querySelector(".splice-cut-slot");
+			if (slotEl) slotEl.classList.toggle("active", allowCuts && activeCuts.has(p + 1));
+		}
+		const surface = panelBody.querySelector(".splice-surface");
+		const oldPlanBar = surface?.querySelector(".splice-plan-bar");
+		const nextPlanBarHTML = buildSplitPlanBarHTML(plans);
+		if (oldPlanBar) oldPlanBar.remove();
+		if (surface && nextPlanBarHTML) {
+			surface.insertAdjacentHTML("beforeend", nextPlanBarHTML);
+			bindHorizontalWheel(surface.querySelector(".splice-plan-tags"));
+			bindSplitResetCuts();
+		}
+		headStat.textContent = `${src.pages}页 · ${plans.length}份`;
+		updateRunButton();
+		return true;
+	}
+
+	async function refreshSplitPlans(tempCreds = null, opts = null) {
 		const seq = ++splitPlanSeq;
 		const src = activeSplitSource();
 		if (!src) {
 			state.splitPlans = [];
-			if (state.mode === "split") render();
-			return;
+			if (!opts?.skipRender && state.mode === "split") render();
+			return true;
 		}
 		try {
-			const res = await callTool("ofdgoToolSplit", [src.file, buildSplitPayload(src, { planOnly: true })]);
-			if (seq !== splitPlanSeq) return;
+			const { result: res } = await runWithSourceCredentials(
+				src,
+				(attemptCred, allowDecrypted) => callTool("ofdgoToolSplit", [src.file, buildSplitPayload(src, {
+					planOnly: true,
+					allowDecrypted,
+					...(attemptCred ? { credentials: attemptCred } : {}),
+				})]),
+				{
+					initialCredentials: tempCreds,
+					confirmDecrypt: `“${src.name}”拆分结果将不保留原加密，是否按明文继续？`,
+					isCanceled: () => seq !== splitPlanSeq || state.running,
+				},
+			);
+			if (seq !== splitPlanSeq) return false;
 			state.splitPlans = Array.isArray(res?.plans) ? res.plans : [];
 			if (state.mode === "split") {
 				setStatus("");
-				render();
+				if (!opts?.skipRender && !patchSplitPagesInPlace(src)) render();
 			}
+			return true;
 		} catch (err) {
 			if (seq === splitPlanSeq && state.mode === "split") setStatus(formatSpliceError(err, "预算失败"));
+			return false;
 		}
 	}
 
-	async function refreshExtractAssets() {
+	async function refreshExtractAssets(tempCreds = null, opts = null) {
 		const seq = ++extractScanSeq;
 		const src = state.extractSource;
 		if (!src) {
 			revokeAssetURLs();
 			state.extractAssets = [];
-			if (state.mode === "extract" && state.extractSubMode === "embedded") render();
-			return;
+			if (!opts?.skipRender && state.mode === "extract" && state.extractSubMode === "embedded") render();
+			return true;
 		}
 		if (state.mode === "extract" && state.extractSubMode === "embedded") setStatus("正在扫描");
 		try {
-			const res = await callTool("ofdgoToolExtract", [src.file, {
-				inspectOnly: true,
-				inputFormat: src.format,
-				pageRange: state.extractEmbedPages.trim(),
-				deduplicate: state.extractDedup,
-				minPx: Number(state.extractMinPx) || 0,
-			}]);
-			if (seq !== extractScanSeq) return;
+			const { result: res } = await runWithSourceCredentials(
+				src,
+				(attemptCred, allowDecrypted) => callTool("ofdgoToolExtract", [src.file, {
+					inspectOnly: true,
+					inputFormat: src.format,
+					pageRange: state.extractEmbedPages.trim(),
+					deduplicate: state.extractDedup,
+					minPx: Number(state.extractMinPx) || 0,
+					...(allowDecrypted ? { allowDecrypted: true } : {}),
+					...(attemptCred ? { credentials: attemptCred } : {}),
+				}]),
+				{
+					initialCredentials: tempCreds,
+					confirmDecrypt: `“${src.name}”提取结果将不保留原加密，是否按明文继续？`,
+					isCanceled: () => seq !== extractScanSeq || state.running,
+				},
+			);
+			if (seq !== extractScanSeq) return false;
 			const list = Array.isArray(res?.images) ? res.images : [];
 			const nextURLs = [];
 			const nextAssets = list.map(item => {
@@ -983,13 +1226,15 @@ export function mountSpliceFeature(deps) {
 			state.extractAssets = nextAssets;
 			if (state.mode === "extract" && state.extractSubMode === "embedded") {
 				setStatus("");
-				render();
+				if (!opts?.skipRender) render();
 			}
+			return true;
 		} catch (err) {
-			if (seq !== extractScanSeq) return;
+			if (seq !== extractScanSeq) return false;
 			if (state.mode === "extract" && state.extractSubMode === "embedded") {
 				setStatus(formatSpliceError(err, "扫描失败"));
 			}
+			return false;
 		}
 	}
 
@@ -1046,14 +1291,8 @@ export function mountSpliceFeature(deps) {
 		setStatus("正在处理");
 		try {
 			if (state.mode === "merge") {
-				const fileIndexById = new Map(state.mergeFiles.map((f, idx) => [f.id, idx]));
-				const items = state.mergeFiles.map(f => ({
-					name: f.name,
-					input: f.file,
-					inputFormat: f.format,
-					pageRange: f.range.trim(),
-					rotate: f.rotate || 0,
-				}));
+				const sources = state.mergeFiles.slice();
+				const fileIndexById = new Map(sources.map((f, idx) => [f.id, idx]));
 				const fmt = state.mergeOpts.format;
 				const isDoc = SPLICE_DOC_FORMATS.has(fmt);
 				const isRaster = SPLICE_RASTER_FORMATS.has(fmt);
@@ -1064,33 +1303,42 @@ export function mountSpliceFeature(deps) {
 					pageIndex: p.pageIndex,
 					rotate: p.rotate || 0,
 				}) : [];
-				const pwdBytes = canPwd && state.mergeOpts.password ? new TextEncoder().encode(state.mergeOpts.password) : null;
-				let res;
-				try {
-					res = await callTool("ofdgoToolMerge", [items, {
-						format: fmt,
-						compression: SPLICE_LOSSLESS_ONLY_FORMATS.has(fmt) ? { mode: 0 } : (COMPRESSION_PRESETS[Number(state.mergeOpts.compression) || 0] || { mode: 0 }),
-						...(isRaster ? { dpi: Number(state.mergeOpts.dpi) || 300 } : {}),
-						structure: fmt === "ofd" ? state.mergeOpts.structure : "single",
-						paper: {
-							preset: state.mergeOpts.paper,
-							direction: state.mergeOpts.paperDir,
-							margin: Number(state.mergeOpts.paperMargin) || 0,
-							width: Number(state.mergeOpts.paperW) || 210,
-							height: Number(state.mergeOpts.paperH) || 297,
-						},
-						fontMode: fmt === "ofd" ? (Number(state.mergeOpts.fontMode) || 0) : 0,
-						outlineMode: isDoc ? state.mergeOpts.outline : "none",
-						...(pwdBytes ? { outputPassword: pwdBytes } : {}),
-						padEvenPages: state.mergePadEven && !usePlan,
-						continuousPageNumbers: state.mergePageNum,
-						pagePlan,
-						allowDecrypted: true,
-					}], { task: true });
-				} finally {
-					pwdBytes?.fill(0);
-				}
-				const outName = `${stripExt(state.mergeFiles[0]?.name || "合并文档")}_合并.${res.extension}`;
+				const res = await runWithMultiSourceCredentials(sources, async (attemptCreds, allowDecrypted) => {
+					const items = sources.map((f, idx) => ({
+						name: f.name,
+						input: f.file,
+						inputFormat: f.format,
+						pageRange: f.range.trim(),
+						rotate: f.rotate || 0,
+						...(attemptCreds[idx] ? { credentials: attemptCreds[idx] } : {}),
+					}));
+					const pwdBytes = canPwd && state.mergeOpts.password ? new TextEncoder().encode(state.mergeOpts.password) : null;
+					try {
+						return await callTool("ofdgoToolMerge", [items, {
+							format: fmt,
+							compression: SPLICE_LOSSLESS_ONLY_FORMATS.has(fmt) ? { mode: 0 } : (COMPRESSION_PRESETS[Number(state.mergeOpts.compression) || 0] || { mode: 0 }),
+							...(isRaster ? { dpi: Number(state.mergeOpts.dpi) || 300 } : {}),
+							structure: fmt === "ofd" ? state.mergeOpts.structure : "single",
+							paper: {
+								preset: state.mergeOpts.paper,
+								direction: state.mergeOpts.paperDir,
+								margin: Number(state.mergeOpts.paperMargin) || 0,
+								width: Number(state.mergeOpts.paperW) || 210,
+								height: Number(state.mergeOpts.paperH) || 297,
+							},
+							fontMode: fmt === "ofd" ? (Number(state.mergeOpts.fontMode) || 0) : 0,
+							outlineMode: isDoc ? state.mergeOpts.outline : "none",
+							...(pwdBytes ? { outputPassword: pwdBytes } : {}),
+							padEvenPages: state.mergePadEven && !usePlan,
+							continuousPageNumbers: state.mergePageNum,
+							pagePlan,
+							allowDecrypted,
+						}], { task: true });
+					} finally {
+						pwdBytes?.fill(0);
+					}
+				}, { confirmDecrypt: "合并结果将不保留原加密，是否按明文继续？" });
+				const outName = `${stripExt(sources[0]?.name || "合并文档")}_合并.${res.extension}`;
 				const doneText = res.documents > 1 ? `完成 · ${res.documents}卷 · ${res.pages}页` : `完成 · ${res.pages}页`;
 				if (state.mergeOpts.output === "open" && deps.openBytesInTab && SPLICE_DOC_FORMATS.has(res.format)) {
 					clearMergePassword();
@@ -1110,49 +1358,15 @@ export function mountSpliceFeature(deps) {
 				for (let i = 0; i < sources.length; i++) {
 					if (state.canceled) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
 					const src = sources[i];
-					let credentials = null;
-					let allowDecrypted = Boolean(src.allowDecrypted);
-					let res = null;
-					try {
-						for (;;) {
-							if (state.canceled) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
-							const attemptCred = cloneCredentials(credentials);
-							try {
-								res = await callTool("ofdgoToolSplit", [src.file, buildSplitPayload(src, {
-									archive: useArchive,
-									allowDecrypted,
-									...(attemptCred ? { credentials: attemptCred } : {}),
-								})], { task: true });
-								break;
-							} catch (err) {
-								if (state.canceled || err?.canceled || err?.name === "AbortError") throw err;
-								const needDecryptConfirm = err?.code === "encryptionPolicyRequired"
-									|| /owner-only|cannot preserve|请设置加密方式/i.test(String(err?.message || ""));
-								if (needDecryptConfirm && !allowDecrypted) {
-									const ok = typeof deps.requestConfirmation === "function"
-										? await deps.requestConfirmation(`“${src.name}”拆分结果将不保留原加密，是否按明文继续？`)
-										: false;
-									if (!ok || state.canceled) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
-									allowDecrypted = true;
-									src.allowDecrypted = true;
-									continue;
-								}
-								if (CREDENTIAL_ERROR_CODES.has(err?.code) && typeof deps.requestCredentials === "function") {
-									const passwordOnly = err.code === "pdfPassword" || /\.pdf$/i.test(src.name || "");
-									const code = err.code === "pdfPassword" ? (credentials ? "invalidCredentials" : "credentialsRequired") : err.code;
-									wipeCredentials(credentials);
-									credentials = await deps.requestCredentials(code, passwordOnly, src.name || "", () => state.canceled);
-									if (!credentials || state.canceled) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
-									continue;
-								}
-								throw err;
-							} finally {
-								wipeCredentials(attemptCred);
-							}
-						}
-					} finally {
-						wipeCredentials(credentials);
-					}
+					const { result: res } = await runWithSourceCredentials(
+						src,
+						(attemptCred, allowDecrypted) => callTool("ofdgoToolSplit", [src.file, buildSplitPayload(src, {
+							archive: useArchive,
+							allowDecrypted,
+							...(attemptCred ? { credentials: attemptCred } : {}),
+						})], { task: true }),
+						{ confirmDecrypt: `“${src.name}”拆分结果将不保留原加密，是否按明文继续？` },
+					);
 					if (useArchive && res?.bytes) {
 						await deps.downloadBytes(res.bytes, "application/zip", `${stripExt(src.name)}_拆分.zip`);
 						totalCount += Number(res.count) || 0;
@@ -1171,38 +1385,43 @@ export function mountSpliceFeature(deps) {
 					setStatus(`完成 · ${allFiles.length}份`);
 				}
 			} else if (state.mode === "stitch") {
-				const items = state.stitchItems.map(it => ({
-					name: it.name,
-					input: it.file,
-					inputFormat: it.format,
-					rotate: it.rotate || 0,
-				}));
+				const sources = state.stitchItems.slice();
 				const isGrid = state.stitchLayout === "grid";
-				const res = await callTool("ofdgoToolStitch", [items, {
-					name: stripExt(state.stitchItems[0]?.name || "拼图"),
-					layout: state.stitchLayout,
-					format: state.stitchFormat,
-					columns: Math.max(1, Number(state.stitchCols) || 2),
-					rows: Math.max(1, Number(state.stitchRows) || 2),
-					longSizeMode: state.stitchLongPreset,
-					longTargetPx: Math.max(100, Number(state.stitchLongSize) || 1920),
-					maxSegmentPx: Math.max(0, Number(state.stitchSegHeight) || 0),
-					gap: Math.max(0, Number(state.stitchGap) || 0),
-					margin: Math.max(0, Number(state.stitchMargin) || 0),
-					background: SPLICE_NO_ALPHA_FORMATS.has(state.stitchFormat) && state.stitchBg === "transparent" ? "#ffffff" : state.stitchBg,
-					align: state.stitchAlign,
-					scaleMode: state.stitchPaperFit,
-					cutLine: state.stitchCutMode,
-					...(isGrid ? { paging: state.stitchPaging } : {}),
-					dpi: Number(state.stitchDPI) || 300,
-					paper: {
-						preset: state.stitchPaper,
-						direction: state.stitchPaperDir,
-						width: Number(state.stitchPaperW) || 210,
-						height: Number(state.stitchPaperH) || 297,
-					},
-				}], { task: true });
-				const outName = `${stripExt(state.stitchItems[0]?.name || "拼图")}_拼图.${res.extension}`;
+				const res = await runWithMultiSourceCredentials(sources, (attemptCreds, allowDecrypted) => {
+					const items = sources.map((it, idx) => ({
+						name: it.name,
+						input: it.file,
+						inputFormat: it.format,
+						rotate: it.rotate || 0,
+						...(attemptCreds[idx] ? { credentials: attemptCreds[idx] } : {}),
+					}));
+					return callTool("ofdgoToolStitch", [items, {
+						name: stripExt(sources[0]?.name || "拼图"),
+						layout: state.stitchLayout,
+						format: state.stitchFormat,
+						columns: Math.max(1, Number(state.stitchCols) || 2),
+						rows: Math.max(1, Number(state.stitchRows) || 2),
+						longSizeMode: state.stitchLongPreset,
+						longTargetPx: Math.max(100, Number(state.stitchLongSize) || 1920),
+						maxSegmentPx: Math.max(0, Number(state.stitchSegHeight) || 0),
+						gap: Math.max(0, Number(state.stitchGap) || 0),
+						margin: Math.max(0, Number(state.stitchMargin) || 0),
+						background: SPLICE_NO_ALPHA_FORMATS.has(state.stitchFormat) && state.stitchBg === "transparent" ? "#ffffff" : state.stitchBg,
+						align: state.stitchAlign,
+						scaleMode: state.stitchPaperFit,
+						cutLine: state.stitchCutMode,
+						...(isGrid ? { paging: state.stitchPaging } : {}),
+						dpi: Number(state.stitchDPI) || 300,
+						paper: {
+							preset: state.stitchPaper,
+							direction: state.stitchPaperDir,
+							width: Number(state.stitchPaperW) || 210,
+							height: Number(state.stitchPaperH) || 297,
+						},
+						...(allowDecrypted ? { allowDecrypted: true } : {}),
+					}], { task: true });
+				}, { confirmDecrypt: "拼图结果将不保留原加密，是否按明文继续？" });
+				const outName = `${stripExt(sources[0]?.name || "拼图")}_拼图.${res.extension}`;
 				await deps.downloadBytes(res.bytes, res.mime, outName);
 				setStatus(`完成 · ${res.pages}页`);
 			} else {
@@ -1211,18 +1430,24 @@ export function mountSpliceFeature(deps) {
 					const selectedIds = state.extractAssets.filter(a => a.selected).map(a => a.id);
 					if (!src || !selectedIds.length) return;
 					const useArchive = state.extractEmbedOutput === "archive";
-					const res = await callTool("ofdgoToolExtract", [src.file, {
-						mode: "embedded",
-						name: src.name,
-						inputFormat: src.format,
-						format: state.extractEmbedFormat,
-						pageRange: state.extractEmbedPages.trim(),
-						naming: state.extractEmbedNaming || "{名称}_{序号}",
-						deduplicate: state.extractDedup,
-						minPx: Number(state.extractMinPx) || 0,
-						selectedIds,
-						archive: useArchive,
-					}], { task: true });
+					const { result: res } = await runWithSourceCredentials(
+						src,
+						(attemptCred, allowDecrypted) => callTool("ofdgoToolExtract", [src.file, {
+							mode: "embedded",
+							name: src.name,
+							inputFormat: src.format,
+							format: state.extractEmbedFormat,
+							pageRange: state.extractEmbedPages.trim(),
+							naming: state.extractEmbedNaming || "{名称}_{序号}",
+							deduplicate: state.extractDedup,
+							minPx: Number(state.extractMinPx) || 0,
+							selectedIds,
+							archive: useArchive,
+							...(allowDecrypted ? { allowDecrypted: true } : {}),
+							...(attemptCred ? { credentials: attemptCred } : {}),
+						}], { task: true }),
+						{ confirmDecrypt: `“${src.name}”提取结果将不保留原加密，是否按明文继续？` },
+					);
 					const count = Number(res.count) || 0;
 					if (!count) {
 						setStatus("无匹配图片");
@@ -1243,16 +1468,22 @@ export function mountSpliceFeature(deps) {
 					const colorMode = fmt === "jb2" ? "mono" : (SPLICE_NO_ALPHA_FORMATS.has(fmt) && state.extractPageColor === "alpha" ? "color" : state.extractPageColor);
 					for (const src of sources) {
 						if (state.canceled) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
-						const res = await callTool("ofdgoToolExtract", [src.file, {
-							mode: "pages",
-							name: src.name,
-							inputFormat: src.format,
-							format: fmt,
-							pageRange: src.range.trim(),
-							dpi: Number(state.extractPageDPI) || 300,
-							colorMode,
-							archive: useArchive,
-						}], { task: true });
+						const { result: res } = await runWithSourceCredentials(
+							src,
+							(attemptCred, allowDecrypted) => callTool("ofdgoToolExtract", [src.file, {
+								mode: "pages",
+								name: src.name,
+								inputFormat: src.format,
+								format: fmt,
+								pageRange: src.range.trim(),
+								dpi: Number(state.extractPageDPI) || 300,
+								colorMode,
+								archive: useArchive,
+								...(allowDecrypted ? { allowDecrypted: true } : {}),
+								...(attemptCred ? { credentials: attemptCred } : {}),
+							}], { task: true }),
+							{ confirmDecrypt: `“${src.name}”导出结果将不保留原加密，是否按明文继续？` },
+						);
 						if (useArchive && res.bytes) {
 							await deps.downloadBytes(res.bytes, "application/zip", `${stripExt(src.name)}_出图.zip`);
 							totalCount += Number(res.count) || 0;
@@ -1550,12 +1781,23 @@ export function mountSpliceFeature(deps) {
 				</div>
 			</div>`;
 			let dragUid = "";
+			const syncMergePageSelection = () => {
+				const delBtn = panelBody.querySelector("#cmpDel");
+				if (delBtn) delBtn.disabled = !filtered.some(p => state.selectedMergePages.has(p.uid));
+				panelBody.querySelectorAll(".splice-page-card").forEach(card => {
+					card.dataset.selected = state.selectedMergePages.has(card.dataset.uid) ? "true" : "false";
+				});
+				headStat.textContent = `${state.mergeFiles.length}文件 · ${state.mergePages.length}页`;
+			};
 			panelBody.querySelectorAll(".splice-page-card").forEach(card => {
 				card.onclick = () => {
 					const uid = card.dataset.uid;
 					if (state.selectedMergePages.has(uid)) state.selectedMergePages.delete(uid);
 					else state.selectedMergePages.add(uid);
-					render();
+					card.dataset.selected = state.selectedMergePages.has(uid) ? "true" : "false";
+					const delBtn = panelBody.querySelector("#cmpDel");
+					if (delBtn) delBtn.disabled = !filtered.some(p => state.selectedMergePages.has(p.uid));
+					headStat.textContent = `${state.mergeFiles.length}文件 · ${state.mergePages.length}页`;
 				};
 				card.ondragstart = e => {
 					dragUid = card.dataset.uid;
@@ -1593,17 +1835,29 @@ export function mountSpliceFeature(deps) {
 				render();
 			});
 			bindHorizontalWheel(panelBody.querySelector(".splice-chips"));
-			panelBody.querySelector("#cmpAll").onclick = () => { filtered.forEach(p => state.selectedMergePages.add(p.uid)); render(); };
-			panelBody.querySelector("#cmpOdd").onclick = () => { state.selectedMergePages.clear(); filtered.forEach((p, i) => { if (i % 2 === 0) state.selectedMergePages.add(p.uid); }); render(); };
-			panelBody.querySelector("#cmpEven").onclick = () => { state.selectedMergePages.clear(); filtered.forEach((p, i) => { if (i % 2 === 1) state.selectedMergePages.add(p.uid); }); render(); };
-			panelBody.querySelector("#cmpInv").onclick = () => { filtered.forEach(p => { if (state.selectedMergePages.has(p.uid)) state.selectedMergePages.delete(p.uid); else state.selectedMergePages.add(p.uid); }); render(); };
+			panelBody.querySelector("#cmpAll").onclick = () => { filtered.forEach(p => state.selectedMergePages.add(p.uid)); syncMergePageSelection(); };
+			panelBody.querySelector("#cmpOdd").onclick = () => { state.selectedMergePages.clear(); filtered.forEach((p, i) => { if (i % 2 === 0) state.selectedMergePages.add(p.uid); }); syncMergePageSelection(); };
+			panelBody.querySelector("#cmpEven").onclick = () => { state.selectedMergePages.clear(); filtered.forEach((p, i) => { if (i % 2 === 1) state.selectedMergePages.add(p.uid); }); syncMergePageSelection(); };
+			panelBody.querySelector("#cmpInv").onclick = () => { filtered.forEach(p => { if (state.selectedMergePages.has(p.uid)) state.selectedMergePages.delete(p.uid); else state.selectedMergePages.add(p.uid); }); syncMergePageSelection(); };
 			const rotateSel = delta => {
 				const visibleSelected = filtered.filter(p => state.selectedMergePages.has(p.uid));
 				const targets = visibleSelected.length ? visibleSelected : filtered;
 				if (!targets.length) return;
-				targets.forEach(p => { p.rotate = (p.rotate + delta + 360) % 360; });
+				const targetMap = new Map();
+				targets.forEach(p => {
+					p.rotate = (p.rotate + delta + 360) % 360;
+					targetMap.set(p.uid, p);
+				});
 				state.mergePagesEdited = true;
-				render();
+				panelBody.querySelectorAll(".splice-page-card").forEach(card => {
+					const p = targetMap.get(card.dataset.uid);
+					if (!p) return;
+					const box = card.querySelector(".splice-thumb-box");
+					if (box) box.style.transform = `rotate(${p.rotate}deg)`;
+					const labelEl = card.querySelector(".splice-card-meta > span:last-child");
+					if (labelEl) labelEl.textContent = `${p.blank ? p.fmt : `${p.fmt}·${p.pageIndex + 1}`}${p.rotate ? ` ${p.rotate}°` : ""}`;
+				});
+				headStat.textContent = `${state.mergeFiles.length}文件 · ${state.mergePages.length}页`;
 			};
 			panelBody.querySelector("#cmpRotL").onclick = () => rotateSel(-90);
 			panelBody.querySelector("#cmpRotR").onclick = () => rotateSel(90);
@@ -1631,7 +1885,7 @@ export function mountSpliceFeature(deps) {
 		const isRaster = SPLICE_RASTER_FORMATS.has(state.mergeOpts.format);
 		panelOptions.innerHTML = `
 		<div class="splice-options-grid">
-			<div class="splice-opt"><label>格式</label><select id="coMFmt"><option value="ofd"${state.mergeOpts.format === "ofd" ? " selected" : ""}>OFD</option><option value="pdf"${state.mergeOpts.format === "pdf" ? " selected" : ""}>PDF</option><option value="xps"${state.mergeOpts.format === "xps" ? " selected" : ""}>XPS</option><option value="oxps"${state.mergeOpts.format === "oxps" ? " selected" : ""}>OXPS</option><option value="tiff"${state.mergeOpts.format === "tiff" ? " selected" : ""}>TIFF</option><option value="jxr"${state.mergeOpts.format === "jxr" ? " selected" : ""}>JXR</option><option value="jb2"${state.mergeOpts.format === "jb2" ? " selected" : ""}>JB2</option></select></div>
+			<div class="splice-opt"><label>格式</label><select id="coMFmt"><option value="ofd"${state.mergeOpts.format === "ofd" ? " selected" : ""}>OFD</option><option value="pdf"${state.mergeOpts.format === "pdf" ? " selected" : ""}>PDF</option><option value="xps"${state.mergeOpts.format === "xps" ? " selected" : ""}>XPS</option><option value="oxps"${state.mergeOpts.format === "oxps" ? " selected" : ""}>OXPS</option><option value="tiff"${state.mergeOpts.format === "tiff" ? " selected" : ""}>TIFF</option><option value="jb2"${state.mergeOpts.format === "jb2" ? " selected" : ""}>JB2</option><option value="jxr"${state.mergeOpts.format === "jxr" ? " selected" : ""}>JXR</option></select></div>
 			<div class="splice-opt"><label>压缩</label><select id="coMComp"><option value="0"${state.mergeOpts.compression === 0 ? " selected" : ""}>原始</option><option value="1"${state.mergeOpts.compression === 1 ? " selected" : ""}>无损</option><option value="2"${state.mergeOpts.compression === 2 ? " selected" : ""}>轻压</option><option value="3"${state.mergeOpts.compression === 3 ? " selected" : ""}>均衡</option><option value="4"${state.mergeOpts.compression === 4 ? " selected" : ""}>强压</option></select></div>
 			<div class="splice-opt"><label>结构</label><select id="coMStruct"><option value="single"${state.mergeOpts.structure === "single" ? " selected" : ""}>单卷</option><option value="multi"${state.mergeOpts.structure === "multi" ? " selected" : ""}>多卷</option></select></div>
 			<div class="splice-opt"><label>纸张</label><select id="coMPaper"><option value="keep"${mp === "keep" ? " selected" : ""}>原样</option><option value="a4"${mp === "a4" ? " selected" : ""}>A4</option><option value="a3"${mp === "a3" ? " selected" : ""}>A3</option><option value="a5"${mp === "a5" ? " selected" : ""}>A5</option><option value="custom"${mp === "custom" ? " selected" : ""}>自定</option></select></div>
@@ -1729,22 +1983,8 @@ export function mountSpliceFeature(deps) {
 			</div>
 		</div>`;
 
-		const hasCuts = state.splitCuts.size > 0 || state.splitRangeText !== "";
-		const planBar = plans.length ? `
-		<div class="splice-plan-bar">
-			<span class="splice-muted">预览</span>
-			<div class="splice-plan-tags">
-				${plans.map((pl, idx) => `<span class="splice-plan-tag"><span class="splice-dot" style="background:${SOURCE_COLORS[idx % SOURCE_COLORS.length]}"></span>${escapeHTML(pl.title || `第${pad2(idx + 1)}份`)} · ${escapeHTML(pl.rangeText || "")}</span>`).join("")}
-			</div>
-			${plans.length > 1 ? `<span class="splice-muted">共${plans.length}份</span>` : ""}
-			${hasCuts ? `<button type="button" class="button splice-mini" id="csResetCuts">重置</button>` : ""}
-		</div>` : "";
-
-		const allowCuts = Boolean(src)
-			&& state.splitMode !== "parity"
-			&& state.splitMode !== "docs"
-			&& isContiguousSplitPlans(plans, src.pages)
-			&& !(state.splitMode === "ranges" && state.splitRangeText && !isContiguousRangeText(state.splitRangeText, src.pages));
+		const planBar = buildSplitPlanBarHTML(plans);
+		const allowCuts = canUseSplitCuts(src, plans);
 
 		if (!src) {
 			panelBody.innerHTML = `<div class="splice-surface">${subbar}<div class="splice-empty">暂无文件</div></div>`;
@@ -1754,51 +1994,42 @@ export function mountSpliceFeature(deps) {
 				bindHorizontalWheel(panelBody.querySelector(".splice-plan-tags"));
 				drawTileSplitPreview();
 			} else {
-				const pageToGroup = new Map();
-				const activeCuts = new Set();
-				plans.forEach((pl, gi) => {
-					const pages = Array.isArray(pl.pages) ? pl.pages : [];
-					for (const p of pages) {
-						if (!pageToGroup.has(p)) pageToGroup.set(p, gi);
-					}
-					if (allowCuts && pages.length && gi < plans.length - 1) {
-						activeCuts.add(pages[pages.length - 1] + 1);
-					}
-				});
-				const buildSplitItemHTML = p => {
-					const gi = pageToGroup.has(p) ? pageToGroup.get(p) : -1;
+				const buildSplitItemHTML = (p, curPlans, visualMap, cutsAllowed) => {
+					const gi = visualMap.pageToGroup.has(p) ? visualMap.pageToGroup.get(p) : -1;
 					const col = gi >= 0 ? SOURCE_COLORS[gi % SOURCE_COLORS.length] : "#8e969e";
-					const pillText = gi >= 0 ? (plans[gi]?.title || `第${pad2(gi + 1)}份`) : "未选";
-					const cutAfter = allowCuts && activeCuts.has(p + 1);
-					const cutSlot = allowCuts && p + 1 < src.pages
+					const pillText = gi >= 0 ? (curPlans[gi]?.title || `第${pad2(gi + 1)}份`) : "未选";
+					const cutAfter = cutsAllowed && visualMap.activeCuts.has(p + 1);
+					const cutSlot = cutsAllowed && p + 1 < src.pages
 						? `<div class="splice-cut-slot${cutAfter ? " active" : ""}" data-cut="${p + 1}"><span class="splice-cut-btn">✂</span></div>`
 						: "";
 					return `<div class="splice-split-item"><div class="splice-split-card"><div class="splice-group-pill" style="background:color-mix(in srgb,${col} 15%,transparent);color:${col}">${escapeHTML(pillText)}</div><div class="splice-thumb-box"><img data-thumb-key="${escapeHTML(`${src.id}:${p}`)}" alt="" hidden><span class="splice-thumb-ph">P${p + 1}</span></div><span class="splice-num">第${pad2(p + 1)}页</span></div>${cutSlot}</div>`;
 				};
+				const initVisual = computeSplitVisualMap(plans, allowCuts);
 				let shownCount = Math.min(src.pages, Math.max(SPLIT_VISUAL_BATCH, state.splitVisualLimit));
 				const itemsHTML = [];
-				for (let p = 0; p < shownCount; p++) itemsHTML.push(buildSplitItemHTML(p));
+				for (let p = 0; p < shownCount; p++) itemsHTML.push(buildSplitItemHTML(p, plans, initVisual, allowCuts));
 				const moreBarHTML = shownCount < src.pages
 					? `<div class="splice-more-bar" id="csMoreBar"><span id="csMoreStat">已显示${shownCount}/${src.pages}页</span><button type="button" class="button splice-mini" id="csLoadMore">加载更多</button><button type="button" class="button splice-mini" id="csLoadAll">加载全部</button></div>`
 					: "";
-				panelBody.innerHTML = `<div class="splice-surface">${subbar}<div class="splice-grid-scroll" id="csSplitScroll"><div class="splice-split-strip">${itemsHTML.join("")}</div>${moreBarHTML}</div>${planBar}</div>`;
+				panelBody.innerHTML = `<div class="splice-surface">${subbar}<div class="splice-grid-scroll" id="csSplitScroll"><div class="splice-split-strip" data-source-id="${escapeHTML(src.id)}" data-page-count="${src.pages}" data-allow-cuts="${allowCuts ? "1" : "0"}" data-split-mode="${escapeHTML(state.splitMode)}">${itemsHTML.join("")}</div>${moreBarHTML}</div>${planBar}</div>`;
 				bindHorizontalWheel(panelBody.querySelector(".splice-plan-tags"));
 				const splitStrip = panelBody.querySelector(".splice-split-strip");
 				const splitScroll = panelBody.querySelector("#csSplitScroll");
 				const bindCutSlot = slot => {
 					slot.onclick = () => {
-						if (!allowCuts) return;
+						const curSrc = activeSplitSource();
+						const curPlans = state.splitPlans;
 						const pos = Number(slot.dataset.cut);
 						const next = new Set();
-						plans.forEach((pl, gi) => {
+						curPlans.forEach((pl, gi) => {
 							const pages = Array.isArray(pl.pages) ? pl.pages : [];
-							if (pages.length && gi < plans.length - 1) next.add(pages[pages.length - 1] + 1);
+							if (pages.length && gi < curPlans.length - 1) next.add(pages[pages.length - 1] + 1);
 						});
 						if (next.has(pos)) next.delete(pos);
 						else next.add(pos);
 						state.splitMode = "ranges";
 						state.splitCuts = next;
-						state.splitRangeText = src && next.size ? buildSplitRangeExprFromCuts(src.pages) : "";
+						state.splitRangeText = curSrc && next.size ? buildSplitRangeExprFromCuts(curSrc.pages) : "";
 						void refreshSplitPlans();
 					};
 				};
@@ -1806,8 +2037,11 @@ export function mountSpliceFeature(deps) {
 					if (!splitStrip) return;
 					const nextCount = Math.min(src.pages, Math.max(shownCount, targetCount));
 					if (nextCount <= shownCount) return;
+					const curPlans = state.splitPlans;
+					const curAllowCuts = splitStrip.dataset.allowCuts === "1";
+					const curVisual = computeSplitVisualMap(curPlans, curAllowCuts);
 					const fragHTML = [];
-					for (let p = shownCount; p < nextCount; p++) fragHTML.push(buildSplitItemHTML(p));
+					for (let p = shownCount; p < nextCount; p++) fragHTML.push(buildSplitItemHTML(p, curPlans, curVisual, curAllowCuts));
 					const prevLen = splitStrip.children.length;
 					splitStrip.insertAdjacentHTML("beforeend", fragHTML.join(""));
 					for (let i = prevLen; i < splitStrip.children.length; i++) {
@@ -1887,13 +2121,7 @@ export function mountSpliceFeature(deps) {
 			setStatus("");
 			void refreshSplitPlans();
 		};
-		const resetCutsBtn = panelBody.querySelector("#csResetCuts");
-		if (resetCutsBtn) resetCutsBtn.onclick = () => {
-			state.splitCuts = new Set();
-			state.splitRangeText = "";
-			setStatus("");
-			void refreshSplitPlans();
-		};
+		bindSplitResetCuts();
 		const modeSel = panelBody.querySelector("#csMode");
 		if (modeSel) modeSel.onchange = () => { state.splitMode = modeSel.value; void refreshSplitPlans(); };
 		const stepEl = panelBody.querySelector("#csStep");
@@ -1906,29 +2134,13 @@ export function mountSpliceFeature(deps) {
 		if (lvlEl) lvlEl.onchange = () => { state.splitOutlineLevel = Number(lvlEl.value) || 1; void refreshSplitPlans(); };
 		const tileEl = panelBody.querySelector("#csTile");
 		if (tileEl) tileEl.onchange = () => { state.splitTilePreset = tileEl.value; void refreshSplitPlans(); };
-		const rangeEl = panelBody.querySelector("#csRange");
-		if (rangeEl) rangeEl.onchange = () => {
-			state.splitRangeText = rangeEl.value.trim().replace(/；+/g, ";").replace(/，+/g, ",");
-			if (!src) return;
-			const nextCuts = new Set();
-			if (isContiguousRangeText(state.splitRangeText, src.pages)) {
-				for (const seg of state.splitRangeText.split(";")) {
-					const m = seg.trim().match(/(\d+)\s*$/);
-					if (m) {
-						const end = Number(m[1]);
-						if (end >= 1 && end < src.pages) nextCuts.add(end);
-					}
-				}
-			}
-			state.splitCuts = nextCuts;
-			void refreshSplitPlans();
-		};
+		bindSplitRangeInput(panelBody.querySelector("#csRange"));
 
 		const canDir = Boolean(nativeHost || window.showDirectoryPicker);
 		const isRaster = SPLICE_RASTER_FORMATS.has(effectiveSplitFormat(src));
 		panelOptions.innerHTML = `
 		<div class="splice-options-grid"${isRaster ? ' data-cols="5"' : ""}>
-			<div class="splice-opt"><label>格式</label><select id="coSFmt"><option value="same"${state.splitOpts.format === "same" ? " selected" : ""}>原样</option><option value="ofd"${state.splitOpts.format === "ofd" ? " selected" : ""}>OFD</option><option value="pdf"${state.splitOpts.format === "pdf" ? " selected" : ""}>PDF</option><option value="xps"${state.splitOpts.format === "xps" ? " selected" : ""}>XPS</option><option value="oxps"${state.splitOpts.format === "oxps" ? " selected" : ""}>OXPS</option><option value="png"${state.splitOpts.format === "png" ? " selected" : ""}>PNG</option><option value="jpg"${state.splitOpts.format === "jpg" ? " selected" : ""}>JPG</option><option value="tiff"${state.splitOpts.format === "tiff" ? " selected" : ""}>TIFF</option><option value="bmp"${state.splitOpts.format === "bmp" ? " selected" : ""}>BMP</option><option value="jxl"${state.splitOpts.format === "jxl" ? " selected" : ""}>JXL</option><option value="jxr"${state.splitOpts.format === "jxr" ? " selected" : ""}>JXR</option><option value="jp2"${state.splitOpts.format === "jp2" ? " selected" : ""}>JP2</option><option value="jb2"${state.splitOpts.format === "jb2" ? " selected" : ""}>JB2</option></select></div>
+			<div class="splice-opt"><label>格式</label><select id="coSFmt"><option value="same"${state.splitOpts.format === "same" ? " selected" : ""}>原样</option><option value="ofd"${state.splitOpts.format === "ofd" ? " selected" : ""}>OFD</option><option value="pdf"${state.splitOpts.format === "pdf" ? " selected" : ""}>PDF</option><option value="xps"${state.splitOpts.format === "xps" ? " selected" : ""}>XPS</option><option value="oxps"${state.splitOpts.format === "oxps" ? " selected" : ""}>OXPS</option><option value="png"${state.splitOpts.format === "png" ? " selected" : ""}>PNG</option><option value="jpg"${state.splitOpts.format === "jpg" ? " selected" : ""}>JPG</option><option value="bmp"${state.splitOpts.format === "bmp" ? " selected" : ""}>BMP</option><option value="tiff"${state.splitOpts.format === "tiff" ? " selected" : ""}>TIFF</option><option value="jb2"${state.splitOpts.format === "jb2" ? " selected" : ""}>JB2</option><option value="jp2"${state.splitOpts.format === "jp2" ? " selected" : ""}>JP2</option><option value="jxl"${state.splitOpts.format === "jxl" ? " selected" : ""}>JXL</option><option value="jxr"${state.splitOpts.format === "jxr" ? " selected" : ""}>JXR</option></select></div>
 			<div class="splice-opt"><label>压缩</label><select id="coSComp"><option value="0"${state.splitOpts.compression === 0 ? " selected" : ""}>原始</option><option value="1"${state.splitOpts.compression === 1 ? " selected" : ""}>无损</option><option value="2"${state.splitOpts.compression === 2 ? " selected" : ""}>轻压</option><option value="3"${state.splitOpts.compression === 3 ? " selected" : ""}>均衡</option><option value="4"${state.splitOpts.compression === 4 ? " selected" : ""}>强压</option></select></div>
 			<div class="splice-opt" id="coSDPIRow"${isRaster ? "" : " hidden"}><label>精度</label><select id="coSDPI"><option value="96"${state.splitOpts.dpi === 96 ? " selected" : ""}>96 DPI</option><option value="150"${state.splitOpts.dpi === 150 ? " selected" : ""}>150 DPI</option><option value="300"${state.splitOpts.dpi === 300 ? " selected" : ""}>300 DPI</option><option value="600"${state.splitOpts.dpi === 600 ? " selected" : ""}>600 DPI</option></select></div>
 			<div class="splice-opt"><label>命名</label><input id="coSName" type="text" value="${escapeHTML(state.splitOpts.naming)}"></div>
@@ -2042,7 +2254,7 @@ export function mountSpliceFeature(deps) {
 			   <div class="splice-opt"><label>间距</label><div class="form-unit"><input id="cstGap" type="number" min="0" value="${state.stitchGap}"><span>px</span></div></div>
 			   <div class="splice-opt"><label>边距</label><div class="form-unit"><input id="cstMargin" type="number" min="0" value="${state.stitchMargin}"><span>px</span></div></div>
 			   <div class="splice-opt"><label>底色</label><select id="cstBg"><option value="#ffffff"${state.stitchBg === "#ffffff" ? " selected" : ""}>纯白</option><option value="#f4f6f8"${state.stitchBg === "#f4f6f8" ? " selected" : ""}>浅灰</option><option value="transparent"${state.stitchBg === "transparent" ? " selected" : ""}>透明</option></select></div>
-			   <div class="splice-opt"><label>对齐</label><select id="cstAlign"><option value="center"${state.stitchAlign === "center" ? " selected" : ""}>居中</option><option value="start"${state.stitchAlign === "start" ? " selected" : ""}>靠前</option><option value="end"${state.stitchAlign === "end" ? " selected" : ""}>靠后</option></select></div>`;
+			   <div class="splice-opt"><label>对齐</label><select id="cstAlign"><option value="start"${state.stitchAlign === "start" ? " selected" : ""}>靠前</option><option value="center"${state.stitchAlign === "center" ? " selected" : ""}>居中</option><option value="end"${state.stitchAlign === "end" ? " selected" : ""}>靠后</option></select></div>`;
 
 		panelBody.innerHTML = `
 		<div class="splice-stitch-layout">
@@ -2143,7 +2355,7 @@ export function mountSpliceFeature(deps) {
 		const customPaper = sp === "custom";
 		panelOptions.innerHTML = `
 		<div class="splice-options-grid">
-			<div class="splice-opt"><label>格式</label><select id="coStFmt"><option value="ofd"${state.stitchFormat === "ofd" ? " selected" : ""}>OFD</option><option value="pdf"${state.stitchFormat === "pdf" ? " selected" : ""}>PDF</option><option value="png"${state.stitchFormat === "png" ? " selected" : ""}>PNG</option><option value="jpg"${state.stitchFormat === "jpg" ? " selected" : ""}>JPG</option><option value="tiff"${state.stitchFormat === "tiff" ? " selected" : ""}>TIFF</option><option value="bmp"${state.stitchFormat === "bmp" ? " selected" : ""}>BMP</option><option value="jxl"${state.stitchFormat === "jxl" ? " selected" : ""}>JXL</option><option value="jxr"${state.stitchFormat === "jxr" ? " selected" : ""}>JXR</option><option value="jp2"${state.stitchFormat === "jp2" ? " selected" : ""}>JP2</option><option value="jb2"${state.stitchFormat === "jb2" ? " selected" : ""}>JB2</option></select></div>
+			<div class="splice-opt"><label>格式</label><select id="coStFmt"><option value="ofd"${state.stitchFormat === "ofd" ? " selected" : ""}>OFD</option><option value="pdf"${state.stitchFormat === "pdf" ? " selected" : ""}>PDF</option><option value="png"${state.stitchFormat === "png" ? " selected" : ""}>PNG</option><option value="jpg"${state.stitchFormat === "jpg" ? " selected" : ""}>JPG</option><option value="bmp"${state.stitchFormat === "bmp" ? " selected" : ""}>BMP</option><option value="tiff"${state.stitchFormat === "tiff" ? " selected" : ""}>TIFF</option><option value="jb2"${state.stitchFormat === "jb2" ? " selected" : ""}>JB2</option><option value="jp2"${state.stitchFormat === "jp2" ? " selected" : ""}>JP2</option><option value="jxl"${state.stitchFormat === "jxl" ? " selected" : ""}>JXL</option><option value="jxr"${state.stitchFormat === "jxr" ? " selected" : ""}>JXR</option></select></div>
 			${isGrid ? `<div class="splice-opt"><label>纸张</label><select id="coStPaper"><option value="image"${sp === "image" ? " selected" : ""}>随图</option><option value="a4"${sp === "a4" ? " selected" : ""}>A4</option><option value="a3"${sp === "a3" ? " selected" : ""}>A3</option><option value="a5"${sp === "a5" ? " selected" : ""}>A5</option><option value="custom"${sp === "custom" ? " selected" : ""}>自定</option></select></div>` : ""}
 			<div class="splice-opt"><label>精度</label><select id="coStDPI"><option value="96"${state.stitchDPI === 96 ? " selected" : ""}>96 DPI</option><option value="150"${state.stitchDPI === 150 ? " selected" : ""}>150 DPI</option><option value="300"${state.stitchDPI === 300 ? " selected" : ""}>300 DPI</option><option value="600"${state.stitchDPI === 600 ? " selected" : ""}>600 DPI</option></select></div>
 			${isGrid ? `<div class="splice-opt"><label>分页</label><select id="coStPage"><option value="auto"${state.stitchPaging === "auto" ? " selected" : ""}>自动</option><option value="single"${state.stitchPaging === "single" ? " selected" : ""}>单张</option></select></div>` : ""}
@@ -2332,11 +2544,24 @@ export function mountSpliceFeature(deps) {
 					</div>`).join("")}</div>` : `<div class="splice-empty">暂无图片</div>`}
 				</div>
 			</div>`;
+			const syncExtractSelectionUI = () => {
+				const sel = state.extractAssets.filter(a => a.selected).length;
+				headStat.textContent = `${sel}/${state.extractAssets.length}张`;
+				const map = new Map(state.extractAssets.map(a => [a.id, a]));
+				panelBody.querySelectorAll("[data-aid]").forEach(card => {
+					const item = map.get(card.dataset.aid);
+					if (!item) return;
+					card.dataset.selected = item.selected ? "true" : "false";
+					const chk = card.querySelector(".splice-asset-check");
+					if (chk) chk.textContent = item.selected ? "✓" : "";
+				});
+				updateRunButton();
+			};
 			panelBody.querySelector("#ceAll").onclick = () => {
 				if (!state.extractAssets.length) return;
 				const allSel = state.extractAssets.every(a => a.selected);
 				state.extractAssets.forEach(a => { a.selected = !allSel; });
-				render();
+				syncExtractSelectionUI();
 			};
 			const rmExtractSrc = panelBody.querySelector("#ceRmSrc");
 			if (rmExtractSrc) rmExtractSrc.onclick = () => {
@@ -2353,11 +2578,18 @@ export function mountSpliceFeature(deps) {
 			panelBody.querySelector("#ceMinPx").onchange = e => { state.extractMinPx = Number(e.target.value) || 0; void refreshExtractAssets(); };
 			panelBody.querySelectorAll("[data-aid]").forEach(c => c.onclick = () => {
 				const item = state.extractAssets.find(x => x.id === c.dataset.aid);
-				if (item) { item.selected = !item.selected; render(); }
+				if (!item) return;
+				item.selected = !item.selected;
+				c.dataset.selected = item.selected ? "true" : "false";
+				const chk = c.querySelector(".splice-asset-check");
+				if (chk) chk.textContent = item.selected ? "✓" : "";
+				const sel = state.extractAssets.filter(a => a.selected).length;
+				headStat.textContent = `${sel}/${state.extractAssets.length}张`;
+				updateRunButton();
 			});
 			panelOptions.innerHTML = `
 			<div class="splice-options-grid">
-				<div class="splice-opt"><label>格式</label><select id="coEFmt"><option value="raw"${state.extractEmbedFormat === "raw" ? " selected" : ""}>原样</option><option value="png"${state.extractEmbedFormat === "png" ? " selected" : ""}>PNG</option><option value="jpg"${state.extractEmbedFormat === "jpg" ? " selected" : ""}>JPG</option><option value="tiff"${state.extractEmbedFormat === "tiff" ? " selected" : ""}>TIFF</option><option value="bmp"${state.extractEmbedFormat === "bmp" ? " selected" : ""}>BMP</option><option value="jxl"${state.extractEmbedFormat === "jxl" ? " selected" : ""}>JXL</option><option value="jxr"${state.extractEmbedFormat === "jxr" ? " selected" : ""}>JXR</option><option value="jp2"${state.extractEmbedFormat === "jp2" ? " selected" : ""}>JP2</option><option value="jb2"${state.extractEmbedFormat === "jb2" ? " selected" : ""}>JB2</option></select></div>
+				<div class="splice-opt"><label>格式</label><select id="coEFmt"><option value="raw"${state.extractEmbedFormat === "raw" ? " selected" : ""}>原样</option><option value="png"${state.extractEmbedFormat === "png" ? " selected" : ""}>PNG</option><option value="jpg"${state.extractEmbedFormat === "jpg" ? " selected" : ""}>JPG</option><option value="bmp"${state.extractEmbedFormat === "bmp" ? " selected" : ""}>BMP</option><option value="tiff"${state.extractEmbedFormat === "tiff" ? " selected" : ""}>TIFF</option><option value="jb2"${state.extractEmbedFormat === "jb2" ? " selected" : ""}>JB2</option><option value="jp2"${state.extractEmbedFormat === "jp2" ? " selected" : ""}>JP2</option><option value="jxl"${state.extractEmbedFormat === "jxl" ? " selected" : ""}>JXL</option><option value="jxr"${state.extractEmbedFormat === "jxr" ? " selected" : ""}>JXR</option></select></div>
 				<div class="splice-opt"><label>页码</label><input id="coEPages" type="text" value="${escapeHTML(state.extractEmbedPages)}"></div>
 				<div class="splice-opt"><label>命名</label><input id="coEName" type="text" value="${escapeHTML(state.extractEmbedNaming)}"></div>
 				<div class="splice-opt"><label>输出</label><select id="coEOut"><option value="directory"${state.extractEmbedOutput === "directory" ? " selected" : ""}${canDir ? "" : " disabled"}>目录</option><option value="archive"${state.extractEmbedOutput === "archive" ? " selected" : ""}>打包</option></select></div>
@@ -2370,6 +2602,7 @@ export function mountSpliceFeature(deps) {
 			panelOptions.querySelector("#coEName").onchange = e => { state.extractEmbedNaming = e.target.value.trim() || "{名称}_{序号}"; };
 			panelOptions.querySelector("#coEOut").onchange = e => { state.extractEmbedOutput = e.target.value; };
 		} else {
+			const fmtUpper = state.extractPageFormat.toUpperCase();
 			panelBody.innerHTML = `
 			<div class="splice-surface">
 				<div class="splice-subbar splice-subbar-row">
@@ -2378,17 +2611,27 @@ export function mountSpliceFeature(deps) {
 				<div class="splice-table-wrap">
 					<table class="splice-table splice-table-extract">
 						<colgroup><col><col><col><col><col></colgroup>
-						<thead><tr><th>文件</th><th>页数</th><th>页码</th><th>预计</th><th>操作</th></tr></thead>
+						<thead><tr><th>文件</th><th>页数</th><th>页码</th><th>预估</th><th>操作</th></tr></thead>
 						<tbody>
-							${state.extractPageFiles.map((f, idx) => `<tr><td class="splice-cell-file"><div class="splice-file-cell"><span class="splice-fname">${escapeHTML(f.name)}</span></div></td><td class="splice-num" data-label="页数">${f.pages}</td><td data-label="页码"><input type="text" data-ep-range="${f.id}" value="${escapeHTML(f.range)}"></td><td class="splice-num" data-label="预计">${f.pages}张${escapeHTML(state.extractPageFormat.toUpperCase())}</td><td class="splice-cell-actions"><div class="splice-row-actions"><button type="button" class="splice-act-btn danger" data-ep-rm="${idx}">×</button></div></td></tr>`).join("")}
+							${state.extractPageFiles.map((f, idx) => `<tr><td class="splice-cell-file"><div class="splice-file-cell"><span class="splice-fname">${escapeHTML(f.name)}</span></div></td><td class="splice-num" data-label="页数">${f.pages}</td><td data-label="页码"><input type="text" data-ep-range="${f.id}" value="${escapeHTML(f.range)}"></td><td class="splice-num" data-label="预估" data-ep-est="${f.id}">${parseMergeRangeIndices(f.range, f.pages).length}张${escapeHTML(fmtUpper)}</td><td class="splice-cell-actions"><div class="splice-row-actions"><button type="button" class="splice-act-btn danger" data-ep-rm="${idx}">×</button></div></td></tr>`).join("")}
 						</tbody>
 					</table>
 					${state.extractPageFiles.length ? "" : `<div class="splice-empty">暂无文件</div>`}
 				</div>
 			</div>`;
-			panelBody.querySelectorAll("[data-ep-range]").forEach(inp => inp.onchange = () => {
-				const f = state.extractPageFiles.find(x => x.id === inp.dataset.epRange);
-				if (f) f.range = inp.value.trim();
+			const updateExtractPageEstimate = f => {
+				const cell = panelBody.querySelector(`[data-ep-est="${CSS.escape(f.id)}"]`);
+				if (cell) cell.textContent = `${parseMergeRangeIndices(f.range, f.pages).length}张${state.extractPageFormat.toUpperCase()}`;
+			};
+			panelBody.querySelectorAll("[data-ep-range]").forEach(inp => {
+				const syncRange = () => {
+					const f = state.extractPageFiles.find(x => x.id === inp.dataset.epRange);
+					if (!f) return;
+					f.range = inp.value.trim();
+					updateExtractPageEstimate(f);
+				};
+				inp.oninput = syncRange;
+				inp.onchange = syncRange;
 			});
 			panelBody.querySelectorAll("[data-ep-rm]").forEach(b => b.onclick = () => {
 				const [removed] = state.extractPageFiles.splice(Number(b.dataset.epRm), 1);
@@ -2397,12 +2640,20 @@ export function mountSpliceFeature(deps) {
 			});
 			panelOptions.innerHTML = `
 			<div class="splice-options-grid">
-				<div class="splice-opt"><label>格式</label><select id="coPFmt"><option value="png"${state.extractPageFormat === "png" ? " selected" : ""}>PNG</option><option value="jpg"${state.extractPageFormat === "jpg" ? " selected" : ""}>JPG</option><option value="svg"${state.extractPageFormat === "svg" ? " selected" : ""}>SVG</option><option value="tiff"${state.extractPageFormat === "tiff" ? " selected" : ""}>TIFF</option><option value="bmp"${state.extractPageFormat === "bmp" ? " selected" : ""}>BMP</option><option value="jxl"${state.extractPageFormat === "jxl" ? " selected" : ""}>JXL</option><option value="jxr"${state.extractPageFormat === "jxr" ? " selected" : ""}>JXR</option><option value="jp2"${state.extractPageFormat === "jp2" ? " selected" : ""}>JP2</option><option value="jb2"${state.extractPageFormat === "jb2" ? " selected" : ""}>JB2</option></select></div>
+				<div class="splice-opt"><label>格式</label><select id="coPFmt"><option value="png"${state.extractPageFormat === "png" ? " selected" : ""}>PNG</option><option value="jpg"${state.extractPageFormat === "jpg" ? " selected" : ""}>JPG</option><option value="bmp"${state.extractPageFormat === "bmp" ? " selected" : ""}>BMP</option><option value="tiff"${state.extractPageFormat === "tiff" ? " selected" : ""}>TIFF</option><option value="jb2"${state.extractPageFormat === "jb2" ? " selected" : ""}>JB2</option><option value="jp2"${state.extractPageFormat === "jp2" ? " selected" : ""}>JP2</option><option value="jxl"${state.extractPageFormat === "jxl" ? " selected" : ""}>JXL</option><option value="jxr"${state.extractPageFormat === "jxr" ? " selected" : ""}>JXR</option><option value="svg"${state.extractPageFormat === "svg" ? " selected" : ""}>SVG</option></select></div>
 				<div class="splice-opt"><label>精度</label><select id="coPDPI"><option value="96"${state.extractPageDPI === 96 ? " selected" : ""}>96 DPI</option><option value="150"${state.extractPageDPI === 150 ? " selected" : ""}>150 DPI</option><option value="300"${state.extractPageDPI === 300 ? " selected" : ""}>300 DPI</option><option value="600"${state.extractPageDPI === 600 ? " selected" : ""}>600 DPI</option></select></div>
 				<div class="splice-opt"><label>色彩</label><select id="coPCol"><option value="color"${state.extractPageColor === "color" ? " selected" : ""}>原色</option><option value="gray"${state.extractPageColor === "gray" ? " selected" : ""}>灰度</option><option value="mono"${state.extractPageColor === "mono" ? " selected" : ""}>黑白</option><option value="alpha"${state.extractPageColor === "alpha" ? " selected" : ""}>透明</option></select></div>
 				<div class="splice-opt"><label>输出</label><select id="coPOut"><option value="directory"${state.extractPageOutput === "directory" ? " selected" : ""}${canDir ? "" : " disabled"}>目录</option><option value="archive"${state.extractPageOutput === "archive" ? " selected" : ""}>打包</option></select></div>
 			</div>`;
-			panelOptions.querySelector("#coPFmt").onchange = e => { state.extractPageFormat = e.target.value; render(); };
+			panelOptions.querySelector("#coPFmt").onchange = e => {
+				state.extractPageFormat = e.target.value;
+				syncExtractPageOptionControls();
+				const nextFmt = state.extractPageFormat.toUpperCase();
+				panelBody.querySelectorAll("[data-ep-est]").forEach(cell => {
+					const f = state.extractPageFiles.find(x => x.id === cell.dataset.epEst);
+					if (f) cell.textContent = `${parseMergeRangeIndices(f.range, f.pages).length}张${nextFmt}`;
+				});
+			};
 			panelOptions.querySelector("#coPDPI").onchange = e => { state.extractPageDPI = Number(e.target.value) || 300; };
 			panelOptions.querySelector("#coPCol").onchange = e => { state.extractPageColor = e.target.value; };
 			panelOptions.querySelector("#coPOut").onchange = e => { state.extractPageOutput = e.target.value; };

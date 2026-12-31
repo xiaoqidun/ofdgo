@@ -2706,10 +2706,6 @@ button:not(:disabled):active {
 	border-bottom: 1px solid var(--line);
 }
 
-.splice-subbar:has(.splice-src-bar) {
-	flex-wrap: nowrap;
-}
-
 .splice-subbar-row {
 	justify-content: space-between;
 	flex-wrap: nowrap;
@@ -3133,7 +3129,7 @@ button:not(:disabled):active {
 
 .splice-thumb-box.blank {
 	border-style: dashed;
-	color: var(--muted);
+	color: var(--text-muted);
 	font-size: 11px;
 }
 

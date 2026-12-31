@@ -292,6 +292,7 @@ type ooxSVGTarget struct {
 type ooxSVGFontCall struct {
 	done     chan struct{}
 	outliner FontOutlines
+	canceled bool
 }
 
 // ooxImportSession 实现DOCX/XLSX/PPTX按页渐进导入与懒加载编辑会话
@@ -24225,88 +24226,103 @@ func (s *ooxImportSession) makeSVGTextResolver() func(context.Context, svg.TextS
 			fam = "SimSun"
 		}
 		cacheKey := ooxExtFontKey{family: fam, weight: wBucket, bold: effBold, italic: italic}
-		s.svgFontMu.Lock()
-		outliner, cached := s.svgFontOutlines[cacheKey]
-		var flightCall *ooxSVGFontCall
-		isFlightOwner := false
-		if !cached {
-			if existing, ok := s.svgFontFlight[cacheKey]; ok {
-				flightCall = existing
-			} else {
-				if s.svgFontFlight == nil {
-					s.svgFontFlight = make(map[ooxExtFontKey]*ooxSVGFontCall)
+		var outliner FontOutlines
+		for {
+			s.svgFontMu.Lock()
+			cachedOutliner, cached := s.svgFontOutlines[cacheKey]
+			var flightCall *ooxSVGFontCall
+			isFlightOwner := false
+			if !cached {
+				if existing, ok := s.svgFontFlight[cacheKey]; ok {
+					flightCall = existing
+				} else {
+					if s.svgFontFlight == nil {
+						s.svgFontFlight = make(map[ooxExtFontKey]*ooxSVGFontCall)
+					}
+					flightCall = &ooxSVGFontCall{done: make(chan struct{})}
+					s.svgFontFlight[cacheKey] = flightCall
+					isFlightOwner = true
 				}
-				flightCall = &ooxSVGFontCall{done: make(chan struct{})}
-				s.svgFontFlight[cacheKey] = flightCall
-				isFlightOwner = true
 			}
-		}
-		s.svgFontMu.Unlock()
-		if !cached {
+			s.svgFontMu.Unlock()
+			if cached {
+				outliner = cachedOutliner
+				break
+			}
 			if !isFlightOwner {
 				if ctx != nil {
 					select {
 					case <-flightCall.done:
+						if flightCall.canceled && ctx.Err() == nil {
+							continue
+						}
 						outliner = flightCall.outliner
 					case <-ctx.Done():
 						return gfxgo.Path{}, ctx.Err()
 					}
 				} else {
 					<-flightCall.done
+					if flightCall.canceled {
+						continue
+					}
 					outliner = flightCall.outliner
 				}
-			} else {
-				resolveCtx := ctx
-				if resolveCtx == nil {
-					resolveCtx = context.Background()
-				}
-				cancelled := false
-				func() {
-					defer func() {
-						flightCall.outliner = outliner
-						s.svgFontMu.Lock()
-						delete(s.svgFontFlight, cacheKey)
-						if !cancelled {
-							s.svgFontOutlines[cacheKey] = outliner
-						}
-						s.svgFontMu.Unlock()
-						close(flightCall.done)
-					}()
-					def := &Font{FontName: fam, FamilyName: fam, Bold: effBold, Italic: italic}
-					for _, src := range s.renderer.fontSources("", def) {
-						if resolveCtx.Err() != nil {
+				break
+			}
+			resolveCtx := ctx
+			if resolveCtx == nil {
+				resolveCtx = context.Background()
+			}
+			cancelled := false
+			completed := false
+			func() {
+				defer func() {
+					flightCall.outliner = outliner
+					flightCall.canceled = cancelled || !completed
+					s.svgFontMu.Lock()
+					delete(s.svgFontFlight, cacheKey)
+					if completed && !cancelled {
+						s.svgFontOutlines[cacheKey] = outliner
+					}
+					s.svgFontMu.Unlock()
+					close(flightCall.done)
+				}()
+				def := &Font{FontName: fam, FamilyName: fam, Bold: effBold, Italic: italic}
+				for _, src := range s.renderer.fontSources("", def) {
+					if resolveCtx.Err() != nil {
+						cancelled = true
+						return
+					}
+					key, ok := fontSourceCacheKey(src, def)
+					if !ok {
+						continue
+					}
+					data, digest, err := ooxReadFontSourceKeyContext(resolveCtx, s.renderer, key)
+					if err != nil {
+						if resolveCtx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 							cancelled = true
 							return
 						}
-						key, ok := fontSourceCacheKey(src, def)
-						if !ok {
-							continue
-						}
-						data, digest, err := ooxReadFontSourceKeyContext(resolveCtx, s.renderer, key)
-						if err != nil {
-							if resolveCtx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-								cancelled = true
-								return
-							}
-							continue
-						}
-						if len(data) == 0 {
-							continue
-						}
-						m, mErr := openFontWithDigest(s.editor.backends.Fonts, data, digest, true)
-						if mErr != nil {
-							continue
-						}
-						if fo, ok := m.(FontOutlines); ok {
-							outliner = fo
-							break
-						}
+						continue
 					}
-				}()
-				if cancelled && ctx != nil && ctx.Err() != nil {
-					return gfxgo.Path{}, ctx.Err()
+					if len(data) == 0 {
+						continue
+					}
+					m, mErr := openFontWithDigest(s.editor.backends.Fonts, data, digest, true)
+					if mErr != nil {
+						continue
+					}
+					if fo, ok := m.(FontOutlines); ok {
+						outliner = fo
+						break
+					}
 				}
+				completed = true
+			}()
+			if cancelled && ctx != nil && ctx.Err() != nil {
+				return gfxgo.Path{}, ctx.Err()
 			}
+			break
 		}
 		if outliner == nil {
 			return gfxgo.Path{}, nil

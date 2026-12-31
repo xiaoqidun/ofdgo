@@ -873,11 +873,13 @@ func encodeRasterPageImage(ctx context.Context, img image.Image, format string, 
 	if comp.Mode == CompressionLossless {
 		pngLevel = PNGBestCompression
 	}
+	pngWorkers := max(1, renderPNGWorkers(ctx))
+	jpegWorkers := max(1, renderJPEGWorkers(ctx))
 	encodePNG := func(target image.Image) ([]byte, error) {
 		var buf bytes.Buffer
 		opts := gfxgo.PNGEncodeOptions{
 			CompressionLevel: gfxPNGCompressionLevel(pngLevel),
-			Workers:          1,
+			Workers:          pngWorkers,
 			KnownOpaque:      true,
 		}
 		if err := gfxgo.EncodePNGContext(ctx, &buf, target, opts); err != nil {
@@ -914,7 +916,7 @@ func encodeRasterPageImage(ctx context.Context, img image.Image, format string, 
 		}
 		if comp.Mode == CompressionLossy {
 			var buf bytes.Buffer
-			if err := gfxgo.EncodeJPEGContext(ctx, &buf, gray, gfxgo.JPEGEncodeOptions{Quality: comp.ImageQuality(), Workers: 1}); err != nil {
+			if err := gfxgo.EncodeJPEGContext(ctx, &buf, gray, gfxgo.JPEGEncodeOptions{Quality: comp.ImageQuality(), Workers: jpegWorkers}); err != nil {
 				return nil, err
 			}
 			return buf.Bytes(), nil
@@ -926,7 +928,7 @@ func encodeRasterPageImage(ctx context.Context, img image.Image, format string, 
 		}
 		if comp.Mode == CompressionLossy {
 			var buf bytes.Buffer
-			if err := gfxgo.EncodeJPEGContext(ctx, &buf, img, gfxgo.JPEGEncodeOptions{Quality: comp.ImageQuality(), Workers: 1}); err != nil {
+			if err := gfxgo.EncodeJPEGContext(ctx, &buf, img, gfxgo.JPEGEncodeOptions{Quality: comp.ImageQuality(), Workers: jpegWorkers}); err != nil {
 				return nil, err
 			}
 			return buf.Bytes(), nil
@@ -3632,9 +3634,7 @@ func (r *Renderer) RenderToMultiPageOFDContext(ctx context.Context, writer io.Wr
 	}
 	if r.contentMode != ContentModeVector {
 		defer func() {
-			if r.reader != nil {
-				r.reader.exportTemplates = nil
-			}
+			r.reader.exportTemplates = nil
 		}()
 		pages, err := r.collectExportPages(ctx, indices)
 		if err != nil {
@@ -3693,9 +3693,7 @@ func (r *Renderer) RenderPagesToOFDContext(ctx context.Context, contents []*Page
 	}
 	if r.contentMode != ContentModeVector {
 		defer func() {
-			if r.reader != nil {
-				r.reader.exportTemplates = nil
-			}
+			r.reader.exportTemplates = nil
 		}()
 		return r.renderRasterDocumentPagesContext(ctx, FormatOFD, pages, writer, r.OnExportProgress)
 	}
@@ -3883,11 +3881,7 @@ func (r *Renderer) renderRasterDocumentPagesContext(ctx context.Context, format 
 				return err
 			}
 		}
-		writeOpts := WriteOptions{}
-		if r.compression.Mode == CompressionLossless {
-			writeOpts.Compression = CompressionOptions{Mode: CompressionLossless}
-		}
-		_, err = ed.WriteToWithOptions(ctx, writer, writeOpts)
+		_, err = ed.WriteToWithOptions(ctx, writer, WriteOptions{})
 		return err
 	}
 	outReader, err := ed.readerContext(ctx, nil)
@@ -3951,13 +3945,11 @@ func (r *Renderer) buildRasterDocumentEditorContext(ctx context.Context, format 
 			_ = ed.Close()
 		}
 	}()
-	if r.reader != nil && r.reader.runtime != nil {
+	if r.reader.runtime != nil {
 		ed.SetRuntime(r.reader.runtime)
 	}
-	if r.reader != nil {
-		if info, infoErr := r.reader.DocInfo(); infoErr == nil && info != nil {
-			ed.SetInfo(*info)
-		}
+	if info, infoErr := r.reader.DocInfo(); infoErr == nil && info != nil {
+		ed.SetInfo(*info)
 	}
 	ed.SetCompatibility(r.compatibility)
 	ed.SetRenderBackends(r.Backends())
@@ -4029,7 +4021,7 @@ func (r *Renderer) buildRasterDocumentEditorContext(ctx context.Context, format 
 		return ctx.Err()
 	}
 	totalWorkers := max(1, conversionWorkers(ctx))
-	canParallel := len(pages) > 1 && totalWorkers > 1 && r.reader != nil && r.OnPageText == nil && rendererUsesDefaultBackends(r.backends)
+	canParallel := len(pages) > 1 && totalWorkers > 1 && r.OnPageText == nil && rendererUsesDefaultBackends(r.backends)
 	pageWorkers := 1
 	innerWorkers := totalWorkers
 	if canParallel {
@@ -4067,9 +4059,6 @@ func (r *Renderer) buildRasterDocumentEditorContext(ctx context.Context, format 
 		}
 	}
 	applySourceOutlines := func() error {
-		if r.reader == nil {
-			return nil
-		}
 		srcOutlines, oErr := r.reader.OutlinesContext(ctx)
 		if oErr != nil {
 			if ctx.Err() != nil {

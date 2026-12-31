@@ -1499,11 +1499,7 @@ func renderMultiDocRasterOFD(ctx context.Context, reader *Reader, writer io.Writ
 			return 0, err
 		}
 	}
-	writeOpts := WriteOptions{}
-	if options.Compression.Mode == CompressionLossless {
-		writeOpts.Compression = CompressionOptions{Mode: CompressionLossless}
-	}
-	if _, err := merged.WriteToWithOptions(ctx, writer, writeOpts); err != nil {
+	if _, err := merged.WriteToWithOptions(ctx, writer, WriteOptions{}); err != nil {
 		return 0, err
 	}
 	return donePages, nil

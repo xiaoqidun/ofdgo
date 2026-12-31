@@ -402,7 +402,7 @@ func releaseOutputDeflater(deflater *gfxgo.FlateWriter) {
 // 返回: bool 是否属于已压缩后缀
 func isPrecompressedOutputExt(name string) bool {
 	switch strings.ToLower(path.Ext(name)) {
-	case ".jpg", ".jpeg", ".png", ".jp2", ".j2k", ".jbig2", ".jb2", ".jxr", ".wdp", ".hdp", ".jxl", ".webp", ".gif", ".zip", ".pdf", ".ofd":
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".jb2", ".jbig2", ".jp2", ".j2k", ".jxl", ".jxr", ".wdp", ".hdp", ".zip", ".pdf", ".ofd":
 		return true
 	}
 	return false

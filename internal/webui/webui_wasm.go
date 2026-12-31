@@ -1663,8 +1663,8 @@ func (s *wasmEngineSlot) isClosed() bool {
 	return closed
 }
 
-// takeSaveSnapshot 在不阻塞串行门控的前提下原子取出已准备的保存快照、加密状态与槽位生命周期上下文
-// 返回: *ofdgo.Editor 保存快照, *ofdgo.Runtime 共享运行时, context.Context 槽位生命周期上下文, bool 是否为仅外部Office证书加密源, []byte 源口令副本, error 状态或快照错误
+// takeSaveSnapshot 在不阻塞串行门控的前提下原子取出已准备的保存快照、加密状态、渲染配置与槽位生命周期上下文
+// 返回: *ofdgo.Editor 保存快照, *ofdgo.Runtime 共享运行时, context.Context 槽位生命周期上下文, bool 是否为仅外部Office证书加密源, []byte 源口令副本, snapshotRenderConfig 渲染配置快照, error 状态或快照错误
 func (s *wasmEngineSlot) takeSaveSnapshot() (*ofdgo.Editor, *ofdgo.Runtime, context.Context, bool, []byte, snapshotRenderConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

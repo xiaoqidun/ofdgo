@@ -516,7 +516,7 @@ func EncodeMultiPageTIFFContext(ctx context.Context, w io.Writer, pages []image.
 		if cursor%2 == 1 {
 			cursor++
 		}
-		body := bytes.Clone(raw[8:])
+		body := raw[8:]
 		if cursor+uint64(len(body)) > uint64(^uint32(0)) {
 			return pagePayload{}, fmt.Errorf("multi-page TIFF size exceeds 4GiB limit")
 		}

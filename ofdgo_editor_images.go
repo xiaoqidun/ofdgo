@@ -428,7 +428,7 @@ func prepareImagePage(ctx context.Context, data []byte, options ImagePageOptions
 		return editorPreparedImage{}, err
 	}
 	if format != "png" && format != "jpeg" && format != "bmp" && format != "tiff" && format != "jbig2" {
-		return editorPreparedImage{}, fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF, JBIG2, JPEG XR and JPEG XL images are supported")
+		return editorPreparedImage{}, fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF, JBIG2, JPEG XL and JPEG XR images are supported")
 	}
 	if config.Width <= 0 || config.Height <= 0 {
 		return editorPreparedImage{}, fmt.Errorf("invalid image dimensions")
@@ -1188,7 +1188,7 @@ func pngBinaryProbeFilter(row, previous []byte, stride int, filter byte) bool {
 	return true
 }
 
-// ImportImages 将PNG、JPEG、BMP、单页TIFF、JBIG2、JPEG XR或JPEG XL逐张建页并插入指定位置，一次操作计入一条撤销记录
+// ImportImages 将PNG、JPEG、BMP、单页TIFF、JBIG2、JPEG XL或JPEG XR逐张建页并插入指定位置，一次操作计入一条撤销记录
 // 保留像素及透明度，方向通过对象变换实现，不重新采样；图片压缩沿用AddImage规则
 // 同一批次的相同图片复用校验及元数据，不额外保留像素数据
 // 失败或取消时不修改文档

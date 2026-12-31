@@ -98,6 +98,81 @@ func toolFilesToJS(files []toolFileOutput) []any {
 	return out
 }
 
+// toolOptionalInt 读取可选整数字段，缺省、非数字或非有限值时返回默认值
+// 入参: v 平台参数值, fallback 默认值
+// 返回: int 整数结果
+func toolOptionalInt(v platformValue, fallback int) int {
+	if v.Type() == platformTypeNumber {
+		f := v.Float()
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && f >= float64(math.MinInt32) && f <= float64(math.MaxInt32) {
+			return int(f)
+		}
+	}
+	return fallback
+}
+
+// toolOptionalFloat 读取可选浮点字段，缺省、非数字或非有限值时返回默认值
+// 入参: v 平台参数值, fallback 默认值
+// 返回: float64 浮点结果
+func toolOptionalFloat(v platformValue, fallback float64) float64 {
+	if v.Type() == platformTypeNumber {
+		f := v.Float()
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f
+		}
+	}
+	return fallback
+}
+
+// toolIntSliceFromJS 读取整数数组参数
+// 入参: v 平台数组值
+// 返回: []int 整数切片
+func toolIntSliceFromJS(v platformValue) []int {
+	if !isArrayValue(v) || v.Length() == 0 {
+		return nil
+	}
+	out := make([]int, 0, v.Length())
+	for i := 0; i < v.Length(); i++ {
+		if el := v.Index(i); el.Type() == platformTypeNumber {
+			f := el.Float()
+			if !math.IsNaN(f) && !math.IsInf(f, 0) && f >= float64(math.MinInt32) && f <= float64(math.MaxInt32) {
+				out = append(out, int(f))
+			}
+		}
+	}
+	return out
+}
+
+// toolDiagnosticsToJS 将引擎诊断警告列表转换为前端JSON数组结构
+// 入参: list 诊断切片
+// 返回: []any 前端数组
+func toolDiagnosticsToJS(list []ofdgo.Diagnostic) []any {
+	if len(list) == 0 {
+		return []any{}
+	}
+	out := make([]any, len(list))
+	for i, d := range list {
+		item := map[string]any{"message": d.Message}
+		if d.Document != 0 {
+			item["document"] = d.Document
+		}
+		if d.Page != 0 {
+			item["page"] = d.Page
+		}
+		if d.Offset != 0 {
+			item["offset"] = d.Offset
+		}
+		if d.Part != "" {
+			item["part"] = d.Part
+		}
+		if d.Element != "" {
+			item["element"] = d.Element
+		}
+		out[i] = item
+	}
+	return out
+}
+
 // toolRendererOptions 收集当前引擎与会话已注册的字体目录、字体文件系统及渲染后端供拼拆复用
 // 入参: backends 可选显式渲染后端覆盖
 // 返回: []ofdgo.RendererOption 渲染器配置选项列表
@@ -144,51 +219,6 @@ func (e *businessEngine) toolRenderBackends(settings platformValue) (*ofdgo.Rend
 	return nil, nil
 }
 
-// toolOptionalInt 读取可选整数字段，缺省、非数字或非有限值时返回默认值
-// 入参: v 平台参数值, fallback 默认值
-// 返回: int 整数结果
-func toolOptionalInt(v platformValue, fallback int) int {
-	if v.Type() == platformTypeNumber {
-		f := v.Float()
-		if !math.IsNaN(f) && !math.IsInf(f, 0) && f >= float64(math.MinInt32) && f <= float64(math.MaxInt32) {
-			return int(f)
-		}
-	}
-	return fallback
-}
-
-// toolOptionalFloat 读取可选浮点字段，缺省、非数字或非有限值时返回默认值
-// 入参: v 平台参数值, fallback 默认值
-// 返回: float64 浮点结果
-func toolOptionalFloat(v platformValue, fallback float64) float64 {
-	if v.Type() == platformTypeNumber {
-		f := v.Float()
-		if !math.IsNaN(f) && !math.IsInf(f, 0) {
-			return f
-		}
-	}
-	return fallback
-}
-
-// toolIntSliceFromJS 读取整数数组参数
-// 入参: v 平台数组值
-// 返回: []int 整数切片
-func toolIntSliceFromJS(v platformValue) []int {
-	if !isArrayValue(v) || v.Length() == 0 {
-		return nil
-	}
-	out := make([]int, 0, v.Length())
-	for i := 0; i < v.Length(); i++ {
-		if el := v.Index(i); el.Type() == platformTypeNumber {
-			f := el.Float()
-			if !math.IsNaN(f) && !math.IsInf(f, 0) && f >= float64(math.MinInt32) && f <= float64(math.MaxInt32) {
-				out = append(out, int(f))
-			}
-		}
-	}
-	return out
-}
-
 // toolCredentialsFromJS 校验并解析可选凭据对象，非对象参数返回明确错误
 // 入参: credVal 凭据字段值
 // 返回: *ofdgo.Credentials 凭据指针（缺省时为nil）, error 参数错误
@@ -204,36 +234,6 @@ func (e *businessEngine) toolCredentialsFromJS(credVal platformValue) (*ofdgo.Cr
 		return nil, err
 	}
 	return &cred, nil
-}
-
-// toolDiagnosticsToJS 将引擎诊断警告列表转换为前端JSON数组结构
-// 入参: list 诊断切片
-// 返回: []any 前端数组
-func toolDiagnosticsToJS(list []ofdgo.Diagnostic) []any {
-	if len(list) == 0 {
-		return []any{}
-	}
-	out := make([]any, len(list))
-	for i, d := range list {
-		item := map[string]any{"message": d.Message}
-		if d.Document != 0 {
-			item["document"] = d.Document
-		}
-		if d.Page != 0 {
-			item["page"] = d.Page
-		}
-		if d.Offset != 0 {
-			item["offset"] = d.Offset
-		}
-		if d.Part != "" {
-			item["part"] = d.Part
-		}
-		if d.Element != "" {
-			item["element"] = d.Element
-		}
-		out[i] = item
-	}
-	return out
 }
 
 // toolProbe 探测文档或全格式图像的页数、格式、子文档数、每页尺寸与目录树
@@ -319,7 +319,7 @@ func (e *businessEngine) toolThumb(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	opts := ofdgo.ThumbOptions{
+	opts := ofdgo.ThumbnailOptions{
 		MaxSide:         200,
 		Runtime:         e.runtime,
 		Compatibility:   e.compatibility,
@@ -465,8 +465,8 @@ func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ext := ofdgo.ToolFormatExtension(rep.OutputFormat)
-	mime := ofdgo.ToolFormatMIME(rep.OutputFormat)
+	ext := ofdgo.FormatExtension(rep.OutputFormat)
+	mime := ofdgo.FormatMIME(rep.OutputFormat)
 	return successResult(map[string]any{
 		"format":    rep.OutputFormat,
 		"extension": ext,
@@ -737,8 +737,8 @@ func (e *businessEngine) toolStitch(args []platformValue) (any, error) {
 		return nil, err
 	}
 	isArchive := len(rep.Parts) > 1
-	ext := ofdgo.ToolFormatExtension(rep.OutputFormat)
-	mime := ofdgo.ToolFormatMIME(rep.OutputFormat)
+	ext := ofdgo.FormatExtension(rep.OutputFormat)
+	mime := ofdgo.FormatMIME(rep.OutputFormat)
 	if isArchive {
 		ext = "zip"
 		mime = "application/zip"
