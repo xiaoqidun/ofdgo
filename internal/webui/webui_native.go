@@ -5234,7 +5234,7 @@ func (e *NativeEngine) dispatchConcurrentPrint(ctx context.Context, name string,
 	}
 	if e.printDocument == nil {
 		e.stateMu.RUnlock()
-		return nativeFailure(fmt.Errorf("print document is not prepared"))
+		return nativeFailure(fmt.Errorf("打印文档尚未准备就绪"))
 	}
 	doc := e.printDocument
 	taskID, bgErr := e.beginBgTask(ctx, nil)

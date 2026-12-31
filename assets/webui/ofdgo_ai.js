@@ -7758,7 +7758,10 @@ function buildMarkdownBlockNode(blk) {
 		for (const row of blk.rows) frag.append(buildMarkdownTableRow(row, blk.headers.length));
 		tbody.append(frag);
 		table.append(tbody);
-		return table;
+		const wrap = document.createElement("div");
+		wrap.className = "ai-table-wrap";
+		wrap.append(table);
+		return wrap;
 	}
 	const p = document.createElement("p");
 	blk.lines.forEach((line, idx) => {
@@ -7858,8 +7861,9 @@ function patchMarkdownBlockInPlace(node, prevBlk, nextBlk) {
 		return false;
 	}
 	if (nextBlk.type === "table") {
-		if (node.tagName !== "TABLE" || !sameStringArray(prevBlk.headers, nextBlk.headers)) return false;
-		const tbody = node.tBodies?.[0];
+		const tableNode = node.classList?.contains("ai-table-wrap") ? node.firstElementChild : node;
+		if (tableNode?.tagName !== "TABLE" || !sameStringArray(prevBlk.headers, nextBlk.headers)) return false;
+		const tbody = tableNode.tBodies?.[0];
 		const prevRows = prevBlk.rows;
 		const nextRows = nextBlk.rows;
 		if (!tbody || tbody.rows.length !== prevRows.length || nextRows.length < prevRows.length) return false;

@@ -3540,14 +3540,17 @@ body[data-hide-meta] .meta-panel {
 	display: flex;
 	flex-direction: column;
 	gap: 10px;
-	padding: 10px 12px;
+	padding: 10px max(2px, calc(12px - var(--scrollbar-width, 0px))) 10px 12px;
 	flex: 1 1 auto;
 	min-height: 0;
-	overflow: auto;
+	scrollbar-gutter: stable;
+	overflow-x: hidden;
+	overflow-y: auto;
 	user-select: text;
 }
 
 .ai-msg {
+	min-width: 0;
 	font-size: 12px;
 	line-height: 1.55;
 	word-break: break-word;
@@ -3593,6 +3596,7 @@ body[data-hide-meta] .meta-panel {
 	display: flex;
 	flex-direction: column;
 	gap: 6px;
+	min-width: 0;
 }
 
 .ai-msg-error {
@@ -3704,6 +3708,7 @@ body[data-hide-meta] .meta-panel {
 }
 
 .ai-text {
+	min-width: 0;
 	color: var(--text);
 }
 
@@ -3753,14 +3758,20 @@ body[data-hide-meta] .meta-panel {
 
 .ai-text pre {
 	margin: 5px 0;
-	padding: 6px 8px;
+	padding: 7px 0 7px 9px;
+	border: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
 	border-radius: var(--radius-control);
 	background: var(--well-fill);
+	line-height: 1.5;
 	overflow-x: auto;
 }
 
 .ai-text pre code {
-	padding: 0;
+	display: block;
+	width: max-content;
+	min-width: 100%;
+	box-sizing: border-box;
+	padding: 0 9px 0 0;
 	background: transparent;
 }
 
@@ -3770,9 +3781,15 @@ body[data-hide-meta] .meta-panel {
 	border-top: 1px solid var(--line);
 }
 
+.ai-table-wrap {
+	margin: 5px 0;
+	max-width: 100%;
+	overflow-x: auto;
+}
+
 .ai-text table {
 	width: 100%;
-	margin: 5px 0;
+	margin: 0;
 	border-collapse: collapse;
 	font-size: 11px;
 	line-height: 1.45;
@@ -3781,7 +3798,7 @@ body[data-hide-meta] .meta-panel {
 .ai-text th,
 .ai-text td {
 	padding: 3px 6px;
-	border: 1px solid var(--line);
+	border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
 	text-align: left;
 	vertical-align: top;
 }
@@ -4199,43 +4216,44 @@ body[data-hide-meta] .meta-panel {
 }
 
 @supports selector(::-webkit-scrollbar) {
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar {
+	*::-webkit-scrollbar {
 		width: 6px;
 		height: 6px;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-button {
+	*::-webkit-scrollbar-button {
 		display: none;
 		width: 0;
 		height: 0;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-track,
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-corner {
+	*::-webkit-scrollbar-track,
+	*::-webkit-scrollbar-corner {
 		background: transparent;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-thumb {
+	*::-webkit-scrollbar-thumb {
 		background: color-mix(in srgb, var(--text) 16%, transparent);
 		border-radius: 999px;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu):hover::-webkit-scrollbar-thumb {
+	*:hover::-webkit-scrollbar-thumb,
+	*::-webkit-scrollbar-thumb:hover {
 		background: color-mix(in srgb, var(--text) 30%, transparent);
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-thumb:active {
+	*::-webkit-scrollbar-thumb:active {
 		background: color-mix(in srgb, var(--text) 42%, transparent);
 	}
 }
 
 @supports not selector(::-webkit-scrollbar) {
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu) {
+	* {
 		scrollbar-width: thin;
 		scrollbar-color: color-mix(in srgb, var(--text) 16%, transparent) transparent;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu):hover {
+	*:hover {
 		scrollbar-color: color-mix(in srgb, var(--text) 30%, transparent) transparent;
 	}
 }
@@ -4609,7 +4627,6 @@ body[data-hide-meta] .meta-panel {
 	border-bottom: 1px solid var(--line);
 	overflow-x: auto;
 	overscroll-behavior-x: contain;
-	scrollbar-width: thin;
 }
 
 .panel-tabs > .button {
