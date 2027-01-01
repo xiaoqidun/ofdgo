@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -120,12 +121,12 @@ func DecodeWOFF2(data []byte) ([]byte, bool, error) {
 		return nil, false, nil
 	}
 	reader := brotli.NewReader(bytes.NewReader(data[pos:end]))
-	body, err := io.ReadAll(io.LimitReader(reader, int64(total)+1))
+	body, err := readWOFFExpanded(reader, int(total), int(end-uint64(pos)))
 	if err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, true, fmt.Errorf("invalid WOFF2 expanded length")
+		}
 		return nil, true, fmt.Errorf("decode WOFF2 data: %w", err)
-	}
-	if uint64(len(body)) != total {
-		return nil, true, fmt.Errorf("invalid WOFF2 expanded length")
 	}
 	for i, tag := range tags {
 		size := int(sizes[i])
@@ -163,14 +164,18 @@ func DecodeWOFF(data []byte) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			body, err = io.ReadAll(io.LimitReader(reader, int64(size)+1))
-			reader.Close()
-			if err != nil {
-				return nil, err
+			expanded, readErr := readWOFFExpanded(reader, int(size), int(packed))
+			closeErr := reader.Close()
+			if readErr != nil {
+				if errors.Is(readErr, io.ErrUnexpectedEOF) {
+					return nil, fmt.Errorf("invalid WOFF expanded length")
+				}
+				return nil, readErr
 			}
-			if uint64(len(body)) != size {
-				return nil, fmt.Errorf("invalid WOFF expanded length")
+			if closeErr != nil {
+				return nil, closeErr
 			}
+			body = expanded
 		}
 		table[tag] = body
 		ranges = append(ranges, [2]uint64{offset, offset + packed})
@@ -190,6 +195,30 @@ func DecodeWOFF(data []byte) ([]byte, error) {
 		return nil, err
 	}
 	return SerializeOTF(table)
+}
+
+// readWOFFExpanded 按输入合理倍数渐进读取并精确校验解压后字节长度，避免短输入恶意声明超大尺寸触发一次性分配
+// 入参: r 解压读取器, expected 声明解压字节数, compressedLen 压缩流字节数
+// 返回: []byte 完整解压数据, error 长度不匹配(io.ErrUnexpectedEOF)或解压错误
+func readWOFFExpanded(r io.Reader, expected, compressedLen int) ([]byte, error) {
+	initCap := max(compressedLen*4, 4096)
+	if initCap > 1<<20 {
+		initCap = 1 << 20
+	}
+	if initCap > expected {
+		initCap = expected
+	}
+	var buf bytes.Buffer
+	if initCap > 0 {
+		buf.Grow(initCap)
+	}
+	if _, err := io.Copy(&buf, io.LimitReader(r, int64(expected)+1)); err != nil {
+		return nil, err
+	}
+	if buf.Len() != expected {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return buf.Bytes(), nil
 }
 
 // readWOFF2Base128 读取WOFF2无符号变长整数，拒绝溢出和前导零

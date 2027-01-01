@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -37,7 +37,49 @@ var (
 	errSpoolLimitExceeded = errors.New("打印作业载荷超出大小限制")
 	errJobCanceled        = errors.New("打印作业已取消")
 	errJobAborted         = errors.New("打印作业已中止")
+	ippReaderPool         = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, 32<<10)
+		},
+	}
+	spoolCopyBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, spoolCopyBufSize)
+			return &b
+		},
+	}
 )
+
+// acquireIPPReader 从对象池获取带缓冲IPP请求读取器并绑定数据源
+// 入参: r 原始HTTP请求体流
+// 返回: *bufio.Reader 绑定的缓冲读取器
+func acquireIPPReader(r io.Reader) *bufio.Reader {
+	br := ippReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+// releaseIPPReader 解绑数据源并将缓冲读取器归还对象池
+// 入参: br 待归还缓冲读取器
+func releaseIPPReader(br *bufio.Reader) {
+	br.Reset(nil)
+	ippReaderPool.Put(br)
+}
+
+// acquireSpoolCopyBuf 从对象池获取128KiB打印载荷拷贝缓冲区
+// 返回: *[]byte 缓冲区指针
+func acquireSpoolCopyBuf() *[]byte {
+	return spoolCopyBufPool.Get().(*[]byte)
+}
+
+// releaseSpoolCopyBuf 将打印载荷拷贝缓冲区归还对象池
+// 入参: bufPtr 待归还缓冲区指针
+func releaseSpoolCopyBuf(bufPtr *[]byte) {
+	if bufPtr != nil && cap(*bufPtr) == spoolCopyBufSize {
+		*bufPtr = (*bufPtr)[:spoolCopyBufSize]
+		spoolCopyBufPool.Put(bufPtr)
+	}
+}
 
 // parseEndpointPath 校验并提取IPP端点基础路径及可选作业编号尾部
 // 入参: path HTTP请求路径
@@ -159,23 +201,25 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
 		return
 	}
-	br := bufio.NewReaderSize(r.Body, 32<<10)
+	br := acquireIPPReader(r.Body)
+	defer releaseIPPReader(br)
 	req, err := readIPPMessage(br)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	var resp ippWriter
+	resp := acquireIPPWriter()
+	defer releaseIPPWriter(resp)
 	if !isSupportedIPPVersion(req.major, req.minor) {
 		resp.writeBase(2, 0, statusServerVerNotSupp, req.reqID)
-		s.writeIPPResponse(w, &resp)
+		s.writeIPPResponse(w, resp)
 		return
 	}
 	printerURI := s.resolvePrinterURI(r, basePath)
 	switch req.op {
 	case opGetPrinterAttributes:
 		resp.writeBase(req.major, req.minor, statusOK, req.reqID)
-		s.writePrinterAttributes(&resp, printerURI)
+		s.writePrinterAttributes(resp, printerURI)
 	case opValidateJob:
 		status := uint16(statusOK)
 		if !isSupportedCompression(req.stringValue("compression")) {
@@ -185,21 +229,21 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		resp.writeBase(req.major, req.minor, status, req.reqID)
 	case opPrintJob:
-		s.handlePrintJob(w, r.Context(), &resp, req, br, printerURI)
+		s.handlePrintJob(w, r.Context(), resp, req, br, printerURI)
 	case opCreateJob:
-		s.handleCreateJob(&resp, req, printerURI)
+		s.handleCreateJob(resp, req, printerURI)
 	case opSendDocument:
-		s.handleSendDocument(w, r.Context(), &resp, req, br, printerURI, jobTail)
+		s.handleSendDocument(w, r.Context(), resp, req, br, printerURI, jobTail)
 	case opGetJobAttributes:
-		s.handleGetJobAttributes(&resp, req, printerURI, jobTail)
+		s.handleGetJobAttributes(resp, req, printerURI, jobTail)
 	case opGetJobs:
-		s.handleGetJobs(&resp, req, printerURI)
+		s.handleGetJobs(resp, req, printerURI)
 	case opCancelJob:
-		s.handleCancelJob(&resp, req, jobTail)
+		s.handleCancelJob(resp, req, jobTail)
 	default:
 		resp.writeBase(req.major, req.minor, statusServerOpNotSupported, req.reqID)
 	}
-	s.writeIPPResponse(w, &resp)
+	s.writeIPPResponse(w, resp)
 }
 
 // writeIPPResponse 写入IPP结束标签并附带精确Content-Length发送HTTP响应
@@ -627,7 +671,9 @@ func (s *Server) spoolPayloadWithLimit(ctx context.Context, path string, r io.Re
 	if err != nil {
 		return 0, err
 	}
-	buf := make([]byte, spoolCopyBufSize)
+	bufPtr := acquireSpoolCopyBuf()
+	defer releaseSpoolCopyBuf(bufPtr)
+	buf := *bufPtr
 	var total int64
 	for {
 		if err := ctx.Err(); err != nil {

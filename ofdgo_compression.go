@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -78,6 +78,13 @@ const (
 	zipParallelMinEntries = 8
 	zipParallelMinBytes   = 256 << 10
 	maxOutputPooledBuf    = 2 << 20
+)
+
+// compressionImageSafety 扫描结构XML时收集的内容特征标志位
+const (
+	safetyFlagHasImageLike uint8 = 1 << iota
+	safetyFlagHasPattern
+	safetyFlagHasDrawParam
 )
 
 // zipCopyBufPool 复用ZIP流式读取与复制所需的32KiB缓冲
@@ -245,14 +252,16 @@ func estimateZipWriteScale(editor *Editor) (int, uint64, bool) {
 	if editor.source != nil && editor.source.reader != nil {
 		reader := editor.source.reader
 		if reader.fastZip != nil && reader.zip == nil {
-			for i := range reader.fastZip.fileCount() {
+			totalCount := reader.fastZip.fileCount()
+			for i := range totalCount {
 				entries++
 				total += reader.fastZip.entry(i).uncompSize
 				if entries > zipParallelMinEntries || total > zipParallelMinBytes {
-					return entries, total, true
+					return max(entries, totalCount), total, true
 				}
 			}
 		} else if reader.zip != nil {
+			totalCount := len(reader.zip.File)
 			for _, f := range reader.zip.File {
 				if isZipDirEntry(f) {
 					continue
@@ -260,17 +269,18 @@ func estimateZipWriteScale(editor *Editor) (int, uint64, bool) {
 				entries++
 				total += f.UncompressedSize64
 				if entries > zipParallelMinEntries || total > zipParallelMinBytes {
-					return entries, total, true
+					return max(entries, totalCount), total, true
 				}
 			}
 		} else if src := reader.encryptedSource(); src != nil {
-			for _, name := range src.names() {
+			srcNames := src.names()
+			for _, name := range srcNames {
 				entries++
 				if sz, ok := src.size(name); ok {
 					total += sz
 				}
 				if entries > zipParallelMinEntries || total > zipParallelMinBytes {
-					return entries, total, true
+					return max(entries, len(srcNames)), total, true
 				}
 			}
 		}
@@ -280,11 +290,11 @@ func estimateZipWriteScale(editor *Editor) (int, uint64, bool) {
 			}
 			total += uint64(len(data))
 			if entries > zipParallelMinEntries || total > zipParallelMinBytes {
-				return entries, total, true
+				return max(entries, len(reader.files)), total, true
 			}
 		}
 		if !addResourceSizes() {
-			return entries, total, true
+			return max(entries, len(editor.resources)+len(editor.pages)), total, true
 		}
 		return entries, total, true
 	}
@@ -778,21 +788,29 @@ func isCompressedTIFFFile(file *zip.File) bool {
 // 入参: ctx 取消上下文, data 文件字节, name 文件路径, structured 是否结构化XML模式
 // 返回: []string 需保护的规范资源ID列表, bool 是否安全, bool 是否由快速扫描器完成, error 取消错误
 func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name string, structured bool) ([]string, bool, bool, error) {
+	masks, safe, _, handled, err := scanCompressionImageSafetyDetail(ctx, data, name, structured)
+	return masks, safe, handled, err
+}
+
+// scanCompressionImageSafetyDetail 单遍零反射扫描结构XML，除蒙版与安全性外同时收集含图/底纹/复合对象/绘制参数特征
+// 入参: ctx 取消上下文, data 文件字节, name 文件路径, structured 是否结构化XML模式
+// 返回: []string 需保护的规范资源ID列表, bool 是否安全, uint8 内容特征标志位, bool 是否由快速扫描器完成, error 取消错误
+func scanCompressionImageSafetyDetail(ctx context.Context, data []byte, name string, structured bool) ([]string, bool, uint8, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, false, false, err
+		return nil, false, 0, false, err
 	}
 	pos := 0
 	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
 		pos = 3
 	} else if len(data) >= 2 && (data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0) {
-		return nil, false, false, nil
+		return nil, false, 0, false, nil
 	}
 	n := len(data)
 	for pos < n && isXMLSpace(data[pos]) {
 		pos++
 	}
 	if pos >= n || data[pos] != '<' {
-		return nil, !structured && !strings.EqualFold(path.Ext(name), ".xml"), true, nil
+		return nil, !structured && !strings.EqualFold(path.Ext(name), ".xml"), 0, true, nil
 	}
 	type safetyFrame struct {
 		fullName []byte
@@ -803,74 +821,75 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 	s := fastDocScanner{ctx: ctx, data: data, pos: pos, ns: make([]fastXMLNSBinding, 0, 8)}
 	stack := make([]safetyFrame, 0, 16)
 	var masks []string
+	var flags uint8
 	seen := false
 	for {
 		s.steps++
 		if s.steps&4095 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, false, false, err
+				return nil, false, 0, false, err
 			}
 		}
 		if len(stack) == 0 {
 			s.skipWS()
 			if s.pos >= n {
-				return masks, seen, true, nil
+				return masks, seen, flags, true, nil
 			}
 			if data[s.pos] != '<' {
-				return nil, false, true, nil
+				return nil, false, 0, true, nil
 			}
 		} else {
 			lt := bytes.IndexByte(data[s.pos:], '<')
 			if lt < 0 {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			if lt > 0 && !validFastXMLCharData(data[s.pos:s.pos+lt]) {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			s.pos += lt
 		}
 		if s.pos+1 >= n {
-			return nil, false, false, nil
+			return nil, false, 0, false, nil
 		}
 		next := data[s.pos+1]
 		if next == '!' {
 			if s.pos+4 <= n && data[s.pos+2] == '-' && data[s.pos+3] == '-' {
 				s.pos += 4
 				if !s.skipComment() {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 				continue
 			}
 			if len(stack) > 0 && s.pos+9 <= n && bytes.Equal(data[s.pos:s.pos+9], []byte("<![CDATA[")) {
 				idx := bytes.Index(data[s.pos+9:], []byte("]]>"))
 				if idx < 0 {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 				s.pos += 9 + idx + 3
 				continue
 			}
-			return nil, false, false, nil
+			return nil, false, 0, false, nil
 		}
 		if next == '?' {
 			s.pos += 2
 			if !s.skipPI() {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			continue
 		}
 		if next == '/' {
 			if len(stack) == 0 {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			endStart := s.pos + 2
 			gt := bytes.IndexByte(data[endStart:], '>')
 			if gt < 0 {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			endName := trimRightASCIIWhitespace(data[endStart : endStart+gt])
 			top := stack[len(stack)-1]
 			if !bytes.Equal(endName, top.fullName) {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			s.pos = endStart + gt + 1
 			s.popNS(top.nsMark)
@@ -879,7 +898,7 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 		}
 		p := s.pos + 1
 		if p >= n || !validFastXMLNameStart(data[p]) {
-			return nil, false, false, nil
+			return nil, false, 0, false, nil
 		}
 		nameStart := p
 		colon := -1
@@ -890,16 +909,16 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 			}
 			if c == ':' {
 				if colon >= 0 {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 				colon = p
 			} else if c == '<' || c == '"' || c == '\'' || c == '=' || c < 0x20 {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			p++
 		}
 		if p == nameStart || p >= n {
-			return nil, false, false, nil
+			return nil, false, 0, false, nil
 		}
 		fullName := data[nameStart:p]
 		var prefix, localBytes []byte
@@ -907,7 +926,7 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 			prefix = data[nameStart:colon]
 			localBytes = data[colon+1 : p]
 			if len(prefix) == 0 || len(localBytes) == 0 || !validFastXMLNameStart(localBytes[0]) {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 		} else {
 			localBytes = fullName
@@ -924,7 +943,7 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 				p++
 			}
 			if p >= n {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			if data[p] == '>' {
 				p++
@@ -932,17 +951,17 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 			}
 			if data[p] == '/' {
 				if p+1 >= n || data[p+1] != '>' {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 				selfEnd = true
 				p += 2
 				break
 			}
 			if needSpace && p == wsStart {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			if !validFastXMLNameStart(data[p]) {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			aStart := p
 			aColon := -1
@@ -953,11 +972,11 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 				}
 				if c == ':' {
 					if aColon >= 0 {
-						return nil, false, false, nil
+						return nil, false, 0, false, nil
 					}
 					aColon = p
 				} else if c == '<' || c == '"' || c == '\'' || c < 0x20 {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 				p++
 			}
@@ -966,14 +985,14 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 				p++
 			}
 			if aEnd == aStart || p >= n || data[p] != '=' {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			p++
 			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
 				p++
 			}
 			if p >= n || (data[p] != '"' && data[p] != '\'') {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			quote := data[p]
 			p++
@@ -982,7 +1001,7 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 			for p < n && data[p] != quote {
 				b := data[p]
 				if b == '<' || b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 				if b == '&' {
 					hasAmp = true
@@ -990,18 +1009,18 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 				p++
 			}
 			if p >= n {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			val := data[vStart:p]
 			p++
 			needSpace = true
 			fullAttr := data[aStart:aEnd]
 			if seenCount >= len(seenAttrs) {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			for i := 0; i < seenCount; i++ {
 				if bytes.Equal(seenAttrs[i], fullAttr) {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 			}
 			seenAttrs[seenCount] = fullAttr
@@ -1010,22 +1029,22 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 				aPrefix := data[aStart:aColon]
 				aLocal := data[aColon+1 : aEnd]
 				if len(aPrefix) == 0 || len(aLocal) == 0 || !validFastXMLNameStart(aLocal[0]) {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 				if len(aPrefix) == 5 && string(aPrefix) == "xmlns" {
 					uri, ok := decodeXMLAttrValue(val)
 					if !ok {
-						return nil, false, false, nil
+						return nil, false, 0, false, nil
 					}
 					s.ns = append(s.ns, fastXMLNSBinding{prefix: string(aLocal), uri: uri})
 					continue
 				}
 				if len(aPrefix) != 3 || aPrefix[0] != 'x' || aPrefix[1] != 'm' || aPrefix[2] != 'l' {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 				if hasAmp {
 					if _, ok := decodeXMLAttrValue(val); !ok {
-						return nil, false, false, nil
+						return nil, false, 0, false, nil
 					}
 				}
 				continue
@@ -1034,7 +1053,7 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 			if len(aLocal) == 5 && string(aLocal) == "xmlns" {
 				uri, ok := decodeXMLAttrValue(val)
 				if !ok {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 				s.ns = append(s.ns, fastXMLNSBinding{prefix: "", uri: uri})
 				continue
@@ -1049,50 +1068,63 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 			case "ImageMask":
 				maskRaw = val
 				hasMask = true
+			case "DrawParam":
+				flags |= safetyFlagHasDrawParam
+				if hasAmp {
+					if _, ok := decodeXMLAttrValue(val); !ok {
+						return nil, false, 0, false, nil
+					}
+				}
 			default:
 				if hasAmp {
 					if _, ok := decodeXMLAttrValue(val); !ok {
-						return nil, false, false, nil
+						return nil, false, 0, false, nil
 					}
 				}
 			}
 		}
 		space, bound := s.lookupNS(prefix)
 		if !bound {
-			return nil, false, false, nil
+			return nil, false, 0, false, nil
 		}
 		s.pos = p
 		if len(stack) == 0 && seen {
-			return nil, false, true, nil
+			return nil, false, 0, true, nil
 		}
 		seen = true
 		if len(stack) != 0 && classifyOFDNamespace(space) == ofdXMLUnknown && space != stack[len(stack)-1].space {
-			return nil, false, true, nil
+			return nil, false, 0, true, nil
 		}
 		local := ""
-		if len(localBytes) == 9 && string(localBytes) == "Extension" {
+		switch string(localBytes) {
+		case "Extension":
 			local = "Extension"
-		} else if len(localBytes) == 4 && string(localBytes) == "Data" {
+		case "Data":
 			local = "Data"
+		case "ImageObject", "CompositeObject":
+			flags |= safetyFlagHasImageLike
+		case "Pattern":
+			flags |= safetyFlagHasImageLike | safetyFlagHasPattern
 		}
 		if len(stack) != 0 && stack[len(stack)-1].local == "Extension" && local == "Data" {
 			if !selfEnd && !s.skipElement(fullName) {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			s.popNS(nsMark)
 			continue
 		}
 		if hasMask {
+			flags |= safetyFlagHasImageLike
 			mv, ok := decodeXMLAttrValue(maskRaw)
 			if !ok {
-				return nil, false, false, nil
+				return nil, false, 0, false, nil
 			}
 			masks = append(masks, editorResourceID(mv))
 			resID := ""
 			if hasRes {
 				rv, ok := decodeXMLAttrValue(resRaw)
 				if !ok {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 				resID = editorResourceID(rv)
 			}
@@ -1100,7 +1132,7 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 			if hasSub {
 				sv, ok := decodeXMLAttrValue(subRaw)
 				if !ok {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 				if subID := editorResourceID(sv); subID != "" {
 					masks = append(masks, subID)
@@ -1109,12 +1141,12 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 		} else {
 			if hasRes && bytes.IndexByte(resRaw, '&') >= 0 {
 				if _, ok := decodeXMLAttrValue(resRaw); !ok {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 			}
 			if hasSub && bytes.IndexByte(subRaw, '&') >= 0 {
 				if _, ok := decodeXMLAttrValue(subRaw); !ok {
-					return nil, false, false, nil
+					return nil, false, 0, false, nil
 				}
 			}
 		}
@@ -1945,6 +1977,14 @@ func (w *zipParallelWriter) workerLoop() {
 func (w *zipParallelWriter) prepareEntry(entry *zipPreparedEntry, deflater *gfxgo.FlateWriter, buffer []byte) {
 	if entry.file != nil {
 		file := entry.file
+		if isCompressedTIFFFile(file) {
+			if file.UncompressedSize64 < file.CompressedSize64 {
+				entry.kind = zipPreparedStoreFile
+			} else {
+				entry.kind = zipPreparedRawFile
+			}
+			return
+		}
 		limit := min(file.CompressedSize64, file.UncompressedSize64)
 		compressed, buf, err := compressOutputFileWithDeflater(w.ctx, deflater, file, buffer, int(limit))
 		if err != nil {
@@ -2272,7 +2312,7 @@ func (w *zipParallelWriter) submitFile(file *zip.File) error {
 		w.pushRing(&zipPreparedEntry{kind: zipPreparedRawFile, header: header, file: file})
 		return nil
 	}
-	if isPrecompressedOutputExt(file.Name) || isCompressedTIFFFile(file) {
+	if isPrecompressedOutputExt(file.Name) {
 		kind := zipPreparedRawFile
 		if file.UncompressedSize64 < file.CompressedSize64 {
 			kind = zipPreparedStoreFile
@@ -2371,18 +2411,26 @@ func (e *zipPreparedEntry) release() {
 // 入参: ctx 取消上下文, images 图片资源
 // 返回: map[string]bool 只能无损处理的资源路径, bool 是否可分析尺寸, error 读取或取消错误
 func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo) (map[string]bool, bool, error) {
+	paths, safe, _, err := r.compressionImageSafetyWithPages(ctx, images)
+	return paths, safe, err
+}
+
+// compressionImageSafetyWithPages 在安全检查同时记录含图/底纹/复合对象的结构文件集合以跳过纯文本页分析
+// 入参: ctx 取消上下文, images 图片资源
+// 返回: map[string]bool 只能无损处理的资源路径, bool 是否可分析尺寸, map[string]bool 含图/底纹/复合对象文件集合, error 读取或取消错误
+func (r *Reader) compressionImageSafetyWithPages(ctx context.Context, images []ImageInfo) (map[string]bool, bool, map[string]bool, error) {
 	names := make(map[string]bool)
 	safe := true
 	structured := len(r.ofd.DocBody) != 0
 	if structured {
 		entry, err := r.DocumentRootContext(ctx)
 		if err != nil {
-			return nil, false, err
+			return nil, false, nil, err
 		}
 		dependencies, structures, err := r.versionDependencies(ctx, entry, nil, nil)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, false, ctx.Err()
+				return nil, false, nil, ctx.Err()
 			}
 			safe = false
 		}
@@ -2403,24 +2451,26 @@ func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo)
 		}
 	}
 	masks := make(map[string]bool)
+	fileFlags := make(map[string]uint8, len(names))
+	docHasPattern := false
 	for _, name := range slices.Sorted(maps.Keys(names)) {
 		if !safe {
 			break
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, false, err
+			return nil, false, nil, err
 		}
 		if strings.HasSuffix(name, "/") {
 			continue
 		}
 		data, release, readErr := r.readFileViewPooledContext(ctx, name)
 		if readErr != nil {
-			return nil, false, readErr
+			return nil, false, nil, readErr
 		}
-		fastMasks, fastSafe, handled, fastErr := scanCompressionImageSafetyFast(ctx, data, name, structured)
+		fastMasks, fastSafe, fastFlags, handled, fastErr := scanCompressionImageSafetyDetail(ctx, data, name, structured)
 		release()
 		if fastErr != nil {
-			return nil, false, fastErr
+			return nil, false, nil, fastErr
 		}
 		if handled {
 			if !fastSafe {
@@ -2430,17 +2480,24 @@ func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo)
 			for _, id := range fastMasks {
 				masks[id] = true
 			}
+			if fastFlags != 0 {
+				fileFlags[cleanPackagePath(name)] = fastFlags
+				if fastFlags&safetyFlagHasPattern != 0 {
+					docHasPattern = true
+				}
+			}
 			continue
 		}
 		input, err := r.openFile(name)
 		if err != nil {
-			return nil, false, err
+			return nil, false, nil, err
 		}
 		buffer := bufio.NewReader(imageInput{ReadCloser: input, ctx: ctx})
 		found, err := editorXMLPrefix(buffer)
 		if err != nil || !found && (structured || strings.EqualFold(path.Ext(name), ".xml")) {
 			safe = false
 		}
+		var slowFlags uint8
 		if safe && found {
 			decoder := xml.NewDecoder(buffer)
 			var stack []xml.Name
@@ -2472,6 +2529,12 @@ func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo)
 						}
 						break
 					}
+					switch element.Name.Local {
+					case "ImageObject", "CompositeObject":
+						slowFlags |= safetyFlagHasImageLike
+					case "Pattern":
+						slowFlags |= safetyFlagHasImageLike | safetyFlagHasPattern
+					}
 					stack = append(stack, element.Name)
 					resource, substitution, masked := "", "", false
 					for _, attr := range element.Attr {
@@ -2487,6 +2550,10 @@ func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo)
 						if attr.Name.Local == "ImageMask" {
 							masks[editorResourceID(attr.Value)] = true
 							masked = true
+							slowFlags |= safetyFlagHasImageLike
+						}
+						if attr.Name.Local == "DrawParam" {
+							slowFlags |= safetyFlagHasDrawParam
 						}
 					}
 					if masked {
@@ -2513,6 +2580,12 @@ func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo)
 		if !safe {
 			break
 		}
+		if slowFlags != 0 {
+			fileFlags[cleanPackagePath(name)] = slowFlags
+			if slowFlags&safetyFlagHasPattern != 0 {
+				docHasPattern = true
+			}
+		}
 	}
 	paths := make(map[string]bool)
 	for _, img := range images {
@@ -2520,7 +2593,16 @@ func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo)
 			paths[cleanPackagePath(img.Location)] = true
 		}
 	}
-	return paths, safe, ctx.Err()
+	var activeFiles map[string]bool
+	if safe && structured {
+		activeFiles = make(map[string]bool, len(fileFlags))
+		for file, flags := range fileFlags {
+			if flags&safetyFlagHasImageLike != 0 || docHasPattern && flags&safetyFlagHasDrawParam != 0 {
+				activeFiles[file] = true
+			}
+		}
+	}
+	return paths, safe, activeFiles, ctx.Err()
 }
 
 // signatureReferenceFiles 收集包内活动签名列表及版本独立签名列表中全部签名文件、签名值、印章及Reference保护集路径
@@ -3142,8 +3224,8 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 					if child == nil {
 						continue
 					}
-					var value string
-					if err := xml.Unmarshal(data[child.start:child.end], &value); err != nil {
+					value, err := decodeEditorXMLElementText(data, child)
+					if err != nil {
 						return protectedDocs, nil, true, nil
 					}
 					target := editorResourceLocation(clean, baseLoc, value)

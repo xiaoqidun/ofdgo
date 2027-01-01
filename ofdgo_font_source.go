@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -875,10 +875,15 @@ func (r *Renderer) resolveEmbeddedFontCached(ctx context.Context, definition *Fo
 	return data, digest, face, nil
 }
 
-// fontSourceMatch 匹配可被当前字体后端解析的来源
+// fontSourceMatch 匹配可被当前字体后端解析的来源，内置后端磁盘字体走表级懒加载免整文件读盘
 // 入参: backend 字体后端, fontID 字体ID, definition 字体定义, exact 是否禁止无关回退
 // 返回: fontSource 字体来源, FontMetrics 独立字体度量
 func (r *Renderer) fontSourceMatch(backend FontBackend, fontID string, definition *Font, exact bool) (fontSource, FontMetrics) {
+	ctx := r.pageContext
+	if ctx == nil {
+		ctx = r.outputContext()
+	}
+	builtin := isBuiltinSFNTBackend(backend)
 	for _, source := range r.fontSources(fontID, definition) {
 		if exact && !source.exact {
 			continue
@@ -886,6 +891,11 @@ func (r *Renderer) fontSourceMatch(backend FontBackend, fontID string, definitio
 		key, ok := fontSourceCacheKey(source, definition)
 		if !ok {
 			continue
+		}
+		if builtin && key.kind == fontSourceFile {
+			if sfnt, digest, err := basefont.OpenSFNTFileLazy(ctx, key.name, key.face); err == nil {
+				return source, newLazySFNTFontMetrics(sfnt, digest)
+			}
 		}
 		data, digest, err := r.readFontSourceKeyWithDigest(key)
 		if err != nil {

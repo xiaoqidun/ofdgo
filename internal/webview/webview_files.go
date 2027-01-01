@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@
 package webview
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -38,13 +39,24 @@ import (
 	basefile "github.com/xiaoqidun/ofdgo/internal/base/file"
 )
 
-// 独占预留重名尝试上限、遗留临时目录清理阈值及专属目录标识
+// 独占预留重名尝试上限、遗留临时目录清理阈值、专属目录标识及只读句柄池与流式写盘预算
 const (
-	maxReserveAttempts = 10000
-	staleTempDirAge    = 24 * time.Hour
-	tempDirPrefix      = "ofdgo-webview-"
-	tempDirLockName    = ".lock"
+	maxReserveAttempts     = 10000
+	staleTempDirAge        = 24 * time.Hour
+	tempDirPrefix          = "ofdgo-webview-"
+	tempDirLockName        = ".lock"
+	readFilePoolMaxEntries = 24
+	readFilePoolIdleTTL    = 20 * time.Second
+	readFilePoolMaxAge     = 30 * time.Second
+	dirStreamWriteBufBytes = 256 << 10
 )
+
+// fontFileInput 描述批量注册系统字体元数据的单条文件信息
+type fontFileInput struct {
+	path    string
+	size    int64
+	modTime int64
+}
 
 // fontFileMeta 保存按需读取系统字体的轻量路径元数据，避免启动即常驻大量文件授权条目
 type fontFileMeta struct {
@@ -52,6 +64,57 @@ type fontFileMeta struct {
 	name    string
 	size    int64
 	modTime int64
+}
+
+// readPoolEntry 保存只读句柄LRU池中的单个打开文件节点及并发引用计数
+type readPoolEntry struct {
+	key      string
+	path     string
+	file     *os.File
+	size     int64
+	modTime  int64
+	refs     int
+	openedAt time.Time
+	lastUsed time.Time
+	evicted  bool
+	prev     *readPoolEntry
+	next     *readPoolEntry
+}
+
+// readFilePool 维护固定有界、带空闲TTL与写前同步逐出的只读文件句柄LRU缓存池
+type readFilePool struct {
+	mu         sync.Mutex
+	maxEntries int
+	idleTTL    time.Duration
+	maxAge     time.Duration
+	now        func() time.Time
+	onOpenHook func()
+	evictGen   uint64
+	entries    map[string]*readPoolEntry
+	head       *readPoolEntry
+	tail       *readPoolEntry
+	timer      *time.Timer
+	closed     bool
+}
+
+// dirStreamWriter 基于已授权目录句柄提供线程安全、防覆盖、原子落盘的流式目录写入能力
+type dirStreamWriter struct {
+	store   *fileStore
+	dirID   string
+	dirPath string
+	mu      sync.Mutex
+	used    map[string]struct{}
+}
+
+// dirStreamFileWriter 封装单个流式目录输出文件的临时缓冲写入、原子重命名提交与失败回滚
+type dirStreamFileWriter struct {
+	store      *fileStore
+	targetPath string
+	tmpPath    string
+	file       *os.File
+	bw         *bufio.Writer
+	size       int64
+	closed     bool
 }
 
 // fileEntry 保存窗口授权的文件或目录
@@ -94,10 +157,13 @@ type fileStore struct {
 	mu            sync.Mutex
 	entries       map[string]*fileEntry
 	fontFiles     map[string]fontFileMeta
+	fontIDPrefix  string
+	fontSeq       uint64
 	pathIndex     map[string]string
 	children      map[string]map[string]struct{}
 	holders       map[string]*fileHolder
 	writers       map[string]*fileWriter
+	readPool      *readFilePool
 	temporary     string
 	lockFile      *os.File
 	cleanupCancel context.CancelFunc
@@ -109,6 +175,7 @@ type fileStore struct {
 type fileWriter struct {
 	id      string
 	entryID string
+	path    string
 	store   *fileStore
 	output  ofdgo.WriteTransaction
 }
@@ -146,7 +213,77 @@ func newFileStore() (*fileStore, error) {
 		defer close(cleanupDone)
 		cleanupStaleTempDirsContext(cleanupCtx, filepath.Dir(dir), dir, time.Now(), staleTempDirAge)
 	}()
-	return &fileStore{entries: make(map[string]*fileEntry), fontFiles: make(map[string]fontFileMeta), pathIndex: make(map[string]string), children: make(map[string]map[string]struct{}), holders: make(map[string]*fileHolder), writers: make(map[string]*fileWriter), temporary: dir, lockFile: lock, cleanupCancel: cleanupCancel, cleanupDone: cleanupDone}, nil
+	return &fileStore{entries: make(map[string]*fileEntry), fontFiles: make(map[string]fontFileMeta), fontIDPrefix: rand.Text(), pathIndex: make(map[string]string), children: make(map[string]map[string]struct{}), holders: make(map[string]*fileHolder), writers: make(map[string]*fileWriter), readPool: newReadFilePool(readFilePoolMaxEntries, readFilePoolIdleTTL), temporary: dir, lockFile: lock, cleanupCancel: cleanupCancel, cleanupDone: cleanupDone}, nil
+}
+
+// newReadFilePool 创建固定有界且带空闲TTL淘汰的只读文件句柄LRU池
+// 入参: maxEntries 最大缓存句柄数, idleTTL 空闲句柄过期时间
+// 返回: *readFilePool 只读句柄缓存池
+func newReadFilePool(maxEntries int, idleTTL time.Duration) *readFilePool {
+	if maxEntries <= 0 {
+		maxEntries = readFilePoolMaxEntries
+	}
+	if idleTTL <= 0 {
+		idleTTL = readFilePoolIdleTTL
+	}
+	return &readFilePool{
+		maxEntries: maxEntries,
+		idleTTL:    idleTTL,
+		maxAge:     readFilePoolMaxAge,
+		now:        time.Now,
+		entries:    make(map[string]*readPoolEntry, maxEntries),
+	}
+}
+
+// isWindowsReservedName 判断不含扩展名的文件主干是否为Windows保留设备名
+// 入参: base 文件主干名
+// 返回: bool 是否为Windows保留设备名
+func isWindowsReservedName(base string) bool {
+	upper := strings.ToUpper(base)
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(upper) == 4 && (strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT")) {
+		return upper[3] >= '1' && upper[3] <= '9'
+	}
+	return false
+}
+
+// sanitizeDirFileName 清洗输出相对文件名为单层安全基础名与扩展名，防路径穿越及非法字符
+// 入参: relName 原始文件名
+// 返回: string 安全主干名, string 含点扩展名（无扩展名时为空串）
+func sanitizeDirFileName(relName string) (string, string) {
+	trimmed := strings.TrimSpace(relName)
+	trimmed = strings.ReplaceAll(trimmed, "\\", "/")
+	if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
+		trimmed = trimmed[idx+1:]
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for _, r := range trimmed {
+		if r < 0x20 || strings.ContainsRune(`/\:*?"<>|`, r) {
+			b.WriteByte('_')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimRight(strings.TrimSpace(b.String()), ". ")
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return "output", ""
+	}
+	ext := filepath.Ext(cleaned)
+	if ext == "." {
+		ext = ""
+	}
+	base := strings.TrimRight(strings.TrimSuffix(cleaned, ext), ". ")
+	if base == "" || base == "." || base == ".." {
+		base = "output"
+	}
+	if isWindowsReservedName(base) {
+		base += "_"
+	}
+	return base, ext
 }
 
 // dirLatestModTimeContext 递归统计目录自身及全部子项的最新修改时间并响应Context取消
@@ -364,18 +501,85 @@ func (s *fileStore) add(name string, directory, writable bool) (map[string]any, 
 // 入参: name 字体文件路径, size 文件大小, modTime 修改时间毫秒戳
 // 返回: map[string]any 文件描述, error 登记错误
 func (s *fileStore) addFont(name string, size, modTime int64) (map[string]any, error) {
+	list, err := s.addFontsBatch([]fontFileInput{{path: name, size: size, modTime: modTime}})
+	if err != nil {
+		return nil, err
+	}
+	return list[0], nil
+}
+
+// addFontsBatch 单次加锁并用前缀递增序列标识批量登记系统字体元数据，避免数百次随机熵与加锁开销
+// 入参: items 待登记字体文件元信息列表
+// 返回: []map[string]any 与入参等长的原生文件描述切片, error 登记错误
+func (s *fileStore) addFontsBatch(items []fontFileInput) ([]map[string]any, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, os.ErrClosed
 	}
 	if s.fontFiles == nil {
-		s.fontFiles = make(map[string]fontFileMeta)
+		s.fontFiles = make(map[string]fontFileMeta, len(items))
 	}
-	id := rand.Text()
-	base := filepath.Base(name)
-	s.fontFiles[id] = fontFileMeta{path: name, name: base, size: size, modTime: modTime}
-	return map[string]any{"nativeFile": id, "name": base, "size": size, "lastModified": modTime, "url": "/__native/data/" + id}, nil
+	if s.fontIDPrefix == "" {
+		s.fontIDPrefix = rand.Text()
+	}
+	out := make([]map[string]any, len(items))
+	for i, item := range items {
+		s.fontSeq++
+		id := "font-" + s.fontIDPrefix + "-" + strconv.FormatUint(s.fontSeq, 36)
+		base := filepath.Base(item.path)
+		s.fontFiles[id] = fontFileMeta{path: item.path, name: base, size: item.size, modTime: item.modTime}
+		out[i] = map[string]any{"nativeFile": id, "name": base, "size": item.size, "lastModified": item.modTime, "url": "/__native/data/" + id}
+	}
+	return out, nil
+}
+
+// evictReadPoolPath 按规范化路径同步逐出只读句柄池中的对应缓存句柄
+// 入参: path 目标文件路径
+func (s *fileStore) evictReadPoolPath(path string) {
+	if s == nil || s.readPool == nil || path == "" {
+		return
+	}
+	s.readPool.evictPath(path)
+}
+
+// evictReadPoolPrefix 按目录前缀同步逐出只读句柄池中的整个子树句柄
+// 入参: dirPath 目标目录路径
+func (s *fileStore) evictReadPoolPrefix(dirPath string) {
+	if s == nil || s.readPool == nil || dirPath == "" {
+		return
+	}
+	s.readPool.evictPrefix(dirPath)
+}
+
+// openDirStreamWriter 校验托管目录句柄授权并返回线程安全的受控流式目录写入器，严禁接受未授权任意路径
+// 入参: dirID 托管目录句柄标识
+// 返回: *dirStreamWriter 受控流式目录写入器, error 授权校验错误
+func (s *fileStore) openDirStreamWriter(dirID string) (*dirStreamWriter, error) {
+	if s == nil || dirID == "" {
+		return nil, fmt.Errorf("目录授权无效")
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, os.ErrClosed
+	}
+	entry := s.entries[dirID]
+	if entry == nil || !entry.directory || entry.retired || entry.removing || entry.path == "" {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("目录授权无效")
+	}
+	dirPath := entry.path
+	s.mu.Unlock()
+	return &dirStreamWriter{
+		store:   s,
+		dirID:   dirID,
+		dirPath: dirPath,
+		used:    make(map[string]struct{}),
+	}, nil
 }
 
 // addDrop 登记拖放文件及读取快照，失败时撤销本次授权
@@ -440,13 +644,20 @@ func (s *fileStore) discardDrop(id string) {
 	var files []*os.File
 	var stops []func() bool
 	var path string
+	var evictPaths []string
 	s.mu.Lock()
 	entry := s.entries[id]
 	if entry == nil || entry.dropHandle == "" || entry.retired {
 		s.mu.Unlock()
 		return
 	}
+	if entry.path != "" {
+		evictPaths = append(evictPaths, entry.path)
+	}
 	if drop := s.entries[entry.dropHandle]; drop != nil {
+		if drop.path != "" {
+			evictPaths = append(evictPaths, drop.path)
+		}
 		f, _, stop := s.retireEntry(drop)
 		if f != nil {
 			files = append(files, f)
@@ -469,6 +680,9 @@ func (s *fileStore) discardDrop(id string) {
 	}
 	for _, f := range files {
 		_ = f.Close()
+	}
+	for _, ep := range evictPaths {
+		s.evictReadPoolPath(ep)
 	}
 	if path != "" {
 		_ = os.Remove(path)
@@ -824,11 +1038,15 @@ func (s *fileStore) closeHolder(holder string) error {
 	delete(s.holders, holder)
 	var files []*os.File
 	var paths []string
+	var evictPaths []string
 	var pack *packFileSlot
 	if state != nil {
 		pack = state.pack
 		state.pack = nil
 		for _, entry := range state.entries {
+			if entry.path != "" {
+				evictPaths = append(evictPaths, entry.path)
+			}
 			entry.readers--
 			file, path := s.collectIdleEntry(entry)
 			if file != nil {
@@ -847,13 +1065,16 @@ func (s *fileStore) closeHolder(holder string) error {
 	for _, file := range files {
 		err = errors.Join(err, file.Close())
 	}
+	for _, ep := range evictPaths {
+		s.evictReadPoolPath(ep)
+	}
 	for _, path := range paths {
 		_ = os.Remove(path)
 	}
 	return err
 }
 
-// acquire 获取单次文件读取引用及释放函数
+// acquire 获取单次文件读取引用及释放函数，只读常规文件走有界只读句柄LRU池复用
 // 入参: id 授权标识
 // 返回: io.ReaderAt 随机读取器, int64 文件大小, func() error 释放函数, error 读取错误
 func (s *fileStore) acquire(id string) (io.ReaderAt, int64, func() error, error) {
@@ -862,18 +1083,40 @@ func (s *fileStore) acquire(id string) (io.ReaderAt, int64, func() error, error)
 		s.mu.Unlock()
 		return nil, 0, nil, os.ErrClosed
 	}
-	if s.entries[id] == nil {
+	entry := s.entries[id]
+	if entry == nil {
 		if meta, ok := s.fontFiles[id]; ok {
+			pool := s.readPool
 			s.mu.Unlock()
+			if pool != nil {
+				return pool.acquire(meta.path)
+			}
 			file, info, err := openFontFile(meta)
 			if err != nil {
 				return nil, 0, nil, err
 			}
 			return file, info.Size(), file.Close, nil
 		}
+		s.mu.Unlock()
+		return nil, 0, nil, fmt.Errorf("文件授权无效")
+	}
+	if entry.directory || entry.retired || entry.removing {
+		s.mu.Unlock()
+		return nil, 0, nil, fmt.Errorf("文件授权无效")
+	}
+	if entry.data != nil {
+		data := entry.data
+		s.mu.Unlock()
+		return bytes.NewReader(data), int64(len(data)), func() error { return nil }, nil
+	}
+	if entry.file == nil && !entry.temporary && entry.path != "" && s.readPool != nil {
+		path := entry.path
+		pool := s.readPool
+		s.mu.Unlock()
+		return pool.acquire(path)
 	}
 	s.mu.Unlock()
-	entry, file, data, size, err := s.openEntry(id)
+	opened, file, data, size, err := s.openEntry(id)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -883,7 +1126,7 @@ func (s *fileStore) acquire(id string) (io.ReaderAt, int64, func() error, error)
 	var once sync.Once
 	var closeErr error
 	return file, size, func() error {
-		once.Do(func() { closeErr = s.releaseEntry(entry) })
+		once.Do(func() { closeErr = s.releaseEntry(opened) })
 		return closeErr
 	}, nil
 }
@@ -1196,9 +1439,13 @@ func (s *fileStore) resource(id string) (io.ReaderAt, int64, func() error, error
 	entry := s.entries[id]
 	if entry == nil || entry.directory || entry.retired || entry.removing {
 		meta, ok := s.fontFiles[id]
+		pool := s.readPool
 		s.mu.Unlock()
 		if !ok {
 			return nil, 0, nil, os.ErrNotExist
+		}
+		if pool != nil {
+			return pool.acquire(meta.path)
 		}
 		file, info, err := openFontFile(meta)
 		if err != nil {
@@ -1242,7 +1489,12 @@ func (s *fileStore) resource(id string) (io.ReaderAt, int64, func() error, error
 		}, nil
 	}
 	path := entry.path
+	temporary := entry.temporary
+	pool := s.readPool
 	s.mu.Unlock()
+	if !temporary && pool != nil {
+		return pool.acquire(path)
+	}
 	file, err := basefile.Open(path)
 	if err != nil {
 		return nil, 0, nil, err
@@ -1274,6 +1526,7 @@ func (s *fileStore) release(id string) {
 		return
 	}
 	if entry.directory {
+		dirPath := entry.path
 		s.retireTree(entry, &files, &stops)
 		s.mu.Unlock()
 		for _, stop := range stops {
@@ -1282,8 +1535,10 @@ func (s *fileStore) release(id string) {
 		for _, file := range files {
 			_ = file.Close()
 		}
+		s.evictReadPoolPrefix(dirPath)
 		return
 	}
+	entryPath := entry.path
 	file, path, stop := s.retireEntry(entry)
 	s.mu.Unlock()
 	if stop != nil {
@@ -1292,6 +1547,7 @@ func (s *fileStore) release(id string) {
 	if file != nil {
 		_ = file.Close()
 	}
+	s.evictReadPoolPath(entryPath)
 	if path != "" {
 		_ = os.Remove(path)
 	}
@@ -1305,9 +1561,13 @@ func (s *fileStore) discardEntries(ids []string) {
 	}
 	var files []*os.File
 	var stops []func() bool
+	var evictPaths []string
 	s.mu.Lock()
 	for _, id := range ids {
 		if entry := s.entries[id]; entry != nil && !entry.retired {
+			if entry.path != "" {
+				evictPaths = append(evictPaths, entry.path)
+			}
 			file, _, stop := s.retireEntry(entry)
 			if file != nil {
 				files = append(files, file)
@@ -1323,6 +1583,9 @@ func (s *fileStore) discardEntries(ids []string) {
 	}
 	for _, file := range files {
 		_ = file.Close()
+	}
+	for _, ep := range evictPaths {
+		s.evictReadPoolPath(ep)
 	}
 }
 
@@ -1398,6 +1661,7 @@ func (s *fileStore) removeTempDirectory(id string) error {
 	for _, file := range files {
 		_ = file.Close()
 	}
+	s.evictReadPoolPrefix(targetPath)
 	return os.RemoveAll(targetPath)
 }
 
@@ -1603,6 +1867,7 @@ func (s *fileStore) begin(ctx context.Context, id string) (*fileWriter, error) {
 	path := entry.path
 	target := entry.saveTarget
 	s.mu.Unlock()
+	s.evictReadPoolPath(path)
 	if target == nil {
 		if linfo, lerr := os.Lstat(path); lerr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
 			return nil, &guigo.BridgeError{Name: "NotAllowedError", Message: "不支持直接覆盖符号链接，请另存为"}
@@ -1632,7 +1897,7 @@ func (s *fileStore) begin(ctx context.Context, id string) (*fileWriter, error) {
 	if current.saveTarget == nil {
 		current.saveTarget = target
 	}
-	writer := &fileWriter{id: rand.Text(), entryID: id, store: s, output: output}
+	writer := &fileWriter{id: rand.Text(), entryID: id, path: path, store: s, output: output}
 	s.writers[writer.id] = writer
 	s.mu.Unlock()
 	return writer, nil
@@ -1750,6 +2015,12 @@ func (s *fileStore) discardChild(childID string, created bool) {
 		_ = file.Close()
 	}
 	if removeParentPath != "" && removeName != "" {
+		target := filepath.Join(removeParentPath, removeName)
+		if removeDir {
+			s.evictReadPoolPrefix(target)
+		} else {
+			s.evictReadPoolPath(target)
+		}
 		if root, err := os.OpenRoot(removeParentPath); err == nil {
 			if removeDir {
 				_ = root.RemoveAll(removeName)
@@ -1794,6 +2065,11 @@ func (s *fileStore) remove(id, name string, recursive bool) error {
 	s.mu.Unlock()
 	for _, file := range files {
 		_ = file.Close()
+	}
+	if recursive {
+		s.evictReadPoolPrefix(target)
+	} else {
+		s.evictReadPoolPath(target)
 	}
 	root, err := os.OpenRoot(parentPath)
 	if err != nil {
@@ -1947,6 +2223,7 @@ func (s *fileStore) close() error {
 	lockFile := s.lockFile
 	cleanupCancel := s.cleanupCancel
 	cleanupDone := s.cleanupDone
+	pool := s.readPool
 	s.lockFile = nil
 	s.cleanupCancel = nil
 	s.cleanupDone = nil
@@ -1958,6 +2235,9 @@ func (s *fileStore) close() error {
 		<-cleanupDone
 	}
 	var err error
+	if pool != nil {
+		err = errors.Join(err, pool.close())
+	}
 	for _, writer := range writers {
 		err = errors.Join(err, writer.Abort())
 	}
@@ -1982,13 +2262,15 @@ func (w *fileWriter) Write(data []byte) (int, error) {
 	return n, saveError(err)
 }
 
-// Close 同步并替换目标文件
+// Close 同步并替换目标文件，提交前后同步逐出只读句柄池防Windows文件锁与脏缓存
 // 返回: error 提交错误
 func (w *fileWriter) Close() error {
 	defer w.release()
+	w.store.evictReadPoolPath(w.path)
 	if err := w.output.Commit(); err != nil {
 		return saveError(errors.Join(err, w.output.Abort()))
 	}
+	w.store.evictReadPoolPath(w.path)
 	return nil
 }
 
@@ -2050,4 +2332,594 @@ func (p *packFileSlot) close() error {
 // 返回: int 读取字节数, error 读取错误
 func (r packSlotReader) ReadAt(data []byte, offset int64) (int, error) {
 	return r.slot.readAt(r.id, data, offset)
+}
+
+// nowTime 返回当前时间戳，支持测试注入虚拟时钟
+// 返回: time.Time 当前时间
+func (p *readFilePool) nowTime() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+// pushFrontLocked 将节点插入LRU链表表头，调用方持有mu
+// 入参: entry 待插入节点
+func (p *readFilePool) pushFrontLocked(entry *readPoolEntry) {
+	entry.prev = nil
+	entry.next = p.head
+	if p.head != nil {
+		p.head.prev = entry
+	} else {
+		p.tail = entry
+	}
+	p.head = entry
+}
+
+// removeNodeLocked 将节点从LRU链表摘除，调用方持有mu
+// 入参: entry 待摘除节点
+func (p *readFilePool) removeNodeLocked(entry *readPoolEntry) {
+	if entry.prev != nil {
+		entry.prev.next = entry.next
+	} else if p.head == entry {
+		p.head = entry.next
+	}
+	if entry.next != nil {
+		entry.next.prev = entry.prev
+	} else if p.tail == entry {
+		p.tail = entry.prev
+	}
+	entry.prev = nil
+	entry.next = nil
+}
+
+// moveToFrontLocked 将已入链节点移至表头，调用方持有mu
+// 入参: entry 目标节点
+func (p *readFilePool) moveToFrontLocked(entry *readPoolEntry) {
+	if p.head == entry {
+		return
+	}
+	p.removeNodeLocked(entry)
+	p.pushFrontLocked(entry)
+}
+
+// isExpiredLocked 判断空闲条目是否达到空闲TTL或绝对存活上限，调用方持有mu
+// 入参: entry 句柄节点, now 当前时间
+// 返回: bool 是否已过期
+func (p *readFilePool) isExpiredLocked(entry *readPoolEntry, now time.Time) bool {
+	if p.idleTTL > 0 && now.Sub(entry.lastUsed) >= p.idleTTL {
+		return true
+	}
+	if p.maxAge > 0 && !entry.openedAt.IsZero() && now.Sub(entry.openedAt) >= p.maxAge {
+		return true
+	}
+	return false
+}
+
+// expireAtLocked 计算空闲条目的最早到期时刻，调用方持有mu
+// 入参: entry 句柄节点
+// 返回: time.Time 最早到期时间，零值表示不自动过期
+func (p *readFilePool) expireAtLocked(entry *readPoolEntry) time.Time {
+	var deadline time.Time
+	if p.idleTTL > 0 {
+		deadline = entry.lastUsed.Add(p.idleTTL)
+	}
+	if p.maxAge > 0 && !entry.openedAt.IsZero() {
+		ageDeadline := entry.openedAt.Add(p.maxAge)
+		if deadline.IsZero() || ageDeadline.Before(deadline) {
+			deadline = ageDeadline
+		}
+	}
+	return deadline
+}
+
+// evictIdleLocked 清理全部超时空闲条目与超容量尾部空闲条目，收集待锁外关闭句柄，调用方持有mu
+// 入参: now 当前时间
+// 返回: []*os.File 待锁外关闭的文件句柄列表
+func (p *readFilePool) evictIdleLocked(now time.Time) []*os.File {
+	var toClose []*os.File
+	for node := p.tail; node != nil; {
+		prev := node.prev
+		if node.refs == 0 && p.isExpiredLocked(node, now) {
+			delete(p.entries, node.key)
+			p.removeNodeLocked(node)
+			node.evicted = true
+			if node.file != nil {
+				toClose = append(toClose, node.file)
+				node.file = nil
+			}
+		}
+		node = prev
+	}
+	for len(p.entries) > p.maxEntries {
+		victim := p.tail
+		for victim != nil && victim.refs > 0 {
+			victim = victim.prev
+		}
+		if victim == nil {
+			break
+		}
+		delete(p.entries, victim.key)
+		p.removeNodeLocked(victim)
+		victim.evicted = true
+		if victim.file != nil {
+			toClose = append(toClose, victim.file)
+			victim.file = nil
+		}
+	}
+	return toClose
+}
+
+// scheduleTimerLocked 按最旧空闲条目的最早到期时间调度或停止后台清理定时器，调用方持有mu
+// 入参: now 当前时间
+func (p *readFilePool) scheduleTimerLocked(now time.Time) {
+	if p.closed || (p.idleTTL <= 0 && p.maxAge <= 0) {
+		if p.timer != nil {
+			p.timer.Stop()
+			p.timer = nil
+		}
+		return
+	}
+	var earliest time.Time
+	for node := p.tail; node != nil; node = node.prev {
+		if node.refs == 0 {
+			deadline := p.expireAtLocked(node)
+			if !deadline.IsZero() && (earliest.IsZero() || deadline.Before(earliest)) {
+				earliest = deadline
+			}
+		}
+	}
+	if earliest.IsZero() {
+		if p.timer != nil {
+			p.timer.Stop()
+			p.timer = nil
+		}
+		return
+	}
+	delay := earliest.Sub(now)
+	if delay < time.Millisecond {
+		delay = time.Millisecond
+	}
+	if p.timer == nil {
+		p.timer = time.AfterFunc(delay, p.cleanupExpired)
+		return
+	}
+	p.timer.Reset(delay)
+}
+
+// cleanupExpired 定期回收达到空闲TTL的池化只读句柄并重调度下一次清理
+func (p *readFilePool) cleanupExpired() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	now := p.nowTime()
+	toClose := p.evictIdleLocked(now)
+	p.scheduleTimerLocked(now)
+	p.mu.Unlock()
+	for _, f := range toClose {
+		_ = f.Close()
+	}
+}
+
+// acquire 从有界LRU池借用或锁外打开只读常规文件句柄，返回支持并发无锁ReadAt的句柄与幂等归还回调
+// 入参: path 目标文件路径
+// 返回: io.ReaderAt 只读随机读取器, int64 文件字节数, func() error 归还回调, error 打开或类型错误
+func (p *readFilePool) acquire(path string) (io.ReaderAt, int64, func() error, error) {
+	key := normalizePath(path)
+	now := p.nowTime()
+	var expiredClose []*os.File
+	var gen uint64
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, 0, nil, os.ErrClosed
+	}
+	if entry := p.entries[key]; entry != nil && !entry.evicted && entry.file != nil {
+		if entry.refs == 0 && p.isExpiredLocked(entry, now) {
+			delete(p.entries, key)
+			p.removeNodeLocked(entry)
+			entry.evicted = true
+			expiredClose = append(expiredClose, entry.file)
+			entry.file = nil
+		} else {
+			entry.refs++
+			entryFile, entrySize, entryModTime := entry.file, entry.size, entry.modTime
+			p.mu.Unlock()
+			if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() && st.Size() == entrySize && st.ModTime().UnixMilli() == entryModTime {
+				p.mu.Lock()
+				if !entry.evicted && !p.closed {
+					entry.lastUsed = now
+					p.moveToFrontLocked(entry)
+				}
+				p.mu.Unlock()
+				var once sync.Once
+				var relErr error
+				return entryFile, entrySize, func() error {
+					once.Do(func() { relErr = p.release(entry) })
+					return relErr
+				}, nil
+			}
+			p.mu.Lock()
+			if p.entries[key] == entry {
+				delete(p.entries, key)
+				p.removeNodeLocked(entry)
+				entry.evicted = true
+			}
+			p.mu.Unlock()
+			_ = p.release(entry)
+			p.mu.Lock()
+			if p.closed {
+				p.mu.Unlock()
+				return nil, 0, nil, os.ErrClosed
+			}
+		}
+	}
+	gen = p.evictGen
+	hook := p.onOpenHook
+	p.mu.Unlock()
+	for _, f := range expiredClose {
+		_ = f.Close()
+	}
+	if hook != nil {
+		hook()
+	}
+	file, err := basefile.Open(path)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, 0, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, 0, nil, fmt.Errorf("文件类型不匹配")
+	}
+	size := info.Size()
+	modTime := info.ModTime().UnixMilli()
+	now = p.nowTime()
+	var toClose []*os.File
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = file.Close()
+		return nil, 0, nil, os.ErrClosed
+	}
+	if p.evictGen != gen {
+		p.mu.Unlock()
+		var once sync.Once
+		var closeErr error
+		return file, size, func() error {
+			once.Do(func() { closeErr = file.Close() })
+			return closeErr
+		}, nil
+	}
+	if existing := p.entries[key]; existing != nil && !existing.evicted && existing.file != nil {
+		if (existing.refs == 0 && p.isExpiredLocked(existing, now)) || existing.size != size || existing.modTime != modTime {
+			delete(p.entries, key)
+			p.removeNodeLocked(existing)
+			existing.evicted = true
+			if existing.refs == 0 {
+				toClose = append(toClose, existing.file)
+				existing.file = nil
+			}
+		} else {
+			existing.refs++
+			existing.lastUsed = now
+			p.moveToFrontLocked(existing)
+			existingFile, existingSize := existing.file, existing.size
+			p.mu.Unlock()
+			_ = file.Close()
+			var once sync.Once
+			var relErr error
+			return existingFile, existingSize, func() error {
+				once.Do(func() { relErr = p.release(existing) })
+				return relErr
+			}, nil
+		}
+	}
+	entry := &readPoolEntry{
+		key:      key,
+		path:     path,
+		file:     file,
+		size:     size,
+		modTime:  modTime,
+		refs:     1,
+		openedAt: now,
+		lastUsed: now,
+	}
+	p.entries[key] = entry
+	p.pushFrontLocked(entry)
+	toClose = append(toClose, p.evictIdleLocked(now)...)
+	p.scheduleTimerLocked(now)
+	p.mu.Unlock()
+	for _, f := range toClose {
+		_ = f.Close()
+	}
+	var once sync.Once
+	var relErr error
+	return file, size, func() error {
+		once.Do(func() { relErr = p.release(entry) })
+		return relErr
+	}, nil
+}
+
+// release 递减只读句柄引用计数，若已逐出或关闭则立即关闭底层文件，否则触发容量与TTL维护
+// 入参: entry 句柄节点
+// 返回: error 关闭错误
+func (p *readFilePool) release(entry *readPoolEntry) error {
+	if entry == nil {
+		return nil
+	}
+	var toClose []*os.File
+	p.mu.Lock()
+	if entry.refs > 0 {
+		entry.refs--
+	}
+	now := p.nowTime()
+	entry.lastUsed = now
+	if entry.refs == 0 && (entry.evicted || p.closed) {
+		if entry.file != nil {
+			toClose = append(toClose, entry.file)
+			entry.file = nil
+		}
+	} else if !p.closed {
+		toClose = append(toClose, p.evictIdleLocked(now)...)
+		p.scheduleTimerLocked(now)
+	}
+	p.mu.Unlock()
+	var err error
+	for _, f := range toClose {
+		err = errors.Join(err, f.Close())
+	}
+	return err
+}
+
+// evictPath 同步逐出指定路径的池化只读句柄，无在途读取时立即关闭文件防止Windows文件占用锁死
+// 入参: path 目标文件路径
+func (p *readFilePool) evictPath(path string) {
+	if p == nil || path == "" {
+		return
+	}
+	key := normalizePath(path)
+	var closeFile *os.File
+	p.mu.Lock()
+	p.evictGen++
+	if entry := p.entries[key]; entry != nil {
+		delete(p.entries, key)
+		p.removeNodeLocked(entry)
+		entry.evicted = true
+		if entry.refs == 0 && entry.file != nil {
+			closeFile = entry.file
+			entry.file = nil
+		}
+		p.scheduleTimerLocked(p.nowTime())
+	}
+	p.mu.Unlock()
+	if closeFile != nil {
+		_ = closeFile.Close()
+	}
+}
+
+// evictPrefix 同步逐出指定目录路径及其全部子路径的池化只读句柄
+// 入参: dirPath 目标目录路径
+func (p *readFilePool) evictPrefix(dirPath string) {
+	if p == nil || dirPath == "" {
+		return
+	}
+	dirKey := normalizePath(dirPath)
+	prefix := dirKey
+	sep := string(filepath.Separator)
+	if !strings.HasSuffix(prefix, sep) {
+		prefix += sep
+	}
+	var toClose []*os.File
+	p.mu.Lock()
+	p.evictGen++
+	for k, entry := range p.entries {
+		if k != dirKey && !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		delete(p.entries, k)
+		p.removeNodeLocked(entry)
+		entry.evicted = true
+		if entry.refs == 0 && entry.file != nil {
+			toClose = append(toClose, entry.file)
+			entry.file = nil
+		}
+	}
+	p.scheduleTimerLocked(p.nowTime())
+	p.mu.Unlock()
+	for _, f := range toClose {
+		_ = f.Close()
+	}
+}
+
+// close 关闭只读句柄缓存池并强制释放全部在池与在途文件句柄
+// 返回: error 关闭错误
+func (p *readFilePool) close() error {
+	if p == nil {
+		return nil
+	}
+	var toClose []*os.File
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	for k, entry := range p.entries {
+		delete(p.entries, k)
+		entry.evicted = true
+		if entry.file != nil {
+			toClose = append(toClose, entry.file)
+			entry.file = nil
+		}
+	}
+	p.head = nil
+	p.tail = nil
+	p.mu.Unlock()
+	var err error
+	for _, f := range toClose {
+		err = errors.Join(err, f.Close())
+	}
+	return err
+}
+
+// WriteFile 将内存字节流式原子写入已授权目录，自动冲突重命名并逐出只读句柄池
+// 入参: relName 期望文件名, data 待写入字节数据
+// 返回: string 最终文件名, int64 写入字节数, error 写入或提交错误
+func (w *dirStreamWriter) WriteFile(relName string, data []byte) (string, int64, error) {
+	finalName, wc, err := w.OpenWriter(relName)
+	if err != nil {
+		return "", 0, err
+	}
+	n, writeErr := wc.Write(data)
+	if writeErr != nil {
+		if aborter, ok := wc.(interface{ Abort() error }); ok {
+			_ = aborter.Abort()
+		} else {
+			_ = wc.Close()
+		}
+		return "", 0, writeErr
+	}
+	if closeErr := wc.Close(); closeErr != nil {
+		return "", 0, closeErr
+	}
+	return finalName, int64(n), nil
+}
+
+// OpenWriter 在已授权目录内独占预留无冲突文件名并返回原子提交的流式写入器
+// 入参: relName 期望文件名
+// 返回: string 最终文件名, io.WriteCloser 流式写入器, error 授权、预留或创建错误
+func (w *dirStreamWriter) OpenWriter(relName string) (string, io.WriteCloser, error) {
+	if w == nil || w.store == nil || w.dirID == "" || w.dirPath == "" {
+		return "", nil, fmt.Errorf("目录授权无效")
+	}
+	w.store.mu.Lock()
+	closed := w.store.closed
+	entry := w.store.entries[w.dirID]
+	valid := !closed && entry != nil && entry.directory && !entry.retired && !entry.removing && entry.path == w.dirPath
+	w.store.mu.Unlock()
+	if closed {
+		return "", nil, os.ErrClosed
+	}
+	if !valid {
+		return "", nil, fmt.Errorf("目录授权无效")
+	}
+	base, ext := sanitizeDirFileName(relName)
+	root, err := os.OpenRoot(w.dirPath)
+	if err != nil {
+		return "", nil, err
+	}
+	defer root.Close()
+	w.mu.Lock()
+	var finalName string
+	for n := 1; n <= maxReserveAttempts; n++ {
+		candidate := base + ext
+		if n > 1 {
+			candidate = fmt.Sprintf("%s_%d%s", base, n, ext)
+		}
+		lower := strings.ToLower(candidate)
+		if _, dup := w.used[lower]; dup {
+			continue
+		}
+		placeholder, openErr := root.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0666)
+		if errors.Is(openErr, os.ErrExist) {
+			continue
+		}
+		if openErr != nil {
+			w.mu.Unlock()
+			return "", nil, openErr
+		}
+		if closeErr := placeholder.Close(); closeErr != nil {
+			_ = root.Remove(candidate)
+			w.mu.Unlock()
+			return "", nil, closeErr
+		}
+		w.used[lower] = struct{}{}
+		finalName = candidate
+		break
+	}
+	w.mu.Unlock()
+	if finalName == "" {
+		return "", nil, fmt.Errorf("输出文件重名过多，无法预留文件名")
+	}
+	targetPath := filepath.Join(w.dirPath, finalName)
+	tmpFile, err := os.CreateTemp(w.dirPath, ".ofdgo-stream-*")
+	if err != nil {
+		_ = os.Remove(targetPath)
+		return "", nil, err
+	}
+	return finalName, &dirStreamFileWriter{
+		store:      w.store,
+		targetPath: targetPath,
+		tmpPath:    tmpFile.Name(),
+		file:       tmpFile,
+		bw:         bufio.NewWriterSize(tmpFile, dirStreamWriteBufBytes),
+	}, nil
+}
+
+// Write 将字节追加到临时缓冲文件
+// 入参: p 待写入字节切片
+// 返回: int 写入字节数, error 写入错误
+func (w *dirStreamFileWriter) Write(p []byte) (int, error) {
+	if w.closed || w.bw == nil {
+		return 0, os.ErrClosed
+	}
+	n, err := w.bw.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
+// Close 刷盘并关闭临时句柄，同步逐出只读句柄池后原子重命名替换占位文件
+// 返回: error 刷盘、关闭或提交错误
+func (w *dirStreamFileWriter) Close() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	flushErr := w.bw.Flush()
+	closeErr := w.file.Close()
+	w.bw = nil
+	w.file = nil
+	if err := errors.Join(flushErr, closeErr); err != nil {
+		_ = os.Remove(w.tmpPath)
+		_ = os.Remove(w.targetPath)
+		return err
+	}
+	w.store.evictReadPoolPath(w.targetPath)
+	if err := os.Rename(w.tmpPath, w.targetPath); err != nil {
+		_ = os.Remove(w.tmpPath)
+		_ = os.Remove(w.targetPath)
+		return err
+	}
+	w.store.evictReadPoolPath(w.targetPath)
+	return nil
+}
+
+// Abort 中止写入并清理临时文件与占位文件
+// 返回: error 清理错误
+func (w *dirStreamFileWriter) Abort() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	var closeErr error
+	if w.file != nil {
+		closeErr = w.file.Close()
+		w.file = nil
+	}
+	w.bw = nil
+	_ = os.Remove(w.tmpPath)
+	w.store.evictReadPoolPath(w.targetPath)
+	_ = os.Remove(w.targetPath)
+	return closeErr
 }

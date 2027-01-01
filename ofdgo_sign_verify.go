@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -197,6 +197,14 @@ type SignatureReferenceVerify struct {
 // SignatureVerifyOption 签名验证选项函数
 type SignatureVerifyOption func(*signatureVerifyOptions)
 
+// signatureDigestFlight 协调多签名并发验签时同一文件摘要的单飞计算状态
+type signatureDigestFlight struct {
+	done     chan struct{}
+	sum      []byte
+	err      error
+	canceled bool
+}
+
 // signatureVerifyOptions 签名验证选项
 type signatureVerifyOptions struct {
 	SignCerts        [][]byte
@@ -211,7 +219,10 @@ type signatureVerifyOptions struct {
 	compatibility    CompatibilityOptions
 	hasCompatibility bool
 	digestCache      map[[2]string][]byte
+	digestFlight     map[[2]string]*signatureDigestFlight
 	sigFileCache     map[string]*SignatureFile
+	coverageCache    *signatureCoverageSessionCache
+	pageNumbers      map[string]int
 	cacheMu          *sync.Mutex
 }
 
@@ -1412,7 +1423,8 @@ func (r *Reader) VerifySignaturesContext(ctx context.Context, opts ...SignatureV
 		return nil, err
 	}
 	cache := make(map[[2]string][]byte)
-	withCache := append([]SignatureVerifyOption{withSignatureDigestCache(cache)}, opts...)
+	coverageCache := newSignatureCoverageSessionCache()
+	withCache := append([]SignatureVerifyOption{withSignatureDigestCache(cache), withSignatureCoverageCache(coverageCache)}, opts...)
 	var reports []SignatureVerifyReport
 	for i := range r.ofd.DocBody {
 		items, err := r.VerifyDocumentSignaturesContext(ctx, i, withCache...)
@@ -1500,8 +1512,14 @@ func (r *Reader) verifyDocumentSignaturesWithOverrides(ctx context.Context, inde
 	if options.digestCache == nil {
 		options.digestCache = make(map[[2]string][]byte)
 	}
+	if options.digestFlight == nil {
+		options.digestFlight = make(map[[2]string]*signatureDigestFlight)
+	}
 	if options.sigFileCache == nil {
 		options.sigFileCache = make(map[string]*SignatureFile)
+	}
+	if options.coverageCache == nil {
+		options.coverageCache = newSignatureCoverageSessionCache()
 	}
 	body := r.ofd.DocBody[index]
 	var view *Reader
@@ -1595,6 +1613,9 @@ func (r *Reader) verifyDocumentSignaturesWithOverrides(ctx context.Context, inde
 	if len(pending) == 0 {
 		return reports, ctx.Err()
 	}
+	if view.doc != nil && options.pageNumbers == nil {
+		options.pageNumbers = signaturePageNumbers(view.doc)
+	}
 	entryOptions := func(sigID string, base *signatureVerifyOptions) *signatureVerifyOptions {
 		extra := perIDOpts[sigID]
 		if len(extra) == 0 {
@@ -1607,7 +1628,7 @@ func (r *Reader) verifyDocumentSignaturesWithOverrides(ctx context.Context, inde
 			}
 		}
 		cloned.DocIndex, cloned.DocRoot, cloned.VersionID = base.DocIndex, base.DocRoot, base.VersionID
-		cloned.digestCache, cloned.sigFileCache, cloned.cacheMu = base.digestCache, base.sigFileCache, base.cacheMu
+		cloned.digestCache, cloned.digestFlight, cloned.sigFileCache, cloned.coverageCache, cloned.pageNumbers, cloned.cacheMu = base.digestCache, base.digestFlight, base.sigFileCache, base.coverageCache, base.pageNumbers, base.cacheMu
 		return &cloned
 	}
 	workers := min(runtime.GOMAXPROCS(0), 8)
@@ -1832,13 +1853,13 @@ func (r *Reader) verifySignature(ctx context.Context, sigListPath string, sigLis
 	if report.DigestMethod == "" {
 		report.DigestMethod = "MD5"
 	}
-	report.References = r.verifySignatureReferencesWithLock(ctx, sigPath, sigFile.SignedInfo.References, options.digestCache, options.cacheMu)
+	report.References = r.verifySignatureReferencesWithLock(ctx, sigPath, sigFile.SignedInfo.References, options.digestCache, options.digestFlight, options.cacheMu)
 	if err := ctx.Err(); err != nil {
 		report.Error = err.Error()
 		return report
 	}
 	report.Stamps = append(report.Stamps, sigFile.SignedInfo.StampAnnot...)
-	report.StampPositions, err = r.SignatureStampPositions(report.Stamps)
+	report.StampPositions, err = r.signatureStampPositionsWithPages(report.Stamps, options.pageNumbers)
 	if err != nil {
 		report.StampPositionError = err.Error()
 	}
@@ -1994,10 +2015,10 @@ func (r *Reader) verifySignature(ctx context.Context, sigListPath string, sigLis
 	return report
 }
 
-// verifySignatureReferencesWithLock 使用可选外部互斥锁验证签名保护文件列表，支持跨签名并发共享摘要缓存
-// 入参: ctx 取消上下文, sigPath 签名文件路径, refs 签名保护文件列表, cache 共享摘要缓存, cacheMu 外部共享缓存锁
+// verifySignatureReferencesWithLock 使用可选外部互斥锁验证签名保护文件列表，支持跨签名并发单飞共享摘要缓存
+// 入参: ctx 取消上下文, sigPath 签名文件路径, refs 签名保护文件列表, cache 共享摘要缓存, flight 共享摘要单飞表, cacheMu 外部共享缓存锁
 // 返回: []SignatureReferenceVerify 保护文件验证结果
-func (r *Reader) verifySignatureReferencesWithLock(ctx context.Context, sigPath string, refs SignatureReferences, cache map[[2]string][]byte, cacheMu *sync.Mutex) []SignatureReferenceVerify {
+func (r *Reader) verifySignatureReferencesWithLock(ctx context.Context, sigPath string, refs SignatureReferences, cache map[[2]string][]byte, flight map[[2]string]*signatureDigestFlight, cacheMu *sync.Mutex) []SignatureReferenceVerify {
 	count := len(refs.Reference)
 	results := make([]SignatureReferenceVerify, count)
 	counts := make(map[string]int, count)
@@ -2029,7 +2050,7 @@ func (r *Reader) verifySignatureReferencesWithLock(ctx context.Context, sigPath 
 				results[idx].Error = err.Error()
 				continue
 			}
-			results[idx] = r.verifySignatureReference(ctx, sigPath, refs.CheckMethod, refs.Reference[idx], cache, cacheMu)
+			results[idx] = r.verifySignatureReference(ctx, sigPath, refs.CheckMethod, refs.Reference[idx], cache, flight, cacheMu)
 		}
 		return results
 	}
@@ -2052,7 +2073,7 @@ func (r *Reader) verifySignatureReferencesWithLock(ctx context.Context, sigPath 
 					return
 				}
 				idx := pending[pos]
-				results[idx] = r.verifySignatureReference(ctx, sigPath, refs.CheckMethod, refs.Reference[idx], cache, cacheMu)
+				results[idx] = r.verifySignatureReference(ctx, sigPath, refs.CheckMethod, refs.Reference[idx], cache, flight, cacheMu)
 				completed[pos] = true
 			}
 		}()
@@ -2068,10 +2089,10 @@ func (r *Reader) verifySignatureReferencesWithLock(ctx context.Context, sigPath 
 	return results
 }
 
-// verifySignatureReference 验证签名保护文件并在单次会话内复用流式哈希结果
-// 入参: ctx 取消上下文, sigPath 签名文件路径, method 摘要算法, ref 保护文件引用, cache 共享摘要缓存, cacheMu 缓存互斥锁
+// verifySignatureReference 验证签名保护文件并在单次会话内通过单飞机制复用流式哈希结果
+// 入参: ctx 取消上下文, sigPath 签名文件路径, method 摘要算法, ref 保护文件引用, cache 共享摘要缓存, flight 共享单飞表, cacheMu 缓存互斥锁
 // 返回: SignatureReferenceVerify 保护文件验证结果
-func (r *Reader) verifySignatureReference(ctx context.Context, sigPath, method string, ref SignatureReference, cache map[[2]string][]byte, cacheMu *sync.Mutex) SignatureReferenceVerify {
+func (r *Reader) verifySignatureReference(ctx context.Context, sigPath, method string, ref SignatureReference, cache map[[2]string][]byte, flight map[[2]string]*signatureDigestFlight, cacheMu *sync.Mutex) SignatureReferenceVerify {
 	refPath := signatureRefPath(sigPath, ref.FileRef)
 	result := SignatureReferenceVerify{
 		FileRef: ref.FileRef,
@@ -2094,33 +2115,84 @@ func (r *Reader) verifySignatureReference(ctx context.Context, sigPath, method s
 	cleanPath := r.resolvePackagePath(refPath)
 	cacheKey := [2]string{cleanPath, algKey}
 	var actual []byte
-	if cache != nil {
-		if cacheMu != nil {
+	for {
+		if cache != nil && cacheMu != nil && flight != nil {
 			cacheMu.Lock()
-		}
-		if cached, found := cache[cacheKey]; found {
-			actual = bytes.Clone(cached)
-		}
-		if cacheMu != nil {
+			if cached, found := cache[cacheKey]; found {
+				actual = bytes.Clone(cached)
+				cacheMu.Unlock()
+				break
+			}
+			if call, exists := flight[cacheKey]; exists {
+				cacheMu.Unlock()
+				select {
+				case <-call.done:
+				case <-ctx.Done():
+					result.Error = ctx.Err().Error()
+					return result
+				}
+				if call.err == nil {
+					actual = bytes.Clone(call.sum)
+					break
+				}
+				if call.canceled && ctx.Err() == nil {
+					continue
+				}
+				result.Error = call.err.Error()
+				return result
+			}
+			call := &signatureDigestFlight{done: make(chan struct{})}
+			flight[cacheKey] = call
 			cacheMu.Unlock()
-		}
-	}
-	if actual == nil {
-		actual, err = r.streamSignatureDigest(ctx, method, cleanPath)
-		if err != nil {
-			result.Error = err.Error()
-			return result
+			sum, digestErr := r.streamSignatureDigest(ctx, method, cleanPath)
+			canceled := ctx.Err() != nil
+			cacheMu.Lock()
+			if digestErr == nil {
+				cache[cacheKey] = bytes.Clone(sum)
+				call.sum = sum
+			} else {
+				call.err = digestErr
+				call.canceled = canceled
+			}
+			delete(flight, cacheKey)
+			close(call.done)
+			cacheMu.Unlock()
+			if digestErr != nil {
+				result.Error = digestErr.Error()
+				return result
+			}
+			actual = sum
+			break
 		}
 		if cache != nil {
-			cloned := bytes.Clone(actual)
 			if cacheMu != nil {
 				cacheMu.Lock()
 			}
-			cache[cacheKey] = cloned
+			if cached, found := cache[cacheKey]; found {
+				actual = bytes.Clone(cached)
+			}
 			if cacheMu != nil {
 				cacheMu.Unlock()
 			}
 		}
+		if actual == nil {
+			actual, err = r.streamSignatureDigest(ctx, method, cleanPath)
+			if err != nil {
+				result.Error = err.Error()
+				return result
+			}
+			if cache != nil {
+				cloned := bytes.Clone(actual)
+				if cacheMu != nil {
+					cacheMu.Lock()
+				}
+				cache[cacheKey] = cloned
+				if cacheMu != nil {
+					cacheMu.Unlock()
+				}
+			}
+		}
+		break
 	}
 	result.CheckValue = checkValue
 	result.Actual = actual

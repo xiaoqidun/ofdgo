@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1852,7 +1852,7 @@ func (e *Editor) transformPageDestinationsBatch(targets map[string]Matrix) error
 		}
 	}
 	for pi := range e.pages {
-		if e.source != nil && isUnloadedSourcePage(e.pages[pi]) {
+		if e.source != nil && isUnloadedSourcePagePtr(&e.pages[pi]) {
 			srcPage := e.source.page(e.pages[pi].ID)
 			if srcPage == nil {
 				continue

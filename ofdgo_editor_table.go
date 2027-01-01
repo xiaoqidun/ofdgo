@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -89,6 +89,9 @@ type tableFlowOptions struct {
 	nextPageH    float64
 	repeatHeader bool
 	pageBoxFn    func(pageIdx int) (Box, error)
+	dryRun       bool
+	measuredIn   *tableMeasureCache
+	onMeasured   func(*tableMeasureCache)
 }
 
 // validTableFlowBox 校验流式续表可用区域的有限性与正尺寸
@@ -909,13 +912,16 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 	if !validTableFlowBox(firstBox) || !validTableFlowBox(nextBox) {
 		return nil, fmt.Errorf("invalid table flow box")
 	}
-	var placements []TablePlacement
-	err := e.Transaction(func(e *Editor) error {
-		if _, err := e.page(startPage); err != nil {
-			return err
+	run := func(e *Editor) ([]TablePlacement, error) {
+		if !opts.dryRun {
+			if _, err := e.page(startPage); err != nil {
+				return nil, err
+			}
+		} else if startPage < 0 {
+			return nil, fmt.Errorf("page index %d out of range", startPage)
 		}
 		if err := table.Validate(); err != nil {
-			return err
+			return nil, err
 		}
 		work := table.Clone()
 		scaleTableToWidth := func(targetW float64) {
@@ -928,14 +934,14 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 		}
 		scaleTableToWidth(firstBox.W)
 		lastScaledW := firstBox.W
-		layoutWork := func(page int) (tableLayoutResult, error) {
+		measureWork := func(page int) (*tableMeasureCache, error) {
 			defer e.bindPageIndex(page)()
-			return e.layoutTable(work)
+			return e.measureTable(work)
 		}
-		var full tableLayoutResult
+		var measured *tableMeasureCache
 		if err := func() error {
 			defer e.bindPageIndex(startPage)()
-			if e.source != nil && len(e.pageScope) > 0 {
+			if !opts.dryRun && e.source != nil && len(e.pageScope) > 0 {
 				if err := e.prepareSourceIDs(); err != nil {
 					return err
 				}
@@ -964,11 +970,18 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 					}
 				}
 			}
+			if opts.measuredIn != nil && len(e.pageScope) == 0 && len(opts.measuredIn.rowHeights) == len(work.Rows) && len(opts.measuredIn.colWidths) == len(work.Columns) {
+				measured = opts.measuredIn.clone()
+				return nil
+			}
 			var err error
-			full, err = e.layoutTable(work)
+			measured, err = e.measureTable(work)
+			if err == nil && opts.onMeasured != nil && len(e.pageScope) == 0 {
+				opts.onMeasured(measured.clone())
+			}
 			return err
 		}(); err != nil {
-			return err
+			return nil, err
 		}
 		var headerRows []int
 		if opts.repeatHeader {
@@ -978,9 +991,15 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 				}
 			}
 		}
-		pageBox, err := e.pageAreaBox(startPage)
-		if err != nil {
-			return err
+		var pageBox Box
+		var err error
+		if startPage < len(e.pages) {
+			pageBox, err = e.pageAreaBox(startPage)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			pageBox = Box{W: opts.nextPageW, H: opts.nextPageH}
 		}
 		newPageW, newPageH := opts.nextPageW, opts.nextPageH
 		if newPageW <= 0 || !finite(newPageW) {
@@ -997,7 +1016,7 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 			minStartH := 0.0
 			seenData := false
 			for r := 0; r < len(work.Rows); r++ {
-				minStartH += full.layout.RowHeights[r]
+				minStartH += measured.rowHeights[r]
 				if !work.Rows[r].Header {
 					seenData = true
 					break
@@ -1009,16 +1028,17 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 		}
 		carried := make(map[int]TableCell)
 		var metaItems []tableMetadataItem
+		var placements []TablePlacement
 		for cursor < len(work.Rows) {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, err
 			}
 			curBox := firstBox
 			if pageIdx > startPage {
-				if pageIdx >= len(e.pages) {
+				if !opts.dryRun && pageIdx >= len(e.pages) {
 					added, err := e.AddPage(newPageW, newPageH)
 					if err != nil {
-						return err
+						return nil, err
 					}
 					pageIdx = added
 				}
@@ -1026,7 +1046,7 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 				if opts.pageBoxFn != nil {
 					dynBox, err := opts.pageBoxFn(pageIdx)
 					if err != nil {
-						return err
+						return nil, err
 					}
 					if validTableFlowBox(dynBox) {
 						curBox = dynBox
@@ -1035,9 +1055,9 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 				if math.Abs(curBox.W-lastScaledW) > 0.1 {
 					scaleTableToWidth(curBox.W)
 					lastScaledW = curBox.W
-					full, err = layoutWork(pageIdx)
+					measured, err = measureWork(pageIdx)
 					if err != nil {
-						return err
+						return nil, err
 					}
 				}
 			}
@@ -1045,7 +1065,7 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 			var repeatedHeaderH float64
 			for _, hr := range headerRows {
 				if hr < cursor {
-					repeatedHeaderH += full.layout.RowHeights[hr]
+					repeatedHeaderH += measured.rowHeights[hr]
 				}
 			}
 			var pageHeaders []int
@@ -1054,17 +1074,16 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 				avail -= repeatedHeaderH
 				pageHeaders = headerRows
 			}
-			if !work.Rows[cursor].Header && full.layout.RowHeights[cursor] > avail+0.05 {
-				atTop := pageIdx > startPage || curBox.Y <= nextBox.Y+0.05 || full.layout.RowHeights[cursor] > nextBox.H-repeatedHeaderH+0.05
+			if !work.Rows[cursor].Header && measured.rowHeights[cursor] > avail+0.05 {
+				atTop := pageIdx > startPage || curBox.Y <= nextBox.Y+0.05 || measured.rowHeights[cursor] > nextBox.H-repeatedHeaderH+0.05
 				if atTop {
 					didSplit, err := splitOversizedTableRow(e, pageIdx, &work, owners, cursor, avail)
 					if err != nil {
-						return err
+						return nil, err
 					}
 					if didSplit {
-						full, err = layoutWork(pageIdx)
-						if err != nil {
-							return err
+						if err := e.remeasureSplitTableRows(pageIdx, work, measured, cursor); err != nil {
+							return nil, err
 						}
 						owners = buildTableOwnerGrid(work)
 						rows = len(work.Rows)
@@ -1072,9 +1091,9 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 				}
 			}
 			end := cursor + 1
-			used := full.layout.RowHeights[cursor]
+			used := measured.rowHeights[cursor]
 			for end < rows {
-				h := full.layout.RowHeights[end]
+				h := measured.rowHeights[end]
 				if used+h > avail+0.01 {
 					break
 				}
@@ -1123,24 +1142,32 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 					}
 				}
 			}
-			if pageIdx >= len(e.pages) {
+			if !opts.dryRun && pageIdx >= len(e.pages) {
 				added, err := e.AddPage(newPageW, newPageH)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				pageIdx = added
 			}
-			slice := tableSliceRows(work, pageHeaders, cursor, end-1, full.layout.RowHeights)
+			slice, selectedRows := tableSliceRowsWithOwners(work, owners, pageHeaders, cursor, end-1, measured.rowHeights)
 			sliceHeaderCount := 0
 			for _, hr := range pageHeaders {
 				if hr < cursor {
 					sliceHeaderCount++
 				}
 			}
+			var dirtyCells map[[2]int]bool
+			markDirty := func(r, c int) {
+				if dirtyCells == nil {
+					dirtyCells = make(map[[2]int]bool, 4)
+				}
+				dirtyCells[[2]int{r, c}] = true
+			}
 			if len(carried) > 0 {
 				for col, carriedCell := range carried {
 					if col < cols && sliceHeaderCount < len(slice.Cells) && !slice.Cells[sliceHeaderCount][col].Covered {
 						slice.Cells[sliceHeaderCount][col].Content = cloneTableRichText(carriedCell.Content)
+						markDirty(sliceHeaderCount, col)
 						rs, _ := cellSpan(slice.Cells[sliceHeaderCount][col])
 						for dr := range rs {
 							if sliceHeaderCount+dr < len(slice.Rows) {
@@ -1168,34 +1195,62 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 					upperStart := max(or, cursor)
 					upperH := 0.0
 					for r := upperStart; r < end; r++ {
-						upperH += full.layout.RowHeights[r]
+						upperH += measured.rowHeights[r]
 					}
 					_, cs := cellSpan(srcCell)
 					spanW := tableCellSpanWidth(work, c, cs)
 					head, tail, okSplit, err := splitTableCellByHeight(e, pageIdx, srcCell, spanW, upperH, work.effectivePadding(srcCell))
 					if err != nil {
-						return err
+						return nil, err
 					}
 					if okSplit {
 						slice.Cells[sliceRow][c].Content = head.Content
+						markDirty(sliceRow, c)
 						carried[c] = tail
 					}
 				}
 			}
+			if opts.dryRun {
+				frameW := measured.colOffsets[len(measured.colWidths)]
+				frameH := repeatedHeaderH + used
+				if len(dirtyCells) > 0 {
+					unbind := e.bindPageIndex(pageIdx)
+					sliceLayout, err := e.layoutTableSliceFromCache(slice, selectedRows, measured, dirtyCells)
+					unbind()
+					if err != nil {
+						return nil, err
+					}
+					frameW, frameH = sliceLayout.layout.Width, sliceLayout.layout.Height
+				}
+				placements = append(placements, TablePlacement{
+					Page:     pageIdx,
+					StartRow: cursor,
+					EndRow:   end - 1,
+					Frame:    Box{X: curBox.X, Y: curBox.Y, W: frameW, H: frameH},
+				})
+				cursor = end
+				pageIdx++
+				continue
+			}
 			unbind := e.bindPageIndex(pageIdx)
-			object, meta, err := e.prepareTable(Point{X: curBox.X, Y: curBox.Y}, slice)
+			sliceLayout, err := e.layoutTableSliceFromCache(slice, selectedRows, measured, dirtyCells)
 			if err != nil {
 				unbind()
-				return err
+				return nil, err
+			}
+			object, meta, err := e.prepareTableFromLayout(Point{X: curBox.X, Y: curBox.Y}, slice, sliceLayout)
+			if err != nil {
+				unbind()
+				return nil, err
 			}
 			id, err := e.AddObject(pageIdx, object)
 			unbind()
 			if err != nil {
-				return err
+				return nil, err
 			}
 			payload, err := json.Marshal(meta)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			metaItems = append(metaItems, tableMetadataItem{page: pageIdx, id: id, payload: payload})
 			placements = append(placements, TablePlacement{
@@ -1208,7 +1263,22 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 			cursor = end
 			pageIdx++
 		}
-		return e.appendTableAggregateMetadataBatch(ctx, -1, metaItems)
+		if opts.dryRun {
+			return placements, nil
+		}
+		if err := e.appendTableAggregateMetadataBatch(ctx, -1, metaItems); err != nil {
+			return nil, err
+		}
+		return placements, nil
+	}
+	if opts.dryRun {
+		return run(e)
+	}
+	var placements []TablePlacement
+	err := e.Transaction(func(e *Editor) error {
+		var err error
+		placements, err = run(e)
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -1480,6 +1550,55 @@ func (e *Editor) decodeTableObject(page int, object GraphicObject) (tableEntry, 
 	return entry, value, nil
 }
 
+// remeasureSplitTableRows 在超高单行拆分为两行后仅局部重算被拆的两行并更新行高表
+// 入参: pageIdx 当前零基页码, work 拆分后的表格模型, cache 整表测高缓存, rowIdx 拆分起始行号
+// 返回: error 排版错误
+func (e *Editor) remeasureSplitTableRows(pageIdx int, work Table, cache *tableMeasureCache, rowIdx int) error {
+	defer e.bindPageIndex(pageIdx)()
+	cols := len(work.Columns)
+	headCells := make([]tableCellPass, cols)
+	headValid := make([]bool, cols)
+	tailCells := make([]tableCellPass, cols)
+	tailValid := make([]bool, cols)
+	for c := range cols {
+		if !work.Cells[rowIdx][c].Covered {
+			pass, err := e.measureTableCell(work, cache.colOffsets, rowIdx, c)
+			if err != nil {
+				return err
+			}
+			headCells[c] = pass
+			headValid[c] = true
+		}
+		if !work.Cells[rowIdx+1][c].Covered {
+			pass, err := e.measureTableCell(work, cache.colOffsets, rowIdx+1, c)
+			if err != nil {
+				return err
+			}
+			tailCells[c] = pass
+			tailValid[c] = true
+		}
+	}
+	newCells := make([][]tableCellPass, 0, len(cache.cells)+1)
+	newCells = append(newCells, cache.cells[:rowIdx]...)
+	newCells = append(newCells, headCells, tailCells)
+	newCells = append(newCells, cache.cells[rowIdx+1:]...)
+	cache.cells = newCells
+	newValid := make([][]bool, 0, len(cache.valid)+1)
+	newValid = append(newValid, cache.valid[:rowIdx]...)
+	newValid = append(newValid, headValid, tailValid)
+	newValid = append(newValid, cache.valid[rowIdx+1:]...)
+	cache.valid = newValid
+	for r := rowIdx + 2; r < len(cache.cells); r++ {
+		for c := range cols {
+			if cache.valid[r][c] {
+				cache.cells[r][c].row = r
+			}
+		}
+	}
+	cache.rowHeights = solveTableRowHeightsFromGrid(work, cache.cells, cache.valid)
+	return nil
+}
+
 // prepareTable 构造表格的标准复合矢量资源及不含字体编号的内部标引
 // 入参: pos 表格左上角坐标（毫米）, table 表格模型
 // 返回: GraphicObject 标准复合对象, tableMetadata 内部标引, error 排版或资源错误
@@ -1488,6 +1607,13 @@ func (e *Editor) prepareTable(pos Point, table Table) (GraphicObject, tableMetad
 	if err != nil {
 		return GraphicObject{}, tableMetadata{}, err
 	}
+	return e.prepareTableFromLayout(pos, table, result)
+}
+
+// prepareTableFromLayout 基于已完成排版的表格结果构造标准复合矢量资源及内部标引
+// 入参: pos 表格左上角坐标（毫米）, table 表格模型, result 已排版的表格结果
+// 返回: GraphicObject 标准复合对象, tableMetadata 内部标引, error 资源或编码错误
+func (e *Editor) prepareTableFromLayout(pos Point, table Table, result tableLayoutResult) (GraphicObject, tableMetadata, error) {
 	frame := Box{W: result.layout.Width, H: result.layout.Height}
 	padX, padY := -min(0, result.bounds.X), -min(0, result.bounds.Y)
 	extent := Box{W: max(frame.W, result.bounds.X+result.bounds.W) + padX, H: max(frame.H, result.bounds.Y+result.bounds.H) + padY}
@@ -1522,16 +1648,9 @@ func (e *Editor) prepareTable(pos Point, table Table) (GraphicObject, tableMetad
 			}
 		}
 	}
-	resource, err := e.addOwnedVector(context.Background(), result.objects, extent.W, extent.H)
+	resource, digest, err := e.addOwnedVectorWithDigest(context.Background(), result.objects, extent.W, extent.H)
 	if err != nil {
 		return GraphicObject{}, tableMetadata{}, err
-	}
-	unit, err := e.compositeDefinition(resource)
-	if err != nil {
-		return GraphicObject{}, tableMetadata{}, err
-	}
-	if unit == nil || unit.unit == nil {
-		return GraphicObject{}, tableMetadata{}, fmt.Errorf("table composite resource %q is empty", resource)
 	}
 	cleaned := table.Clone()
 	for r := range cleaned.Cells {
@@ -1552,7 +1671,7 @@ func (e *Editor) prepareTable(pos Point, table Table) (GraphicObject, tableMetad
 		Extent:  extent,
 		Offset:  [2]float64{padX, padY},
 		Anchors: result.anchors,
-		Digest:  richTextDigest(unit.unit.Objects),
+		Digest:  digest,
 	}
 	placement := tablePlacement(meta, TranslationMatrix(pos.X, pos.Y))
 	object := GraphicObject{Type: "CompositeObject", CompositeObject: &placement}

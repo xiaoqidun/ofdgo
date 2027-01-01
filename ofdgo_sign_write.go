@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"path"
 	"slices"
 	"strconv"
@@ -902,30 +903,28 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 	if err != nil {
 		return err
 	}
-	directory := ""
 	ignoreCase := r.compatibility.IgnorePathCase
-	for n := 1; ; n++ {
-		directory = cleanPackagePath(path.Join(path.Dir(listPath), "Sign_"+strconv.Itoa(n)))
-		prefix := directory + "/"
-		occupied := false
-		for name := range r.ensureFileNames() {
-			if name == directory || strings.HasPrefix(name, prefix) || ignoreCase && (strings.EqualFold(name, directory) || len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)) {
-				occupied = true
-				break
-			}
-		}
-		if !occupied {
-			for name := range overlay {
-				if name == directory || strings.HasPrefix(name, prefix) || ignoreCase && (strings.EqualFold(name, directory) || len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)) {
-					occupied = true
-					break
-				}
-			}
-		}
-		if !occupied {
-			break
+	listDir := cleanPackagePath(path.Dir(listPath))
+	usedSignDirs := make(map[int]struct{})
+	collectSignDir := func(name string) {
+		if n, ok := parseOccupiedSignDirNumber(name, listDir, ignoreCase); ok {
+			usedSignDirs[n] = struct{}{}
 		}
 	}
+	for name := range r.ensureFileNames() {
+		collectSignDir(name)
+	}
+	for name := range overlay {
+		collectSignDir(name)
+	}
+	signDirNum := 1
+	for {
+		if _, exists := usedSignDirs[signDirNum]; !exists {
+			break
+		}
+		signDirNum++
+	}
+	directory := cleanPackagePath(path.Join(path.Dir(listPath), "Sign_"+strconv.Itoa(signDirNum)))
 	sigPath, valuePath, sealPath := path.Join(directory, "Signature.xml"), path.Join(directory, "SignedValue.dat"), path.Join(directory, "Seal.esl")
 	kind := SignTypeSign
 	if len(options.Seal) > 0 {
@@ -1511,15 +1510,16 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 		return names, nil
 	}
 	allowed := map[string]bool{scoped.resolvePackagePath("OFD.xml"): true}
-	if cover := strings.TrimSpace(scoped.ofd.DocBody[index].DocInfo.Cover); cover != "" {
+	body := scoped.ofd.DocBody[index]
+	if cover := strings.TrimSpace(body.DocInfo.Cover); cover != "" {
 		if coverPath := scoped.resolvePackagePath(resolveResourcePath("OFD.xml", "", cover)); validPackagePath(coverPath) {
 			allowed[coverPath] = true
 		}
 	}
-	if err := scoped.signatureCoverageReferences(ctx, docRoot, allowed); err != nil {
-		return nil, err
-	}
 	if scoped.versionInfo != nil {
+		if err := scoped.signatureCoverageReferences(ctx, docRoot, allowed); err != nil {
+			return nil, err
+		}
 		verLoc := scoped.resolvePackagePath(scoped.versionInfo.Location)
 		if validPackagePath(verLoc) {
 			allowed[verLoc] = true
@@ -1531,11 +1531,38 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 			}
 		}
 	} else {
-		docDeps, _, err := scoped.documentDependencies(ctx, index)
-		if err != nil {
+		roots := []string{docRoot}
+		if rawRoot := strings.TrimSpace(body.DocRoot); rawRoot != "" {
+			if resolved := scoped.resolvePackagePath(resolveResourcePath("OFD.xml", "", rawRoot)); validPackagePath(resolved) && resolved != docRoot {
+				allowed[resolved] = true
+				if scoped.hasPackageFile(resolved) {
+					roots = append(roots, resolved)
+				}
+			}
+		}
+		if body.Versions != nil {
+			for _, ver := range body.Versions.Version {
+				if loc := strings.TrimSpace(ver.BaseLoc); loc != "" {
+					if resolved := scoped.resolvePackagePath(resolveResourcePath("OFD.xml", "", loc)); validPackagePath(resolved) {
+						allowed[resolved] = true
+						if scoped.hasPackageFile(resolved) {
+							roots = append(roots, resolved)
+						}
+					}
+				}
+			}
+		}
+		if sigLoc := strings.TrimSpace(body.Signatures); sigLoc != "" {
+			if resolved := scoped.resolvePackagePath(resolveResourcePath("OFD.xml", "", sigLoc)); validPackagePath(resolved) {
+				allowed[resolved] = true
+				if scoped.hasPackageFile(resolved) {
+					roots = append(roots, resolved)
+				}
+			}
+		}
+		if err := scoped.signatureCoverageReferencesMulti(ctx, roots, allowed, true, true); err != nil {
 			return nil, err
 		}
-		maps.Copy(allowed, docDeps)
 		var otherIndexes []int
 		for idx := range scoped.ofd.DocBody {
 			if idx != index {
@@ -2297,7 +2324,11 @@ func signatureWriteZIPOverlayTo(ctx context.Context, writer io.Writer, baseZip *
 			if err != nil {
 				return err
 			}
-			f, err := w.Create(name)
+			method := uint16(zip.Deflate)
+			if isPrecompressedOutputExt(name) {
+				method = zip.Store
+			}
+			f, err := w.CreateHeader(&zip.FileHeader{Name: name, Method: method})
 			if err != nil {
 				_ = rc.Close()
 				return err
@@ -2326,6 +2357,56 @@ func signatureWriteZIPOverlayTo(ctx context.Context, writer io.Writer, baseZip *
 		}
 	}
 	return ctx.Err()
+}
+
+// parseOccupiedSignDirNumber 从包内路径提取已占用的Sign_N目录正整数编号
+// 入参: name 包内路径, listDir 签名列表所在目录, ignoreCase 是否忽略路径大小写
+// 返回: int 目录正整数编号, bool 是否命中Sign_N目录
+func parseOccupiedSignDirNumber(name, listDir string, ignoreCase bool) (int, bool) {
+	rel := name
+	if listDir != "" && listDir != "." {
+		prefixLen := len(listDir)
+		if len(rel) <= prefixLen || rel[prefixLen] != '/' {
+			return 0, false
+		}
+		if ignoreCase {
+			if !strings.EqualFold(rel[:prefixLen], listDir) {
+				return 0, false
+			}
+		} else if rel[:prefixLen] != listDir {
+			return 0, false
+		}
+		rel = rel[prefixLen+1:]
+	}
+	if slash := strings.IndexByte(rel, '/'); slash >= 0 {
+		rel = rel[:slash]
+	}
+	if len(rel) <= 5 {
+		return 0, false
+	}
+	if ignoreCase {
+		if !strings.EqualFold(rel[:5], "Sign_") {
+			return 0, false
+		}
+	} else if rel[:5] != "Sign_" {
+		return 0, false
+	}
+	digits := rel[5:]
+	if digits[0] < '1' || digits[0] > '9' {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		if n > (math.MaxInt-int(c-'0'))/10 {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
 }
 
 // isSignatureListFile 流式探测首标签判断包内路径是否指向标准OFD签名列表XML文件

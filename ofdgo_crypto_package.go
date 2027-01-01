@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"context"
 	"crypto/cipher"
 	"crypto/rand"
@@ -33,22 +34,35 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emmansun/gmsm/padding"
 	"github.com/emmansun/gmsm/sm4"
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // sm4CryptoBufSize 指定SM4加解密池化缓冲大小，为分组大小的整数倍
 const sm4CryptoBufSize = 128 << 10
 
-// sm4ParallelEntryLimit 限制并发SM4内存加密的单条目明文上限，超限条目走流式直写
+// sm4DecryptReadBufSize 指定流式SM4-CBC解密读取器的池化缓冲大小
+const sm4DecryptReadBufSize = 32*1024 + sm4.BlockSize
+
+// sm4ParallelEntryLimit 限制并发SM4内存加解密的单条目明文上限，超限条目走流式直写
 const sm4ParallelEntryLimit = 4 << 20
 
 // sm4CryptoBufPool 复用SM4流式加解密大块缓冲，归还前强制清零防止明文残留
 var sm4CryptoBufPool = sync.Pool{
 	New: func() any {
 		buf := make([]byte, sm4CryptoBufSize)
+		return &buf
+	},
+}
+
+// sm4DecryptBufPool 复用SM4-CBC流式解密读取器32KiB缓冲，归还前强制清零
+var sm4DecryptBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, sm4DecryptReadBufSize)
 		return &buf
 	},
 }
@@ -72,19 +86,28 @@ type encryptedPackageSource struct {
 	entries    map[string]encryptedEntrySpec
 	plain      map[string]*zip.File
 	lower      map[string]string
+	blocks     map[[sm4.BlockSize]byte]cipher.Block
 	keys       *encryptedKeyPool
 }
 
 // sm4CBCDecryptReader 对底层密文流按固定块流式执行SM4-CBC解密并校验PKCS#7填充
 type sm4CBCDecryptReader struct {
-	src   io.ReadCloser
-	mode  cipher.BlockMode
-	buf   []byte
-	plain []byte
-	rem   [sm4.BlockSize * 2]byte
-	remN  int
-	eof   bool
-	err   error
+	src    io.ReadCloser
+	mode   cipher.BlockMode
+	bufPtr *[]byte
+	buf    []byte
+	plain  []byte
+	rem    [sm4.BlockSize * 2]byte
+	remN   int
+	eof    bool
+	err    error
+}
+
+// decryptNodeStore 维护解密阶段逻辑条目映射及可选忽略大小写小写索引，避免线性回退扫描
+type decryptNodeStore struct {
+	nodes      map[string]decryptNode
+	lower      map[string]string
+	ignoreCase bool
 }
 
 // decryptNode 描述解密阶段单个逻辑条目的来源与已累积解密层
@@ -92,6 +115,14 @@ type decryptNode struct {
 	raw    []byte
 	file   *zip.File
 	layers []encryptedEntryLayer
+}
+
+// decryptLimitedReader 限制单条目解密解压总字节数，超限时返回包装ErrEntryTooLarge的错误
+type decryptLimitedReader struct {
+	src   io.Reader
+	name  string
+	limit int64
+	read  int64
 }
 
 // encryptionList 对应GM/T0099的加密入口
@@ -265,8 +296,423 @@ func DecryptPackageTo(ctx context.Context, input *Input, writer io.Writer, optio
 		_, err = io.Copy(out, io.NewSectionReader(input, 0, input.Size()))
 		return count, err
 	}
-	err = signatureWriteZIPOverlayTo(ctx, out, nil, r.encryptedSource(), r.files, nil, CompressionOptions{}, r.entryLimit())
+	err = decryptPackageToWriter(ctx, out, r)
 	return count, err
+}
+
+// decryptPackageToWriter 使用有界滑窗并发解密与按内容预压缩策略流式写出明文OFD包
+// 入参: ctx 取消上下文, writer 目标输出流, r 已打开的解密阅读器
+// 返回: error 解密、写出或取消错误
+func decryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader) error {
+	encSource := r.encryptedSource()
+	namesSet := make(map[string]bool, len(r.files))
+	if encSource != nil {
+		for name := range encSource.plain {
+			namesSet[name] = true
+		}
+		for name := range encSource.entries {
+			namesSet[name] = true
+		}
+	}
+	rawFiles := make(map[string][]byte, len(r.files))
+	for name, raw := range r.files {
+		clean := cleanPackagePath(name)
+		namesSet[clean] = true
+		if _, exists := rawFiles[clean]; !exists || name == clean {
+			rawFiles[clean] = raw
+		}
+	}
+	names := slices.Sorted(maps.Keys(namesSet))
+	buffered, bw := acquireBufferedOutput(writer)
+	defer releaseBufferedOutput(bw)
+	archive := zip.NewWriter(buffered)
+	entryLimit := r.entryLimit()
+	workers := min(conversionWorkers(ctx), 8)
+	if encSource != nil && len(names) >= 2 && workers > 1 {
+		if workers > len(names) {
+			workers = len(names)
+		}
+		type sm4DecJob struct {
+			name      string
+			est       int64
+			plainLen  uint64
+			payload   []byte
+			buf       *bytes.Buffer
+			method    uint16
+			crc       uint32
+			clearData bool
+			err       error
+			done      chan struct{}
+		}
+		window := min(workers*2, 16)
+		maxInFlight := int64(min(workers*8, 64)) << 20
+		workCtx, workCancel := context.WithCancel(ctx)
+		jobs := make(chan *sm4DecJob, window)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				deflater := gfxgo.AcquireFlateWriter(io.Discard, flate.DefaultCompression)
+				defer gfxgo.ReleaseFlateWriter(deflater)
+				copyBuf := acquireSM4Buf()
+				defer releaseSM4Buf(copyBuf)
+				var scratch bytes.Buffer
+				for job := range jobs {
+					if err := workCtx.Err(); err != nil {
+						job.err = err
+						close(job.done)
+						continue
+					}
+					var plain []byte
+					var borrowed bool
+					if raw, ok := rawFiles[job.name]; ok {
+						if entryLimit > 0 && int64(len(raw)) > entryLimit {
+							job.err = fmt.Errorf("package entry %q exceeds limit %d: %w", job.name, entryLimit, ErrEntryTooLarge)
+							close(job.done)
+							continue
+						}
+						plain = raw
+						borrowed = true
+					} else {
+						rc, openErr := encSource.open(job.name)
+						if openErr != nil {
+							job.err = openErr
+							close(job.done)
+							continue
+						}
+						scratch.Reset()
+						growCap := job.est
+						if entryLimit > 0 && growCap > entryLimit {
+							growCap = entryLimit
+						}
+						if growCap > 0 && scratch.Cap() < int(growCap) {
+							scratch.Grow(int(growCap))
+						}
+						var src io.Reader = imageInput{ReadCloser: rc, ctx: workCtx}
+						if entryLimit > 0 {
+							src = &decryptLimitedReader{src: src, name: job.name, limit: entryLimit}
+						}
+						_, readErr := io.CopyBuffer(&scratch, src, *copyBuf)
+						closeErr := rc.Close()
+						plain = scratch.Bytes()
+						if readErr != nil {
+							clear(plain)
+							job.err = readErr
+							close(job.done)
+							continue
+						}
+						if closeErr != nil {
+							clear(plain)
+							job.err = closeErr
+							close(job.done)
+							continue
+						}
+					}
+					job.plainLen = uint64(len(plain))
+					job.crc = crc32.ChecksumIEEE(plain)
+					if isPrecompressedOutputData(job.name, plain) {
+						job.method = zip.Store
+						if borrowed {
+							job.payload = plain
+						} else {
+							job.payload = bytes.Clone(plain)
+							job.clearData = true
+							clear(plain)
+						}
+					} else {
+						compressed, cBuf, compErr := compressDefaultBytesWithDeflater(workCtx, deflater, plain)
+						if compErr != nil {
+							if !borrowed {
+								clear(plain)
+							}
+							job.err = compErr
+							close(job.done)
+							continue
+						}
+						if len(compressed) < len(plain) {
+							job.method = zip.Deflate
+							job.payload = compressed
+							job.buf = cBuf
+							if !borrowed {
+								clear(plain)
+							}
+						} else {
+							clear(cBuf.Bytes())
+							releaseOutputBytesBuf(cBuf)
+							job.method = zip.Store
+							if borrowed {
+								job.payload = plain
+							} else {
+								job.payload = bytes.Clone(plain)
+								job.clearData = true
+								clear(plain)
+							}
+						}
+					}
+					if !borrowed && scratch.Cap() > sm4ParallelEntryLimit {
+						scratch = bytes.Buffer{}
+					}
+					close(job.done)
+				}
+			}()
+		}
+		ring := make([]*sm4DecJob, window)
+		head, ringCount := 0, 0
+		var inFlight int64
+		var streamBuf []byte
+		releaseJob := func(job *sm4DecJob) {
+			if job.buf != nil {
+				clear(job.buf.Bytes())
+				releaseOutputBytesBuf(job.buf)
+				job.buf = nil
+			} else if job.clearData && job.payload != nil {
+				clear(job.payload)
+			}
+			job.payload = nil
+		}
+		writeHead := func() error {
+			job := ring[head]
+			ring[head] = nil
+			head = (head + 1) % window
+			ringCount--
+			if job.done != nil {
+				<-job.done
+			}
+			inFlight -= job.est
+			if err := ctx.Err(); err != nil {
+				releaseJob(job)
+				return err
+			}
+			if job.err != nil {
+				releaseJob(job)
+				return job.err
+			}
+			if job.done != nil {
+				fh := zip.FileHeader{Name: job.name}
+				prepareOutputHeader(&fh, job.method, job.plainLen, uint64(len(job.payload)), job.crc)
+				dst, createErr := archive.CreateRaw(&fh)
+				if createErr != nil {
+					releaseJob(job)
+					return createErr
+				}
+				_, writeErr := dst.Write(job.payload)
+				releaseJob(job)
+				return writeErr
+			}
+			if zf, ok := encSource.plain[job.name]; ok && entryLimit <= 0 && (zf.Method == zip.Store || zf.Method == zip.Deflate) {
+				rawReader, openErr := zf.OpenRaw()
+				if openErr != nil {
+					return openErr
+				}
+				fh := zf.FileHeader
+				fh.Name = job.name
+				fh.Comment = ""
+				fh.Flags &^= 0x800
+				fh.NonUTF8 = false
+				prepareOutputHeader(&fh, zf.Method, zf.UncompressedSize64, zf.CompressedSize64, zf.CRC32)
+				rawWriter, createErr := archive.CreateRaw(&fh)
+				if createErr != nil {
+					return createErr
+				}
+				if streamBuf == nil {
+					streamBuf = make([]byte, 64<<10)
+				}
+				_, copyErr := io.CopyBuffer(rawWriter, imageInput{ReadCloser: io.NopCloser(rawReader), ctx: ctx}, streamBuf)
+				return copyErr
+			}
+			return writeDecryptedStreamEntry(ctx, archive, encSource, job.name, entryLimit, &streamBuf)
+		}
+		drainReady := func() error {
+			for ringCount > 0 {
+				front := ring[head]
+				if front.done != nil {
+					select {
+					case <-front.done:
+					default:
+						return nil
+					}
+				}
+				if err := writeHead(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		var pipeErr error
+		for _, name := range names {
+			if err := ctx.Err(); err != nil {
+				pipeErr = err
+				break
+			}
+			var est int64
+			parallel := false
+			if raw, ok := rawFiles[name]; ok {
+				est = int64(len(raw))
+				parallel = est <= sm4ParallelEntryLimit
+			} else if _, isPlain := encSource.plain[name]; isPlain && entryLimit <= 0 {
+				parallel = false
+			} else if sz, ok := encSource.size(name); ok && sz <= sm4ParallelEntryLimit {
+				est = int64(sz)
+				parallel = true
+			}
+			if parallel {
+				if err := drainReady(); err != nil {
+					pipeErr = err
+					break
+				}
+				for ringCount >= window || ringCount > 0 && inFlight+est > maxInFlight {
+					if err := writeHead(); err != nil {
+						pipeErr = err
+						break
+					}
+				}
+				if pipeErr != nil {
+					break
+				}
+				job := &sm4DecJob{name: name, est: est, done: make(chan struct{})}
+				ring[(head+ringCount)%window] = job
+				ringCount++
+				inFlight += est
+				jobs <- job
+			} else {
+				if err := drainReady(); err != nil {
+					pipeErr = err
+					break
+				}
+				for ringCount >= window {
+					if err := writeHead(); err != nil {
+						pipeErr = err
+						break
+					}
+				}
+				if pipeErr != nil {
+					break
+				}
+				job := &sm4DecJob{name: name}
+				ring[(head+ringCount)%window] = job
+				ringCount++
+			}
+		}
+		if pipeErr == nil {
+			for ringCount > 0 {
+				if err := writeHead(); err != nil {
+					pipeErr = err
+					break
+				}
+			}
+		}
+		workCancel()
+		close(jobs)
+		wg.Wait()
+		for i := range ringCount {
+			job := ring[(head+i)%window]
+			if job != nil {
+				releaseJob(job)
+			}
+		}
+		if streamBuf != nil {
+			clear(streamBuf)
+		}
+		if pipeErr != nil {
+			return pipeErr
+		}
+	} else {
+		var streamBuf []byte
+		defer func() {
+			if streamBuf != nil {
+				clear(streamBuf)
+			}
+		}()
+		for _, name := range names {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if raw, ok := rawFiles[name]; ok {
+				if entryLimit > 0 && int64(len(raw)) > entryLimit {
+					return fmt.Errorf("package entry %q exceeds limit %d: %w", name, entryLimit, ErrEntryTooLarge)
+				}
+				method := outputEntryMethod(name, raw)
+				dst, createErr := archive.CreateHeader(&zip.FileHeader{Name: name, Method: method})
+				if createErr != nil {
+					return createErr
+				}
+				if _, writeErr := io.Copy(dst, imageInput{ReadCloser: io.NopCloser(bytes.NewReader(raw)), ctx: ctx}); writeErr != nil {
+					return writeErr
+				}
+				continue
+			}
+			if encSource != nil {
+				if zf, ok := encSource.plain[name]; ok && entryLimit <= 0 && (zf.Method == zip.Store || zf.Method == zip.Deflate) {
+					rawReader, openErr := zf.OpenRaw()
+					if openErr != nil {
+						return openErr
+					}
+					fh := zf.FileHeader
+					fh.Name = name
+					fh.Comment = ""
+					fh.Flags &^= 0x800
+					fh.NonUTF8 = false
+					prepareOutputHeader(&fh, zf.Method, zf.UncompressedSize64, zf.CompressedSize64, zf.CRC32)
+					rawWriter, createErr := archive.CreateRaw(&fh)
+					if createErr != nil {
+						return createErr
+					}
+					if streamBuf == nil {
+						streamBuf = make([]byte, 64<<10)
+					}
+					if _, copyErr := io.CopyBuffer(rawWriter, imageInput{ReadCloser: io.NopCloser(rawReader), ctx: ctx}, streamBuf); copyErr != nil {
+						return copyErr
+					}
+					continue
+				}
+				if err := writeDecryptedStreamEntry(ctx, archive, encSource, name, entryLimit, &streamBuf); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := archive.Close(); err != nil {
+		return err
+	}
+	if bw != nil {
+		if err := bw.Flush(); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// writeDecryptedStreamEntry 按扩展名选择Store或Deflate流式写出单个解密条目并校验单条目字节上限
+// 入参: ctx 取消上下文, archive 目标ZIP写入器, encSource 加密只读源, name 逻辑路径, entryLimit 单条目解压上限(非正数表示不限), copyBuf 复用拷贝缓冲指针
+// 返回: error 读取、超限或写出错误
+func writeDecryptedStreamEntry(ctx context.Context, archive *zip.Writer, encSource *encryptedPackageSource, name string, entryLimit int64, copyBuf *[]byte) error {
+	rc, err := encSource.open(name)
+	if err != nil {
+		return err
+	}
+	method := uint16(zip.Deflate)
+	if isPrecompressedOutputExt(name) {
+		method = zip.Store
+	}
+	dst, err := archive.CreateHeader(&zip.FileHeader{Name: name, Method: method})
+	if err != nil {
+		_ = rc.Close()
+		return err
+	}
+	if *copyBuf == nil {
+		*copyBuf = make([]byte, 64<<10)
+	}
+	var src io.Reader = imageInput{ReadCloser: rc, ctx: ctx}
+	if entryLimit > 0 {
+		src = &decryptLimitedReader{src: src, name: name, limit: entryLimit}
+	}
+	_, copyErr := io.CopyBuffer(dst, src, *copyBuf)
+	closeErr := rc.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
 }
 
 // newSM4CBCDecryptReader 构造流式SM4-CBC解密读取器
@@ -277,14 +723,42 @@ func newSM4CBCDecryptReader(src io.ReadCloser, key, iv []byte) (io.ReadCloser, e
 	if err != nil {
 		return nil, err
 	}
+	return newSM4CBCDecryptReaderWithBlock(src, block, iv)
+}
+
+// newSM4CBCDecryptReaderWithBlock 复用只读SM4分组密码器与池化32KiB缓冲构造流式解密读取器
+// 入参: src 密文输入流, block 共享只读SM4密码器, iv 16字节初始向量
+// 返回: io.ReadCloser 明文流, error 向量长度错误
+func newSM4CBCDecryptReaderWithBlock(src io.ReadCloser, block cipher.Block, iv []byte) (io.ReadCloser, error) {
 	if len(iv) != block.BlockSize() {
 		return nil, ErrInvalidCredentials
 	}
+	bufPtr := sm4DecryptBufPool.Get().(*[]byte)
 	return &sm4CBCDecryptReader{
-		src:  src,
-		mode: cipher.NewCBCDecrypter(block, iv),
-		buf:  make([]byte, 32*1024+sm4.BlockSize),
+		src:    src,
+		mode:   cipher.NewCBCDecrypter(block, iv),
+		bufPtr: bufPtr,
+		buf:    *bufPtr,
 	}, nil
+}
+
+// decryptSM4CBCBytesBlock 复用只读SM4分组密码器解密内存密文并校验PKCS#7填充
+// 入参: block 共享只读SM4密码器, iv 16字节初始向量, ciphertext 密文字节
+// 返回: []byte 明文字节, error 解密或填充错误
+func decryptSM4CBCBytesBlock(block cipher.Block, iv, ciphertext []byte) ([]byte, error) {
+	if len(iv) != block.BlockSize() || len(ciphertext) == 0 || len(ciphertext)%sm4.BlockSize != 0 {
+		return nil, ErrInvalidCredentials
+	}
+	plain := make([]byte, len(ciphertext))
+	cipher.NewCBCDecrypter(block, iv).CryptBlocks(plain, ciphertext)
+	unpadded, err := padding.NewPKCS7Padding(sm4.BlockSize).ConstantTimeUnpad(plain)
+	if err != nil {
+		clear(plain)
+		return nil, ErrInvalidCredentials
+	}
+	out := bytes.Clone(unpadded)
+	clear(plain)
+	return out, nil
 }
 
 // encryptedEntryReadLimit 计算密文读取时的单条目字节上限，为多层PKCS#7填充预留额外空间
@@ -356,6 +830,20 @@ func readDecryptNode(node decryptNode, provider CryptoProvider, name string, lim
 	return data, nil
 }
 
+// newDecryptNodeStore 创建带可选小写路径索引的解密节点存储
+// 入参: capacity 预估条目数, ignoreCase 是否启用忽略路径大小写兼容
+// 返回: *decryptNodeStore 节点存储实例
+func newDecryptNodeStore(capacity int, ignoreCase bool) *decryptNodeStore {
+	s := &decryptNodeStore{
+		nodes:      make(map[string]decryptNode, capacity),
+		ignoreCase: ignoreCase,
+	}
+	if ignoreCase {
+		s.lower = make(map[string]string, capacity)
+	}
+	return s
+}
+
 // encryptionNode 按路径规则查找加密条目节点，可选启用忽略大小写唯一回退
 // 入参: nodes 包内节点映射, base 基准XML路径, name 引用路径, ignoreCase 是否启用忽略路径大小写兼容
 // 返回: decryptNode 节点, string 实际路径, error 错误信息
@@ -400,12 +888,44 @@ func encodeWrapIVParams(wrapIV []byte) *encryptionParams {
 	return &encryptionParams{Raw: `<Parameter Name="WrapIV">` + base64.StdEncoding.EncodeToString(wrapIV) + `</Parameter>`}
 }
 
+// parseEncryptionParamsFast 零反射快速解析标准单Parameter WrapIV扩展参数，不命中时返回handled=false
+// 入参: raw 去除首尾空白的ExtendParams内部文本
+// 返回: []byte 包装初始向量, bool 是否未知扩展, bool 是否命中快路
+func parseEncryptionParamsFast(raw string) ([]byte, bool, bool) {
+	const prefixDQ = `<Parameter Name="WrapIV">`
+	const prefixSQ = `<Parameter Name='WrapIV'>`
+	const suffix = `</Parameter>`
+	var inner string
+	if strings.HasPrefix(raw, prefixDQ) && strings.HasSuffix(raw, suffix) {
+		inner = raw[len(prefixDQ) : len(raw)-len(suffix)]
+	} else if strings.HasPrefix(raw, prefixSQ) && strings.HasSuffix(raw, suffix) {
+		inner = raw[len(prefixSQ) : len(raw)-len(suffix)]
+	} else {
+		return nil, false, false
+	}
+	if strings.IndexByte(inner, '<') >= 0 || strings.IndexByte(inner, '&') >= 0 {
+		return nil, false, false
+	}
+	decoded, err := decodeEncryptionBase64(strings.TrimSpace(inner))
+	if err != nil || len(decoded) != sm4.BlockSize {
+		return nil, true, true
+	}
+	return decoded, false, true
+}
+
 // parseEncryptionParams 解析扩展参数中的独立密钥包装初始向量并标记是否存在未知扩展
 // 入参: params 扩展参数节点
 // 返回: []byte 包装初始向量, bool 是否存在未知扩展
 func parseEncryptionParams(params *encryptionParams) ([]byte, bool) {
-	if params == nil || strings.TrimSpace(params.Raw) == "" {
+	if params == nil {
 		return nil, false
+	}
+	trimmed := strings.TrimSpace(params.Raw)
+	if trimmed == "" {
+		return nil, false
+	}
+	if wrapIV, unknown, handled := parseEncryptionParamsFast(trimmed); handled {
+		return wrapIV, unknown
 	}
 	decoder := xml.NewDecoder(strings.NewReader(`<root xmlns="` + ofdNamespace2016 + `">` + params.Raw + `</root>`))
 	depth := 0
@@ -466,11 +986,10 @@ func parseEncryptionParams(params *encryptionParams) ([]byte, bool) {
 }
 
 // sameEncryptionSeedPolicy 判断条目级密钥描述是否与主密钥描述共享一致接收者策略
-// 入参: base 主密钥描述, item 条目密钥描述
+// 入参: base 主密钥描述, item 条目密钥描述, itemUnknownParams 条目扩展参数是否含未知项
 // 返回: bool 策略是否一致
-func sameEncryptionSeedPolicy(base, item encryptionSeed) bool {
-	_, unknown := parseEncryptionParams(item.Params)
-	if base.Method != item.Method || unknown || len(base.Users) != len(item.Users) {
+func sameEncryptionSeedPolicy(base, item encryptionSeed, itemUnknownParams bool) bool {
+	if base.Method != item.Method || itemUnknownParams || len(base.Users) != len(item.Users) {
 		return false
 	}
 	for i := range base.Users {
@@ -542,14 +1061,14 @@ func orderEncryptionRecords(records []encryptionRecord) ([]encryptionRecord, err
 	return ordered, nil
 }
 
-// unwrapEncryptionKey 按方案尝试会话凭据并复用口令派生与证书解包密钥，单条损坏接收者条目跳过继续尝试
-// 入参: seed 密钥描述, settings 会话参数, passwordKeys 口令派生密钥缓存, certKeys 证书解包密钥缓存
+// unwrapEncryptionKey 按方案尝试会话凭据并复用预建SM4密码器、口令派生与证书解包密钥
+// 入参: seed 密钥描述, settings 会话参数, passwordKeys 口令派生密钥缓存, passwordBlocks 预建口令SM4密码器缓存, certKeys 证书解包密钥缓存, seedWrapIV 预解析包装向量
 // 返回: []byte 文件密钥, []byte 初始向量, int 命中凭据索引, error 解密错误
-func unwrapEncryptionKey(seed encryptionSeed, settings readerOptions, passwordKeys [][]byte, certKeys map[unwrappedCertKey][]byte) ([]byte, []byte, int, error) {
+func unwrapEncryptionKey(seed encryptionSeed, settings readerOptions, passwordKeys [][]byte, passwordBlocks []cipher.Block, certKeys map[unwrappedCertKey][]byte, seedWrapIV []byte) ([]byte, []byte, int, error) {
 	if seed.Method != "1.1.1" && seed.Method != "1.1.2" {
 		return nil, nil, -1, ErrUnsupportedEncryption
 	}
-	seedWrapIV, _ := parseEncryptionParams(seed.Params)
+	_, isDefaultProvider := settings.provider.(GMCryptoProvider)
 	for credIndex, credential := range settings.credentials {
 		for _, user := range seed.Users {
 			if credential.UserName != "" && credential.UserName != user.Name {
@@ -581,7 +1100,22 @@ func unwrapEncryptionKey(seed encryptionSeed, settings readerOptions, passwordKe
 				if len(seedWrapIV) == sm4.BlockSize {
 					wrapIV = seedWrapIV
 				}
-				key, err = settings.provider.DecryptSM4(kek, wrapIV, wrapped)
+				if isDefaultProvider && passwordBlocks != nil {
+					kekBlock := passwordBlocks[credIndex]
+					if kekBlock == nil {
+						if blk, blkErr := sm4.NewCipher(kek); blkErr == nil {
+							kekBlock = blk
+							passwordBlocks[credIndex] = blk
+						}
+					}
+					if kekBlock != nil {
+						key, err = decryptSM4CBCBytesBlock(kekBlock, wrapIV, wrapped)
+					} else {
+						key, err = settings.provider.DecryptSM4(kek, wrapIV, wrapped)
+					}
+				} else {
+					key, err = settings.provider.DecryptSM4(kek, wrapIV, wrapped)
+				}
 			} else if seed.Method == "1.1.2" && credential.Decrypter != nil {
 				certificate, err = decodeEncryptionBase64(user.Certificate)
 				if err != nil || len(certificate) == 0 {
@@ -775,19 +1309,24 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 		}
 	}
 	fileNames := r.ensureFileNames()
+	names := slices.Sorted(maps.Keys(fileNames))
 	provider := options.Provider
 	if provider == nil {
 		provider = GMCryptoProvider{}
 	}
 	_, isDefaultProvider := provider.(GMCryptoProvider)
-	key, mapIV, identifier := make([]byte, 16), make([]byte, 16), make([]byte, 16)
-	for _, buffer := range [][]byte{key, mapIV, identifier} {
-		if _, err := rand.Read(buffer); err != nil {
-			return 0, err
-		}
+	passwordMode := len(options.Password) != 0
+	randTotal := 48 + len(names)*16
+	if passwordMode {
+		randTotal += 16 + len(names)*16
 	}
-	defer clear(key)
-	defer clear(mapIV)
+	randBuf := make([]byte, randTotal)
+	if _, err := rand.Read(randBuf); err != nil {
+		return 0, err
+	}
+	defer clear(randBuf)
+	key, mapIV, identifier := randBuf[0:16], randBuf[16:32], randBuf[32:48]
+	randPos := 48
 	var keyBlock, kekBlock cipher.Block
 	if isDefaultProvider {
 		var err error
@@ -799,7 +1338,6 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 	id := "E" + hex.EncodeToString(identifier)
 	seed := encryptionSeed{ID: id, Method: "1.1.1"}
 	var kek []byte
-	passwordMode := len(options.Password) != 0
 	if passwordMode {
 		var err error
 		kek, err = provider.PasswordKey(options.Password)
@@ -813,11 +1351,8 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 				return 0, err
 			}
 		}
-		wrapIV := make([]byte, 16)
-		if _, err := rand.Read(wrapIV); err != nil {
-			return 0, err
-		}
-		defer clear(wrapIV)
+		wrapIV := randBuf[randPos : randPos+16]
+		randPos += 16
 		var wrapped []byte
 		if kekBlock != nil {
 			wrapped, err = encryptSM4CBCBytesBlock(kekBlock, wrapIV, key)
@@ -843,23 +1378,22 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 			seed.Users = append(seed.Users, encryptionUser{Name: recipient.UserName, Role: recipient.UserType, Certificate: base64.StdEncoding.EncodeToString(certificate), Key: base64.StdEncoding.EncodeToString(wrapped), IV: base64.StdEncoding.EncodeToString(mapIV)})
 		}
 	}
-	names := slices.Sorted(maps.Keys(fileNames))
 	entries := encryptionEntries{XMLName: xml.Name{Space: ofdNamespace2016, Local: "EncryptEntries"}, ID: id, Entries: make([]encryptionEntry, 0, len(names))}
 	entryIVs := make([][]byte, len(names))
-	defer func() {
-		for _, entryIV := range entryIVs {
-			clear(entryIV)
-		}
-	}()
 	for i, name := range names {
 		encryptedName := fmt.Sprintf("Encrypt/Files/%d.dat", i)
-		entryIV := make([]byte, 16)
-		if _, err := rand.Read(entryIV); err != nil {
-			return 0, err
-		}
-		entryIVs[i] = entryIV
+		entryIVs[i] = randBuf[randPos : randPos+16]
+		randPos += 16
 		entry := encryptionEntry{Path: "/" + name, EncryptedPath: "/" + encryptedName, Seed: fmt.Sprintf("/Encrypt/Seeds/%d.dat", i)}
 		entries.Entries = append(entries.Entries, entry)
+	}
+	var entryWrapIVs [][]byte
+	if passwordMode {
+		entryWrapIVs = make([][]byte, len(names))
+		for i := range names {
+			entryWrapIVs[i] = randBuf[randPos : randPos+16]
+			randPos += 16
+		}
 	}
 	plainMap, err := xml.Marshal(entries)
 	if err != nil {
@@ -1169,17 +1703,71 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 			}
 		}
 	}
+	var seedHeadBuf bytes.Buffer
+	seedHeadBuf.WriteString(`<DecyptSeed xmlns="`)
+	seedHeadBuf.WriteString(ofdNamespace2016)
+	seedHeadBuf.WriteString(`" ID="`)
+	seedHeadBuf.WriteString(id)
+	seedHeadBuf.WriteString(`" EncryptCaseId="`)
+	seedHeadBuf.WriteString(seed.Method)
+	seedHeadBuf.WriteString(`">`)
+	var pwdUserPrefix string
+	var certUserPrefixes []string
+	if passwordMode {
+		var ub bytes.Buffer
+		ub.WriteString(`<UserInfo`)
+		if options.UserName != "" {
+			ub.WriteString(` UserName="`)
+			_ = xml.EscapeText(&ub, []byte(options.UserName))
+			ub.WriteByte('"')
+		}
+		if options.UserType != "" {
+			ub.WriteString(` UserType="`)
+			_ = xml.EscapeText(&ub, []byte(options.UserType))
+			ub.WriteByte('"')
+		}
+		ub.WriteString(`><EncryptedWK>`)
+		pwdUserPrefix = seedHeadBuf.String() + ub.String()
+	} else {
+		certUserPrefixes = make([]string, len(seed.Users))
+		for j, user := range seed.Users {
+			var ub bytes.Buffer
+			ub.WriteString(`<UserInfo`)
+			if user.Name != "" {
+				ub.WriteString(` UserName="`)
+				_ = xml.EscapeText(&ub, []byte(user.Name))
+				ub.WriteByte('"')
+			}
+			if user.Role != "" {
+				ub.WriteString(` UserType="`)
+				_ = xml.EscapeText(&ub, []byte(user.Role))
+				ub.WriteByte('"')
+			}
+			ub.WriteByte('>')
+			if user.Certificate != "" {
+				ub.WriteString(`<UserCert>`)
+				ub.WriteString(user.Certificate)
+				ub.WriteString(`</UserCert>`)
+			}
+			ub.WriteString(`<EncryptedWK>`)
+			ub.WriteString(user.Key)
+			ub.WriteString(`</EncryptedWK><IVValue>`)
+			certUserPrefixes[j] = ub.String()
+		}
+	}
+	seedHead := seedHeadBuf.String()
+	var entrySeedBuf bytes.Buffer
+	var ivB64 [24]byte
+	var wrapIVB64 [24]byte
+	var wrappedB64 [44]byte
 	for i, entryIV := range entryIVs {
 		if err := ctx.Err(); err != nil {
 			return count, err
 		}
-		ivText := base64.StdEncoding.EncodeToString(entryIV)
-		entrySeed := encryptionSeed{ID: id, Method: seed.Method}
+		base64.StdEncoding.Encode(ivB64[:], entryIV)
+		entrySeedBuf.Reset()
 		if passwordMode {
-			entryWrapIV := make([]byte, 16)
-			if _, randErr := rand.Read(entryWrapIV); randErr != nil {
-				return count, randErr
-			}
+			entryWrapIV := entryWrapIVs[i]
 			var wrapped []byte
 			var encErr error
 			if kekBlock != nil {
@@ -1188,24 +1776,31 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 				wrapped, encErr = provider.EncryptSM4(kek, entryWrapIV, key)
 			}
 			if encErr != nil {
-				clear(entryWrapIV)
 				return count, encErr
 			}
-			entrySeed.Users = []encryptionUser{{Name: options.UserName, Role: options.UserType, Key: base64.StdEncoding.EncodeToString(wrapped), IV: ivText}}
-			entrySeed.Params = encodeWrapIVParams(entryWrapIV)
-			clear(entryWrapIV)
-		} else {
-			entrySeed.Users = make([]encryptionUser, len(seed.Users))
-			for j, user := range seed.Users {
-				user.IV = ivText
-				entrySeed.Users[j] = user
+			base64.StdEncoding.Encode(wrapIVB64[:], entryWrapIV)
+			entrySeedBuf.WriteString(pwdUserPrefix)
+			if len(wrapped) == 32 {
+				base64.StdEncoding.Encode(wrappedB64[:], wrapped)
+				entrySeedBuf.Write(wrappedB64[:])
+			} else {
+				entrySeedBuf.WriteString(base64.StdEncoding.EncodeToString(wrapped))
 			}
+			entrySeedBuf.WriteString(`</EncryptedWK><IVValue>`)
+			entrySeedBuf.Write(ivB64[:])
+			entrySeedBuf.WriteString(`</IVValue></UserInfo><ExtendParams><Parameter Name="WrapIV">`)
+			entrySeedBuf.Write(wrapIVB64[:])
+			entrySeedBuf.WriteString(`</Parameter></ExtendParams></DecyptSeed>`)
+		} else {
+			entrySeedBuf.WriteString(seedHead)
+			for _, userPrefix := range certUserPrefixes {
+				entrySeedBuf.WriteString(userPrefix)
+				entrySeedBuf.Write(ivB64[:])
+				entrySeedBuf.WriteString(`</IVValue></UserInfo>`)
+			}
+			entrySeedBuf.WriteString(`</DecyptSeed>`)
 		}
-		entrySeedData, marshalErr := xml.Marshal(entrySeed)
-		if marshalErr != nil {
-			return count, marshalErr
-		}
-		if err := writeStoreEntry(fmt.Sprintf("Encrypt/Seeds/%d.dat", i), entrySeedData); err != nil {
+		if err := writeStoreEntry(fmt.Sprintf("Encrypt/Seeds/%d.dat", i), entrySeedBuf.Bytes()); err != nil {
 			return count, err
 		}
 	}
@@ -1301,6 +1896,103 @@ func preserveInnerEncryptionRecord(dst, nodes, decrypted map[string]decryptNode,
 		}
 	}
 	return true
+}
+
+// Read 读取底层流并在累计字节数超过limit时立即返回包装ErrEntryTooLarge的错误
+// 入参: p 目标缓冲区
+// 返回: int 实际读取字节数, error 读取或超限错误
+func (r *decryptLimitedReader) Read(p []byte) (int, error) {
+	if r.limit <= 0 {
+		return r.src.Read(p)
+	}
+	remain := r.limit - r.read
+	if remain <= 0 {
+		var probe [1]byte
+		n, err := r.src.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("package entry %q exceeds limit %d: %w", r.name, r.limit, ErrEntryTooLarge)
+		}
+		return 0, err
+	}
+	if int64(len(p)) > remain {
+		p = p[:remain]
+	}
+	n, err := r.src.Read(p)
+	r.read += int64(n)
+	return n, err
+}
+
+// set 写入或更新逻辑节点并同步维护小写索引
+// 入参: name 规范化逻辑路径, node 节点内容
+func (s *decryptNodeStore) set(name string, node decryptNode) {
+	_, existed := s.nodes[name]
+	s.nodes[name] = node
+	if !existed && s.ignoreCase && s.lower != nil {
+		recordLowerPath(s.lower, name)
+	}
+}
+
+// delete 移除逻辑节点并在发生冲突消解时延迟重建小写索引
+// 入参: name 规范化逻辑路径
+func (s *decryptNodeStore) delete(name string) {
+	if _, ok := s.nodes[name]; !ok {
+		return
+	}
+	delete(s.nodes, name)
+	if s.ignoreCase && s.lower != nil {
+		lower := strings.ToLower(name)
+		if cur, ok := s.lower[lower]; ok && cur == name {
+			delete(s.lower, lower)
+		} else if ok && cur == ambiguousLowerPath {
+			s.lower = nil
+		}
+	}
+}
+
+// replace 替换为新节点集合并重建可选小写索引
+// 入参: next 新节点集合
+func (s *decryptNodeStore) replace(next map[string]decryptNode) {
+	s.nodes = next
+	if s.ignoreCase {
+		s.rebuildLower()
+	}
+}
+
+// rebuildLower 重建全部条目的小写路径索引
+func (s *decryptNodeStore) rebuildLower() {
+	if !s.ignoreCase {
+		s.lower = nil
+		return
+	}
+	lower := make(map[string]string, len(s.nodes))
+	for name := range s.nodes {
+		recordLowerPath(lower, name)
+	}
+	s.lower = lower
+}
+
+// lookup 按路径规则查找加密条目节点，支持O(1)唯一忽略大小写回退
+// 入参: base 基准XML路径, name 引用路径
+// 返回: decryptNode 节点, string 实际路径, error 错误信息
+func (s *decryptNodeStore) lookup(base, name string) (decryptNode, string, error) {
+	name = encryptionPath(base, name)
+	if !validPackagePath(name) {
+		return decryptNode{}, "", fmt.Errorf("invalid encryption path: %q", name)
+	}
+	if node, ok := s.nodes[name]; ok {
+		return node, name, nil
+	}
+	if s.ignoreCase {
+		if s.lower == nil {
+			s.rebuildLower()
+		}
+		if actual, ok := s.lower[strings.ToLower(name)]; ok && actual != ambiguousLowerPath {
+			if node, exists := s.nodes[actual]; exists {
+				return node, actual, nil
+			}
+		}
+	}
+	return decryptNode{}, "", fmt.Errorf("missing encrypted entry: %s", name)
 }
 
 // clearKeys 清理加密源中保存的全部SM4解密密钥缓冲
@@ -1427,6 +2119,7 @@ func (s *encryptedPackageSource) filter(keep map[string]bool) *encryptedPackageS
 		entryLimit: s.entryLimit,
 		entries:    make(map[string]encryptedEntrySpec),
 		plain:      make(map[string]*zip.File),
+		blocks:     s.blocks,
 		keys:       s.keys,
 	}
 	for name, spec := range s.entries {
@@ -1457,6 +2150,7 @@ func (s *encryptedPackageSource) omit(drop map[string]bool) *encryptedPackageSou
 		entryLimit: s.entryLimit,
 		entries:    make(map[string]encryptedEntrySpec, len(s.entries)),
 		plain:      make(map[string]*zip.File, len(s.plain)),
+		blocks:     s.blocks,
 		keys:       s.keys,
 	}
 	for name, spec := range s.entries {
@@ -1526,7 +2220,19 @@ func (s *encryptedPackageSource) open(name string) (io.ReadCloser, error) {
 			current = &limitedEntryReader{ReadCloser: current, name: clean, remaining: readLimit, limit: readLimit}
 		}
 		for _, layer := range spec.layers {
-			next, err := newSM4CBCDecryptReader(current, layer.key, layer.iv)
+			var next io.ReadCloser
+			var err error
+			if len(layer.key) == sm4.BlockSize && s.blocks != nil {
+				var keyArr [sm4.BlockSize]byte
+				copy(keyArr[:], layer.key)
+				if blk := s.blocks[keyArr]; blk != nil {
+					next, err = newSM4CBCDecryptReaderWithBlock(current, blk, layer.iv)
+				} else {
+					next, err = newSM4CBCDecryptReader(current, layer.key, layer.iv)
+				}
+			} else {
+				next, err = newSM4CBCDecryptReader(current, layer.key, layer.iv)
+			}
 			if err != nil {
 				_ = current.Close()
 				return nil, err
@@ -1683,10 +2389,18 @@ func (r *sm4CBCDecryptReader) Read(p []byte) (int, error) {
 	}
 }
 
-// Close 清理内部明文缓冲并关闭底层密文流
+// Close 清零并归还内部池化明文缓冲且关闭底层密文流
 // 返回: error 关闭错误
 func (r *sm4CBCDecryptReader) Close() error {
-	clear(r.buf)
+	if r.bufPtr != nil {
+		clear(*r.bufPtr)
+		sm4DecryptBufPool.Put(r.bufPtr)
+		r.bufPtr = nil
+		r.buf = nil
+	} else if r.buf != nil {
+		clear(r.buf)
+		r.buf = nil
+	}
 	clear(r.rem[:])
 	r.plain = nil
 	if r.src != nil {
@@ -1807,14 +2521,15 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		return err
 	}
 	limit := r.entryLimit()
-	nodes := make(map[string]decryptNode, len(r.fileIndex)+len(r.files))
+	store := newDecryptNodeStore(len(r.fileIndex)+len(r.files), ignoreCase)
 	for name, idx := range r.fileIndex {
-		nodes[name] = decryptNode{file: r.zip.File[idx]}
+		store.set(name, decryptNode{file: r.zip.File[idx]})
 	}
 	for name, raw := range r.files {
-		nodes[name] = decryptNode{raw: raw}
+		store.set(name, decryptNode{raw: raw})
 	}
 	passwordKeys := make([][]byte, len(settings.credentials))
+	passwordBlocks := make([]cipher.Block, len(settings.credentials))
 	certKeys := make(map[unwrappedCertKey][]byte)
 	state := &encryptionState{info: EncryptionInfo{Encrypted: true, Layers: len(list.Records), Methods: make([]string, len(list.Records))}}
 	var allocatedKeys [][]byte
@@ -1850,12 +2565,13 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		credIndex  int
 		samePolicy bool
 	}
+	workers := min(conversionWorkers(ctx), 8)
 	for i := len(list.Records) - 1; i >= 0; i-- {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		record := list.Records[i]
-		seedNode, seedName, err := encryptionNode(nodes, "Encryptions.xml", record.Seed, ignoreCase)
+		seedNode, seedName, err := store.lookup("Encryptions.xml", record.Seed)
 		if err != nil {
 			return err
 		}
@@ -1867,11 +2583,12 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		if err := xml.Unmarshal(seedData, &seed); err != nil || seed.ID != record.ID || len(seed.Users) == 0 {
 			return fmt.Errorf("%w: invalid encryption seed", ErrUnsupportedEncryption)
 		}
-		key, iv, credIndex, err := unwrapEncryptionKey(seed, settings, passwordKeys, certKeys)
+		seedWrapIV, _ := parseEncryptionParams(seed.Params)
+		key, iv, credIndex, err := unwrapEncryptionKey(seed, settings, passwordKeys, passwordBlocks, certKeys, seedWrapIV)
 		if err != nil {
 			return err
 		}
-		mapNode, mapName, err := encryptionNode(nodes, "Encryptions.xml", record.Entries, ignoreCase)
+		mapNode, mapName, err := store.lookup("Encryptions.xml", record.Entries)
 		var entries encryptionEntries
 		if err == nil {
 			mapData, readErr := readDecryptNode(mapNode, settings.provider, mapName, limit)
@@ -1899,6 +2616,129 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		seedCache := make(map[string]cachedEntrySeed)
 		canInherit := true
 		var sharedLayerKey, sharedLayerIV []byte
+		if isDefaultProvider && seed.Method == "1.1.1" && workers > 1 && len(entries.Entries) >= 16 {
+			allPasswordCreds := true
+			for ci, cred := range settings.credentials {
+				if cred.Decrypter != nil {
+					allPasswordCreds = false
+					break
+				}
+				if len(cred.Password) != 0 && passwordKeys[ci] == nil {
+					kek, keyErr := settings.provider.PasswordKey(cred.Password)
+					if keyErr != nil {
+						allPasswordCreds = false
+						break
+					}
+					passwordKeys[ci] = kek
+					if blk, blkErr := sm4.NewCipher(kek); blkErr == nil {
+						passwordBlocks[ci] = blk
+					}
+				}
+			}
+			if allPasswordCreds {
+				if store.ignoreCase && store.lower == nil {
+					store.rebuildLower()
+				}
+				type parallelSeedTask struct {
+					entrySeedName string
+					rawSeedRef    string
+					extraSeed     string
+					node          decryptNode
+					lookupErr     error
+					eKey          []byte
+					eIV           []byte
+					credIndex     int
+					samePolicy    bool
+					err           error
+				}
+				uniqueIdx := make(map[string]int)
+				var tasks []parallelSeedTask
+				for _, entry := range entries.Entries {
+					if strings.TrimSpace(entry.Seed) == "" {
+						continue
+					}
+					entrySeedName := encryptionPath(mapName, entry.Seed)
+					if entrySeedName == "" || entrySeedName == seedName {
+						continue
+					}
+					if _, exists := uniqueIdx[entrySeedName]; exists {
+						continue
+					}
+					uniqueIdx[entrySeedName] = len(tasks)
+					node, extraSeed, lookupErr := store.lookup(mapName, entry.Seed)
+					tasks = append(tasks, parallelSeedTask{entrySeedName: entrySeedName, rawSeedRef: entry.Seed, extraSeed: extraSeed, node: node, lookupErr: lookupErr})
+				}
+				if len(tasks) >= 16 {
+					pw := min(workers, len(tasks))
+					var nextIdx atomic.Int64
+					var wg sync.WaitGroup
+					wg.Add(pw)
+					for range pw {
+						go func() {
+							defer wg.Done()
+							for {
+								tIdx := int(nextIdx.Add(1) - 1)
+								if tIdx >= len(tasks) || ctx.Err() != nil {
+									return
+								}
+								task := &tasks[tIdx]
+								if task.lookupErr != nil {
+									task.err = task.lookupErr
+									continue
+								}
+								entrySeedData, seedErr := readDecryptNode(task.node, settings.provider, task.extraSeed, limit)
+								var entrySeed encryptionSeed
+								if seedErr == nil {
+									seedErr = xml.Unmarshal(entrySeedData, &entrySeed)
+								}
+								if seedErr == nil && (entrySeed.ID != record.ID || len(entrySeed.Users) == 0) {
+									seedErr = fmt.Errorf("%w: invalid encryption seed", ErrUnsupportedEncryption)
+								}
+								if seedErr == nil {
+									eWrapIV, eUnknown := parseEncryptionParams(entrySeed.Params)
+									eKey, eIV, entryCredIndex, unwrapErr := unwrapEncryptionKey(entrySeed, settings, passwordKeys, passwordBlocks, nil, eWrapIV)
+									if unwrapErr != nil {
+										task.err = unwrapErr
+									} else {
+										task.eKey = eKey
+										task.eIV = eIV
+										task.credIndex = entryCredIndex
+										task.samePolicy = entryCredIndex == credIndex && sameEncryptionSeedPolicy(seed, entrySeed, eUnknown)
+									}
+								} else {
+									task.err = seedErr
+								}
+							}
+						}()
+					}
+					wg.Wait()
+					var firstErr error
+					for idx := range tasks {
+						if tasks[idx].err != nil {
+							firstErr = tasks[idx].err
+							break
+						}
+					}
+					if firstErr == nil {
+						firstErr = ctx.Err()
+					}
+					if firstErr != nil {
+						clear(key)
+						for idx := range tasks {
+							clear(tasks[idx].eKey)
+						}
+						return firstErr
+					}
+					for idx := range tasks {
+						task := &tasks[idx]
+						sKey := bytes.Clone(task.eKey)
+						allocatedKeys = append(allocatedKeys, sKey)
+						seedCache[task.entrySeedName] = cachedEntrySeed{key: task.eKey, iv: task.eIV, sharedKey: sKey, sharedIV: bytes.Clone(task.eIV), credIndex: task.credIndex, samePolicy: task.samePolicy}
+						extraSeeds[task.extraSeed] = true
+					}
+				}
+			}
+		}
 		for _, entry := range entries.Entries {
 			if err := ctx.Err(); err != nil {
 				clear(key)
@@ -1923,7 +2763,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 			if entrySeedName != "" && entrySeedName != seedName {
 				cached, found := seedCache[entrySeedName]
 				if !found {
-					entrySeedNode, extraSeed, seedErr := encryptionNode(nodes, mapName, entry.Seed, ignoreCase)
+					entrySeedNode, extraSeed, seedErr := store.lookup(mapName, entry.Seed)
 					var entrySeedData []byte
 					if seedErr == nil {
 						entrySeedData, seedErr = readDecryptNode(entrySeedNode, settings.provider, extraSeed, limit)
@@ -1937,8 +2777,11 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 					}
 					var eKey, eIV []byte
 					var entryCredIndex int
+					var eUnknown bool
 					if seedErr == nil {
-						eKey, eIV, entryCredIndex, seedErr = unwrapEncryptionKey(entrySeed, settings, passwordKeys, certKeys)
+						var eWrapIV []byte
+						eWrapIV, eUnknown = parseEncryptionParams(entrySeed.Params)
+						eKey, eIV, entryCredIndex, seedErr = unwrapEncryptionKey(entrySeed, settings, passwordKeys, passwordBlocks, certKeys, eWrapIV)
 					}
 					if seedErr != nil {
 						clear(key)
@@ -1949,7 +2792,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 					}
 					sKey := bytes.Clone(eKey)
 					allocatedKeys = append(allocatedKeys, sKey)
-					cached = cachedEntrySeed{key: eKey, iv: eIV, sharedKey: sKey, sharedIV: bytes.Clone(eIV), credIndex: entryCredIndex, samePolicy: entryCredIndex == credIndex && sameEncryptionSeedPolicy(seed, entrySeed)}
+					cached = cachedEntrySeed{key: eKey, iv: eIV, sharedKey: sKey, sharedIV: bytes.Clone(eIV), credIndex: entryCredIndex, samePolicy: entryCredIndex == credIndex && sameEncryptionSeedPolicy(seed, entrySeed, eUnknown)}
 					seedCache[entrySeedName] = cached
 					extraSeeds[extraSeed] = true
 				}
@@ -1965,7 +2808,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 				}
 				useKey, useIV = sharedLayerKey, sharedLayerIV
 			}
-			srcNode, actualEncPath, err := encryptionNode(nodes, mapName, entry.EncryptedPath, ignoreCase)
+			srcNode, actualEncPath, err := store.lookup(mapName, entry.EncryptedPath)
 			if err != nil {
 				clear(key)
 				for _, item := range seedCache {
@@ -1994,35 +2837,39 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 			clear(item.key)
 		}
 		for _, encPath := range consumedEnc {
-			delete(nodes, encPath)
+			store.delete(encPath)
 			delete(outerDecrypted, encPath)
 		}
-		delete(nodes, seedName)
-		delete(nodes, mapName)
+		store.delete(seedName)
+		store.delete(mapName)
 		delete(outerDecrypted, seedName)
 		delete(outerDecrypted, mapName)
 		for name := range extraSeeds {
-			delete(nodes, name)
+			store.delete(name)
 			delete(outerDecrypted, name)
 		}
 		if strings.EqualFold(strings.TrimSpace(record.Scope), "All") {
 			nextNodes := make(map[string]decryptNode, len(decrypted)+len(outerDecrypted))
 			resolvedInner := true
 			for j := 0; j < i; j++ {
-				if !preserveInnerEncryptionRecord(nextNodes, nodes, decrypted, list.Records[j], settings.provider, limit, ignoreCase) {
+				if !preserveInnerEncryptionRecord(nextNodes, store.nodes, decrypted, list.Records[j], settings.provider, limit, ignoreCase) {
 					resolvedInner = false
 				}
 			}
 			if resolvedInner {
 				maps.Copy(nextNodes, outerDecrypted)
 				maps.Copy(nextNodes, decrypted)
-				nodes = nextNodes
+				store.replace(nextNodes)
 			} else {
 				deferredScopeAll = true
-				maps.Copy(nodes, decrypted)
+				for k, v := range decrypted {
+					store.set(k, v)
+				}
 			}
 		} else {
-			maps.Copy(nodes, decrypted)
+			for k, v := range decrypted {
+				store.set(k, v)
+			}
 		}
 		maps.Copy(outerDecrypted, decrypted)
 		state.info.Method = seed.Method
@@ -2034,6 +2881,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 			state.options = inheritedEncryptionOptions(record, seed, settings.credentials[credIndex], settings.provider)
 		}
 	}
+	nodes := store.nodes
 	if deferredScopeAll {
 		nodes = outerDecrypted
 	}
@@ -2044,6 +2892,9 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		entryLimit: limit,
 		entries:    make(map[string]encryptedEntrySpec),
 		plain:      make(map[string]*zip.File),
+	}
+	if isDefaultProvider {
+		src.blocks = make(map[[sm4.BlockSize]byte]cipher.Block)
 	}
 	var rawFiles map[string][]byte
 	var poolKeys [][]byte
@@ -2059,9 +2910,19 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 			} else {
 				src.entries[name] = encryptedEntrySpec{file: node.file, layers: node.layers}
 				for i := range node.layers {
-					if key := node.layers[i].key; len(key) > 0 && !keptKeys[&key[0]] {
+					key := node.layers[i].key
+					if len(key) > 0 && !keptKeys[&key[0]] {
 						keptKeys[&key[0]] = true
 						poolKeys = append(poolKeys, key)
+					}
+					if isDefaultProvider && len(key) == sm4.BlockSize {
+						var keyArr [sm4.BlockSize]byte
+						copy(keyArr[:], key)
+						if _, ok := src.blocks[keyArr]; !ok {
+							if blk, blkErr := sm4.NewCipher(key); blkErr == nil {
+								src.blocks[keyArr] = blk
+							}
+						}
 					}
 				}
 			}

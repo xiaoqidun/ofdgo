@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1365,7 +1365,7 @@ func (e *Editor) transformMatrixWithRenderer(object GraphicObject, matrix Matrix
 func (e *Editor) objectLayerDrawParam(id string, origin *editorObjectOrigin) string {
 	if id != "" {
 		for i := range e.pages {
-			if isUnloadedSourcePage(e.pages[i]) {
+			if isUnloadedSourcePagePtr(&e.pages[i]) {
 				continue
 			}
 			if pos, ok := e.objectPositions(&e.pages[i])[id]; ok && pos.layer >= 0 && pos.layer < len(e.pages[i].Content.Layer) {

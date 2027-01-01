@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1056,6 +1056,7 @@ func (e *Editor) addFontResource(parsed *FontResource, checksum [32]byte) (strin
 		e.fonts[id] = parsed
 		e.resourceID[key] = id
 		delete(e.fontMetrics, id)
+		e.resetRichTextCaches()
 		e.fontRevision++
 		e.markFontChange(id, true)
 		return id, nil

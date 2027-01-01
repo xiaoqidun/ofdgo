@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"image"
 	"io"
 	"maps"
 	"math"
@@ -48,6 +49,7 @@ import (
 	"github.com/emmansun/gmsm/sm4"
 	"github.com/xiaoqidun/gfxgo"
 	basefile "github.com/xiaoqidun/ofdgo/internal/base/file"
+	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 )
 
 // editorSnapshotArchiveLimit 限制编辑器常驻的快照压缩包字节数
@@ -587,6 +589,26 @@ type ofdParallelPageResult struct {
 type resetFlateWriter interface {
 	io.WriteCloser
 	Reset(io.Writer)
+}
+
+// pdfStreamOFDSink 管理oneShot PDF转OFD的逐页流式ZIP写出，页转完即压写并当场释放AST，收尾统一写资源、大纲与文档根
+type pdfStreamOFDSink struct {
+	writer         io.Writer
+	counting       *ofdCountingWriter
+	buffered       io.Writer
+	bw             *bufio.Writer
+	archive        *zip.Writer
+	pipeline       *zipParallelWriter
+	streamedPages  map[string]bool
+	pendingPages   []int
+	probeDone      bool
+	deferTemplates bool
+	usedIDs        map[string]bool
+	fontUsage      map[string]*editorFontUsage
+	fontMapped     map[string]bool
+	hasNested      bool
+	xmlBuf         bytes.Buffer
+	closed         bool
 }
 
 // acquireDefaultDeflater 从gfxgo全局强热池借用默认级别DEFLATE压缩器
@@ -1923,6 +1945,28 @@ func scanImageMasksFast(data []byte) ([]string, bool) {
 	return masked, true
 }
 
+// newPDFStreamOFDSink 创建oneShot PDF转OFD逐页流式ZIP写出器
+// 入参: ctx 取消上下文, e 主编辑器, writer 目标输出流
+// 返回: *pdfStreamOFDSink 流式写出器
+func newPDFStreamOFDSink(ctx context.Context, e *Editor, writer io.Writer) *pdfStreamOFDSink {
+	counting := &ofdCountingWriter{writer: writer}
+	buffered, bw := acquireBufferedOutput(counting)
+	archive := zip.NewWriter(buffered)
+	configureArchive(archive, CompressionOptions{})
+	return &pdfStreamOFDSink{
+		writer:        writer,
+		counting:      counting,
+		buffered:      buffered,
+		bw:            bw,
+		archive:       archive,
+		pipeline:      newZipParallelWriterAll(e, archive, ctx),
+		streamedPages: make(map[string]bool),
+		usedIDs:       make(map[string]bool),
+		fontUsage:     make(map[string]*editorFontUsage),
+		fontMapped:    make(map[string]bool),
+	}
+}
+
 // hasEmbeddedSessionFonts 判断当前会话资源列表是否包含内嵌字体文件
 // 返回: bool 是否存在内嵌字体
 func (e *Editor) hasEmbeddedSessionFonts() bool {
@@ -2753,11 +2797,12 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 		target.resFiles = nil
 		target.fontResourcesRead = false
 	}
+	if len(dirtyHeaders) > 0 && target.pageHeaders == nil {
+		target.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
+	}
 	for _, item := range dirtyHeaders {
 		delete(target.pageHeaderCache, item.path)
-		if target.pageHeaders != nil {
-			target.pageHeaders.put(item.path, item.header, item.source)
-		}
+		target.pageHeaders.put(item.path, item.header, item.source)
 	}
 	if snapChanged || updateAnnotations {
 		target.publishLiveSnapshotOverwrite(&nextSnap, overwroteMemPage || overwroteTemplates || overwroteRes || updateAnnotations)
@@ -3051,6 +3096,937 @@ func (e *Editor) encodePagesParallel(ctx context.Context, pages []PageContent, n
 	return firstErr
 }
 
+// attachPreallocatedFont 按共享资源中心预分配的最终文档级ID零重映射挂载嵌入字体资源
+// 入参: id 最终文档级ID, parsed 已解析字体资源, metrics 字体度量, checksum 内容摘要
+func (e *Editor) attachPreallocatedFont(id string, parsed *FontResource, metrics FontMetrics, checksum [32]byte) {
+	if e == nil || parsed == nil || id == "" {
+		return
+	}
+	e.observeUnitID(id)
+	if e.fonts[id] != nil || e.lookupFontResource(id) != nil {
+		return
+	}
+	key := editorResourceKey{checksum: checksum}
+	definition := parsed.Font
+	definition.ID = id
+	name := e.packageName("Res/Fonts/Font_" + id + parsed.Extension)
+	definition.FontFile = "/" + name
+	e.resources = append(e.resources, editorResource{
+		name:       name,
+		data:       parsed.Data,
+		font:       &definition,
+		drawSource: editorSessionNewFontMark,
+	})
+	e.recordFontResource(&definition)
+	e.fonts[id] = parsed
+	if metrics != nil {
+		e.fontMetrics[id] = metrics
+	}
+	if _, exists := e.resourceID[key]; !exists {
+		e.resourceID[key] = id
+	}
+}
+
+// attachPreallocatedExternalFont 按共享资源中心预分配的最终文档级ID零重映射挂载外部字体声明
+// 入参: id 最终文档级ID, fontDef 外部字体声明
+func (e *Editor) attachPreallocatedExternalFont(id string, fontDef *Font) {
+	if e == nil || fontDef == nil || id == "" {
+		return
+	}
+	e.observeUnitID(id)
+	if e.lookupFontResource(id) != nil {
+		return
+	}
+	var keyBuf strings.Builder
+	keyBuf.Grow(len(fontDef.FontName) + len(fontDef.FamilyName) + len(fontDef.Charset) + 5)
+	keyBuf.WriteString(fontDef.FontName)
+	keyBuf.WriteByte(0)
+	keyBuf.WriteString(fontDef.FamilyName)
+	keyBuf.WriteByte(0)
+	keyBuf.WriteString(fontDef.Charset)
+	keyBuf.WriteByte(0)
+	if fontDef.Bold {
+		keyBuf.WriteByte('1')
+	} else {
+		keyBuf.WriteByte('0')
+	}
+	if fontDef.Italic {
+		keyBuf.WriteByte('1')
+	} else {
+		keyBuf.WriteByte('0')
+	}
+	key := editorResourceKey{checksum: pdfFastDigest32([]byte(keyBuf.String())), kind: "Font/external"}
+	copyDef := *fontDef
+	copyDef.ID = id
+	e.resources = append(e.resources, editorResource{font: &copyDef})
+	e.recordFontResource(&copyDef)
+	if _, exists := e.resourceID[key]; !exists {
+		e.resourceID[key] = id
+	}
+}
+
+// attachPreallocatedImage 按共享资源中心预分配的最终文档级ID零重映射挂载已预处理图像资源
+// 入参: id 最终文档级ID, data 图像字节, size 像素尺寸, format 格式名, checksum SHA-256摘要, opt 压缩配置, hasOpt 是否已优化
+func (e *Editor) attachPreallocatedImage(id string, data []byte, size image.Point, format string, checksum [32]byte, opt CompressionOptions, hasOpt bool) {
+	if e == nil || id == "" {
+		return
+	}
+	e.observeUnitID(id)
+	if _, exists := e.images[id]; exists {
+		return
+	}
+	key := editorResourceKey{checksum: checksum, index: -1}
+	extension := format
+	if extension == "jpeg" {
+		extension = "jpg"
+	} else if extension == "jbig2" {
+		extension = "jb2"
+	}
+	name := e.packageName("Res/Images/Image_" + id + "." + extension)
+	e.resources = append(e.resources, editorResource{
+		name:  name,
+		data:  data,
+		image: &MultiMedia{ID: id, Type: "Image", Format: strings.ToUpper(format), MediaFile: "/" + name},
+	})
+	e.images[id] = size
+	if _, exists := e.resourceID[key]; !exists {
+		e.resourceID[key] = id
+	}
+	if hasOpt {
+		e.markOptimizedImageHash(checksum, opt)
+	}
+}
+
+// preparePlaintextSinglePass 对新建纯内存文档执行单遍全页扫描，同时预填充资源选择表与字体用字缓存，将writePlaintext三遍扫描合为一遍
+// 入参: ctx 取消上下文
+// 返回: func() 退出清理函数, error 扫描或取消错误
+func (e *Editor) preparePlaintextSinglePass(ctx context.Context) (func(), error) {
+	if e.source != nil || len(e.origins) != 0 || len(e.removedPages) != 0 {
+		return func() {}, nil
+	}
+	_, templateFiles := e.usedOwnedTemplates()
+	if len(templateFiles) != 0 {
+		return func() {}, nil
+	}
+	needResources := e.output == nil || e.output.resources == nil || e.output.resources.owner != e
+	needFonts := !(e.precollectedFontValid && e.precollectedFontRevision == e.revision)
+	if !needResources && !needFonts {
+		return func() {}, nil
+	}
+	used := make(map[string]bool)
+	retainAll := false
+	if len(e.outlines) != 0 {
+		refs := editorResourceRefs{ids: used, files: make(map[string]bool)}
+		if _, safe := refs.scanContext(ctx, bytes.NewReader(e.outlines), e.packageName("Document.xml")); !safe {
+			retainAll = true
+		}
+	}
+	hasDraw := false
+	var fontUsage map[string]*editorFontUsage
+	var fontMapped map[string]bool
+	if needFonts {
+		for _, res := range e.resources {
+			if res.draw != nil {
+				hasDraw = true
+				break
+			}
+		}
+		if !hasDraw && e.backends.FontResources != nil {
+			for _, res := range e.resources {
+				if res.font == nil || res.font.FontFile == "" || res.name == "" || len(res.data) == 0 {
+					continue
+				}
+				if res.font.Charset != "" && !strings.EqualFold(res.font.Charset, "unicode") {
+					continue
+				}
+				if bytes.HasPrefix(res.data, []byte("ttcf")) {
+					continue
+				}
+				if fontUsage == nil {
+					fontUsage = make(map[string]*editorFontUsage)
+					fontMapped = make(map[string]bool)
+				}
+				fontUsage[res.font.ID] = newEditorFontUsage()
+			}
+		}
+	}
+	var collector editorMemoryFontCollector
+	if len(fontUsage) > 0 {
+		collector = editorMemoryFontCollector{editor: e, ctx: ctx, used: fontUsage, mapped: fontMapped}
+	}
+	fontNested := false
+	for i, page := range e.pages {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return func() {}, err
+			}
+		}
+		collectActionReferences(page.Actions, used)
+		for _, layer := range page.Content.Layer {
+			if layer.DrawParam != "" {
+				used[layer.DrawParam] = true
+			}
+			for _, object := range layer.Objects {
+				collectObjectReferences(object, used)
+				e.collectInlineCompositeReferences(object, used)
+				if len(fontUsage) > 0 && !fontNested {
+					if editorObjectFontScan(object) {
+						collector.hasResourceRef = false
+						if err := collector.collectObject(object); err != nil {
+							return func() {}, err
+						}
+						if collector.hasResourceRef {
+							fontNested = true
+						}
+					} else if object.Type == "TextObject" || object.Type == "Text" {
+						if err := e.collectTextFontUsagePtr(ctx, object.TextObject, fontUsage, fontMapped); err != nil {
+							return func() {}, err
+						}
+					}
+				}
+			}
+		}
+	}
+	if retainAll {
+		for _, res := range e.resources {
+			if res.font != nil {
+				used[res.font.ID] = true
+			}
+			if res.image != nil {
+				used[res.image.ID] = true
+			}
+			if res.space != nil {
+				used[res.space.ID] = true
+			}
+			used[res.definition()] = true
+		}
+	}
+	normalizeResourceReferences(used)
+	definitions := make(map[string]int)
+	var pending []string
+	for index, res := range e.resources {
+		if id := res.definition(); id != "" {
+			definitions[id] = index
+			if used[id] {
+				pending = append(pending, id)
+			}
+		}
+	}
+	for len(pending) != 0 {
+		id := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		index, ok := definitions[id]
+		if !ok {
+			continue
+		}
+		delete(definitions, id)
+		for _, ref := range e.resources[index].references {
+			used[ref] = true
+			if _, ok := definitions[ref]; ok {
+				pending = append(pending, ref)
+			}
+		}
+	}
+	var selFonts, selImages []editorResource
+	var selSpaces []ColorSpace
+	selFiles := make(map[string]bool)
+	for _, res := range e.resources {
+		if res.definition() != "" && used[res.definition()] {
+			selFiles[res.name] = true
+		}
+		if res.font != nil && used[res.font.ID] {
+			selFonts = append(selFonts, res)
+		}
+		if res.image != nil && used[res.image.ID] {
+			selImages = append(selImages, res)
+		}
+		if res.space != nil && used[res.space.ID] {
+			selSpaces = append(selSpaces, *res.space)
+		}
+	}
+	prevOutput := e.output
+	var prevRes *editorResourceSelection
+	if e.output != nil {
+		prevRes = e.output.resources
+	}
+	if needResources {
+		if e.output == nil {
+			e.output = &outputOptimization{ctx: ctx}
+		}
+		e.output.resources = &editorResourceSelection{
+			owner:  e,
+			fonts:  selFonts,
+			images: selImages,
+			spaces: selSpaces,
+			files:  selFiles,
+			extra:  make(map[string][]byte),
+		}
+	}
+	prevPreValid := e.precollectedFontValid
+	prevPreRev := e.precollectedFontRevision
+	prevPreUsage := e.precollectedFontUsage
+	prevPreMapped := e.precollectedFontMapped
+	installedFonts := false
+	if needFonts && !hasDraw && !fontNested && len(fontUsage) > 0 {
+		e.precollectedFontUsage = fontUsage
+		e.precollectedFontMapped = fontMapped
+		e.precollectedFontRevision = e.revision
+		e.precollectedFontValid = true
+		installedFonts = true
+	}
+	return func() {
+		if needResources {
+			if prevOutput == nil {
+				e.output = nil
+			} else {
+				e.output.resources = prevRes
+			}
+		}
+		if installedFonts {
+			e.precollectedFontUsage = prevPreUsage
+			e.precollectedFontMapped = prevPreMapped
+			e.precollectedFontRevision = prevPreRev
+			e.precollectedFontValid = prevPreValid
+		}
+	}, nil
+}
+
+// abort 在出错或取消时释放流式写出器持有的缓冲与并发管线
+func (s *pdfStreamOFDSink) abort() {
+	if s == nil || s.closed {
+		return
+	}
+	s.closed = true
+	if s.pipeline != nil {
+		s.pipeline.close()
+	}
+	if s.archive != nil {
+		_ = s.archive.Close()
+	}
+	releaseBufferedOutput(s.bw)
+	s.bw = nil
+}
+
+// scanPageResourcesAndFonts 单遍收集单页动作与图层对象引用的资源ID和字体使用集合
+// 入参: ctx 取消上下文, e 编辑器, page 页面内容
+// 返回: error 扫描或取消错误
+func (s *pdfStreamOFDSink) scanPageResourcesAndFonts(ctx context.Context, e *Editor, page *PageContent) error {
+	collectActionReferences(page.Actions, s.usedIDs)
+	collector := editorMemoryFontCollector{editor: e, ctx: ctx, used: s.fontUsage, mapped: s.fontMapped}
+	for _, layer := range page.Content.Layer {
+		if layer.DrawParam != "" {
+			s.usedIDs[layer.DrawParam] = true
+		}
+		for _, object := range layer.Objects {
+			collectObjectReferences(object, s.usedIDs)
+			e.collectInlineCompositeReferences(object, s.usedIDs)
+			if editorObjectFontScan(object) {
+				collector.hasResourceRef = false
+				if err := collector.collectObject(object); err != nil {
+					return err
+				}
+				if collector.hasResourceRef {
+					s.hasNested = true
+				}
+				continue
+			}
+			if object.Type == "TextObject" || object.Type == "Text" {
+				if err := s.recordTextUsage(ctx, e, object.TextObject); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// recordTextUsage 确保字体使用桶就绪并收集单个TextObject的字符与字形
+// 入参: ctx 取消上下文, e 编辑器, obj 文本对象
+// 返回: error 收集错误
+func (s *pdfStreamOFDSink) recordTextUsage(ctx context.Context, e *Editor, obj *TextObject) error {
+	if obj == nil || obj.Font == "" {
+		return nil
+	}
+	if s.fontUsage[obj.Font] == nil {
+		s.fontUsage[obj.Font] = newEditorFontUsage()
+	}
+	return e.collectTextFontUsagePtr(ctx, obj, s.fontUsage, s.fontMapped)
+}
+
+// hasStreamedPages 返回当前流式写出器是否已有页面写入ZIP并清空图层
+// 返回: bool 是否已有页面流式写出
+func (s *pdfStreamOFDSink) hasStreamedPages() bool {
+	return s != nil && len(s.streamedPages) > 0
+}
+
+// hasStaticEdgeCandidates 检测探测窗口内的页面是否存在可提升为OFD模板页的重复首尾静态对象
+// 入参: ctx 取消上下文, e 主编辑器
+// 返回: bool 是否发现重复边缘静态对象, error 编码或取消错误
+func (s *pdfStreamOFDSink) hasStaticEdgeCandidates(ctx context.Context, e *Editor) (bool, error) {
+	seenHead := make(map[editorTemplateObjectKey]bool, len(s.pendingPages))
+	seenTail := make(map[editorTemplateObjectKey]bool, len(s.pendingPages))
+	for _, idx := range s.pendingPages {
+		if idx < 0 || idx >= len(e.pages) {
+			continue
+		}
+		page := &e.pages[idx]
+		if page.Area.PhysicalBox == "" || len(page.PageRes) != 0 || len(page.Content.Layer) != 1 {
+			continue
+		}
+		layer := page.Content.Layer[0]
+		if layer.DrawParam != "" || (layer.Type != "" && layer.Type != "Body") || len(layer.Objects) == 0 {
+			continue
+		}
+		if digest, ok, err := editorStaticTemplateObject(ctx, layer.Objects[0], nil); err != nil {
+			return false, err
+		} else if ok {
+			key := editorTemplateObjectKey{pageArea: page.Area, zOrder: "Background", digest: digest}
+			if seenHead[key] {
+				return true, nil
+			}
+			seenHead[key] = true
+		}
+		if digest, ok, err := editorStaticTemplateObject(ctx, layer.Objects[len(layer.Objects)-1], nil); err != nil {
+			return false, err
+		} else if ok {
+			key := editorTemplateObjectKey{pageArea: page.Area, zOrder: "Foreground", digest: digest}
+			if seenTail[key] {
+				return true, nil
+			}
+			seenTail[key] = true
+		}
+	}
+	return false, nil
+}
+
+// offerPage 接收单页转换完成通知，先经前3页探测是否存在重复边缘模板，再决定流式写出或保留供模板提升
+// 入参: ctx 取消上下文, e 主编辑器, pageIdx 编辑器页索引
+// 返回: error 探测、编码或写入错误
+func (s *pdfStreamOFDSink) offerPage(ctx context.Context, e *Editor, pageIdx int) error {
+	if s == nil || s.closed || s.deferTemplates || e == nil || e.source != nil || len(e.origins) != 0 || pageIdx < 0 || pageIdx >= len(e.pages) {
+		return nil
+	}
+	if s.probeDone {
+		return s.flushPage(ctx, e, pageIdx)
+	}
+	s.pendingPages = append(s.pendingPages, pageIdx)
+	if len(s.pendingPages) < 3 {
+		return nil
+	}
+	s.probeDone = true
+	hasTpl, err := s.hasStaticEdgeCandidates(ctx, e)
+	if err != nil {
+		return err
+	}
+	if hasTpl {
+		s.deferTemplates = true
+		s.pendingPages = nil
+		return nil
+	}
+	pending := s.pendingPages
+	s.pendingPages = nil
+	for _, idx := range pending {
+		if err := s.flushPage(ctx, e, idx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// flushPage 单遍采集本页资源与用字、序列化压写进流式ZIP并当场释放页面图元AST
+// 入参: ctx 取消上下文, e 主编辑器, pageIdx 编辑器页索引
+// 返回: error 编码、写入或取消错误
+func (s *pdfStreamOFDSink) flushPage(ctx context.Context, e *Editor, pageIdx int) error {
+	if s == nil || s.closed || e == nil || e.source != nil || len(e.origins) != 0 || pageIdx < 0 || pageIdx >= len(e.pages) {
+		return nil
+	}
+	page := &e.pages[pageIdx]
+	if s.streamedPages[page.ID] || len(page.Content.Layer) == 0 {
+		return nil
+	}
+	if err := s.scanPageResourcesAndFonts(ctx, e, page); err != nil {
+		return err
+	}
+	s.xmlBuf.Reset()
+	x := acquireOFDXML(&s.xmlBuf, true)
+	x.ctx = ctx
+	x.page(*page)
+	err := x.finish()
+	releaseOFDXML(x)
+	if err != nil {
+		return err
+	}
+	name := packagePagePath(e.packageDirectory(), page.ID)
+	header := zip.FileHeader{Name: name, Method: zip.Deflate}
+	if s.pipeline != nil {
+		if err := s.pipeline.submitEntry(header, bytes.Clone(s.xmlBuf.Bytes())); err != nil {
+			return err
+		}
+	} else if err := e.writeOutputEntry(s.archive, header, s.xmlBuf.Bytes()); err != nil {
+		return err
+	}
+	s.streamedPages[page.ID] = true
+	page.Content.Layer = nil
+	return nil
+}
+
+// finish 写出残留页面、批注、非紧凑字体子集、引用资源、DocumentRes.xml、Document.xml与OFD.xml并关闭ZIP
+// 入参: ctx 取消上下文, e 主编辑器, pendingAnnots 待写出页批注切片, progress 写出进度回调
+// 返回: int64 写入总字节数, error 编码或写入错误
+func (s *pdfStreamOFDSink) finish(ctx context.Context, e *Editor, pendingAnnots []pdfPendingPageAnnotation, progress editorProgress) (int64, error) {
+	if err := e.validate(); err != nil {
+		s.abort()
+		return 0, err
+	}
+	if err := progress.report("write", 0, 0); err != nil {
+		s.abort()
+		return 0, err
+	}
+	writeEntry := func(name string, data []byte, precompressed bool) error {
+		method := uint16(zip.Deflate)
+		if precompressed || isPrecompressedOutputData(name, data) {
+			method = zip.Store
+		}
+		header := zip.FileHeader{Name: name, Method: method}
+		if s.pipeline != nil {
+			return s.pipeline.submitEntry(header, data)
+		}
+		return e.writeOutputEntry(s.archive, header, data)
+	}
+	if len(e.outlines) != 0 {
+		refs := editorResourceRefs{ids: s.usedIDs, files: make(map[string]bool)}
+		_, _ = refs.scanContext(ctx, bytes.NewReader(e.outlines), e.packageName("Document.xml"))
+	}
+	for i := range e.pages {
+		page := &e.pages[i]
+		if s.streamedPages[page.ID] {
+			continue
+		}
+		if err := s.scanPageResourcesAndFonts(ctx, e, page); err != nil {
+			s.abort()
+			return 0, err
+		}
+		s.xmlBuf.Reset()
+		x := acquireOFDXML(&s.xmlBuf, true)
+		x.ctx = ctx
+		x.page(*page)
+		err := x.finish()
+		releaseOFDXML(x)
+		if err != nil {
+			s.abort()
+			return 0, err
+		}
+		name := packagePagePath(e.packageDirectory(), page.ID)
+		if err := writeEntry(name, bytes.Clone(s.xmlBuf.Bytes()), false); err != nil {
+			s.abort()
+			return 0, err
+		}
+		s.streamedPages[page.ID] = true
+	}
+	var annotIndexBuf bytes.Buffer
+	annotPartName := ""
+	if len(pendingAnnots) > 0 {
+		byPage := make(map[int][]byte, len(pendingAnnots))
+		var pageOrder []int
+		for _, item := range pendingAnnots {
+			if item.editorIdx < 0 || item.editorIdx >= len(e.pages) || len(item.data) == 0 {
+				continue
+			}
+			if _, exists := byPage[item.editorIdx]; !exists {
+				pageOrder = append(pageOrder, item.editorIdx)
+			}
+			byPage[item.editorIdx] = append(byPage[item.editorIdx], item.data...)
+		}
+		if len(pageOrder) > 0 {
+			annotPartName = e.packageName("Annotations.xml")
+			annotIndexBuf.WriteString(`<ofd:Annotations xmlns:ofd="`)
+			annotIndexBuf.WriteString(ofdNamespace2016)
+			annotIndexBuf.WriteString(`">`)
+			pagePrefix := `<ofd:PageAnnot xmlns:ofd="` + ofdNamespace2016 + `">`
+			pageSuffix := `</ofd:PageAnnot>`
+			annotRefs := editorResourceRefs{ids: s.usedIDs, files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
+			for _, idx := range pageOrder {
+				added := bytes.TrimPrefix(byPage[idx], []byte(xml.Header))
+				content := make([]byte, 0, len(pagePrefix)+len(added)+len(pageSuffix))
+				content = append(content, pagePrefix...)
+				content = append(content, added...)
+				content = append(content, pageSuffix...)
+				file := e.packageName(path.Join("Annotations", "Page_"+e.pages[idx].ID+".xml"))
+				if _, safe := annotRefs.scanContext(ctx, bytes.NewReader(content), file); !safe {
+					s.hasNested = true
+				}
+				if err := writeEntry(file, content, false); err != nil {
+					s.abort()
+					return 0, err
+				}
+				annotIndexBuf.WriteString(`<ofd:Page PageID="`)
+				_ = xml.EscapeText(&annotIndexBuf, []byte(e.pages[idx].ID))
+				annotIndexBuf.WriteString(`"><ofd:FileLoc>/`)
+				_ = xml.EscapeText(&annotIndexBuf, []byte(file))
+				annotIndexBuf.WriteString(`</ofd:FileLoc></ofd:Page>`)
+			}
+			annotIndexBuf.WriteString(`</ofd:Annotations>`)
+			if err := writeEntry(annotPartName, annotIndexBuf.Bytes(), false); err != nil {
+				s.abort()
+				return 0, err
+			}
+			for id, usage := range annotRefs.fonts {
+				if s.fontUsage[id] == nil {
+					s.fontUsage[id] = newEditorFontUsage()
+				}
+				if usage.unsafe {
+					s.fontUsage[id].unsafe = true
+					continue
+				}
+				s.fontUsage[id].merge(usage, false)
+			}
+		}
+	}
+	templates, templateFiles := e.usedOwnedTemplates()
+	for _, res := range e.resources {
+		if !templateFiles[res.name] {
+			continue
+		}
+		var tplPage PageContent
+		if err := xml.Unmarshal(res.data, &tplPage); err == nil {
+			if err := s.scanPageResourcesAndFonts(ctx, e, &tplPage); err != nil {
+				s.abort()
+				return 0, err
+			}
+		}
+		for _, ref := range res.references {
+			s.usedIDs[ref] = true
+		}
+	}
+	normalizeResourceReferences(s.usedIDs)
+	definitions := make(map[string]int)
+	var pendingDefs []string
+	for idx, res := range e.resources {
+		if id := res.definition(); id != "" {
+			definitions[id] = idx
+			if s.usedIDs[id] {
+				pendingDefs = append(pendingDefs, id)
+			}
+		}
+	}
+	for len(pendingDefs) != 0 {
+		id := pendingDefs[len(pendingDefs)-1]
+		pendingDefs = pendingDefs[:len(pendingDefs)-1]
+		idx, ok := definitions[id]
+		if !ok {
+			continue
+		}
+		delete(definitions, id)
+		for _, ref := range e.resources[idx].references {
+			s.usedIDs[ref] = true
+			if _, ok := definitions[ref]; ok {
+				pendingDefs = append(pendingDefs, ref)
+			}
+		}
+	}
+	var fonts, images []editorResource
+	var spaces []ColorSpace
+	defFiles := make(map[string]bool)
+	for _, res := range e.resources {
+		if res.definition() != "" && s.usedIDs[res.definition()] {
+			defFiles[res.name] = true
+		}
+		if res.font != nil && s.usedIDs[res.font.ID] {
+			fonts = append(fonts, res)
+		}
+		if res.image != nil && s.usedIDs[res.image.ID] {
+			images = append(images, res)
+		}
+		if res.space != nil && s.usedIDs[res.space.ID] {
+			spaces = append(spaces, *res.space)
+		}
+	}
+	if s.hasNested || len(defFiles) > 0 {
+		defRefs := editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
+		for _, res := range e.resources {
+			if res.definition() == "" || !defFiles[res.name] {
+				continue
+			}
+			_, _ = defRefs.scanContext(ctx, bytes.NewReader(res.data), res.name)
+		}
+		for id, usage := range defRefs.fonts {
+			if s.fontUsage[id] == nil {
+				s.fontUsage[id] = newEditorFontUsage()
+			}
+			if usage.unsafe {
+				s.fontUsage[id].unsafe = true
+				continue
+			}
+			s.fontUsage[id].merge(usage, false)
+		}
+	}
+	subsetted := make(map[string][]byte)
+	if e.backends.FontResources != nil {
+		type fontSubJob struct {
+			name   string
+			data   []byte
+			parsed *FontResource
+			usage  *editorFontUsage
+		}
+		var jobs []fontSubJob
+		for _, res := range fonts {
+			if res.font.FontFile == "" || res.name == "" || len(res.data) == 0 {
+				continue
+			}
+			if res.font.Charset != "" && !strings.EqualFold(res.font.Charset, "unicode") {
+				continue
+			}
+			if bytes.HasPrefix(res.data, []byte("ttcf")) {
+				continue
+			}
+			usage := s.fontUsage[res.font.ID]
+			if usage == nil || usage.unsafe || (len(usage.chars) == 0 && len(usage.glyphs) == 0) {
+				continue
+			}
+			parsed := e.fonts[res.font.ID]
+			if parsed == nil {
+				var err error
+				parsed, err = e.backends.FontResources.OpenFontResource(FontFile{Data: res.data}, 0)
+				if err != nil {
+					continue
+				}
+				e.fonts[res.font.ID] = parsed
+			}
+			if parsed.CanSubset {
+				jobs = append(jobs, fontSubJob{name: res.name, data: res.data, parsed: parsed, usage: usage})
+			}
+		}
+		if len(jobs) > 0 {
+			runJob := func(j fontSubJob) []byte {
+				var chars []rune
+				if len(j.usage.chars) > 0 {
+					chars = make([]rune, 0, len(j.usage.chars))
+					for ch := range j.usage.chars {
+						chars = append(chars, ch)
+					}
+					slices.Sort(chars)
+				}
+				var explicit []uint16
+				if len(j.usage.glyphs) > 0 {
+					explicit = make([]uint16, 0, len(j.usage.glyphs))
+					for gid := range j.usage.glyphs {
+						explicit = append(explicit, gid)
+					}
+					slices.Sort(explicit)
+				}
+				idSet := make(map[uint16]bool, len(chars)+len(explicit))
+				for _, gid := range explicit {
+					idSet[gid] = true
+				}
+				if j.parsed != nil && j.parsed.FontMetrics != nil {
+					for _, ch := range chars {
+						if gid := j.parsed.GlyphIndex(ch); gid != 0 {
+							idSet[gid] = true
+						}
+					}
+				}
+				ids := make([]uint16, 0, len(idSet))
+				for gid := range idSet {
+					ids = append(ids, gid)
+				}
+				slices.Sort(ids)
+				var sfnt *basefont.SFNT
+				if j.parsed != nil {
+					if fm, ok := j.parsed.FontMetrics.(*sfntFontMetrics); ok && fm != nil {
+						sfnt = fm.SFNT
+					}
+				}
+				out, err := subsetEditorFontData(ctx, e.backends.FontResources, sfnt, j.data, chars, explicit, ids, true)
+				if err == nil && len(out) > 0 && len(out) < len(j.data) {
+					return out
+				}
+				return nil
+			}
+			outs := make([][]byte, len(jobs))
+			workers := min(len(jobs), conversionWorkers(ctx))
+			if workers <= 1 {
+				for i, j := range jobs {
+					outs[i] = runJob(j)
+				}
+			} else {
+				var nextIdx atomic.Int32
+				var wg sync.WaitGroup
+				for range workers {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for {
+							i := int(nextIdx.Add(1) - 1)
+							if i >= len(jobs) || ctx.Err() != nil {
+								return
+							}
+							outs[i] = runJob(jobs[i])
+						}
+					}()
+				}
+				wg.Wait()
+			}
+			for i, j := range jobs {
+				if len(outs[i]) > 0 {
+					subsetted[j.name] = outs[i]
+				}
+			}
+		}
+	}
+	writeXML := func(name string, encode func(*ofdXML)) error {
+		data, err := encodeOFDXMLContext(ctx, encode)
+		if err != nil {
+			return err
+		}
+		if name == "Doc_0/Document.xml" {
+			data, err = e.withOutlines(data)
+			if err != nil {
+				return err
+			}
+		}
+		return writeEntry(name, data, false)
+	}
+	if err := writeXML("OFD.xml", func(x *ofdXML) {
+		x.root("OFD", ofdAttrs{{Name: xml.Name{Local: "Version"}, Value: "1.0"}, {Name: xml.Name{Local: "DocType"}, Value: "OFD"}})
+		x.start("DocBody", nil)
+		x.start("DocInfo", nil)
+		for _, field := range [][2]string{
+			{"DocID", e.Info.DocID}, {"Title", e.Info.Title}, {"Author", e.Info.Author},
+			{"Subject", e.Info.Subject}, {"Abstract", e.Info.Abstract},
+			{"CreationDate", e.Info.CreationDate}, {"ModDate", e.Info.ModDate},
+			{"DocUsage", e.Info.DocUsage}, {"Cover", e.Info.Cover},
+		} {
+			if field[1] != "" {
+				x.text(field[0], field[1])
+			}
+		}
+		if len(e.Info.Keywords) != 0 {
+			x.start("Keywords", nil)
+			for _, kw := range e.Info.Keywords {
+				x.text("Keyword", kw)
+			}
+			x.end("Keywords")
+		}
+		for _, field := range [][2]string{{"Creator", e.Info.Creator}, {"CreatorVersion", e.Info.CreatorVersion}} {
+			if field[1] != "" {
+				x.text(field[0], field[1])
+			}
+		}
+		if e.Info.CustomDatas != nil && len(e.Info.CustomDatas.CustomData) != 0 {
+			x.start("CustomDatas", nil)
+			for _, item := range e.Info.CustomDatas.CustomData {
+				x.start("CustomData", ofdAttrs{{Name: xml.Name{Local: "Name"}, Value: item.Name}})
+				x.token(xml.CharData(item.Value))
+				x.end("CustomData")
+			}
+			x.end("CustomDatas")
+		}
+		x.end("DocInfo")
+		x.text("DocRoot", "Doc_0/Document.xml")
+		x.end("DocBody")
+		x.end("OFD")
+	}); err != nil {
+		s.abort()
+		return 0, err
+	}
+	if err := writeXML("Doc_0/Document.xml", func(x *ofdXML) {
+		x.root("Document", nil)
+		x.start("CommonData", nil)
+		x.text("MaxUnitID", formatUnitID(e.maxID))
+		x.pageArea("PageArea", e.pages[0].Area)
+		if len(fonts)+len(images)+len(spaces) != 0 {
+			x.text("DocumentRes", "DocumentRes.xml")
+		}
+		for _, name := range slices.Sorted(maps.Keys(defFiles)) {
+			x.text("DocumentRes", "/"+name)
+		}
+		for _, tpl := range templates {
+			attrs := ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: tpl.ID}, {Name: xml.Name{Local: "BaseLoc"}, Value: tpl.BaseLoc}}
+			attrs.add("Name", tpl.Name)
+			attrs.add("ZOrder", tpl.ZOrder)
+			x.start("TemplatePage", attrs)
+			x.end("TemplatePage")
+		}
+		x.end("CommonData")
+		x.start("Pages", nil)
+		for _, page := range e.pages {
+			var attrs ofdAttrs
+			attrs.add("ID", page.ID)
+			attrs.add("BaseLoc", packagePagePath("", page.ID))
+			x.start("Page", attrs)
+			x.end("Page")
+		}
+		x.end("Pages")
+		if annotPartName != "" {
+			x.text("Annotations", "/"+annotPartName)
+		}
+		x.end("Document")
+	}); err != nil {
+		s.abort()
+		return 0, err
+	}
+	if len(fonts)+len(images)+len(spaces) != 0 {
+		if err := writeXML("Doc_0/DocumentRes.xml", func(x *ofdXML) { x.resources(fonts, images, spaces) }); err != nil {
+			s.abort()
+			return 0, err
+		}
+	}
+	writtenFiles := make(map[string]bool)
+	for _, res := range fonts {
+		if res.name == "" || len(res.data) == 0 || writtenFiles[res.name] {
+			continue
+		}
+		writtenFiles[res.name] = true
+		data := res.data
+		if sub, ok := subsetted[res.name]; ok {
+			data = sub
+		}
+		if err := writeEntry(res.name, data, false); err != nil {
+			s.abort()
+			return 0, err
+		}
+	}
+	for _, res := range images {
+		if res.name == "" || len(res.data) == 0 || writtenFiles[res.name] {
+			continue
+		}
+		writtenFiles[res.name] = true
+		if err := writeEntry(res.name, res.data, false); err != nil {
+			s.abort()
+			return 0, err
+		}
+	}
+	for _, res := range e.resources {
+		if res.name == "" || len(res.data) == 0 || writtenFiles[res.name] {
+			continue
+		}
+		if defFiles[res.name] || templateFiles[res.name] || (res.space != nil && res.space.Profile != "" && s.usedIDs[res.space.ID]) {
+			writtenFiles[res.name] = true
+			if err := writeEntry(res.name, res.data, false); err != nil {
+				s.abort()
+				return 0, err
+			}
+		}
+	}
+	if s.pipeline != nil {
+		if err := s.pipeline.flush(); err != nil {
+			s.abort()
+			return s.counting.count, err
+		}
+		s.pipeline.close()
+		s.pipeline = nil
+	}
+	err := s.archive.Close()
+	s.archive = nil
+	if err == nil && s.bw != nil {
+		err = s.bw.Flush()
+	}
+	releaseBufferedOutput(s.bw)
+	s.bw = nil
+	s.closed = true
+	return s.counting.count, err
+}
+
 // writePlaintext 写出未加密包，供显式明文输出与加密封装共用
 // 入参: writer 输出流
 // 返回: int64 写入字节数, error 错误信息
@@ -3064,6 +4040,11 @@ func (e *Editor) writePlaintext(writer io.Writer) (int64, error) {
 	}
 	progress := editorProgress(e.OnWriteProgress)
 	defer func() { e.writeGlyphRemaps = nil }()
+	cleanupSinglePass, err := e.preparePlaintextSinglePass(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer cleanupSinglePass()
 	fonts, err := e.subsetFontsWithTemplates(progress)
 	if err != nil {
 		return 0, err
@@ -3289,6 +4270,9 @@ func (e *Editor) readerWithOptions(ctx context.Context, progress editorProgress,
 		if hasPending {
 			r.pageReady = make(map[string]bool, len(r.doc.Pages.Page))
 		}
+		if len(r.doc.Pages.Page) > 0 && r.pageHeaders == nil {
+			r.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
+		}
 		for i, page := range r.doc.Pages.Page {
 			name := cleanPackagePath(r.ResPath(page.BaseLoc))
 			if hasPending && !e.isPendingPageReady(e.pages[i].ID) {
@@ -3323,6 +4307,9 @@ func (e *Editor) readerWithOptions(ctx context.Context, progress editorProgress,
 	}
 	if _, err := r.docContext(ctx); err != nil {
 		return nil, nil, err
+	}
+	if len(r.doc.Pages.Page) > 0 && r.pageHeaders == nil {
+		r.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
 	}
 	for i, page := range r.doc.Pages.Page {
 		name := r.ResPath(page.BaseLoc)
@@ -3359,6 +4346,9 @@ func (e *Editor) skeletonReader(ctx context.Context) (*Reader, error) {
 		return nil, err
 	}
 	r.pdfDestinations = e.pdfDestinations.clone()
+	if len(r.doc.Pages.Page) > 0 && r.pageHeaders == nil {
+		r.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
+	}
 	for i, page := range r.doc.Pages.Page {
 		name := r.ResPath(page.BaseLoc)
 		r.pageHeaders.put(name, PageContent{Area: e.pages[i].Area, Template: slices.Clone(e.pages[i].Template), PageRes: slices.Clone(e.pages[i].PageRes)}, nil)
@@ -4804,7 +5794,7 @@ func (e *Editor) addOwnedTemplatePage(ctx context.Context, area PageArea, object
 	savedMaxID := e.maxID
 	committed := false
 	defer func() {
-		if !committed {
+		if !committed && e.sharedIDAlloc == nil {
 			e.maxID = savedMaxID
 		}
 	}()

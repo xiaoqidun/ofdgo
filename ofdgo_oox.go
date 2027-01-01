@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"bytes"
 	"cmp"
+	"container/list"
 	"context"
 	"crypto"
 	"crypto/sha256"
@@ -85,11 +86,14 @@ const (
 // ErrOOXPassword 表示受加密保护的Office文档需要正确的解密口令
 var ErrOOXPassword = errors.New("Office password required")
 
-// OOXML复合文档魔数、SVG光栅回退标识及共享无边框常量
+// OOXML复合文档魔数、SVG光栅回退标识、共享无边框常量及gfx录制器对象池
 var (
 	ooxCFBMagic        = [8]byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}
 	errOOXSVGFallback  = errors.New("oox svg raster fallback")
 	ooxTableBorderNone = &TableBorder{Style: TableBorderNone}
+	ooxGfxRecorderPool = sync.Pool{
+		New: func() any { return gfxgo.NewRecorder() },
+	}
 )
 
 // ooxImportConfig 配置OOXML按需选页下推参数
@@ -673,14 +677,27 @@ type ooxSharedImageCall struct {
 	err       error
 }
 
+// ooxSharedRenderedImgKey 唯一标识跨工作Goroutine单飞复用的SVG或带颜色特效渲染图像
+type ooxSharedRenderedImgKey struct {
+	origSum [32]byte
+	isSVG   bool
+	wQ      int
+	hQ      int
+	dpiQ    int
+	effSum  [16]byte
+}
+
 // ooxSharedImportCache 跨页面与跨工作Goroutine复用只读字体解析、OpenType元数据与有界图像预处理结果
 type ooxSharedImportCache struct {
-	mu           sync.Mutex
-	fontsMeta    map[ooxFontKey]*ooxSharedFontMetaCall
-	fontsParsed  map[ooxFontKey]*ooxSharedFontParseCall
-	imagesDirect map[[32]byte]*ooxSharedImageCall
-	imageOrder   [][32]byte
-	imagesBytes  int64
+	mu             sync.Mutex
+	fontsMeta      map[ooxFontKey]*ooxSharedFontMetaCall
+	fontsParsed    map[ooxFontKey]*ooxSharedFontParseCall
+	imagesDirect   map[[32]byte]*ooxSharedImageCall
+	imageOrder     [][32]byte
+	imagesBytes    int64
+	imagesRendered map[ooxSharedRenderedImgKey]*ooxSharedImageCall
+	renderedOrder  []ooxSharedRenderedImgKey
+	renderedBytes  int64
 }
 
 // ooxStagedFont 保存并行导入工作Goroutine暂存的待提交字体资源记录
@@ -736,9 +753,11 @@ type ooxPageTask struct {
 	err          error
 }
 
-// ooxCollectorFontInfo 缓存OFD导出Office期间单套OFD字体的规范化族名、样式与度量信息
+// ooxCollectorFontInfo 缓存OFD导出Office期间单套OFD字体的规范化族名、拆分字体名、样式与度量信息
 type ooxCollectorFontInfo struct {
 	family      string
+	asciiF      string
+	eaF         string
 	bold        bool
 	italic      bool
 	isMathFont  bool
@@ -770,19 +789,22 @@ type ooxExportImageEntry struct {
 	ok     bool
 }
 
-// ooxExportStampKey 区分OFD导出Office时需光栅化的矢量或裁剪签章与压缩精度
+// ooxExportStampKey 区分OFD导出Office时普通位图、矢量或裁剪签章与压缩精度
 type ooxExportStampKey struct {
-	digest    [32]byte
-	wBits     uint64
-	hBits     uint64
-	hasClip   bool
-	cxBits    uint64
-	cyBits    uint64
-	cwBits    uint64
-	chBits    uint64
-	dpi       int
-	compMode  CompressionMode
-	compLevel CompressionLevel
+	digest      [32]byte
+	wBits       uint64
+	hBits       uint64
+	hasClip     bool
+	cxBits      uint64
+	cyBits      uint64
+	cwBits      uint64
+	chBits      uint64
+	dpi         int
+	compMode    CompressionMode
+	compLevel   CompressionLevel
+	compQuality int
+	compDPI     int
+	direct      bool
 }
 
 // ooxExportImageCall 跨工作Goroutine单飞共享单张导出图像的编码结果
@@ -792,11 +814,12 @@ type ooxExportImageCall struct {
 	err   error
 }
 
-// ooxExportStampCall 跨工作Goroutine单飞共享单个签章的光栅化PNG结果
+// ooxExportStampCall 跨工作Goroutine单飞共享单个签章的编码或光栅化结果
 type ooxExportStampCall struct {
-	done chan struct{}
-	data []byte
-	err  error
+	done   chan struct{}
+	data   []byte
+	format string
+	err    error
 }
 
 // ooxDocxSizeKey 按取整页面尺寸分组汇总版心边距分位数
@@ -861,7 +884,7 @@ type ooxExportSessionCache struct {
 	imageMaxBytes  int64
 	imagesInflight map[ooxExportImageKey]*ooxExportImageCall
 	stampsMu       sync.Mutex
-	stamps         map[ooxExportStampKey][]byte
+	stamps         map[ooxExportStampKey]ooxExportImageEntry
 	stampOrder     []ooxExportStampKey
 	stampsBytes    int64
 	stampMaxBytes  int64
@@ -937,10 +960,43 @@ func ooxDiagnosticToOFD(diag ooxgo.Diagnostic) Diagnostic {
 // 返回: *ooxSharedImportCache 共享缓存实例
 func newOOXSharedImportCache() *ooxSharedImportCache {
 	return &ooxSharedImportCache{
-		fontsMeta:    make(map[ooxFontKey]*ooxSharedFontMetaCall),
-		fontsParsed:  make(map[ooxFontKey]*ooxSharedFontParseCall),
-		imagesDirect: make(map[[32]byte]*ooxSharedImageCall),
+		fontsMeta:      make(map[ooxFontKey]*ooxSharedFontMetaCall),
+		fontsParsed:    make(map[ooxFontKey]*ooxSharedFontParseCall),
+		imagesDirect:   make(map[[32]byte]*ooxSharedImageCall),
+		imagesRendered: make(map[ooxSharedRenderedImgKey]*ooxSharedImageCall),
 	}
+}
+
+// acquireOOXGfxRecorder 从池中借用已重置的gfxgo.Recorder
+// 返回: *gfxgo.Recorder 可用录制器
+func acquireOOXGfxRecorder() *gfxgo.Recorder {
+	rec := ooxGfxRecorderPool.Get().(*gfxgo.Recorder)
+	rec.Reset()
+	return rec
+}
+
+// releaseOOXGfxRecorder 重置并归还gfxgo.Recorder至对象池
+// 入参: rec 待归还录制器
+func releaseOOXGfxRecorder(rec *gfxgo.Recorder) {
+	if rec == nil {
+		return
+	}
+	rec.Reset()
+	ooxGfxRecorderPool.Put(rec)
+}
+
+// ooxImageEffectsFingerprint 计算图像颜色特效参数的128位指纹供共享单飞去重使用
+// 入参: eff 图像颜色特效配置
+// 返回: [16]byte 特效参数指纹
+func ooxImageEffectsFingerprint(eff *ooxgo.SceneImageEffects) [16]byte {
+	if eff == nil {
+		return [16]byte{}
+	}
+	raw, err := json.Marshal(eff)
+	if err != nil || len(raw) == 0 {
+		return [16]byte{}
+	}
+	return pdfFastHash128(raw)
 }
 
 // newOOXExportSessionCache 创建单次OFD导出Office的跨页并发安全字体、图像与签章缓存
@@ -951,7 +1007,7 @@ func newOOXExportSessionCache() *ooxExportSessionCache {
 		images:         make(map[ooxExportImageKey]ooxExportImageEntry),
 		imageMaxBytes:  ooxExportImageCacheMaxBytes,
 		imagesInflight: make(map[ooxExportImageKey]*ooxExportImageCall),
-		stamps:         make(map[ooxExportStampKey][]byte),
+		stamps:         make(map[ooxExportStampKey]ooxExportImageEntry),
 		stampMaxBytes:  ooxExportStampCacheMaxBytes,
 		stampsInflight: make(map[ooxExportStampKey]*ooxExportStampCall),
 	}
@@ -1505,52 +1561,187 @@ func ooxSFNTWeightAndItalicFromTables(tables map[string][]byte) (int, bool) {
 	return weight, italic
 }
 
-// ooxBuildFontLookup 将Renderer配置的自定义字体目录与字体文件系统桥接为ooxgo.FontLookupFunc并支持FontQuery.Weight字重匹配
+// ooxBuildFontLookup 将Renderer配置的自定义字体目录与字体文件系统桥接为ooxgo.FontLookupFunc，带singleflight、目录排序缓存、有界LRU及磁盘懒读cmap
 // 入参: r 配置了自定义字体源的渲染器
 // 返回: ooxgo.FontLookupFunc 字体查找回调
 func ooxBuildFontLookup(r *Renderer) ooxgo.FontLookupFunc {
 	type loadedFont struct {
-		data   []byte
-		sfnt   *basefont.SFNT
-		weight int
+		key      fontSourceKey
+		data     []byte
+		sfnt     *basefont.SFNT
+		weight   int
+		italic   bool
+		isTTC    bool
+		lazyOnly bool
+		cost     int64
+	}
+	type loadedFontCall struct {
+		done  chan struct{}
+		entry *loadedFont
+	}
+	type customMatchKey struct {
+		name   string
+		bold   bool
 		italic bool
 	}
+	const (
+		maxLookupEntries = 64
+		maxLookupBytes   = 64 << 20
+		maxMatchEntries  = 256
+	)
 	var mu sync.Mutex
-	cache := make(map[fontSourceKey]*loadedFont)
+	cache := make(map[fontSourceKey]*list.Element, 32)
+	order := list.New()
+	var usedBytes int64
+	inflight := make(map[fontSourceKey]*loadedFontCall)
+	var matchMu sync.RWMutex
+	matchCache := make(map[customMatchKey][]fontSource, 32)
+	evictLocked := func() {
+		for order.Len() > maxLookupEntries || usedBytes > maxLookupBytes {
+			back := order.Back()
+			if back == nil {
+				break
+			}
+			ent := back.Value.(*loadedFont)
+			order.Remove(back)
+			delete(cache, ent.key)
+			usedBytes -= ent.cost
+		}
+	}
 	loadKey := func(key fontSourceKey) *loadedFont {
 		mu.Lock()
-		if entry, ok := cache[key]; ok {
+		if elem, ok := cache[key]; ok {
+			order.MoveToFront(elem)
+			ent := elem.Value.(*loadedFont)
 			mu.Unlock()
-			return entry
+			return ent
 		}
+		if call, ok := inflight[key]; ok {
+			mu.Unlock()
+			<-call.done
+			return call.entry
+		}
+		call := &loadedFontCall{done: make(chan struct{})}
+		inflight[key] = call
 		mu.Unlock()
-		data, err := r.readFontSourceKey(key)
 		var entry *loadedFont
-		if err == nil && len(data) > 0 {
-			isTTC := len(data) >= 4 && string(data[:4]) == "ttcf"
-			var sfnt *basefont.SFNT
-			w, it := 400, false
-			if !isTTC {
-				if parsed, pErr := basefont.ParseSFNTCached(data); pErr == nil && parsed != nil {
-					sfnt = parsed
-					if len(parsed.Tables) > 0 {
-						w, it = ooxSFNTWeightAndItalicFromTables(parsed.Tables)
-					}
+		if key.kind == fontSourceFile {
+			if lazySFNT, _, lErr := basefont.OpenSFNTFileLazy(context.Background(), key.name, key.face); lErr == nil && lazySFNT != nil {
+				w, it := 400, false
+				tbls := make(map[string][]byte, 2)
+				if os2, err := lazySFNT.ReadTable("OS/2"); err == nil && len(os2) > 0 {
+					tbls["OS/2"] = os2
 				}
-			} else if tables, tErr := basefont.FileTables(data, key.face); tErr == nil {
-				sfnt, _ = basefont.ParseSFNTTables(tables)
-				w, it = ooxSFNTWeightAndItalicFromTables(tables)
+				if head, err := lazySFNT.ReadTable("head"); err == nil && len(head) > 0 {
+					tbls["head"] = head
+				}
+				if len(tbls) > 0 {
+					w, it = ooxSFNTWeightAndItalicFromTables(tbls)
+				}
+				entry = &loadedFont{
+					key:      key,
+					sfnt:     lazySFNT,
+					weight:   w,
+					italic:   it,
+					isTTC:    strings.EqualFold(filepath.Ext(key.name), ".ttc") || strings.EqualFold(filepath.Ext(key.name), ".otc"),
+					lazyOnly: true,
+					cost:     64 << 10,
+				}
 			}
-			entry = &loadedFont{data: data, sfnt: sfnt, weight: w, italic: it}
-		} else {
-			entry = &loadedFont{weight: 400}
 		}
+		if entry == nil {
+			data, err := r.readFontSourceKey(key)
+			if err == nil && len(data) > 0 {
+				isTTC := len(data) >= 4 && string(data[:4]) == "ttcf"
+				var sfnt *basefont.SFNT
+				w, it := 400, false
+				if !isTTC {
+					if parsed, pErr := basefont.ParseSFNTCached(data); pErr == nil && parsed != nil {
+						sfnt = parsed
+						if len(parsed.Tables) > 0 {
+							w, it = ooxSFNTWeightAndItalicFromTables(parsed.Tables)
+						}
+					}
+				} else if tables, tErr := basefont.FileTables(data, key.face); tErr == nil {
+					sfnt, _ = basefont.ParseSFNTTables(tables)
+					w, it = ooxSFNTWeightAndItalicFromTables(tables)
+				}
+				entry = &loadedFont{key: key, data: data, sfnt: sfnt, weight: w, italic: it, isTTC: isTTC, cost: int64(len(data)) + 4096}
+			} else {
+				entry = &loadedFont{key: key, weight: 400, cost: 256}
+			}
+		}
+		call.entry = entry
 		mu.Lock()
-		cache[key] = entry
+		if _, exists := cache[key]; !exists {
+			elem := order.PushFront(entry)
+			cache[key] = elem
+			usedBytes += entry.cost
+			evictLocked()
+		}
+		if inflight[key] == call {
+			delete(inflight, key)
+		}
 		mu.Unlock()
+		close(call.done)
 		return entry
 	}
+	loadEntryData := func(entry *loadedFont) ([]byte, int) {
+		if entry == nil {
+			return nil, 0
+		}
+		if len(entry.data) > 0 {
+			faceIdx := 0
+			if entry.isTTC {
+				faceIdx = entry.key.face
+			}
+			return entry.data, faceIdx
+		}
+		if !entry.lazyOnly {
+			return nil, 0
+		}
+		data, err := r.readFontSourceKey(entry.key)
+		if err != nil || len(data) == 0 {
+			return nil, 0
+		}
+		isTTC := len(data) >= 4 && string(data[:4]) == "ttcf"
+		faceIdx := 0
+		if isTTC {
+			faceIdx = entry.key.face
+		}
+		if int64(len(data)) <= maxLookupBytes/2 {
+			mu.Lock()
+			if elem, ok := cache[entry.key]; ok {
+				ent := elem.Value.(*loadedFont)
+				if len(ent.data) == 0 {
+					ent.data = data
+					ent.isTTC = isTTC
+					ent.lazyOnly = false
+					delta := int64(len(data))
+					ent.cost += delta
+					usedBytes += delta
+					order.MoveToFront(elem)
+					evictLocked()
+				}
+			}
+			mu.Unlock()
+		}
+		return data, faceIdx
+	}
 	collectCustom := func(names []string, bold, italic bool) []fontSource {
+		singleName := ""
+		if len(names) == 1 {
+			singleName = names[0]
+		}
+		if len(names) <= 1 {
+			mk := customMatchKey{name: singleName, bold: bold, italic: italic}
+			matchMu.RLock()
+			if cached, hit := matchCache[mk]; hit {
+				matchMu.RUnlock()
+				return cached
+			}
+			matchMu.RUnlock()
+		}
 		var sources []fontSource
 		seen := make(map[fontSourceKey]bool)
 		for _, dir := range r.fontDirs {
@@ -1564,6 +1755,15 @@ func ooxBuildFontLookup(r *Renderer) ooxgo.FontLookupFunc {
 			}
 		}
 		sortFontSources(sources)
+		if len(names) <= 1 {
+			mk := customMatchKey{name: singleName, bold: bold, italic: italic}
+			matchMu.Lock()
+			if len(matchCache) >= maxMatchEntries {
+				clear(matchCache)
+			}
+			matchCache[mk] = sources
+			matchMu.Unlock()
+		}
 		return sources
 	}
 	return func(q ooxgo.FontQuery) ([]byte, int, error) {
@@ -1581,24 +1781,22 @@ func ooxBuildFontLookup(r *Renderer) ooxgo.FontLookupFunc {
 		}
 		wantBold := q.Bold || wantWeight >= 600
 		tryList := func(sources []fontSource, requireRune bool) ([]byte, int, bool) {
-			var bestData []byte
-			bestFace := 0
+			var bestEntry *loadedFont
 			bestScore := 1 << 30
 			for _, src := range sources {
 				key := fontSourceKey{kind: src.kind, index: src.index, face: src.face, name: src.name}
 				entry := loadKey(key)
-				if len(entry.data) == 0 {
+				if len(entry.data) == 0 && !entry.lazyOnly {
 					continue
 				}
 				if requireRune && q.Rune != 0 && entry.sfnt != nil && entry.sfnt.GlyphIndex(q.Rune) == 0 {
 					continue
 				}
-				faceIdx := 0
-				if len(entry.data) >= 4 && string(entry.data[:4]) == "ttcf" {
-					faceIdx = src.face
-				}
 				if q.Weight <= 0 {
-					return entry.data, faceIdx, true
+					if data, faceIdx := loadEntryData(entry); len(data) > 0 {
+						return data, faceIdx, true
+					}
+					continue
 				}
 				diff := entry.weight - wantWeight
 				if diff < 0 {
@@ -1613,14 +1811,18 @@ func ooxBuildFontLookup(r *Renderer) ooxgo.FontLookupFunc {
 				}
 				if score < bestScore {
 					bestScore = score
-					bestData = entry.data
-					bestFace = faceIdx
+					bestEntry = entry
 					if score == 0 {
 						break
 					}
 				}
 			}
-			return bestData, bestFace, len(bestData) > 0
+			if bestEntry != nil {
+				if data, faceIdx := loadEntryData(bestEntry); len(data) > 0 {
+					return data, faceIdx, true
+				}
+			}
+			return nil, 0, false
 		}
 		if len(names) > 0 {
 			matched := collectCustom(names, wantBold, q.Italic)
@@ -1630,13 +1832,16 @@ func ooxBuildFontLookup(r *Renderer) ooxgo.FontLookupFunc {
 				for _, s := range matched {
 					seen[fontSourceKey{kind: s.kind, index: s.index, face: s.face, name: s.name}] = true
 				}
+				combined := make([]fontSource, 0, len(matched)+len(alt))
+				combined = append(combined, matched...)
 				for _, s := range alt {
 					k := fontSourceKey{kind: s.kind, index: s.index, face: s.face, name: s.name}
 					if !seen[k] {
 						seen[k] = true
-						matched = append(matched, s)
+						combined = append(combined, s)
 					}
 				}
+				matched = combined
 			}
 			if data, idx, ok := tryList(matched, q.Rune != 0); ok {
 				return data, idx, nil
@@ -8143,7 +8348,75 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 						idx++
 					}
 				}
+				hWallOK := make([]bool, (nRows+1)*nCols)
+				hWallSt := make([]*ooxgo.SceneStroke, (nRows+1)*nCols)
+				for rEdge := 0; rEdge <= nRows; rEdge++ {
+					rowOff := rEdge * nCols
+					segs := hBuckets[rEdge]
+					for c := 0; c < nCols; c++ {
+						x0, x1 := xs[c], xs[c+1]
+						span := x1 - x0
+						if span <= 1e-3 {
+							hWallOK[rowOff+c] = true
+							hWallSt[rowOff+c] = sampleStroke
+							continue
+						}
+						covered := 0.0
+						var best *ooxgo.SceneStroke
+						bestOv := 0.0
+						for _, h := range segs {
+							ov := min(h.end, x1) - max(h.start, x0)
+							if ov > 0 {
+								covered += ov
+								if h.stroke != nil && (ov > bestOv+1e-3 || (math.Abs(ov-bestOv) <= 1e-3 && (best == nil || h.stroke.Width >= best.Width))) {
+									bestOv = ov
+									best = h.stroke
+								}
+							}
+						}
+						if covered >= span*0.65 {
+							hWallOK[rowOff+c] = true
+							hWallSt[rowOff+c] = best
+						}
+					}
+				}
+				vWallOK := make([]bool, nRows*(nCols+1))
+				vWallSt := make([]*ooxgo.SceneStroke, nRows*(nCols+1))
+				for cEdge := 0; cEdge <= nCols; cEdge++ {
+					segs := vBuckets[cEdge]
+					for r := 0; r < nRows; r++ {
+						idx := r*(nCols+1) + cEdge
+						y0, y1 := ys[r], ys[r+1]
+						span := y1 - y0
+						if span <= 1e-3 {
+							vWallOK[idx] = true
+							vWallSt[idx] = sampleStroke
+							continue
+						}
+						covered := 0.0
+						var best *ooxgo.SceneStroke
+						bestOv := 0.0
+						for _, v := range segs {
+							ov := min(v.end, y1) - max(v.start, y0)
+							if ov > 0 {
+								covered += ov
+								if v.stroke != nil && (ov > bestOv+1e-3 || (math.Abs(ov-bestOv) <= 1e-3 && (best == nil || v.stroke.Width >= best.Width))) {
+									bestOv = ov
+									best = v.stroke
+								}
+							}
+						}
+						if covered >= span*0.65 {
+							vWallOK[idx] = true
+							vWallSt[idx] = best
+						}
+					}
+				}
 				findHWallStroke := func(rEdge, cStart, cEnd int) (*ooxgo.SceneStroke, bool) {
+					if cEnd == cStart+1 {
+						idx := rEdge*nCols + cStart
+						return hWallSt[idx], hWallOK[idx]
+					}
 					x0, x1 := xs[cStart], xs[cEnd]
 					span := x1 - x0
 					if span <= 1e-3 {
@@ -8165,6 +8438,10 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 					return best, covered >= span*0.65
 				}
 				findVWallStroke := func(rStart, rEnd, cEdge int) (*ooxgo.SceneStroke, bool) {
+					if rEnd == rStart+1 {
+						idx := rStart*(nCols+1) + cEdge
+						return vWallSt[idx], vWallOK[idx]
+					}
 					y0, y1 := ys[rStart], ys[rEnd]
 					span := y1 - y0
 					if span <= 1e-3 {
@@ -8186,12 +8463,10 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 					return best, covered >= span*0.65
 				}
 				hasHWall := func(rEdge, c int) bool {
-					_, ok := findHWallStroke(rEdge, c, c+1)
-					return ok
+					return hWallOK[rEdge*nCols+c]
 				}
 				hasVWall := func(r, cEdge int) bool {
-					_, ok := findVWallStroke(r, r+1, cEdge)
-					return ok
+					return vWallOK[r*(nCols+1)+cEdge]
 				}
 				topHits, botHits, leftHits, rightHits, innerVHits := 0, 0, 0, 0, 0
 				hasBrokenColGap := false
@@ -10767,6 +11042,20 @@ func ooxBuildPPTXSlideContext(ctx context.Context, slide *ooxgo.Slide, ep *ooxEx
 			diagGroups = append(diagGroups, pptxDiagramGroup{bounds: ub, minOrder: minOrd, pathIdxs: comp, lineIdxs: innerLines})
 		}
 	}
+	type orderBox struct {
+		order  int
+		bounds gfxgo.Rect
+	}
+	pathsByOrder := make([]orderBox, len(ep.paths))
+	for i, p := range ep.paths {
+		pathsByOrder[i] = orderBox{order: p.order, bounds: p.bounds}
+	}
+	slices.SortFunc(pathsByOrder, func(a, b orderBox) int { return cmp.Compare(a.order, b.order) })
+	imgsByOrder := make([]orderBox, len(ep.images))
+	for i, im := range ep.images {
+		imgsByOrder[i] = orderBox{order: im.order, bounds: im.bounds}
+	}
+	slices.SortFunc(imgsByOrder, func(a, b orderBox) int { return cmp.Compare(a.order, b.order) })
 	type textGroup struct {
 		lines    []pptxLineEntry
 		bounds   gfxgo.Rect
@@ -10826,15 +11115,19 @@ func ooxBuildPPTXSlideContext(ctx context.Context, slide *ooxgo.Slide, ep *ooxEx
 			if !lastEnt.spacedTitle && sameStyle && math.Abs(prev.rotation) <= 1.0 && prev.align == align && (sameLeft || sameCenter || sameRight) && vGap >= -1.5 && vGap <= lineH*1.35 && math.Abs(ln.fontSize-lastLn.fontSize) <= 0.8 && ln.minOrder >= prev.maxOrder {
 				blocked := false
 				uBox := prev.bounds.Union(ln.bounds)
-				for _, p := range ep.paths {
-					if p.order > prev.maxOrder && p.order < ln.minOrder && !p.bounds.Intersect(uBox).Empty() {
-						blocked = true
-						break
+				if prev.maxOrder+1 < ln.minOrder && len(pathsByOrder) > 0 {
+					start := sort.Search(len(pathsByOrder), func(i int) bool { return pathsByOrder[i].order > prev.maxOrder })
+					for i := start; i < len(pathsByOrder) && pathsByOrder[i].order < ln.minOrder; i++ {
+						if !pathsByOrder[i].bounds.Intersect(uBox).Empty() {
+							blocked = true
+							break
+						}
 					}
 				}
-				if !blocked {
-					for _, im := range ep.images {
-						if im.order > prev.maxOrder && im.order < ln.minOrder && !im.bounds.Intersect(uBox).Empty() {
+				if !blocked && prev.maxOrder+1 < ln.minOrder && len(imgsByOrder) > 0 {
+					start := sort.Search(len(imgsByOrder), func(i int) bool { return imgsByOrder[i].order > prev.maxOrder })
+					for i := start; i < len(imgsByOrder) && imgsByOrder[i].order < ln.minOrder; i++ {
+						if !imgsByOrder[i].bounds.Intersect(uBox).Empty() {
 							blocked = true
 							break
 						}
@@ -12918,7 +13211,8 @@ func ooxRasterizePathClusterWithInfo(ctx context.Context, ep *ooxExtractedPage, 
 	if !okSize {
 		return nil, "", false, nil
 	}
-	rec := gfxgo.NewRecorder()
+	rec := acquireOOXGfxRecorder()
+	defer releaseOOXGfxRecorder(rec)
 	for _, p := range paths {
 		path := p.path
 		if path.Empty() {
@@ -13116,7 +13410,10 @@ func ooxRasterizePathClusterWithInfo(ctx context.Context, ep *ooxExtractedPage, 
 						if math.Abs(hScale-1.0) > 1e-4 {
 							gm = gm.Mul(gfxgo.Scale(hScale, 1.0))
 						}
-						rec.Fill(gPath.Transform(gm), gfxgo.FillNonZero, gfxgo.Solid(clr))
+						rec.Save()
+						rec.SetMatrix(gm)
+						rec.Fill(gPath, gfxgo.FillNonZero, gfxgo.Solid(clr))
+						rec.Restore()
 						entryDrawn = true
 					}
 				}
@@ -18530,29 +18827,29 @@ func (c *ooxExportSessionCache) putImageLocked(key ooxExportImageKey, entry ooxE
 	}
 }
 
-// putStampLocked 在持锁状态下写入有界签章光栅缓存并按字节预算FIFO淘汰最旧条目
-// 入参: key 签章缓存键, data 光栅化PNG字节
-func (c *ooxExportSessionCache) putStampLocked(key ooxExportStampKey, data []byte) {
-	if len(data) == 0 {
+// putStampLocked 在持锁状态下写入有界签章缓存并按字节预算FIFO淘汰最旧条目
+// 入参: key 签章缓存键, entry 签章编码数据与格式
+func (c *ooxExportSessionCache) putStampLocked(key ooxExportStampKey, entry ooxExportImageEntry) {
+	if len(entry.data) == 0 {
 		return
 	}
 	maxBytes := c.stampMaxBytes
 	if maxBytes <= 0 {
 		maxBytes = ooxExportStampCacheMaxBytes
 	}
-	entryBytes := int64(len(data))
+	entryBytes := int64(len(entry.data))
 	if entryBytes > maxBytes {
 		return
 	}
 	if c.stamps == nil {
-		c.stamps = make(map[ooxExportStampKey][]byte)
+		c.stamps = make(map[ooxExportStampKey]ooxExportImageEntry)
 	}
 	if prev, exists := c.stamps[key]; exists {
-		c.stampsBytes -= int64(len(prev))
-		c.stamps[key] = data
+		c.stampsBytes -= int64(len(prev.data))
+		c.stamps[key] = entry
 		c.stampsBytes += entryBytes
 	} else {
-		c.stamps[key] = data
+		c.stamps[key] = entry
 		c.stampOrder = append(c.stampOrder, key)
 		c.stampsBytes += entryBytes
 	}
@@ -18565,13 +18862,111 @@ func (c *ooxExportSessionCache) putStampLocked(key ooxExportStampKey, data []byt
 		}
 		if prev, ok := c.stamps[oldest]; ok {
 			delete(c.stamps, oldest)
-			c.stampsBytes -= int64(len(prev))
+			c.stampsBytes -= int64(len(prev.data))
 		}
 	}
 	if len(c.stampOrder) == 0 {
 		c.stampOrder = nil
 	} else if cap(c.stampOrder) > 64 && len(c.stampOrder)*2 < cap(c.stampOrder) {
 		c.stampOrder = slices.Clone(c.stampOrder)
+	}
+}
+
+// trackRenderedImage 按共享渲染图像缓存字节预算登记SVG或特效图像条目并淘汰超限最旧条目
+// 入参: key 渲染图像去重键, call 已完成渲染图像条目
+func (c *ooxSharedImportCache) trackRenderedImage(key ooxSharedRenderedImgKey, call *ooxSharedImageCall) {
+	entryBytes := int64(len(call.data))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.imagesRendered[key] != call {
+		return
+	}
+	if entryBytes > ooxSharedImageCacheMaxBytes {
+		delete(c.imagesRendered, key)
+		return
+	}
+	c.renderedOrder = append(c.renderedOrder, key)
+	c.renderedBytes += entryBytes
+	for c.renderedBytes > ooxSharedImageCacheMaxBytes && len(c.renderedOrder) > 0 {
+		oldest := c.renderedOrder[0]
+		c.renderedOrder = c.renderedOrder[1:]
+		if oldest == key {
+			break
+		}
+		if prev, ok := c.imagesRendered[oldest]; ok && prev != call {
+			delete(c.imagesRendered, oldest)
+			c.renderedBytes -= int64(len(prev.data))
+		}
+	}
+	if len(c.renderedOrder) == 0 {
+		c.renderedOrder = nil
+	} else if cap(c.renderedOrder) > 64 && len(c.renderedOrder)*2 < cap(c.renderedOrder) {
+		c.renderedOrder = slices.Clone(c.renderedOrder)
+	}
+}
+
+// prepareRenderedImage 跨工作Goroutine单飞缓存SVG或带颜色特效图像的PNG编码结果，避免重复光栅化与编码
+// 入参: ctx 取消上下文, key 渲染图像去重键, build 首次渲染编码回调
+// 返回: []byte PNG字节, [32]byte 内容摘要, int 像素宽, int 像素高, error 渲染或取消错误
+func (c *ooxSharedImportCache) prepareRenderedImage(ctx context.Context, key ooxSharedRenderedImgKey, build func() ([]byte, [32]byte, int, int, error)) ([]byte, [32]byte, int, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, [32]byte{}, 0, 0, err
+		}
+		c.mu.Lock()
+		if c.imagesRendered == nil {
+			c.imagesRendered = make(map[ooxSharedRenderedImgKey]*ooxSharedImageCall)
+		}
+		if call, ok := c.imagesRendered[key]; ok {
+			c.mu.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+					continue
+				}
+				return call.data, call.pngSum, call.w, call.h, call.err
+			case <-ctx.Done():
+				return nil, [32]byte{}, 0, 0, ctx.Err()
+			}
+		}
+		call := &ooxSharedImageCall{done: make(chan struct{})}
+		c.imagesRendered[key] = call
+		c.mu.Unlock()
+		completed := false
+		defer func() {
+			if !completed {
+				call.err = fmt.Errorf("shared rendered image aborted")
+				c.mu.Lock()
+				if c.imagesRendered[key] == call {
+					delete(c.imagesRendered, key)
+				}
+				c.mu.Unlock()
+			}
+			close(call.done)
+		}()
+		pngBytes, pngSum, w, h, err := build()
+		if err != nil {
+			call.err = err
+			if xpsContextError(ctx, err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				c.mu.Lock()
+				if c.imagesRendered[key] == call {
+					delete(c.imagesRendered, key)
+				}
+				c.mu.Unlock()
+			}
+		} else {
+			call.data = pngBytes
+			call.format = "png"
+			call.pngSum = pngSum
+			call.w = w
+			call.h = h
+			c.trackRenderedImage(key, call)
+		}
+		completed = true
+		return call.data, call.pngSum, call.w, call.h, call.err
 	}
 }
 
@@ -24814,7 +25209,7 @@ func (s *ooxImportSession) registerFont(data []byte, index int, family string, w
 	return imported, nil
 }
 
-// registerEncodedPNG 按内容摘要去重注册已编码PNG图像资源
+// registerEncodedPNG 按内容摘要去重注册已编码PNG图像资源，工作协程侧完成结构验证后即刻释放decoded像素并走prepared快路
 // 入参: ctx 取消上下文, pngBytes PNG字节, decoded 对应像素图
 // 返回: string OFD媒体资源ID, error 注册错误
 func (s *ooxImportSession) registerEncodedPNG(ctx context.Context, pngBytes []byte, decoded image.Image) (string, error) {
@@ -24828,18 +25223,33 @@ func (s *ooxImportSession) registerEncodedPNG(ctx context.Context, pngBytes []by
 		w, h = b.Dx(), b.Dy()
 	}
 	if s.stage != nil {
+		outFmt := ""
+		stageDecoded := decoded
+		if w > 0 && h > 0 && validateImageStructure(ctx, pngBytes, "png") == nil {
+			outFmt = "png"
+			stageDecoded = nil
+		}
 		placeholder := fmt.Sprintf("__oox_img_%d", len(s.stage.images)+1)
 		s.stage.images = append(s.stage.images, ooxStagedImage{
 			placeholderID: placeholder,
 			pngSum:        pngSum,
 			data:          pngBytes,
-			decoded:       decoded,
+			decoded:       stageDecoded,
+			outFormat:     outFmt,
 			hasEffects:    true,
 			w:             w,
 			h:             h,
 		})
 		s.imagesByHash[pngSum] = ooxCachedImage{id: placeholder, w: w, h: h}
 		return placeholder, nil
+	}
+	if w > 0 && h > 0 && validateImageStructure(ctx, pngBytes, "png") == nil {
+		id, err := s.editor.addImage(ctx, pngBytes, image.Pt(w, h), "png", nil, pngSum, true)
+		if err != nil {
+			return "", err
+		}
+		s.imagesByHash[pngSum] = ooxCachedImage{id: id, w: w, h: h}
+		return id, nil
 	}
 	id, err := s.editor.addDecodedImageContext(ctx, pngBytes, decoded)
 	if err != nil {
@@ -24913,6 +25323,93 @@ func (s *ooxImportSession) registerImageWithSize(ctx context.Context, data []byt
 				}
 			}
 		}
+	}
+	if (isSVG || hasEffects) && s.shared != nil {
+		rKey := ooxSharedRenderedImgKey{
+			origSum: sum,
+			isSVG:   isSVG,
+			dpiQ:    int(math.Round(s.fallbackRasterDPI() * 10)),
+			effSum:  ooxImageEffectsFingerprint(eff),
+		}
+		if isSVG {
+			rKey.wQ = int(math.Round(bounds.Width() * 10))
+			rKey.hQ = int(math.Round(bounds.Height() * 10))
+		}
+		pngBytes, pngSum, w, h, sErr := s.shared.prepareRenderedImage(ctx, rKey, func() ([]byte, [32]byte, int, int, error) {
+			var dec image.Image
+			if isSVG {
+				scene, vb, ok, err := s.parseSVGScene(ctx, data)
+				if err != nil || !ok {
+					return nil, [32]byte{}, 0, 0, err
+				}
+				wPt, hPt := bounds.Width(), bounds.Height()
+				if wPt <= 0 || hPt <= 0 {
+					wPt, hPt = vb.Width(), vb.Height()
+				}
+				rgba, err := s.rasterizeSVGScene(ctx, scene, vb, wPt, hPt)
+				if err != nil || rgba == nil {
+					return nil, [32]byte{}, 0, 0, err
+				}
+				dec = rgba
+			} else {
+				img, _, err := baseimage.DecodePixelsContext(ctx, data)
+				if err != nil {
+					return nil, [32]byte{}, 0, 0, err
+				}
+				if baseimage.IsJPEG(data) {
+					if ori, _, _ := ooxDirectInspectJPEG(data); ori >= 2 && ori <= 8 {
+						img = ooxApplyExifOrientation(img, ori)
+					}
+				}
+				dec = img
+			}
+			if hasEffects {
+				var effErr error
+				dec, effErr = ooxApplyImageColorEffectsContext(ctx, dec, eff)
+				if effErr != nil {
+					return nil, [32]byte{}, 0, 0, effErr
+				}
+			}
+			var pngBuf bytes.Buffer
+			if err := encodePDFPNGInspectContext(ctx, &pngBuf, dec, pdfInspectImage(dec), 1, 3, false); err != nil {
+				return nil, [32]byte{}, 0, 0, err
+			}
+			out := pngBuf.Bytes()
+			b := dec.Bounds()
+			if err := validateImageStructure(ctx, out, "png"); err != nil {
+				return nil, [32]byte{}, 0, 0, err
+			}
+			return out, sha256.Sum256(out), b.Dx(), b.Dy(), nil
+		})
+		if sErr != nil {
+			return "", 0, 0, sErr
+		}
+		if len(pngBytes) == 0 || w <= 0 || h <= 0 {
+			return "", 0, 0, nil
+		}
+		if cached, ok := s.imagesByHash[pngSum]; ok {
+			return cached.id, w, h, nil
+		}
+		if s.stage != nil {
+			placeholder := fmt.Sprintf("__oox_img_%d", len(s.stage.images)+1)
+			s.stage.images = append(s.stage.images, ooxStagedImage{
+				placeholderID: placeholder,
+				pngSum:        pngSum,
+				data:          pngBytes,
+				outFormat:     "png",
+				hasEffects:    true,
+				w:             w,
+				h:             h,
+			})
+			s.imagesByHash[pngSum] = ooxCachedImage{id: placeholder, w: w, h: h}
+			return placeholder, w, h, nil
+		}
+		id, err := s.editor.addImage(ctx, pngBytes, image.Pt(w, h), "png", nil, pngSum, true)
+		if err != nil {
+			return "", 0, 0, err
+		}
+		s.imagesByHash[pngSum] = ooxCachedImage{id: id, w: w, h: h}
+		return id, w, h, nil
 	}
 	var decoded image.Image
 	if isSVG {
@@ -25479,7 +25976,7 @@ func (c *ooxPageCollector) DrawObject(object *GraphicObject, state RenderState) 
 	return nil
 }
 
-// DrawStamp 提取签章外观图像（PNG/JPEG直嵌，国标OFD矢量签章与带裁剪印章自动按高分辨率透明光栅化为PNG）
+// DrawStamp 提取签章外观图像并将普通位图、国标OFD矢量与带裁剪签章统一接入有界单飞签章缓存
 // 入参: stamp 印章描述
 // 返回: error 取消或单飞错误
 func (c *ooxPageCollector) DrawStamp(stamp Stamp) error {
@@ -25492,120 +25989,127 @@ func (c *ooxPageCollector) DrawStamp(stamp Stamp) error {
 	}
 	var data []byte
 	var format string
-	if stamp.Clip == nil && (baseimage.IsPNG(stamp.Data) || baseimage.IsJPEG(stamp.Data)) {
-		comp := c.renderer.Compression()
-		boundsPt := gfxgo.RectXYWH((visible.X-c.pageBox.X)*ooxPtPerMM, (visible.Y-c.pageBox.Y)*ooxPtPerMM, visible.W*ooxPtPerMM, visible.H*ooxPtPerMM)
-		rawFmt := "png"
-		if baseimage.IsJPEG(stamp.Data) {
-			rawFmt = "jpeg"
+	isDirectBitmap := stamp.Clip == nil && (baseimage.IsPNG(stamp.Data) || baseimage.IsJPEG(stamp.Data))
+	comp := c.renderer.Compression()
+	var stampKey ooxExportStampKey
+	var stampCall *ooxExportStampCall
+	stampOwner := false
+	effDPI := int(math.Round(ooxRasterDPIForCompression(comp, ooxStampRasterDPI)))
+	if c.exportCache != nil {
+		stampKey = ooxExportStampKey{
+			digest:      pdfFastDigest32(stamp.Data),
+			wBits:       math.Float64bits(visible.W),
+			hBits:       math.Float64bits(visible.H),
+			dpi:         effDPI,
+			compMode:    comp.Mode,
+			compLevel:   comp.Level,
+			compQuality: comp.ImageQuality(),
+			compDPI:     comp.ImageDPI(),
+			direct:      isDirectBitmap,
 		}
-		if enc, outFmt, ok := ooxEncodeExportImage(c.ctx, nil, stamp.Data, rawFmt, boundsPt, comp, rawFmt == "jpeg"); ok && len(enc) > 0 {
-			data, format = enc, outFmt
+		if stamp.Clip != nil {
+			stampKey.hasClip = true
+			stampKey.cxBits = math.Float64bits(stamp.Clip.X)
+			stampKey.cyBits = math.Float64bits(stamp.Clip.Y)
+			stampKey.cwBits = math.Float64bits(stamp.Clip.W)
+			stampKey.chBits = math.Float64bits(stamp.Clip.H)
+		}
+		c.exportCache.stampsMu.Lock()
+		if cached, hit := c.exportCache.stamps[stampKey]; hit && len(cached.data) > 0 {
+			data = cached.data
+			format = cached.format
+		} else if existing, ok := c.exportCache.stampsInflight[stampKey]; ok {
+			stampCall = existing
 		} else {
-			data, format = stamp.Data, rawFmt
+			if c.exportCache.stampsInflight == nil {
+				c.exportCache.stampsInflight = make(map[ooxExportStampKey]*ooxExportStampCall)
+			}
+			stampCall = &ooxExportStampCall{done: make(chan struct{})}
+			c.exportCache.stampsInflight[stampKey] = stampCall
+			stampOwner = true
 		}
-	} else {
-		var stampKey ooxExportStampKey
-		var stampCall *ooxExportStampCall
-		stampOwner := false
-		comp := c.renderer.Compression()
-		effDPI := int(math.Round(ooxRasterDPIForCompression(comp, ooxStampRasterDPI)))
-		if c.exportCache != nil {
-			stampKey = ooxExportStampKey{
-				digest:    pdfFastDigest32(stamp.Data),
-				wBits:     math.Float64bits(visible.W),
-				hBits:     math.Float64bits(visible.H),
-				dpi:       effDPI,
-				compMode:  comp.Mode,
-				compLevel: comp.Level,
+		c.exportCache.stampsMu.Unlock()
+		if stampCall != nil && !stampOwner {
+			ctx := c.ctx
+			if ctx == nil {
+				ctx = context.Background()
 			}
-			if stamp.Clip != nil {
-				stampKey.hasClip = true
-				stampKey.cxBits = math.Float64bits(stamp.Clip.X)
-				stampKey.cyBits = math.Float64bits(stamp.Clip.Y)
-				stampKey.cwBits = math.Float64bits(stamp.Clip.W)
-				stampKey.chBits = math.Float64bits(stamp.Clip.H)
-			}
-			c.exportCache.stampsMu.Lock()
-			if cachedData, hit := c.exportCache.stamps[stampKey]; hit && len(cachedData) > 0 {
-				data = cachedData
-				format = "png"
-			} else if existing, ok := c.exportCache.stampsInflight[stampKey]; ok {
-				stampCall = existing
-			} else {
-				if c.exportCache.stampsInflight == nil {
-					c.exportCache.stampsInflight = make(map[ooxExportStampKey]*ooxExportStampCall)
+			select {
+			case <-stampCall.done:
+				if stampCall.err != nil {
+					return stampCall.err
 				}
-				stampCall = &ooxExportStampCall{done: make(chan struct{})}
-				c.exportCache.stampsInflight[stampKey] = stampCall
-				stampOwner = true
-			}
-			c.exportCache.stampsMu.Unlock()
-			if stampCall != nil && !stampOwner {
-				ctx := c.ctx
-				if ctx == nil {
-					ctx = context.Background()
+				if len(stampCall.data) > 0 {
+					data = stampCall.data
+					format = stampCall.format
 				}
-				select {
-				case <-stampCall.done:
-					if stampCall.err != nil {
-						return stampCall.err
-					}
-					if len(stampCall.data) > 0 {
-						data = stampCall.data
-						format = "png"
-					}
-				case <-ctx.Done():
-					return ctx.Err()
-				}
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 		}
-		stampDone := false
-		if stampOwner {
-			defer func() {
-				if !stampDone {
-					if rv := recover(); rv != nil {
-						stampCall.err = fmt.Errorf("stamp rasterize panic: %v", rv)
-						c.exportCache.stampsMu.Lock()
-						delete(c.exportCache.stampsInflight, stampKey)
-						c.exportCache.stampsMu.Unlock()
-						close(stampCall.done)
-						panic(rv)
-					}
+	}
+	stampDone := false
+	if stampOwner {
+		defer func() {
+			if !stampDone {
+				if rv := recover(); rv != nil {
+					stampCall.err = fmt.Errorf("stamp rasterize panic: %v", rv)
 					c.exportCache.stampsMu.Lock()
 					delete(c.exportCache.stampsInflight, stampKey)
 					c.exportCache.stampsMu.Unlock()
 					close(stampCall.done)
+					panic(rv)
 				}
-			}()
-		}
-		if len(data) == 0 && (c.exportCache == nil || stampOwner) {
-			pngBytes, err := c.rasterizeStamp(stamp, visible)
-			if stampOwner {
 				c.exportCache.stampsMu.Lock()
-				if err == nil && len(pngBytes) > 0 {
-					stampCall.data = pngBytes
-					c.exportCache.putStampLocked(stampKey, pngBytes)
-				} else if c.ctx != nil && c.ctx.Err() != nil {
-					stampCall.err = c.ctx.Err()
-				}
 				delete(c.exportCache.stampsInflight, stampKey)
 				c.exportCache.stampsMu.Unlock()
-				stampDone = true
 				close(stampCall.done)
 			}
-			if err != nil {
-				if c.ctx != nil && c.ctx.Err() != nil {
-					return c.ctx.Err()
-				}
-				return nil
+		}()
+	}
+	if len(data) == 0 && (c.exportCache == nil || stampOwner) {
+		var builtData []byte
+		var builtFmt string
+		var buildErr error
+		if isDirectBitmap {
+			boundsPt := gfxgo.RectXYWH((visible.X-c.pageBox.X)*ooxPtPerMM, (visible.Y-c.pageBox.Y)*ooxPtPerMM, visible.W*ooxPtPerMM, visible.H*ooxPtPerMM)
+			rawFmt := "png"
+			if baseimage.IsJPEG(stamp.Data) {
+				rawFmt = "jpeg"
 			}
-			if len(pngBytes) == 0 {
-				return nil
+			if enc, outFmt, ok := ooxEncodeExportImage(c.ctx, nil, stamp.Data, rawFmt, boundsPt, comp, rawFmt == "jpeg"); ok && len(enc) > 0 {
+				builtData, builtFmt = enc, outFmt
+			} else {
+				builtData, builtFmt = stamp.Data, rawFmt
 			}
-			data = pngBytes
-			format = "png"
+		} else {
+			builtData, buildErr = c.rasterizeStamp(stamp, visible)
+			builtFmt = "png"
 		}
+		if stampOwner {
+			c.exportCache.stampsMu.Lock()
+			if buildErr == nil && len(builtData) > 0 {
+				stampCall.data = builtData
+				stampCall.format = builtFmt
+				c.exportCache.putStampLocked(stampKey, ooxExportImageEntry{data: builtData, format: builtFmt, ok: true})
+			} else if c.ctx != nil && c.ctx.Err() != nil {
+				stampCall.err = c.ctx.Err()
+			}
+			delete(c.exportCache.stampsInflight, stampKey)
+			c.exportCache.stampsMu.Unlock()
+			stampDone = true
+			close(stampCall.done)
+		}
+		if buildErr != nil {
+			if c.ctx != nil && c.ctx.Err() != nil {
+				return c.ctx.Err()
+			}
+			return nil
+		}
+		if len(builtData) == 0 {
+			return nil
+		}
+		data, format = builtData, builtFmt
 	}
 	if len(data) == 0 {
 		return nil
@@ -25703,8 +26207,16 @@ func (c *ooxPageCollector) supportsClipRect() bool {
 // 入参: state 继承渲染状态, objClips 对象自身裁剪, boundary 对象Boundary字符串, local 对象CTM矩阵
 // 返回: gfxgo.Rect 有效裁剪矩形pt, bool 是否存在裁剪, bool 是否被完全裁剪为空
 func (c *ooxPageCollector) effectiveClipRectPt(state RenderState, objClips *Clips, boundary string, local Matrix) (gfxgo.Rect, bool, bool) {
+	rect, hasClip, empty, _ := c.effectiveClipRectPtWithPath(state, objClips, boundary, local)
+	return rect, hasClip, empty
+}
+
+// effectiveClipRectPtWithPath 单次执行geom.Clip同时返回页面pt裁剪包围盒与已解析的对象裁剪路径
+// 入参: state 继承渲染状态, objClips 对象自身裁剪, boundary 对象Boundary字符串, local 对象CTM矩阵
+// 返回: gfxgo.Rect 有效裁剪矩形pt, bool 是否存在裁剪, bool 是否被完全裁剪为空, *GeometryPath 对象自身裁剪路径
+func (c *ooxPageCollector) effectiveClipRectPtWithPath(state RenderState, objClips *Clips, boundary string, local Matrix) (gfxgo.Rect, bool, bool, *GeometryPath) {
 	if state.clipEmpty() {
-		return gfxgo.Rect{}, true, true
+		return gfxgo.Rect{}, true, true, nil
 	}
 	hasClip := false
 	var clipMM Box
@@ -25729,20 +26241,21 @@ func (c *ooxPageCollector) effectiveClipRectPt(state RenderState, objClips *Clip
 	}
 	if state.HasClipRect {
 		if !intersectMM(state.ClipRect) {
-			return gfxgo.Rect{}, true, true
+			return gfxgo.Rect{}, true, true, nil
 		}
 	} else if state.Clip != nil {
 		if len(*state.Clip) == 0 {
-			return gfxgo.Rect{}, true, true
+			return gfxgo.Rect{}, true, true, nil
 		}
 		if geom, err := c.renderer.Geometry(); err == nil {
 			if b, bErr := geom.Bounds(*state.Clip); bErr == nil {
 				if !intersectMM(b) {
-					return gfxgo.Rect{}, true, true
+					return gfxgo.Rect{}, true, true, nil
 				}
 			}
 		}
 	}
+	var objClipPath *GeometryPath
 	if objClips != nil && len(objClips.Clip) > 0 {
 		useObjMat := objClips.usesObjectMatrix()
 		if !useObjMat && local.a > 2.0 && local.d > 2.0 && math.Abs(local.b) < 1e-4 && math.Abs(local.c) < 1e-4 {
@@ -25769,20 +26282,21 @@ func (c *ooxPageCollector) effectiveClipRectPt(state RenderState, objClips *Clip
 		if geom, err := c.renderer.Geometry(); err == nil {
 			if gp, cErr := geom.Clip(c.renderer, objClips, clipMat, nil); cErr == nil && gp != nil {
 				if len(*gp) == 0 {
-					return gfxgo.Rect{}, true, true
+					return gfxgo.Rect{}, true, true, nil
 				}
+				objClipPath = gp
 				if b, bErr := geom.Bounds(*gp); bErr == nil {
 					if !intersectMM(b) {
-						return gfxgo.Rect{}, true, true
+						return gfxgo.Rect{}, true, true, nil
 					}
 				}
 			}
 		}
 	}
 	if !hasClip {
-		return gfxgo.Rect{}, false, false
+		return gfxgo.Rect{}, false, false, objClipPath
 	}
-	return gfxgo.RectXYWH((clipMM.X-c.pageBox.X)*ooxPtPerMM, (clipMM.Y-c.pageBox.Y)*ooxPtPerMM, clipMM.W*ooxPtPerMM, clipMM.H*ooxPtPerMM), true, false
+	return gfxgo.RectXYWH((clipMM.X-c.pageBox.X)*ooxPtPerMM, (clipMM.Y-c.pageBox.Y)*ooxPtPerMM, clipMM.W*ooxPtPerMM, clipMM.H*ooxPtPerMM), true, false, objClipPath
 }
 
 // resolveStyle 结合OFD DrawParam继承链解析对象有效填充、描边与线宽样式
@@ -26082,7 +26596,6 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 			return
 		}
 		c.order++
-		asciiF, eaF := ooxSplitRunFonts(family)
 		linkURI, linkDest, linkAtt := c.matchLinkTarget(obj.Actions, boundsPt)
 		rec := ooxExtractedText{
 			text:           segText,
@@ -26090,8 +26603,8 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 			unrotBounds:    unrotPt,
 			baselineY:      baseYPt,
 			fontFamily:     family,
-			fontAscii:      asciiF,
-			fontEastAsia:   eaF,
+			fontAscii:      fontInfo.asciiF,
+			fontEastAsia:   fontInfo.eaF,
 			fontSize:       fontSizePt,
 			bold:           bold,
 			italic:         italic,
@@ -26538,32 +27051,22 @@ func (c *ooxPageCollector) collectImageObject(obj ImageObject, state RenderState
 	var nonRectClip gfxgo.Path
 	nonRectRule := gfxgo.FillNonZero
 	visRect := worldBounds.Intersect(pageRect)
-	if clipPt, hasClip, emptyClip := c.effectiveClipRectPt(state, obj.Clips, obj.Boundary, local); emptyClip {
+	if clipPt, hasClip, emptyClip, objClipGP := c.effectiveClipRectPtWithPath(state, obj.Clips, obj.Boundary, local); emptyClip {
 		return nil
 	} else if hasClip {
 		visRect = visRect.Intersect(clipPt)
-		if obj.Clips != nil && len(obj.Clips.Clip) > 0 && c.renderer != nil {
-			useObjMat := obj.Clips.usesObjectMatrix()
-			if !useObjMat && local.a > 2.0 && local.d > 2.0 && math.Abs(local.b) < 1e-4 && math.Abs(local.c) < 1e-4 {
+		if objClipGP != nil && len(*objClipGP) > 0 && c.renderer != nil {
+			clipEvenOdd := false
+			if obj.Clips != nil {
 				for _, cl := range obj.Clips.Clip {
 					for _, ar := range cl.Area {
-						if ar.CTM == "" {
-							continue
+						for _, p := range ar.Path {
+							if strings.EqualFold(strings.TrimSpace(p.Rule), "Even-Odd") {
+								clipEvenOdd = true
+								break
+							}
 						}
-						am := NewMatrix(ar.CTM)
-						if math.Abs(am.a*local.a-1.0) <= 0.05 && math.Abs(am.d*local.d-1.0) <= 0.05 {
-							useObjMat = true
-							break
-						}
-					}
-				}
-			}
-			clipEvenOdd := false
-			for _, cl := range obj.Clips.Clip {
-				for _, ar := range cl.Area {
-					for _, p := range ar.Path {
-						if strings.EqualFold(strings.TrimSpace(p.Rule), "Even-Odd") {
-							clipEvenOdd = true
+						if clipEvenOdd {
 							break
 						}
 					}
@@ -26571,29 +27074,20 @@ func (c *ooxPageCollector) collectImageObject(obj ImageObject, state RenderState
 						break
 					}
 				}
-				if clipEvenOdd {
-					break
-				}
-			}
-			clipMat, _ := renderObjectMatrix(obj.Boundary, IdentityMatrix(), state)
-			if useObjMat {
-				clipMat, _ = renderObjectMatrix(obj.Boundary, local, state)
 			}
 			if geom, gErr := c.renderer.Geometry(); gErr == nil {
-				if gp, cErr := geom.Clip(c.renderer, obj.Clips, clipMat, nil); cErr == nil && gp != nil && len(*gp) > 0 {
-					if ptGP, tErr := geom.Transform(*gp, toPt); tErr == nil && len(ptGP) > 0 {
-						prName, isCust, isLn, _, _, _, cornerR, fullP, _, okC := ooxClassifyPath(ptGP)
-						if okC && !isLn {
-							if !isCust && !clipEvenOdd && (prName == "roundRect" || prName == "ellipse") {
-								presetGeom = prName
-								if prName == "roundRect" && cornerR > 0 {
-									adjVals = map[string]float64{"adj": cornerR}
-								}
-							} else if (isCust || clipEvenOdd) && !fullP.Empty() {
-								nonRectClip = fullP
-								if clipEvenOdd {
-									nonRectRule = gfxgo.FillEvenOdd
-								}
+				if ptGP, tErr := geom.Transform(*objClipGP, toPt); tErr == nil && len(ptGP) > 0 {
+					prName, isCust, isLn, _, _, _, cornerR, fullP, _, okC := ooxClassifyPath(ptGP)
+					if okC && !isLn {
+						if !isCust && !clipEvenOdd && (prName == "roundRect" || prName == "ellipse") {
+							presetGeom = prName
+							if prName == "roundRect" && cornerR > 0 {
+								adjVals = map[string]float64{"adj": cornerR}
+							}
+						} else if (isCust || clipEvenOdd) && !fullP.Empty() {
+							nonRectClip = fullP
+							if clipEvenOdd {
+								nonRectRule = gfxgo.FillEvenOdd
 							}
 						}
 					}
@@ -26699,8 +27193,11 @@ func (c *ooxPageCollector) resolveCollectorFont(fontID string) ooxCollectorFontI
 		}
 	}
 	family, famBold, famItalic := ooxNormalizeFontFamily(rawFam)
+	asciiF, eaF := ooxSplitRunFonts(family)
 	info := ooxCollectorFontInfo{
 		family:     family,
+		asciiF:     asciiF,
+		eaF:        eaF,
 		bold:       bold || famBold,
 		italic:     italic || famItalic,
 		isMathFont: ooxIsMathFontName(rawFam),

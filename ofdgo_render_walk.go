@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -57,6 +57,11 @@ type pageWalkCompositeFormRenderer interface {
 // pageWalkClipRectConsumer 标记访问器直接支持消费RenderState.ClipRect轴对齐矩形裁剪值快轨
 type pageWalkClipRectConsumer interface {
 	supportsClipRect() bool
+}
+
+// pageWalkCompositeActionObserver 允许访问器在单遍页面遍历中同步采集复合图元的点击动作
+type pageWalkCompositeActionObserver interface {
+	observeCompositeAction(object *CompositeObject, state RenderState)
 }
 
 // RenderState 保存对象继承的样式、父变换和页面坐标裁剪，所有引用只读
@@ -791,6 +796,11 @@ func (r *Renderer) walkObject(object *GraphicObject, state RenderState, visitor 
 			r.stampBgPending = false
 		}
 	case "CompositeObject":
+		if len(object.CompositeObject.Actions) > 0 {
+			if obs, ok := visitor.(pageWalkCompositeActionObserver); ok {
+				obs.observeCompositeAction(object.CompositeObject, state)
+			}
+		}
 		if groups, ok := visitor.(PageGroups); ok && groups.BeginObject(object) {
 			defer groups.EndObject()
 		}

@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1812,9 +1812,10 @@ func (e *Editor) loadSourcePageContext(ctx context.Context, index int) error {
 		return nil
 	}
 	if source.original != nil {
-		if isUnloadedSourcePage(e.pages[index]) {
+		if isUnloadedSourcePagePtr(&e.pages[index]) {
 			e.cowPreparePage(index)
 			e.pages[index] = editorSourceInitialPage(source)
+			e.markPageLoadedDirty(index)
 		}
 		return nil
 	}
@@ -1855,6 +1856,7 @@ func (e *Editor) loadSourcePageContext(ctx context.Context, index int) error {
 	e.source.loadedPages[source.ref.ID] = index
 	e.cowPreparePage(index)
 	e.pages[index] = copied
+	e.markPageLoadedDirty(index)
 	return nil
 }
 
@@ -1948,6 +1950,7 @@ func (e *Editor) loadSourcePageWithXMLContext(ctx context.Context, index int, so
 	e.source.loadedPages[source.ref.ID] = index
 	e.cowPreparePage(index)
 	e.pages[index] = copied
+	e.markPageLoadedDirty(index)
 	return nil
 }
 
@@ -2218,9 +2221,7 @@ func (e *Editor) objectOrigin(id string) *editorObjectOrigin {
 // setObjectOrigin 保存当前编辑器的对象原文，支持新建文档中的组合对象
 // 入参: id 对象标识, origin 原文来源，nil恢复原始来源
 func (e *Editor) setObjectOrigin(id string, origin *editorObjectOrigin) {
-	if e.origins == nil {
-		e.origins = make(map[string]*editorObjectOrigin)
-	}
+	e.ensureMutableOrigins()
 	if origin != nil && origin.editor == nil {
 		copy := *origin
 		copy.editor = e
@@ -2287,12 +2288,21 @@ func (e *Editor) validatePreservedAppearance(before, after GraphicObject) error 
 func (e *Editor) resetFontCache() {
 	e.fontRenderer = nil
 	e.fontMetrics = make(map[string]FontMetrics)
+	e.resetRichTextCaches()
 }
 
 // editorFont 按需解析内嵌字体或名称匹配的外部字体，不使用无关回退字体
 // 入参: id 字体资源标识
 // 返回: FontMetrics 字体度量, error 错误信息
 func (e *Editor) editorFont(id string) (FontMetrics, error) {
+	metrics, _, err := e.editorFontWithKey(id)
+	return metrics, err
+}
+
+// editorFontWithKey 按需解析字体并返回对应作用域的稳定缓存键
+// 入参: id 字体资源标识
+// 返回: FontMetrics 字体度量, string 作用域缓存键, error 错误信息
+func (e *Editor) editorFontWithKey(id string) (FontMetrics, string, error) {
 	if key := editorResourceID(id); key != "" {
 		id = key
 	}
@@ -2324,10 +2334,10 @@ func (e *Editor) editorFont(id string) (FontMetrics, error) {
 		}
 	}
 	if metrics := e.fontMetrics[cacheKey]; metrics != nil {
-		return metrics, nil
+		return metrics, cacheKey, nil
 	}
 	if e.backends.Fonts == nil {
-		return nil, &EditError{Code: EditFontUnavailable, Err: fmt.Errorf("fonts: %w", ErrBackendUnavailable)}
+		return nil, "", &EditError{Code: EditFontUnavailable, Err: fmt.Errorf("fonts: %w", ErrBackendUnavailable)}
 	}
 	if data == nil && e.source != nil && external == nil {
 		if len(e.pageScope) == 0 && e.source.reader.fontDefinition(id) == nil {
@@ -2340,7 +2350,7 @@ func (e *Editor) editorFont(id string) (FontMetrics, error) {
 		resolved, err := e.fontRenderer.ResolveFont(id, true)
 		restore()
 		if err != nil {
-			return nil, &EditError{Code: EditFontUnavailable, Err: err}
+			return nil, "", &EditError{Code: EditFontUnavailable, Err: err}
 		}
 		data = resolved.Data
 	}
@@ -2348,19 +2358,19 @@ func (e *Editor) editorFont(id string) (FontMetrics, error) {
 		reader := &Reader{doc: &Document{}, fontResourcesRead: true, fontCache: map[string]*Font{id: external}}
 		resolved, err := e.newRenderer(reader).ResolveFont(id, true)
 		if err != nil {
-			return nil, &EditError{Code: EditFontUnavailable, Err: err}
+			return nil, "", &EditError{Code: EditFontUnavailable, Err: err}
 		}
 		data = resolved.Data
 	}
 	if data == nil {
-		return nil, &EditError{Code: EditFontUnavailable, Err: fmt.Errorf("font %q not found", id)}
+		return nil, "", &EditError{Code: EditFontUnavailable, Err: fmt.Errorf("font %q not found", id)}
 	}
 	var rawDigest [32]byte
 	if e.sharedFontMetrics != nil {
 		rawDigest = sha256.Sum256(data)
 		if cached, hit := e.sharedFontMetrics.get(rawDigest); hit && cached != nil {
 			e.fontMetrics[cacheKey] = cached
-			return cached, nil
+			return cached, cacheKey, nil
 		}
 	}
 	openData := data
@@ -2375,7 +2385,7 @@ func (e *Editor) editorFont(id string) (FontMetrics, error) {
 				openDigest = sha256.Sum256(openData)
 				if cached, hit := e.sharedFontMetrics.get(openDigest); hit && cached != nil {
 					e.fontMetrics[cacheKey] = cached
-					return cached, nil
+					return cached, cacheKey, nil
 				}
 			}
 		}
@@ -2393,7 +2403,7 @@ func (e *Editor) editorFont(id string) (FontMetrics, error) {
 				retryDigest = sha256.Sum256(repaired)
 				if cached, hit := e.sharedFontMetrics.get(retryDigest); hit && cached != nil {
 					e.fontMetrics[cacheKey] = cached
-					return cached, nil
+					return cached, cacheKey, nil
 				}
 			}
 			if retry, retryErr := e.backends.Fonts.OpenFont(repaired); retryErr == nil {
@@ -2402,13 +2412,13 @@ func (e *Editor) editorFont(id string) (FontMetrics, error) {
 		}
 	}
 	if err != nil {
-		return nil, &EditError{Code: EditFontUnavailable, Err: err}
+		return nil, "", &EditError{Code: EditFontUnavailable, Err: err}
 	}
 	if e.sharedFontMetrics != nil {
 		e.sharedFontMetrics.put(openDigest, metrics, len(openData)+4096)
 	}
 	e.fontMetrics[cacheKey] = metrics
-	return metrics, nil
+	return metrics, cacheKey, nil
 }
 
 // editorTextMeasurable 判断原字形能否在不使用回退字体的情况下度量

@@ -22,6 +22,7 @@ const engines = new Map();
 const runtime = {};
 const runtimeReady = new Promise((resolve, reject) => { runtime.resolve = resolve; runtime.reject = reject; });
 let fontSequence = 0;
+let toolFileSequence = 0;
 let engineMemory = null;
 let sharedCancelBuffer = null;
 let cachedMemoryMetrics = null;
@@ -407,6 +408,9 @@ function collectTransferables(data) {
 	addView(data, "bytes");
 	addView(data, "bitmapBytes");
 	addView(data, "__svgBytes");
+	addView(data, "thumb");
+	addView(data, "data");
+	addView(data, "fontData");
 	if (typeof ImageBitmap === "function" && data.bitmap instanceof ImageBitmap && !seen.has(data.bitmap)) {
 		seen.add(data.bitmap);
 		transfer.push(data.bitmap);
@@ -429,7 +433,16 @@ function collectTransferables(data) {
 	const files = data.files;
 	if (Array.isArray(files)) {
 		for (let i = 0; i < files.length; i++) {
-			if (files[i]) addView(files[i], "bytes");
+			if (files[i]) {
+				addView(files[i], "bytes");
+				addView(files[i], "thumb");
+			}
+		}
+	}
+	const parts = data.parts;
+	if (Array.isArray(parts)) {
+		for (let i = 0; i < parts.length; i++) {
+			if (parts[i]) addView(parts[i], "bytes");
 		}
 	}
 	const fonts = data.fonts;
@@ -547,6 +560,75 @@ function requestFont(engine, id, signal, name, done) {
 		self.postMessage({ engineID: engine.id, id, type: "font", request, name });
 	} catch (err) {
 		finish(null, err?.message || "字体请求失败", !!signal?.aborted);
+	}
+}
+
+function dispatchToolStreamFile(engine, id, signal, cancelFlag, fileObj, done) {
+	const fileRequests = engine.fileRequests;
+	let settled = false;
+	const finish = (error, aborted) => {
+		if (settled) return;
+		settled = true;
+		signal?.removeEventListener("abort", cancel);
+		fileRequests.delete(request);
+		if (typeof done === "function") {
+			try { done(error || "", !!aborted); } catch {}
+		}
+	};
+	const cancel = () => finish("", true);
+	const request = ++toolFileSequence;
+	if (signal?.aborted || readCancelFlag(cancelFlag)) {
+		finish("", true);
+		return;
+	}
+	try {
+		const rawBytes = fileObj?.bytes;
+		const wasmBuffer = engineMemory?.buffer || null;
+		let bytes = new Uint8Array(0);
+		if (ArrayBuffer.isView(rawBytes) && rawBytes.byteLength > 0) {
+			if (rawBytes.buffer instanceof ArrayBuffer && rawBytes.buffer !== wasmBuffer && rawBytes.byteOffset === 0 && rawBytes.byteLength === rawBytes.buffer.byteLength) {
+				bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes.buffer);
+			} else {
+				bytes = new Uint8Array(rawBytes.byteLength);
+				bytes.set(new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength));
+			}
+		} else if (rawBytes instanceof ArrayBuffer && rawBytes.byteLength > 0) {
+			bytes = rawBytes === wasmBuffer ? new Uint8Array(rawBytes.slice(0)) : new Uint8Array(rawBytes);
+		}
+		signal?.addEventListener("abort", cancel, { once: true });
+		fileRequests.set(request, result => {
+			finish(result?.error || "", !!(result?.aborted || signal?.aborted || readCancelFlag(cancelFlag)));
+		});
+		const transfer = bytes.byteLength > 0 ? [bytes.buffer] : [];
+		self.postMessage({
+			engineID: engine.id,
+			id,
+			type: "tool-file",
+			request,
+			file: {
+				name: String(fileObj?.name || "output"),
+				extension: String(fileObj?.extension || ""),
+				mime: String(fileObj?.mime || "application/octet-stream"),
+				size: bytes.byteLength,
+				bytes,
+			},
+		}, transfer);
+	} catch (err) {
+		finish(err?.message || "写入文件失败", !!signal?.aborted);
+	}
+}
+
+function trimUnchangedEditObjects(name, data) {
+	if (!data || typeof data !== "object") return;
+	if (name === "ofdgoPageObjects" || name === "ofdgoListPageObjects" || name === "ofdgoRenderPage") return;
+	const changes = data.changes;
+	if (!changes || changes.all || !Array.isArray(changes.pages) || !Array.isArray(data.pages)) return;
+	const changed = new Set(changes.pages);
+	for (let i = 0; i < data.pages.length; i++) {
+		const page = data.pages[i];
+		if (page && typeof page === "object" && !changed.has(i) && Array.isArray(page.objects)) {
+			delete page.objects;
+		}
 	}
 }
 
@@ -766,6 +848,16 @@ async function handleMessage(engine, { id, name, args }) {
 				});
 			}
 		}
+		if ((name === "ofdgoToolSplit" || name === "ofdgoToolStitch" || name === "ofdgoToolExtract") && isPlainOptionsObject(args[1]) && args[1].streamToCallback === true) {
+			const onFile = fileObj => new Promise((resolve, reject) => {
+				dispatchToolStreamFile(engine, id, signal, cancelFlag, fileObj, (errMsg, aborted) => {
+					if (aborted) reject(new DOMException("已取消", "AbortError"));
+					else if (errMsg) reject(new Error(errMsg));
+					else resolve();
+				});
+			});
+			args[1] = { ...args[1], onFile };
+		}
 		if (name === "ofdgoImportImages") {
 			const files = args[0], reader = new FileReaderSync();
 			args[0] = files.map(file => file.name);
@@ -913,6 +1005,7 @@ async function handleMessage(engine, { id, name, args }) {
 			await output.abort();
 		}
 		output = null;
+		if (result.ok) trimUnchangedEditObjects(name, result.data);
 		const transfer = collectTransferables(result.data);
 		const flushMetrics = MEMORY_FLUSH_OPERATIONS.has(name) || !result.ok;
 		postMessage({ id, ...result, ...memoryMetrics(flushMetrics) }, transfer);
@@ -943,9 +1036,28 @@ function exitWASM(err) {
 	self.close();
 }
 
-async function loadWASM(module) {
+async function loadWASM(payload) {
 	const go = new Go();
-	const instance = await WebAssembly.instantiate(module, go.importObject);
+	let instance;
+	if (payload instanceof WebAssembly.Module) {
+		instance = await WebAssembly.instantiate(payload, go.importObject);
+	} else {
+		const url = typeof payload === "string" && payload ? payload : "./ofdgo.wasm";
+		const res = await fetch(url);
+		if (!res.ok) throw new Error(`加载引擎失败 (${res.status})`);
+		const ct = (res.headers.get("Content-Type") || "").toLowerCase();
+		if (typeof WebAssembly.instantiateStreaming === "function" && (!ct || ct.includes("application/wasm"))) {
+			try {
+				({ instance } = await WebAssembly.instantiateStreaming(res, go.importObject));
+			} catch {
+				const retry = await fetch(url);
+				if (!retry.ok) throw new Error(`加载引擎失败 (${retry.status})`);
+				({ instance } = await WebAssembly.instantiate(await retry.arrayBuffer(), go.importObject));
+			}
+		} else {
+			({ instance } = await WebAssembly.instantiate(await res.arrayBuffer(), go.importObject));
+		}
+	}
 	engineMemory = instance.exports.mem;
 	self.postMessage({ type: "progress", phase: "start", text: "正在启动引擎", percent: 58 });
 	go.run(instance).then(exitWASM, exitWASM);
@@ -960,7 +1072,7 @@ self.onmessage = ({ data }) => {
 		if (wasmModuleStarted) return;
 		wasmModuleStarted = true;
 		if (data.error) exitWASM(new Error(data.error));
-		else loadWASM(data.module).catch(exitWASM);
+		else loadWASM(data.module || data.url || "./ofdgo.wasm").catch(exitWASM);
 		return;
 	}
 	if (data.type === "cancel-buffer") {
@@ -979,7 +1091,7 @@ self.onmessage = ({ data }) => {
 			self.postMessage({ engineID, type: "exit", error: "引擎实例已存在" });
 			return;
 		}
-		const engine = { id: engineID, transient: !!data.transient, operations: new Map(), fontRequests: new Map(), active: new Set(), closed: false, outputFormats: null, sourceContextBound: false, activeSourceOp: null };
+		const engine = { id: engineID, transient: !!data.transient, operations: new Map(), fontRequests: new Map(), fileRequests: new Map(), active: new Set(), closed: false, outputFormats: null, sourceContextBound: false, activeSourceOp: null };
 		engines.set(engineID, engine);
 		engine.init = engine.pending = runtimeReady.then(async () => {
 			if (engine.closed) return;
@@ -1008,6 +1120,8 @@ self.onmessage = ({ data }) => {
 		for (const opId of [...engine.operations.keys()]) cancelEngineOperation(engine, opId);
 		for (const resolve of [...engine.fontRequests.values()]) resolve({ bytes: null, error: "", aborted: true });
 		engine.fontRequests.clear();
+		for (const resolve of [...engine.fileRequests.values()]) resolve({ error: "", aborted: true });
+		engine.fileRequests.clear();
 		engine.pending.catch(() => {}).then(async () => {
 			await Promise.allSettled([...engine.active]);
 			await runtimeReady;
@@ -1021,6 +1135,11 @@ self.onmessage = ({ data }) => {
 	if (data.type === "font") {
 		engine.fontRequests.get(data.request)?.(data);
 		engine.fontRequests.delete(data.request);
+		return;
+	}
+	if (data.type === "tool-file-ack") {
+		engine.fileRequests.get(data.request)?.(data);
+		engine.fileRequests.delete(data.request);
 		return;
 	}
 	if (data.type === "source") {

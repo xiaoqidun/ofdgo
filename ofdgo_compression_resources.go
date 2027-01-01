@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -42,6 +42,9 @@ var fastRefScannerPool = sync.Pool{
 		}
 	},
 }
+
+// prescanPatternCacheTag 区分sourceCache中记录单文件Pattern存在性的轻量缓存哨兵键
+var prescanPatternCacheTag = [32]byte{'O', 'F', 'D', 'G', 'O', '_', 'P', 'R', 'E', 'S', 'C', 'A', 'N', '_', 'P', 'A', 'T', 'T', 'E', 'R', 'N', '_', 'V', '1'}
 
 // outputImageKey 区分相同图像的压缩配置和像素需求，不跨写出保留状态
 type outputImageKey struct {
@@ -225,8 +228,8 @@ func resourceFontUsageWithResolver(ctx context.Context, resources []string, scop
 			if file == nil {
 				continue
 			}
-			var value string
-			if err := xml.Unmarshal(data[file.start:file.end], &value); err != nil {
+			value, err := decodeEditorXMLElementText(data, file)
+			if err != nil {
 				return nil, err
 			}
 			rawLoc := editorResourceLocation(name, root.attr("BaseLoc"), value)
@@ -251,8 +254,8 @@ func resourceFontUsageWithResolver(ctx context.Context, resources []string, scop
 			if file == nil {
 				continue
 			}
-			var value string
-			if err := xml.Unmarshal(data[file.start:file.end], &value); err != nil {
+			value, err := decodeEditorXMLElementText(data, file)
+			if err != nil {
 				return nil, err
 			}
 			for _, location := range []string{mapPath(editorResourceLocation(name, root.attr("BaseLoc"), value)), mapPath(cleanPackagePath(resolveResourcePath(name, root.attr("BaseLoc"), value)))} {
@@ -1823,6 +1826,32 @@ func scanResFontAndMediaFast(ctx context.Context, data []byte) (fastResSummary, 
 	}
 }
 
+// decodeEditorXMLElementText 使用零反射轻量反转义提取叶子XML节点文本，含子元素或复杂结构时回退标准库
+// 入参: data 原始XML字节, node 已解析位置节点
+// 返回: string 反转义后的元素文本, error 解析错误
+func decodeEditorXMLElementText(data []byte, node *editorXML) (string, error) {
+	if node == nil {
+		return "", nil
+	}
+	if node.close <= node.open {
+		return "", nil
+	}
+	raw := data[node.open:node.close]
+	if bytes.IndexByte(raw, '<') < 0 {
+		if bytes.IndexByte(raw, '&') < 0 {
+			return string(raw), nil
+		}
+		if decoded, ok := decodeXMLTextChunk(raw); ok {
+			return decoded, nil
+		}
+	}
+	var value string
+	if err := xml.Unmarshal(data[node.start:node.end], &value); err != nil {
+		return "", err
+	}
+	return value, nil
+}
+
 // compressResourceParts 优化输出图片并合并相同资源文件，保留资源标识及各自属性
 // 入参: parts 输出改动, reader 原包，可为空, removed 已移除条目
 // 返回: error 读取或取消错误
@@ -2068,8 +2097,8 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 				if file == nil {
 					continue
 				}
-				var value string
-				if err := xml.Unmarshal(data[file.start:file.end], &value); err != nil {
+				value, err := decodeEditorXMLElementText(data, file)
+				if err != nil {
 					release()
 					return err
 				}
@@ -2365,8 +2394,8 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 					if file == nil {
 						continue
 					}
-					var value string
-					if err := xml.Unmarshal(data[file.start:file.end], &value); err != nil {
+					value, err := decodeEditorXMLElementText(data, file)
+					if err != nil {
 						return err
 					}
 					key := resolve(editorResourceLocation(name, root.attr("BaseLoc"), value))
@@ -2572,9 +2601,12 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 	scannedClean := make(map[string]bool, len(e.pages)+16)
 	patternFound := false
 	type prescanJob struct {
-		name    string
-		zf      *zip.File
-		fastIdx int
+		name        string
+		zf          *zip.File
+		fastIdx     int
+		cached      editorScanValue
+		hasCached   bool
+		patternOnly bool
 	}
 	type prescanResult struct {
 		name       string
@@ -2586,34 +2618,42 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 		safe       bool
 		readOK     bool
 		fromCache  bool
+		immutable  bool
 	}
-	scanOne := func(name string, zf *zip.File, fastIdx int) prescanResult {
-		var data []byte
-		release := nopZipRelease
-		var err error
+	readEntry := func(name string, zf *zip.File, fastIdx int) ([]byte, func(), error) {
 		if fastIdx >= 0 {
 			m := reader.fastZip.entry(fastIdx).method
 			if m == zip.Deflate || m == zip.Store {
-				data, release, err = readFastZipInternal(ctx, reader.fastZip, fastIdx, name, entryLimit, true)
-			} else {
-				data, release, err = reader.readFileViewPooledContext(ctx, name)
+				return readFastZipInternal(ctx, reader.fastZip, fastIdx, name, entryLimit, true)
 			}
 		} else if zf != nil && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
-			data, release, err = readZipFilePooledContext(ctx, zf, name, entryLimit)
-		} else {
-			data, release, err = reader.readFileViewPooledContext(ctx, name)
+			return readZipFilePooledContext(ctx, zf, name, entryLimit)
 		}
+		return reader.readFileViewPooledContext(ctx, name)
+	}
+	scanOne := func(job prescanJob) prescanResult {
+		immutable := job.zf != nil || job.fastIdx >= 0
+		if job.patternOnly {
+			data, release, err := readEntry(job.name, job.zf, job.fastIdx)
+			if err != nil {
+				return prescanResult{name: job.name, refs: job.cached.refs, resource: job.cached.resource, handled: true, safe: true, fromCache: true, immutable: immutable}
+			}
+			hasPat := hasXMLPatternTag(data)
+			release()
+			return prescanResult{name: job.name, refs: job.cached.refs, resource: job.cached.resource, hasPattern: hasPat, handled: true, safe: true, readOK: true, fromCache: true, immutable: immutable}
+		}
+		data, release, err := readEntry(job.name, job.zf, job.fastIdx)
 		if err != nil {
-			return prescanResult{name: name}
+			return prescanResult{name: job.name}
 		}
 		local := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
-		res, hasPat, handled, safe := scanResourceRefsFast(ctx, data, name, local)
+		res, hasPat, handled, safe := scanResourceRefsFast(ctx, data, job.name, local)
 		var extraXML []string
 		if !handled {
 			if !hasPat {
 				hasPat = hasXMLPatternTag(data)
 			}
-			if depRefs, depOK, _ := scanDocumentFileReferencesFast(ctx, data, name, false); depOK {
+			if depRefs, depOK, _ := scanDocumentFileReferencesFast(ctx, data, job.name, false); depOK {
 				for _, ref := range depRefs {
 					if ref.kind == packageReferenceXML {
 						extraXML = append(extraXML, ref.target)
@@ -2622,7 +2662,7 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 			}
 		}
 		release()
-		return prescanResult{name: name, refs: local, extraXML: extraXML, resource: res, hasPattern: hasPat, handled: handled, safe: safe, readOK: true}
+		return prescanResult{name: job.name, refs: local, extraXML: extraXML, resource: res, hasPattern: hasPat, handled: handled, safe: safe, readOK: true, immutable: immutable}
 	}
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -2657,11 +2697,17 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 		}
 		results := make([]prescanResult, len(batch))
 		var parallelIdxs []int
-		for i, job := range batch {
+		for i := range batch {
+			job := &batch[i]
 			if sourceCache != nil && (job.zf != nil || job.fastIdx >= 0) {
 				if cached, ok := sourceCache.get(editorSourceScanKey{name: job.name}); ok {
-					results[i] = prescanResult{name: job.name, refs: cached.refs, resource: cached.resource, handled: true, safe: true, fromCache: true}
-					continue
+					if patVal, patOK := sourceCache.get(editorSourceScanKey{name: job.name, customTagDigest: prescanPatternCacheTag}); patOK {
+						results[i] = prescanResult{name: job.name, refs: cached.refs, resource: cached.resource, hasPattern: patVal.resource, handled: true, safe: true, readOK: true, fromCache: true, immutable: true}
+						continue
+					}
+					job.cached = cached
+					job.hasCached = true
+					job.patternOnly = true
 				}
 			}
 			if job.fastIdx >= 0 {
@@ -2674,7 +2720,7 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 				parallelIdxs = append(parallelIdxs, i)
 				continue
 			}
-			results[i] = scanOne(job.name, nil, -1)
+			results[i] = scanOne(*job)
 		}
 		if len(parallelIdxs) >= 4 && workers > 1 {
 			wCount := min(workers, len(parallelIdxs))
@@ -2692,7 +2738,7 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 						if ctx.Err() != nil {
 							return
 						}
-						results[idx] = scanOne(batch[idx].name, batch[idx].zf, batch[idx].fastIdx)
+						results[idx] = scanOne(batch[idx])
 					}
 				}()
 			}
@@ -2702,7 +2748,7 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
-				results[idx] = scanOne(batch[idx].name, batch[idx].zf, batch[idx].fastIdx)
+				results[idx] = scanOne(batch[idx])
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -2710,6 +2756,18 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 		}
 		for _, res := range results {
 			if res.fromCache {
+				if res.readOK {
+					if res.hasPattern {
+						patternFound = true
+					} else {
+						scannedClean[cleanPackagePath(res.name)] = true
+					}
+					if sourceCache != nil && res.immutable {
+						sourceCache.put(editorSourceScanKey{name: res.name, customTagDigest: prescanPatternCacheTag}, editorScanValue{resource: res.hasPattern}, len(res.name)+16)
+					}
+				}
+				value := editorScanValue{refs: res.refs, resource: res.resource}
+				cache.put(editorScanKey{reader: reader, name: res.name}, value, value.memorySize()+len(res.name))
 				for target, role := range res.refs.roles {
 					if role&packageReferenceXML != 0 {
 						queue = append(queue, target)
@@ -2725,12 +2783,18 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 			} else {
 				scannedClean[cleanPackagePath(res.name)] = true
 			}
+			if sourceCache != nil && res.immutable {
+				sourceCache.put(editorSourceScanKey{name: res.name, customTagDigest: prescanPatternCacheTag}, editorScanValue{resource: res.hasPattern}, len(res.name)+16)
+			}
 			if !res.handled || !res.safe {
 				queue = append(queue, res.extraXML...)
 				continue
 			}
 			value := editorScanValue{refs: res.refs, resource: res.resource}
 			cache.put(editorScanKey{reader: reader, name: res.name}, value, value.memorySize()+len(res.name))
+			if sourceCache != nil && res.immutable {
+				sourceCache.put(editorSourceScanKey{name: res.name}, value, value.memorySize()+len(res.name))
+			}
 			for target, role := range res.refs.roles {
 				if role&packageReferenceXML != 0 {
 					queue = append(queue, target)

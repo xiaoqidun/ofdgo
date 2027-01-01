@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -53,6 +53,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/xiaoqidun/ofdgo"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
@@ -157,6 +158,9 @@ var (
 	pendingImportSigs  = make(map[*ofdgo.Importer][]ofdgo.ImportedSignature)
 )
 
+// toolOnFileInvoker 保存拼拆工具流式单文件回调分派器，WASM构建自动注入Promise背压实现
+var toolOnFileInvoker = invokeToolOnFileDefault
+
 // ooxRevocationOutcome 表示单条Office离线吊销证据的评估结果分类
 type ooxRevocationOutcome uint8
 
@@ -237,6 +241,8 @@ type session struct {
 	detailsUnchanged       bool
 	revision               uint64
 	baseRevision           uint64
+	editSeq                *atomic.Uint64
+	editRevision           atomic.Uint64
 	sourceSyncGen          atomic.Uint64
 	renderEpoch            uint64
 	imageURLPrefix         string
@@ -391,6 +397,8 @@ type documentInfo struct {
 	VPreferences          *ofdgo.VPreferences       `json:"vPreferences,omitempty"`
 	DetailsPending        bool                      `json:"detailsPending,omitempty"`
 	UpdatedFonts          []string                  `json:"updatedFonts,omitempty"`
+	EditVersion           uint64                    `json:"editVersion,omitempty"`
+	MatchedNativeFonts    any                       `json:"matchedNativeFonts,omitempty"`
 }
 
 // permissionsInfo 文档权限声明及是否显式存在Permissions节点
@@ -440,6 +448,7 @@ type documentDetails struct {
 	Signatures            []signatureInfo           `json:"signatures"`
 	ImportedSignatures    []ofdgo.ImportedSignature `json:"importedSignatures,omitempty"`
 	XLSXSheets            []xlsxSheetSummary        `json:"xlsxSheets,omitempty"`
+	EditVersion           uint64                    `json:"editVersion,omitempty"`
 }
 
 // attachmentInfo 附件信息，Size单位为KB
@@ -1079,6 +1088,7 @@ type businessEngine struct {
 	knownResource          func(name string) bool
 	readOnlyResources      bool
 	keepRenderIdle         bool
+	editRevisionSeq        atomic.Uint64
 }
 
 // pageSearchMatch 保存批量搜索匹配及其零基页面索引
@@ -1087,6 +1097,173 @@ type pageSearchMatch struct {
 	Page      int      `json:"page"`
 	ObjectID  string   `json:"objectID,omitempty"`
 	ObjectIDs []string `json:"objectIDs,omitempty"`
+}
+
+// outputDirWriterContextKey 标识上下文中挂载的受控目录流式写入器
+type outputDirWriterContextKey struct{}
+
+// OutputDirWriter 定义宿主基于已授权目录句柄提供的线程安全流式写盘能力
+type OutputDirWriter interface {
+	WriteFile(relName string, data []byte) (finalName string, size int64, err error)
+	OpenWriter(relName string) (finalName string, wc io.WriteCloser, err error)
+}
+
+// countingWriter 统计流式写入底层写入器的累计字节数
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+// lazyDirFileWriter 仅在首次写入非空字节时向授权目录创建文件，跳过不变或失败任务不留空壳
+type lazyDirFileWriter struct {
+	dir       OutputDirWriter
+	relName   string
+	finalName string
+	wc        io.WriteCloser
+	size      int64
+	closed    bool
+}
+
+// WithOutputDirWriter 将宿主授权的目录流式写入器注入上下文，供拼拆与批量转换边产边写盘
+// 入参: ctx 基础上下文, writer 受控目录流式写入器
+// 返回: context.Context 绑定流式写入器的派生上下文
+func WithOutputDirWriter(ctx context.Context, writer OutputDirWriter) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if writer == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, outputDirWriterContextKey{}, writer)
+}
+
+// DocumentInfoHasNonEmbeddedFonts 判断文档摘要是否包含非内嵌字体，供桌面端打开文档一步合并匹配系统字体
+// 入参: value 文档摘要结构或映射
+// 返回: bool 是否存在非内嵌字体
+func DocumentInfoHasNonEmbeddedFonts(value any) bool {
+	hasNonEmbedded := func(fonts []ofdgo.FontInfo) bool {
+		for _, font := range fonts {
+			if !font.Embedded {
+				return true
+			}
+		}
+		return false
+	}
+	switch v := value.(type) {
+	case documentInfo:
+		return hasNonEmbedded(v.Fonts)
+	case *documentInfo:
+		return v != nil && hasNonEmbedded(v.Fonts)
+	case editorInfo:
+		return hasNonEmbedded(v.Fonts)
+	case *editorInfo:
+		return v != nil && hasNonEmbedded(v.Fonts)
+	case map[string]any:
+		switch list := v["fonts"].(type) {
+		case []ofdgo.FontInfo:
+			return hasNonEmbedded(list)
+		case []any:
+			for _, item := range list {
+				if fontMap, ok := item.(map[string]any); ok {
+					if embedded, _ := fontMap["embedded"].(bool); !embedded {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// AttachMatchedNativeFonts 将原生自动匹配的系统字体结果无重序列化附加到文档摘要中
+// 入参: value 文档摘要结构或映射, matched 匹配结果映射
+// 返回: any 附加后的文档摘要
+func AttachMatchedNativeFonts(value any, matched any) any {
+	if matched == nil {
+		return value
+	}
+	switch v := value.(type) {
+	case documentInfo:
+		v.MatchedNativeFonts = matched
+		return v
+	case *documentInfo:
+		if v == nil {
+			return value
+		}
+		copied := *v
+		copied.MatchedNativeFonts = matched
+		return copied
+	case editorInfo:
+		v.MatchedNativeFonts = matched
+		return v
+	case *editorInfo:
+		if v == nil {
+			return value
+		}
+		copied := *v
+		copied.MatchedNativeFonts = matched
+		return copied
+	case map[string]any:
+		out := make(map[string]any, len(v)+1)
+		for k, item := range v {
+			out[k] = item
+		}
+		out["matchedNativeFonts"] = matched
+		return out
+	}
+	return value
+}
+
+// outputDirWriterFromContext 从上下文读取宿主授权的目录流式写入器
+// 入参: ctx 操作上下文
+// 返回: OutputDirWriter 流式目录写入器，未注入时为nil
+func outputDirWriterFromContext(ctx context.Context) OutputDirWriter {
+	if ctx == nil {
+		return nil
+	}
+	writer, _ := ctx.Value(outputDirWriterContextKey{}).(OutputDirWriter)
+	return writer
+}
+
+// writeStreamToDir 将导出回调流式写入授权目录并原子提交，失败时自动中止清理
+// 入参: writer 受控目录写入器, relName 期望文件名, export 流式导出回调
+// 返回: string 最终落盘文件名, int64 写入字节数, error 写入或提交错误
+func writeStreamToDir(writer OutputDirWriter, relName string, export func(io.Writer) error) (string, int64, error) {
+	finalName, wc, err := writer.OpenWriter(relName)
+	if err != nil {
+		return "", 0, err
+	}
+	cw := &countingWriter{w: wc}
+	if err := export(cw); err != nil {
+		if aborter, ok := wc.(interface{ Abort() error }); ok {
+			_ = aborter.Abort()
+		} else {
+			_ = wc.Close()
+		}
+		return "", 0, err
+	}
+	if err := wc.Close(); err != nil {
+		return "", 0, err
+	}
+	return finalName, cw.n, nil
+}
+
+// outputFileNameWithExt 为输出文件名补齐缺失扩展名
+// 入参: name 原始名称, ext 目标扩展名（不含点）
+// 返回: string 带扩展名的文件名
+func outputFileNameWithExt(name, ext string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		trimmed = "output"
+	}
+	if ext == "" {
+		return trimmed
+	}
+	suffix := "." + strings.TrimPrefix(ext, ".")
+	if strings.HasSuffix(strings.ToLower(trimmed), strings.ToLower(suffix)) {
+		return trimmed
+	}
+	return trimmed + suffix
 }
 
 // SanitizeJSONFloats 将值内部非有限浮点规整为零，供JSON编码回退时避免NaN或Inf触发整对象失败
@@ -1722,7 +1899,7 @@ func newSession(reader *ofdgo.Reader, opts openOptions) (*session, error) {
 	rendererOptions = append(rendererOptions, ofdgo.WithAnnotations(opts.RenderAnnotations))
 	rendererOptions = append(rendererOptions, opts.RendererOptions...)
 	renderer := ofdgo.NewRenderer(reader, rendererOptions...)
-	return &session{
+	sess := &session{
 		Reader:          reader,
 		Renderer:        renderer,
 		fontFS:          fontFS,
@@ -1738,7 +1915,9 @@ func newSession(reader *ofdgo.Reader, opts openOptions) (*session, error) {
 		fontScanMu:      &sync.Mutex{},
 		fontAnnotations: renderer.RenderAnnotations(),
 		editorObjCache:  newEditorObjectCache(),
-	}, nil
+	}
+	sess.editRevision.Store(1)
+	return sess, nil
 }
 
 // exportFormat 获取导出格式
@@ -7471,6 +7650,8 @@ func (s *session) document(index int) (*session, error) {
 		next.ooxInspectCache = s.ooxInspectCache
 	}
 	next.editorEncryptionSet = s.editorEncryptionSet
+	next.editSeq = s.editSeq
+	next.bumpEditRevision()
 	return next, nil
 }
 
@@ -7529,6 +7710,8 @@ func (s *session) documentVersion(id string) (*session, error) {
 	next.sourceEncryptedCert = s.sourceEncryptedCert
 	next.sourceCertReencrypt = s.sourceCertReencrypt
 	next.editorEncryptionSet = s.editorEncryptionSet
+	next.editSeq = s.editSeq
+	next.bumpEditRevision()
 	return next, nil
 }
 
@@ -7809,12 +7992,104 @@ func (s *session) searchPageTextContext(ctx context.Context, index int, text *of
 	return matches, nil
 }
 
+// Write 向底层写入器写入字节并累加字节计数
+// 入参: p 待写入字节切片
+// 返回: int 写入字节数, error 写入错误
+func (w *countingWriter) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	w.n += int64(n)
+	return n, err
+}
+
+// Write 惰性打开授权目录文件并写入字节流
+// 入参: p 待写入字节切片
+// 返回: int 写入字节数, error 打开或写入错误
+func (w *lazyDirFileWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.wc == nil {
+		name, wc, err := w.dir.OpenWriter(w.relName)
+		if err != nil {
+			return 0, err
+		}
+		w.finalName = name
+		w.wc = wc
+	}
+	n, err := w.wc.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
+// Close 提交已写入的惰性文件，未写入过字节时不创建磁盘文件
+// 返回: error 提交错误
+func (w *lazyDirFileWriter) Close() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	if w.wc == nil {
+		return nil
+	}
+	wc := w.wc
+	w.wc = nil
+	return wc.Close()
+}
+
+// Abort 中止未提交的惰性文件并清理临时产物
+// 返回: error 清理错误
+func (w *lazyDirFileWriter) Abort() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	if w.wc == nil {
+		return nil
+	}
+	wc := w.wc
+	w.wc = nil
+	if aborter, ok := wc.(interface{ Abort() error }); ok {
+		return aborter.Abort()
+	}
+	return wc.Close()
+}
+
 // bumpRenderEpoch 递增会话渲染代数以使跨Worker光栅缓存键与渲染状态立即失效
 func (s *session) bumpRenderEpoch() {
 	if s == nil {
 		return
 	}
 	s.renderEpoch++
+}
+
+// bumpEditRevision 单调递增当前会话的轻量编辑版本号
+// 返回: uint64 更新后的编辑版本号
+func (s *session) bumpEditRevision() uint64 {
+	if s == nil {
+		return 0
+	}
+	target := s
+	if s.source != nil {
+		target = s.source
+	}
+	if target.editSeq != nil {
+		next := target.editSeq.Add(1)
+		target.editRevision.Store(next)
+		return next
+	}
+	return target.editRevision.Add(1)
+}
+
+// currentEditRevision 线程安全地读取当前会话最新的轻量编辑版本号
+// 返回: uint64 当前编辑版本号
+func (s *session) currentEditRevision() uint64 {
+	if s == nil {
+		return 0
+	}
+	if s.source != nil {
+		return s.source.editRevision.Load()
+	}
+	return s.editRevision.Load()
 }
 
 // clearBackendRenderers 关闭并清空会话按后端名持久复用的渲染器缓存，仅实际清理非空缓存时递增renderEpoch
@@ -8977,6 +9252,7 @@ func (s *session) summary(indexes []int) documentInfo {
 		ImportedSignatures: slices.Clone(s.importedSignatures),
 		Pages:              []pageInfo{},
 		DetailsPending:     true,
+		EditVersion:        s.currentEditRevision(),
 	}
 	if len(s.xlsxSheets) > 0 && !s.editing && s.editor == nil {
 		info.XLSXSheets = slices.Clone(s.xlsxSheets)
@@ -10719,6 +10995,7 @@ func (s *session) detailsContext(ctx context.Context) (documentDetails, error) {
 		Fonts:              []ofdgo.FontInfo{},
 		Signatures:         []signatureInfo{},
 		ImportedSignatures: slices.Clone(s.importedSignatures),
+		EditVersion:        s.currentEditRevision(),
 	}
 	if len(s.xlsxSheets) > 0 && !s.editing && s.editor == nil {
 		info.XLSXSheets = slices.Clone(s.xlsxSheets)
@@ -12543,6 +12820,7 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 		_ = reader.Close()
 		return nil, err
 	}
+	e.resetSessionEditRevision(nextSession)
 	var importedSigs []ofdgo.ImportedSignature
 	var xlsxSheets []xlsxSheetSummary
 	var inspectCache *ooxInspectCache
@@ -12736,6 +13014,7 @@ func (e *businessEngine) replaceSourceReader(reader *ofdgo.Reader) error {
 	if err != nil {
 		return err
 	}
+	e.attachSessionEditRevision(next)
 	dirs, sources := previous.Renderer.FontSources()
 	ofdgo.WithFontDirs(dirs...)(next.Renderer)
 	ofdgo.WithFontFS(sources...)(next.Renderer)
@@ -13336,6 +13615,91 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 	if planErr != nil {
 		return nil, planErr
 	}
+	dirWriter := outputDirWriterFromContext(convertCtx)
+	if dirWriter != nil && !optionalBool(settings.Get("archive")) {
+		baseName := strings.TrimSpace(optionalString(settings.Get("base")))
+		if baseName == "" {
+			baseName = "document"
+		}
+		var writtenFiles []any
+		var totalWritten int64
+		if format.Paged {
+			options.PageOutput = func(index int, export func(io.Writer) error) error {
+				pageName := fmt.Sprintf("%s_%06d.%s", baseName, index+1, format.Extension)
+				finalName, n, wErr := writeStreamToDir(dirWriter, pageName, export)
+				if wErr != nil {
+					return wErr
+				}
+				totalWritten += n
+				writtenFiles = append(writtenFiles, map[string]any{"name": finalName, "mime": format.MIME, "size": n, "written": true})
+				return nil
+			}
+		}
+		var report ofdgo.ConvertReport
+		if reencryptCert {
+			var plainBuf bytes.Buffer
+			defer func() {
+				clear(plainBuf.Bytes())
+				plainBuf.Reset()
+			}()
+			innerOpts := options
+			innerOpts.KeepPassword = false
+			innerOpts.SkipUnchanged = false
+			report, err = ofdgo.Convert(convertCtx, input, &plainBuf, innerOpts)
+			if err != nil {
+				return nil, err
+			}
+			targetName := outputFileNameWithExt(baseName, format.Extension)
+			finalName, n, wErr := writeStreamToDir(dirWriter, targetName, func(dst io.Writer) error {
+				return reencryptOOXWithCert(convertCtx, options.OutputFormat, plainBuf.Bytes(), reencryptCertDER, dst)
+			})
+			if wErr != nil {
+				return nil, wErr
+			}
+			report.Bytes = n
+			report.Unchanged = false
+			totalWritten = n
+			writtenFiles = []any{map[string]any{"name": finalName, "mime": format.MIME, "size": n, "written": true}}
+		} else if format.Paged {
+			report, err = ofdgo.Convert(convertCtx, input, nil, options)
+			if err != nil {
+				return nil, err
+			}
+			if writtenFiles == nil {
+				writtenFiles = []any{}
+			}
+		} else {
+			lazy := &lazyDirFileWriter{dir: dirWriter, relName: outputFileNameWithExt(baseName, format.Extension)}
+			report, err = ofdgo.Convert(convertCtx, input, lazy, options)
+			if err != nil {
+				_ = lazy.Abort()
+				return nil, err
+			}
+			if report.Unchanged && report.Bytes == 0 {
+				_ = lazy.Abort()
+				writtenFiles = []any{}
+			} else {
+				if closeErr := lazy.Close(); closeErr != nil {
+					return nil, closeErr
+				}
+				totalWritten = lazy.size
+				if lazy.finalName != "" {
+					writtenFiles = []any{map[string]any{"name": lazy.finalName, "mime": format.MIME, "size": lazy.size, "written": true}}
+				} else {
+					writtenFiles = []any{}
+				}
+			}
+		}
+		reportData, mErr := json.Marshal(report)
+		if mErr != nil {
+			return nil, mErr
+		}
+		out := platformParseJSON(reportData)
+		out["files"] = writtenFiles
+		out["size"] = totalWritten
+		out["streamedToDisk"] = true
+		return out, nil
+	}
 	writer := bufio.NewWriterSize(exportWriter{write: args[3], ctx: convertCtx}, 1<<20)
 	if format.Paged {
 		options.PageOutput = func(index int, export func(io.Writer) error) error {
@@ -13552,6 +13916,7 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 	}
 	e.currentSession = nextSession
 	nextSession.input = input
+	e.resetSessionEditRevision(nextSession)
 	keep = true
 	return e.currentSession.summary(nil), nil
 }
@@ -13783,6 +14148,7 @@ func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
 				s.input = nil
 				_ = s.close()
 				nextSession.input = input
+				e.attachSessionEditRevision(nextSession)
 				e.currentSession = nextSession
 				return map[string]any{"reloaded": true, "doc": nextSession.summary(nil)}, nil
 			}
@@ -13848,6 +14214,7 @@ func (e *businessEngine) documentInfo(args []platformValue) (any, error) {
 			"signatureCount":        0,
 			"signatures":            []signatureInfo{},
 			"ofdSignatureProtected": false,
+			"editVersion":           e.currentSession.currentEditRevision(),
 		}
 		if attachErr != "" {
 			out["attachmentError"] = attachErr
@@ -13871,7 +14238,7 @@ func (e *businessEngine) documentInfo(args []platformValue) (any, error) {
 		if !done {
 			return map[string]bool{"detailsPending": true}, nil
 		}
-		return map[string]any{"fonts": e.currentSession.fontInfos, "fontCount": len(e.currentSession.fontInfos), "detailsPending": false}, nil
+		return map[string]any{"fonts": e.currentSession.fontInfos, "fontCount": len(e.currentSession.fontInfos), "detailsPending": false, "editVersion": e.currentSession.currentEditRevision()}, nil
 	}
 	return e.currentSession.detailsContext(e.operationContext())
 }
@@ -15738,7 +16105,7 @@ func (e *businessEngine) resolvedPageID(id string) string {
 	return id
 }
 
-// pagesText 在单次上下文中提取闭区间页面原文，支持并发提取、按页数组返回与取消
+// pagesText 在单次上下文中提取闭区间页面原文，支持并发提取、按页数组返回、单步字符预算与取消
 // 入参: args 起始页、结束页、可选按页返回开关或选项对象及可选取消检查回调
 // 返回: any 合并后的页面原文或按页原文数组, error 提取或取消错误
 func (e *businessEngine) pagesText(args []platformValue) (any, error) {
@@ -15746,6 +16113,7 @@ func (e *businessEngine) pagesText(args []platformValue) (any, error) {
 		return nil, fmt.Errorf("ofd document is not opened")
 	}
 	perPage := false
+	collectLimit := 0
 	checkpointIndex := -1
 	if len(args) > 2 {
 		if args[len(args)-1].Type() == platformTypeFunction {
@@ -15756,6 +16124,16 @@ func (e *businessEngine) pagesText(args []platformValue) (any, error) {
 				perPage = args[2].Bool()
 			} else if args[2].Type() == platformTypeObject && !isNilValue(args[2]) {
 				perPage = optionalBool(args[2].Get("perPage"))
+				if v := args[2].Get("collectLimit"); v.Type() == platformTypeNumber {
+					f := v.Float()
+					if !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+						if f >= float64(math.MaxInt32) {
+							collectLimit = math.MaxInt32
+						} else {
+							collectLimit = int(f)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -15786,6 +16164,59 @@ func (e *businessEngine) pagesText(args []platformValue) (any, error) {
 		ctx = operation
 	}
 	total := end - start + 1
+	if collectLimit > 0 {
+		collected := make([]string, 0, min(total, 16))
+		usedRunes := 0
+		var pageBuf bytes.Buffer
+		for page := start; page <= end; page++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if len(collected) > 0 && usedRunes >= collectLimit {
+				break
+			}
+			var pageText string
+			if e.source != nil {
+				if err := e.prepareSourceText(ctx, page); err != nil {
+					return nil, err
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			if cached := e.currentSession.cachedPageText(page); cached != nil {
+				pageText = cached.String()
+			} else {
+				if err := e.currentSession.streamPageTextInto(ctx, page, &pageBuf); err != nil {
+					return nil, err
+				}
+				pageText = pageBuf.String()
+			}
+			pageRunes := utf8.RuneCountInString(pageText)
+			sepRunes := 0
+			if len(collected) > 0 {
+				sepRunes = 1
+				if usedRunes+sepRunes+pageRunes > collectLimit {
+					break
+				}
+			}
+			collected = append(collected, pageText)
+			usedRunes += sepRunes + pageRunes
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if perPage {
+			return collected, nil
+		}
+		parts := make([]string, 0, len(collected))
+		for _, text := range collected {
+			if text != "" {
+				parts = append(parts, text)
+			}
+		}
+		return strings.Join(parts, "\n"), nil
+	}
 	if e.source == nil {
 		if !perPage {
 			allUncached := true
@@ -18726,10 +19157,18 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 		defer operation.cancel()
 		ctx = operation
 	}
+	dirWriter := outputDirWriterFromContext(ctx)
+	if dirWriter != nil && !isNilValue(settings) && settings.Type() == platformTypeObject && optionalBool(settings.Get("archive")) {
+		dirWriter = nil
+	}
 	type batchItemOutput struct {
 		format        ofdgo.OutputFormat
+		baseName      string
 		buf           bytes.Buffer
 		plainBuf      bytes.Buffer
+		lazyFile      *lazyDirFileWriter
+		writtenName   string
+		written       bool
 		reencryptCert []byte
 		reencBytes    int64
 		reencErr      error
@@ -18743,6 +19182,9 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 	defer func() {
 		for _, out := range outputs {
 			if out != nil {
+				if out.lazyFile != nil {
+					_ = out.lazyFile.Abort()
+				}
 				clear(out.plainBuf.Bytes())
 				out.plainBuf.Reset()
 			}
@@ -18786,7 +19228,11 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 			return nil, fmt.Errorf("unsupported conversion format %q", itemOpts.OutputFormat)
 		}
 		itemOpts.OutputFormat = fmtInfo.Value
-		out := &batchItemOutput{format: fmtInfo}
+		baseName := strings.TrimSpace(strings.TrimSuffix(name, path.Ext(name)))
+		if baseName == "" {
+			baseName = fmt.Sprintf("document_%d", i+1)
+		}
+		out := &batchItemOutput{format: fmtInfo, baseName: baseName}
 		outputs[i] = out
 		reencryptCert, certDER, planErr := planOOXCertReencrypt(ctx, input, itemOpts, fmtInfo)
 		if planErr != nil {
@@ -18802,22 +19248,44 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 		}
 		item := ofdgo.BatchConvertItem{Name: name, Input: input, Options: &itemOpts}
 		if fmtInfo.Paged {
-			item.Options.PageOutput = func(pageIdx int, export func(io.Writer) error) error {
-				var pageBuf bytes.Buffer
-				if err := export(&pageBuf); err != nil {
-					return err
+			if dirWriter != nil {
+				item.Options.PageOutput = func(pageIdx int, export func(io.Writer) error) error {
+					pageName := fmt.Sprintf("%s_%06d.%s", out.baseName, pageIdx+1, fmtInfo.Extension)
+					finalName, n, wErr := writeStreamToDir(dirWriter, pageName, export)
+					if wErr != nil {
+						return wErr
+					}
+					out.size += n
+					out.written = true
+					out.pages = append(out.pages, map[string]any{
+						"name":    finalName,
+						"mime":    fmtInfo.MIME,
+						"size":    n,
+						"written": true,
+					})
+					return nil
 				}
-				raw := pageBuf.Bytes()
-				out.size += int64(len(raw))
-				out.pages = append(out.pages, map[string]any{
-					"name": fmt.Sprintf("%06d.%s", pageIdx+1, fmtInfo.Extension),
-					"mime": fmtInfo.MIME,
-					"file": bytesToJS(raw),
-				})
-				return nil
+			} else {
+				item.Options.PageOutput = func(pageIdx int, export func(io.Writer) error) error {
+					var pageBuf bytes.Buffer
+					if err := export(&pageBuf); err != nil {
+						return err
+					}
+					raw := pageBuf.Bytes()
+					out.size += int64(len(raw))
+					out.pages = append(out.pages, map[string]any{
+						"name": fmt.Sprintf("%06d.%s", pageIdx+1, fmtInfo.Extension),
+						"mime": fmtInfo.MIME,
+						"file": bytesToJS(raw),
+					})
+					return nil
+				}
 			}
 		} else if len(out.reencryptCert) > 0 {
 			item.Writer = &out.plainBuf
+		} else if dirWriter != nil {
+			out.lazyFile = &lazyDirFileWriter{dir: dirWriter, relName: outputFileNameWithExt(out.baseName, fmtInfo.Extension)}
+			item.Writer = out.lazyFile
 		} else {
 			item.Writer = &out.buf
 		}
@@ -18846,18 +19314,48 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 			itemErr = out.reencErr
 		}
 		if itemErr == nil && out != nil && len(out.reencryptCert) > 0 {
-			reencErr := reencryptOOXWithCert(ctx, out.format.Value, out.plainBuf.Bytes(), out.reencryptCert, &out.buf)
-			clear(out.plainBuf.Bytes())
-			out.plainBuf.Reset()
-			if reencErr != nil {
-				out.reencErr = reencErr
-				itemErr = reencErr
+			if dirWriter != nil {
+				targetName := outputFileNameWithExt(out.baseName, out.format.Extension)
+				finalName, n, reencErr := writeStreamToDir(dirWriter, targetName, func(dst io.Writer) error {
+					return reencryptOOXWithCert(ctx, out.format.Value, out.plainBuf.Bytes(), out.reencryptCert, dst)
+				})
+				clear(out.plainBuf.Bytes())
+				out.plainBuf.Reset()
+				if reencErr != nil {
+					out.reencErr = reencErr
+					itemErr = reencErr
+				} else {
+					out.reencBytes = n
+					out.writtenName = finalName
+					out.written = true
+					out.size = n
+				}
 			} else {
-				out.reencBytes = int64(out.buf.Len())
+				reencErr := reencryptOOXWithCert(ctx, out.format.Value, out.plainBuf.Bytes(), out.reencryptCert, &out.buf)
+				clear(out.plainBuf.Bytes())
+				out.plainBuf.Reset()
+				if reencErr != nil {
+					out.reencErr = reencErr
+					itemErr = reencErr
+				} else {
+					out.reencBytes = int64(out.buf.Len())
+				}
 			}
 		} else if out != nil && out.plainBuf.Len() > 0 {
 			clear(out.plainBuf.Bytes())
 			out.plainBuf.Reset()
+		}
+		if out != nil && out.lazyFile != nil {
+			if itemErr != nil || (res.Report.Unchanged && res.Report.Bytes == 0) {
+				_ = out.lazyFile.Abort()
+			} else if closeErr := out.lazyFile.Close(); closeErr != nil {
+				out.reencErr = closeErr
+				itemErr = closeErr
+			} else if out.lazyFile.finalName != "" {
+				out.writtenName = out.lazyFile.finalName
+				out.size = out.lazyFile.size
+				out.written = true
+			}
 		}
 		completed++
 		if hasDoneCallback {
@@ -18912,6 +19410,18 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 				}
 				entry["files"] = files
 				entry["size"] = out.size
+				if dirWriter != nil && out.written {
+					entry["written"] = true
+				}
+			} else if dirWriter != nil {
+				if out.written {
+					entry["name"] = out.writtenName
+					entry["written"] = true
+					entry["size"] = out.size
+					entry["files"] = []any{map[string]any{"name": out.writtenName, "size": out.size, "written": true}}
+				} else {
+					entry["size"] = int64(0)
+				}
 			} else if !(res.Report.Unchanged && res.Report.Bytes == 0) {
 				raw := out.buf.Bytes()
 				entry["blob"] = bytesToJS(raw)
@@ -18922,7 +19432,11 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 		}
 		payload[i] = entry
 	}
-	return successResult(map[string]any{"results": payload}), nil
+	resMap := map[string]any{"results": payload}
+	if dirWriter != nil {
+		resMap["streamedToDisk"] = true
+	}
+	return successResult(resMap), nil
 }
 
 // setEncryption 设置当前文档的保存策略，不修改页面或撤销历史
@@ -18957,6 +19471,7 @@ func (e *businessEngine) setEncryption(args []platformValue) (any, error) {
 	}
 	if e.currentSession != nil {
 		e.currentSession.editorEncryptionSet = true
+		e.currentSession.bumpEditRevision()
 		if e.currentSession.xlsxPagedPrint != nil {
 			_ = e.currentSession.xlsxPagedPrint.reset()
 		}
@@ -20230,6 +20745,27 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoPreviewSignatureSeal":       e.previewSignatureSeal,
 		"ofdgoSignaturePlacement":         e.signaturePlacement,
 	}
+}
+
+// resetSessionEditRevision 在新文档打开时将当前引擎与会话的编辑版本号复位至初始版本1
+// 入参: sess 新打开文档会话
+func (e *businessEngine) resetSessionEditRevision(sess *session) {
+	if e == nil || sess == nil {
+		return
+	}
+	e.editRevisionSeq.Store(1)
+	sess.editSeq = &e.editRevisionSeq
+	sess.editRevision.Store(1)
+}
+
+// attachSessionEditRevision 将新会话绑定到当前引擎的编辑版本序列并单调递增版本号
+// 入参: sess 待绑定会话
+func (e *businessEngine) attachSessionEditRevision(sess *session) {
+	if e == nil || sess == nil {
+		return
+	}
+	sess.editSeq = &e.editRevisionSeq
+	sess.bumpEditRevision()
 }
 
 // operationContext 返回当前操作上下文

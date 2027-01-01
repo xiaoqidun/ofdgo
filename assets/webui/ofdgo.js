@@ -5526,6 +5526,7 @@ function getPageCapabilityMask(info, index) {
 function buildEditorInfo(doc) {
 	return {
 		revision: doc.revision,
+		editVersion: doc.editVersion ?? doc.revision,
 		canUndo: doc.canUndo,
 		canRedo: doc.canRedo,
 		pageCapabilities: normalizePageCapabilities(doc.pageCapabilities, doc.pageCount, doc),
@@ -12501,12 +12502,26 @@ async function loadDocumentLocalFonts(available, openSeq, tab = documentTab(), a
 	}
 	let selected;
 	let availableCount;
+	let alreadyApplied = false;
 	if (nativeHost && available == null) {
 		const currentLocal = isForegroundDocument(tab) ? fontManager.localFonts : tab.localFonts;
 		const disabled = currentLocal.filter(font => !font.enabled).map(font => font.name);
-		const matched = await callTabWASM(tab, "ofdgoMatchNativeLocalFonts", disabled);
-		selected = Array.isArray(matched?.fonts) ? matched.fonts : [];
-		availableCount = typeof matched?.availableCount === "number" ? matched.availableCount : selected.length;
+		const preMatched = !append && !disabled.length && doc?.matchedNativeFonts != null ? doc.matchedNativeFonts : null;
+		if (preMatched != null) {
+			delete doc.matchedNativeFonts;
+			if (Array.isArray(preMatched)) {
+				selected = preMatched;
+				availableCount = preMatched.length;
+			} else {
+				selected = Array.isArray(preMatched.fonts) ? preMatched.fonts : [];
+				availableCount = typeof preMatched.availableCount === "number" ? preMatched.availableCount : selected.length;
+				alreadyApplied = preMatched.applied === true;
+			}
+		} else {
+			const matched = await callTabWASM(tab, "ofdgoMatchNativeLocalFonts", disabled);
+			selected = Array.isArray(matched?.fonts) ? matched.fonts : [];
+			availableCount = typeof matched?.availableCount === "number" ? matched.availableCount : selected.length;
+		}
 	} else {
 		const list = Array.isArray(available) ? available : [];
 		selected = await selectLocalFonts(list, tab);
@@ -12549,8 +12564,8 @@ async function loadDocumentLocalFonts(available, openSeq, tab = documentTab(), a
 		if (!silent) setStatus(tab.status);
 		updateFontSummary();
 		renderFontList();
-	} else tab.configurePending = true;
-	return pending.length > 0;
+	} else if (!alreadyApplied) tab.configurePending = true;
+	return !alreadyApplied && pending.length > 0;
 }
 
 async function selectLocalFonts(fonts, tab = documentTab()) {
@@ -18025,7 +18040,7 @@ async function runBatch() {
 					for (;;) {
 						try {
 							const result = await batchCall(slot, "ofdgoConvertFile", [item.file, options, batchFontArg, destination], progress => batchProgress(item, position, jobs.length, progress));
-							results[position] = result.files;
+							results[position] = result?.streamedToDisk === true ? [] : result.files;
 							item.details = (result.warnings || []).map(conversionWarningText);
 							for (const font of result.fontChanges || []) item.details.push(`${font.name}：${font.changed ? options.fontMode === 1 ? "已嵌入" : "已外置" : `未处理 · ${fontBindingError(font.reason)}`}`);
 							if (result.unchanged && !result.bytes) {
@@ -20764,6 +20779,12 @@ function syncCurrentSearchHighlight(index) {
 }
 
 function clearSearchHighlights() {
+	if (state.pageWindow?.nodes?.size) {
+		for (const shell of state.pageWindow.nodes.values()) {
+			const surface = shell?._surface || shell?.querySelector(":scope > .page-surface");
+			if (surface) delete surface.dataset.searchMarkPending;
+		}
+	}
 	if (!searchMarkedSurfaces.size) return;
 	for (const surface of searchMarkedSurfaces) {
 		for (const mark of surface.querySelectorAll(":scope > .search-highlight")) {
@@ -20771,6 +20792,7 @@ function clearSearchHighlights() {
 		}
 		surface._searchHighlight = null;
 		delete surface.dataset.hasSearchMark;
+		delete surface.dataset.searchMarkPending;
 	}
 	searchMarkedSurfaces.clear();
 }
@@ -20781,6 +20803,7 @@ function renderSearchHighlights(index) {
 	if (!surface) {
 		return;
 	}
+	delete surface.dataset.searchMarkPending;
 	const pageMatches = state.searchMatchMap?.get(index);
 	if (surface.dataset.hasSearchMark === "1") {
 		for (const mark of surface.querySelectorAll(":scope > .search-highlight")) {
@@ -23558,9 +23581,10 @@ function objectControlsFingerprint(item) {
 	const editing = canvasEditor.input;
 	const rich = editing?.rich;
 	const hist = rich || editing?.history;
+	const isTable = Boolean(item && !item.items && item.type === "TableObject" && item.table);
 	const style = currentTextStyle();
 	const path = selectedPath(item);
-	const align = rich ? richTextAlignment(rich.model, ...rich.selection()) : item?.richText ? richTextAlignment(item.richText) : (style?.align || "");
+	const align = isTable ? (style?.align ?? "") : rich ? richTextAlignment(rich.model, ...rich.selection()) : item?.richText ? richTextAlignment(item.richText) : (style?.align || "");
 	const selId = item ? (Array.isArray(item.id) ? item.id.join(",") : String(item.id ?? "")) : "";
 	const memberIds = item?.items ? item.items.map(m => `${m.id}:${m.position}`).join(",") : "";
 	const distAxes = state.objectDistribution?.axes?.join(",") || "";
@@ -23568,12 +23592,24 @@ function objectControlsFingerprint(item) {
 	const defaultFontChoice = state.textDefaults?.fontChoice;
 	const defaultFontKey = defaultFontChoice ? textFontIdentity(defaultFontChoice) : (defaultFontChoice === null ? "null" : "");
 	const editSelectionIDs = Array.isArray(editing?.item?.selectionIDs) ? editing.item.selectionIDs.join(",") : (editing?.item?.selectionIDs ? "1" : "");
+	let tableSig = "";
+	if (isTable) {
+		const ov = item._tableOverlay;
+		tableSig = [
+			canEditObject(item, "table") ? 1 : 0,
+			ov && ov._table === item.table && ov._rotation === state.rotation ? 1 : 0,
+			tableController.selectionSignature(item, style),
+		].join("~");
+	}
 	return [
 		documentTab()?.id ?? 0,
 		state.openSeq,
 		state.pageIndex,
+		state.rotation,
 		pageCan("insert") ? 1 : 0,
 		state.editorInfo?.revision ?? -1,
+		state.editorInfo?.editVersion ?? state.editorInfo?.revision ?? -1,
+		document.body.hasAttribute("data-busy") ? 1 : 0,
 		state.editing ? 1 : 0,
 		state.ready ? 1 : 0,
 		state.exporting ? 1 : 0,
@@ -23605,7 +23641,8 @@ function objectControlsFingerprint(item) {
 		cropDiff ? 1 : 0,
 		item?.imageResource ? 1 : 0,
 		item?.canSaveImage ? 1 : 0,
-		item?.table ? 1 : 0,
+		isTable ? 1 : 0,
+		tableSig,
 		item?.barcode ? 1 : 0,
 		distAxes,
 		editing ? 1 : 0,
@@ -23669,9 +23706,9 @@ function scheduleObjectControlsUpdate() {
 
 function updateObjectControls(item, reset = false, fingerprint = null) {
 	if (item && (!item.type && !item.items && !item.draft || item === state.textDefaults)) item = canvasEditor.selected;
-	const forceBypass = headerFooterController.isActive() || Boolean(item && !item.items && item.type === "TableObject" && item.table);
+	const forceBypass = headerFooterController.isActive();
 	const fp = forceBypass ? "" : (fingerprint ?? objectControlsFingerprint(item));
-	if (!reset && !forceBypass && fingerprint !== null && fp && fp === lastObjectControlsFingerprint) return;
+	if (!reset && !forceBypass && fp && fp === lastObjectControlsFingerprint) return;
 	lastObjectControlsFingerprint = fp;
 	const members = item?.items || (item ? [item] : []);
 	const disabled = !item || Boolean(item.draft) || !state.ready || state.exporting;

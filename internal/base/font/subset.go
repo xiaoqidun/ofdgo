@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -156,31 +156,15 @@ func SubsetSFNTParsed(sfnt *SFNT, data []byte, glyphs []uint16, mapped bool) ([]
 			}
 		}
 		if sfntSourceTablesAllowed(sfnt) {
-			work := sfnt
 			origSize := len(data)
-			if work.IsLazy() {
-				raw := data
-				if len(raw) == 0 {
-					var err error
-					raw, err = work.MaterializeOTF()
-					if err != nil {
-						return nil, err
-					}
-					origSize = len(raw)
-				}
-				parsed, err := ParseSFNT(raw)
-				if err != nil {
-					return nil, err
-				}
-				work = parsed
-			} else if origSize == 0 {
+			if origSize == 0 {
 				var err error
-				origSize, err = serializedOTFSize(work.Tables)
+				origSize, err = sfnt.serializedSizeEstimate()
 				if err != nil {
 					return nil, err
 				}
 			}
-			if subset := subsetSourceSFNTTables(work, work.Tables, usage, origSize); subset != nil {
+			if subset := subsetSourceSFNTTables(sfnt, sfnt.Tables, usage, origSize); subset != nil {
 				return subset, nil
 			}
 		}
@@ -304,7 +288,7 @@ func SubsetSFNTForPDFParsed(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		return compactCFFTables(sfnt, compact, ids, nil, nil)
+		return compactCFFTablesMode(sfnt, compact, ids, nil, nil, false)
 	}
 	if !sfnt.IsTrueType {
 		return nil, fmt.Errorf("unsupported SFNT outline format")
@@ -387,6 +371,18 @@ func hasColorTables(tables map[string][]byte) bool {
 // 返回: bool 是否含点阵表
 func hasBitmapTables(tables map[string][]byte) bool {
 	return tables["EBDT"] != nil || tables["EBLC"] != nil || tables["EBSC"] != nil
+}
+
+// isTransientSubsetTableTag 判断表标签是否为轮廓裁剪后失效的瞬态表
+// 入参: tag 四字节表标签
+// 返回: bool 是否为瞬态表
+func isTransientSubsetTableTag(tag string) bool {
+	switch tag {
+	case "DSIG", "EBDT", "EBLC", "EBSC", "JSTF", "hdmx", "LTSH", "VDMX", "MERG", "TSI0", "TSI1", "TSI2", "TSI3", "TSI4", "TSI5", "TSIB", "TSID", "TSIJ", "TSIP", "TSIS", "TSIV", "PfEd", "Debg":
+		return true
+	default:
+		return false
+	}
 }
 
 // dropTransientSubsetTables 删除轮廓裁剪后失效的点阵、辅助提示、构建调试和签名表
@@ -578,16 +574,66 @@ func subsetSourceSFNTTables(sfnt *SFNT, baseTables map[string][]byte, usage *Usa
 	}
 	canCompact := len(usage.Glyphs) == 0 && !sfnt.hasTable("GSUB") && !sfnt.hasTable("GPOS") && !sfnt.hasTable("GDEF") && !sfnt.hasTable("kern") && !sfnt.hasTable("MATH")
 	directCompact := canCompact && len(glyphs) < int(sfnt.NumGlyphs())
-	if sfnt.IsLazy() && (sfnt.hasTable("GSUB") || !directCompact) {
-		full, err := materializeSFNT(sfnt)
+	var override io.ReaderAt
+	closeOverride := func() {}
+	ensureOverride := func() error {
+		if override != nil || !sfnt.IsLazy() {
+			return nil
+		}
+		r, closeFn, err := sfnt.openLazyDiskReader()
+		if err != nil {
+			return err
+		}
+		override = r
+		closeOverride = closeFn
+		return nil
+	}
+	defer func() { closeOverride() }()
+	var gsubTable []byte
+	if sfnt.hasTable("GSUB") {
+		if err := ensureOverride(); err != nil {
+			return nil
+		}
+		var err error
+		gsubTable, err = sfnt.readTableWithReader("GSUB", override)
 		if err != nil {
 			return nil
 		}
-		sfnt = full
-		baseTables = full.Tables
 	}
-	if !retainSFNTSubstitutions(baseTables["GSUB"], glyphs, sfnt.NumGlyphs()) {
+	if !retainSFNTSubstitutions(gsubTable, glyphs, sfnt.NumGlyphs()) {
 		return nil
+	}
+	collectNonTransientTables := func(skipGlyfLoca bool) (map[string][]byte, error) {
+		if !sfnt.IsLazy() {
+			tables := maps.Clone(baseTables)
+			dropTransientSubsetTables(tables)
+			return tables, nil
+		}
+		if err := ensureOverride(); err != nil {
+			return nil, err
+		}
+		tables := make(map[string][]byte, len(sfnt.lazy.dirRecords))
+		for _, rec := range sfnt.lazy.dirRecords {
+			tag := rec.tag
+			if isTransientSubsetTableTag(tag) || tag == "cmap" {
+				continue
+			}
+			if skipGlyfLoca && (tag == "glyf" || tag == "loca") {
+				continue
+			}
+			if tag == "GSUB" && gsubTable != nil {
+				tables[tag] = gsubTable
+				continue
+			}
+			tbl, err := sfnt.readTableWithReader(tag, override)
+			if err != nil {
+				return nil, err
+			}
+			if tbl != nil {
+				tables[tag] = tbl
+			}
+		}
+		return tables, nil
 	}
 	if sfnt.IsCFF {
 		if directCompact {
@@ -597,30 +643,35 @@ func subsetSourceSFNTTables(sfnt *SFNT, baseTables map[string][]byte, usage *Usa
 				}
 			}
 		}
-		if sfnt.IsLazy() {
-			full, err := materializeSFNT(sfnt)
+		cffData := baseTables["CFF "]
+		if cffData == nil && sfnt.IsLazy() {
+			if err := ensureOverride(); err != nil {
+				return nil
+			}
+			var err error
+			cffData, err = sfnt.readTableWithReader("CFF ", override)
 			if err != nil {
 				return nil
 			}
-			sfnt = full
-			baseTables = full.Tables
 		}
-		count, err := parseCFFAndCountGlyphs(baseTables["CFF "])
+		count, err := parseCFFAndCountGlyphs(cffData)
 		if err != nil || count != int(sfnt.NumGlyphs()) {
 			return nil
 		}
-		cff, err := subsetCFFCharstrings(baseTables["CFF "], glyphs)
+		cff, err := subsetCFFCharstrings(cffData, glyphs)
 		if err != nil {
 			return nil
 		}
-		tables := maps.Clone(baseTables)
+		tables, err := collectNonTransientTables(false)
+		if err != nil {
+			return nil
+		}
 		tables["CFF "] = cff
 		if symbolFont {
 			tables["cmap"] = buildSymbolCmapTable(sfnt.NumGlyphs(), mapping)
 		} else {
 			tables["cmap"] = buildCmapWithVariations(sfnt.NumGlyphs(), mapping, variations)
 		}
-		dropTransientSubsetTables(tables)
 		normalizeSubsetTables(tables, true)
 		best, err := SerializeOTF(tables)
 		if err != nil || len(best) >= size {
@@ -646,56 +697,66 @@ func subsetSourceSFNTTables(sfnt *SFNT, baseTables map[string][]byte, usage *Usa
 		}
 	}
 	if sfnt.IsLazy() {
-		full, err := materializeSFNT(sfnt)
-		if err != nil {
-			return nil
-		}
-		sfnt = full
-		baseTables = full.Tables
-	}
-	for id := 0; id < int(sfnt.NumGlyphs()); id++ {
-		if _, err := trueTypeGlyphData(baseTables, uint16(id)); err != nil {
+		if err := ensureOverride(); err != nil {
 			return nil
 		}
 	}
-	dependencies, err := sfnt.glyphDependencies(slices.Collect(maps.Keys(glyphs))...)
+	dependencies, err := sfnt.glyphDependenciesWithReader(override, slices.Collect(maps.Keys(glyphs))...)
 	if err != nil {
 		return nil
 	}
 	for _, dependency := range dependencies {
 		glyphs[dependency] = true
 	}
-	glyfSize := 0
+	keptIDs := make([]uint16, 0, len(glyphs))
 	for id, retained := range glyphs {
 		if retained {
-			data, _ := trueTypeGlyphData(baseTables, id)
-			glyfSize += len(data) + len(data)%2
+			keptIDs = append(keptIDs, id)
 		}
 	}
-	if glyfSize == 0 && hasBitmapTables(baseTables) {
+	slices.Sort(keptIDs)
+	bodies := make([][]byte, len(keptIDs))
+	glyfSize := 0
+	for i, id := range keptIDs {
+		data, gErr := sfnt.trueTypeGlyphDataWithReader(id, override)
+		if gErr != nil {
+			return nil
+		}
+		bodies[i] = data
+		glyfSize += len(data) + len(data)%2
+	}
+	if glyfSize == 0 && sfnt.hasBitmapTables() {
 		return nil
 	}
 	locaFormat := uint16(1)
 	if glyfSize <= 0x1fffe {
 		locaFormat = 0
 	}
+	numGlyphs := int(sfnt.NumGlyphs())
 	glyf := make([]byte, 0, glyfSize)
-	loca := make([]byte, 0, (int(sfnt.NumGlyphs())+1)*(2+2*int(locaFormat)))
-	for id := 0; id <= int(sfnt.NumGlyphs()); id++ {
+	loca := make([]byte, 0, (numGlyphs+1)*(2+2*int(locaFormat)))
+	ki := 0
+	for id := 0; id <= numGlyphs; id++ {
 		if locaFormat == 0 {
 			loca = binary.BigEndian.AppendUint16(loca, uint16(len(glyf)/2))
 		} else {
 			loca = binary.BigEndian.AppendUint32(loca, uint32(len(glyf)))
 		}
-		if id < int(sfnt.NumGlyphs()) && glyphs[uint16(id)] {
-			data, _ := trueTypeGlyphData(baseTables, uint16(id))
-			glyf = append(glyf, data...)
-			if len(glyf)%2 != 0 {
-				glyf = append(glyf, 0)
+		if ki < len(keptIDs) && int(keptIDs[ki]) == id {
+			data := bodies[ki]
+			ki++
+			if len(data) > 0 {
+				glyf = append(glyf, data...)
+				if len(glyf)%2 != 0 {
+					glyf = append(glyf, 0)
+				}
 			}
 		}
 	}
-	tables := maps.Clone(baseTables)
+	tables, err := collectNonTransientTables(true)
+	if err != nil {
+		return nil
+	}
 	tables["glyf"], tables["loca"] = glyf, loca
 	if symbolFont {
 		tables["cmap"] = buildSymbolCmapTable(sfnt.NumGlyphs(), mapping)
@@ -705,7 +766,6 @@ func subsetSourceSFNTTables(sfnt *SFNT, baseTables map[string][]byte, usage *Usa
 	tables["head"] = bytes.Clone(tables["head"])
 	binary.BigEndian.PutUint16(tables["head"][50:], locaFormat)
 	clear(tables["head"][8:12])
-	dropTransientSubsetTables(tables)
 	normalizeSubsetTables(tables, false)
 	best, err := SerializeOTF(tables)
 	if err != nil || len(best) >= size {
@@ -926,7 +986,7 @@ func subsetCompactSFNTForPDF(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 		}
 	}
 	var override io.ReaderAt
-	if sfnt.Tables["glyf"] == nil && sfnt.lazy != nil && sfnt.lazy.diskPath != "" {
+	if sfnt.IsLazy() && sfnt.lazy.diskPath != "" {
 		file, err := os.Open(sfnt.lazy.diskPath)
 		if err != nil {
 			return nil, err
@@ -1052,7 +1112,16 @@ func subsetCompactSFNTFontWithRemap(sfnt *SFNT, glyphs []uint16, sourceMapping m
 			ids = append(ids, id)
 		}
 	}
-	dependencies, err := sfnt.glyphDependencies(ids...)
+	var override io.ReaderAt
+	if sfnt.IsLazy() && sfnt.lazy.diskPath != "" {
+		r, closeFn, openErr := sfnt.openLazyDiskReader()
+		if openErr != nil {
+			return nil, nil, openErr
+		}
+		defer closeFn()
+		override = r
+	}
+	dependencies, err := sfnt.glyphDependenciesWithReader(override, ids...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1062,18 +1131,24 @@ func subsetCompactSFNTFontWithRemap(sfnt *SFNT, glyphs []uint16, sourceMapping m
 			ids = append(ids, id)
 		}
 	}
-	table := make(map[string][]byte)
+	table := make(map[string][]byte, 16)
 	for _, tag := range []string{"head", "hhea", "maxp", "OS/2", "post", "name", "cvt ", "fpgm", "prep", "gasp", "vhea"} {
-		if data := sfnt.Tables[tag]; data != nil {
-			table[tag] = bytes.Clone(data)
-		}
-	}
-	glyfSize := 0
-	for _, id := range ids {
-		data, err := sfnt.trueTypeGlyphData(id)
+		data, err := sfnt.readTableWithReader(tag, override)
 		if err != nil {
 			return nil, nil, err
 		}
+		if data != nil {
+			table[tag] = bytes.Clone(data)
+		}
+	}
+	bodies := make([][]byte, len(ids))
+	glyfSize := 0
+	for idx, id := range ids {
+		data, err := sfnt.trueTypeGlyphDataWithReader(id, override)
+		if err != nil {
+			return nil, nil, err
+		}
+		bodies[idx] = data
 		glyfSize += (len(data) + 3) &^ 3
 	}
 	glyf := make([]byte, 0, glyfSize)
@@ -1086,10 +1161,7 @@ func subsetCompactSFNTFontWithRemap(sfnt *SFNT, glyphs []uint16, sourceMapping m
 	for idx, id := range ids {
 		start := len(glyf)
 		offsets[idx] = start
-		data, err := sfnt.trueTypeGlyphData(id)
-		if err != nil {
-			return nil, nil, err
-		}
+		data := bodies[idx]
 		glyf = append(glyf, data...)
 		if len(data) >= 10 && int16(binary.BigEndian.Uint16(data)) < 0 {
 			written := glyf[start:]

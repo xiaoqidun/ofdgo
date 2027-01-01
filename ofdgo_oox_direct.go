@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -44,6 +44,9 @@ import (
 	"github.com/xiaoqidun/ooxgo"
 	"github.com/xiaoqidun/pdfgo"
 )
+
+// ooxDirectPDFRawImageMaxEntries 限制单次OOX直出PDF会话解码前原始图像单飞缓存条目上限
+const ooxDirectPDFRawImageMaxEntries = 512
 
 // ooxDirectRenderConfig 汇总从ConvertOptions与RendererOptions解析出的OOX直通渲染参数
 type ooxDirectRenderConfig struct {
@@ -110,6 +113,21 @@ type ooxDirectPDFBlendGS struct {
 	bm   pdfgo.Name
 }
 
+// ooxDirectPDFRawImageKey 按原始图像字节摘要、长度与目标降采样尺寸在解码前去重
+type ooxDirectPDFRawImageKey struct {
+	sum     [32]byte
+	length  int
+	targetW int
+	targetH int
+}
+
+// ooxDirectPDFRawImageCall 合并并发页对同一原始图像的首次解码、探测与PDF写出请求
+type ooxDirectPDFRawImageCall struct {
+	done chan struct{}
+	ref  ooxDirectPDFImageRef
+	err  error
+}
+
 // ooxDirectPDFSession 协调OOX直出PDF全流程的共享字体子集、图像去重、图形资源与并发流式写入
 type ooxDirectPDFSession struct {
 	sw             *pdfgo.StreamWriter
@@ -135,6 +153,9 @@ type ooxDirectPDFSession struct {
 	pendingBlendGS []ooxDirectPDFBlendGS
 	imageMu        sync.Mutex
 	images         map[ooxDirectPDFImageKey]ooxDirectPDFImageRef
+	rawImageMu     sync.Mutex
+	rawImages      map[ooxDirectPDFRawImageKey]ooxDirectPDFImageRef
+	rawImageFlight map[ooxDirectPDFRawImageKey]*ooxDirectPDFRawImageCall
 	imageSeq       int
 	formSeq        int
 }
@@ -2674,15 +2695,11 @@ func (s *ooxDirectPDFSession) resolveFontSource(data []byte, fontIdx int, family
 	raw := data
 	faceDigest := fileHash
 	if len(raw) >= 4 && string(raw[:4]) == "ttcf" {
-		tables, err := basefont.FileTables(raw, fontIdx)
-		if err != nil {
+		extracted, err := extractCollectionFontCached(raw, fontIdx)
+		if err != nil || len(extracted) == 0 {
 			return nil
 		}
-		parsed, err := basefont.ParseSFNTTables(tables)
-		if err != nil || parsed == nil {
-			return nil
-		}
-		raw = parsed.Write()
+		raw = extracted
 		faceDigest = sha256.Sum256(raw)
 	}
 	sfnt, err := basefont.ParseSFNTCachedImmutableByDigest(faceDigest, raw)
@@ -2796,6 +2813,64 @@ func (s *ooxDirectPDFSession) writeImageStream(ctx context.Context, raw *codecpd
 	}
 	s.images[key] = rec
 	return rec, nil
+}
+
+// getOrBuildRawImage 按原始图像摘要与目标尺寸在解码前执行有界singleflight去重，免除跨页重复解码与编码
+// 入参: ctx 取消上下文, key 原始图像去重键, build 首次探测或解码写出回调
+// 返回: ooxDirectPDFImageRef 图像引用信息, error 解码或写入错误
+func (s *ooxDirectPDFSession) getOrBuildRawImage(ctx context.Context, key ooxDirectPDFRawImageKey, build func() (ooxDirectPDFImageRef, error)) (ooxDirectPDFImageRef, error) {
+	for {
+		s.rawImageMu.Lock()
+		if cached, ok := s.rawImages[key]; ok {
+			s.rawImageMu.Unlock()
+			return cached, nil
+		}
+		if call, ok := s.rawImageFlight[key]; ok {
+			s.rawImageMu.Unlock()
+			select {
+			case <-call.done:
+			case <-ctx.Done():
+				return ooxDirectPDFImageRef{}, ctx.Err()
+			}
+			if call.err == nil {
+				return call.ref, nil
+			}
+			if (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+				continue
+			}
+			return ooxDirectPDFImageRef{}, call.err
+		}
+		call := &ooxDirectPDFRawImageCall{done: make(chan struct{})}
+		if s.rawImageFlight == nil {
+			s.rawImageFlight = make(map[ooxDirectPDFRawImageKey]*ooxDirectPDFRawImageCall)
+		}
+		s.rawImageFlight[key] = call
+		s.rawImageMu.Unlock()
+		var ref ooxDirectPDFImageRef
+		var err error
+		func() {
+			defer func() {
+				call.ref, call.err = ref, err
+				s.rawImageMu.Lock()
+				if err == nil && ref.w > 0 && ref.h > 0 {
+					if s.rawImages == nil {
+						s.rawImages = make(map[ooxDirectPDFRawImageKey]ooxDirectPDFImageRef)
+					}
+					if len(s.rawImages) >= ooxDirectPDFRawImageMaxEntries {
+						clear(s.rawImages)
+					}
+					s.rawImages[key] = ref
+				}
+				if s.rawImageFlight[key] == call {
+					delete(s.rawImageFlight, key)
+				}
+				s.rawImageMu.Unlock()
+				close(call.done)
+			}()
+			ref, err = build()
+		}()
+		return ref, err
+	}
 }
 
 // compilePage 零拷贝访问ooxRenderer.ViewPageScene并将单页编译压缩为PDF页面载荷
@@ -3048,6 +3123,13 @@ func (b *ooxDirectPDFPageBuilder) drawDecodedImage(img image.Image, raw *codecpd
 	if err != nil {
 		return err
 	}
+	return b.drawImageRef(ref, fullRectPt, matPt, opacity, clips)
+}
+
+// drawImageRef 使用已写出的PDF Image XObject引用将图像绘制至目标局部pt矩形
+// 入参: ref 已写出图像引用信息, fullRectPt 局部pt坐标目标矩形, matPt 局部到页面pt矩阵, opacity 累计不透明度, clips 裁剪栈
+// 返回: error 绘制错误
+func (b *ooxDirectPDFPageBuilder) drawImageRef(ref ooxDirectPDFImageRef, fullRectPt gfxgo.Rect, matPt gfxgo.Matrix, opacity float64, clips []ooxDirectPDFClip) error {
 	if ref.w <= 0 || ref.h <= 0 {
 		return nil
 	}
@@ -4437,9 +4519,79 @@ func (b *ooxDirectPDFPageBuilder) emitImage(img *ooxgo.SceneImage, state ooxGrou
 	}
 	hasColorEff := ooxHasImageColorEffects(img.ImageEffects)
 	if !hasColorEff {
-		if raw := ooxDirectTryRawJPEGImage(b.ctx, img.Data); raw != nil {
-			return b.drawDecodedImage(nil, raw, fullRect, matPt, effOp, effClips)
+		worldRect := fullRect.Transform(matPt)
+		var target image.Point
+		if b.session.compression.Mode == CompressionLossy {
+			target = codecpdf.TargetImageSize(worldRect.Width()*ooxMMPerPt, worldRect.Height()*ooxMMPerPt, b.session.compression.ImageDPI())
 		}
+		rawSum := sha256.Sum256(img.Data)
+		rawKey := ooxDirectPDFRawImageKey{sum: rawSum, length: len(img.Data), targetW: target.X, targetH: target.Y}
+		ref, rErr := b.session.getOrBuildRawImage(b.ctx, rawKey, func() (ooxDirectPDFImageRef, error) {
+			raw := ooxDirectTryRawJPEGImage(b.ctx, img.Data)
+			if raw == nil && baseimage.IsPNG(img.Data) {
+				raw = probePDFRawPNG(b.ctx, img.Data, true)
+				if raw == nil {
+					raw = probePDFRawRGBAPNG(b.ctx, img.Data, true)
+				}
+			}
+			if raw != nil {
+				imgKey := ooxDirectPDFImageKey{sum: sha256.Sum256(raw.Data), targetW: target.X, targetH: target.Y, alpha: false}
+				return b.session.writeImageStream(b.ctx, raw, nil, imgKey, target)
+			}
+			dec, _, dErr := baseimage.DecodePixelsContext(b.ctx, img.Data)
+			if dErr != nil || dec == nil {
+				if dErr == nil {
+					dErr = fmt.Errorf("empty decoded image")
+				}
+				return ooxDirectPDFImageRef{}, dErr
+			}
+			if baseimage.IsJPEG(img.Data) {
+				if orientation, _, _ := ooxDirectInspectJPEG(img.Data); orientation >= 2 && orientation <= 8 {
+					dec = ooxApplyExifOrientation(dec, orientation)
+				}
+			}
+			imgKey := ooxDirectPDFImageKey{sum: ooxDirectHashImage(dec), targetW: target.X, targetH: target.Y, alpha: true}
+			return b.session.writeImageStream(b.ctx, nil, dec, imgKey, target)
+		})
+		if rErr == nil {
+			return b.drawImageRef(ref, fullRect, matPt, effOp, effClips)
+		}
+		if b.ctx.Err() != nil {
+			return b.ctx.Err()
+		}
+		if errors.Is(rErr, context.Canceled) || errors.Is(rErr, context.DeadlineExceeded) {
+			return rErr
+		}
+		wb := img.Bounds.Transform(matPt)
+		rb := ooxEstimateEffectBoundsPt(wb, eff, matPt)
+		icopy := *img
+		icopy.Matrix = matPt
+		icopy.Effects = eff
+		icopy.Opacity = effOp
+		if fbErr := b.renderOffscreenAndDraw(rb, 1.0, clips, []ooxgo.SceneElement{{Kind: ooxgo.SceneElementImage, Image: &icopy}}); fbErr != nil {
+			if b.ctx.Err() != nil {
+				return b.ctx.Err()
+			}
+			if errors.Is(fbErr, context.Canceled) || errors.Is(fbErr, context.DeadlineExceeded) {
+				return fbErr
+			}
+			if b.session != nil && b.session.warnings != nil {
+				b.session.warnings.add(ooxgo.Diagnostic{
+					Stage:   "render",
+					Code:    "image_decode_failed",
+					Message: fbErr.Error(),
+				})
+			}
+			return nil
+		}
+		if b.session != nil && b.session.warnings != nil {
+			b.session.warnings.add(ooxgo.Diagnostic{
+				Stage:   "render",
+				Code:    "image_decode_fallback",
+				Message: rErr.Error(),
+			})
+		}
+		return nil
 	}
 	dec, _, err := baseimage.DecodePixelsContext(b.ctx, img.Data)
 	if err != nil || dec == nil {
@@ -4485,14 +4637,12 @@ func (b *ooxDirectPDFPageBuilder) emitImage(img *ooxgo.SceneImage, state ooxGrou
 			dec = ooxApplyExifOrientation(dec, orientation)
 		}
 	}
-	if hasColorEff {
-		applied, aErr := ooxApplyImageColorEffectsContext(b.ctx, dec, img.ImageEffects)
-		if aErr != nil {
-			return aErr
-		}
-		if applied != nil {
-			dec = applied
-		}
+	applied, aErr := ooxApplyImageColorEffectsContext(b.ctx, dec, img.ImageEffects)
+	if aErr != nil {
+		return aErr
+	}
+	if applied != nil {
+		dec = applied
 	}
 	return b.drawDecodedImage(dec, nil, fullRect, matPt, effOp, effClips)
 }

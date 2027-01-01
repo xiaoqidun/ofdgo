@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -275,23 +275,21 @@ func editorBookmarkDefinition(data []byte, name string, next *Bookmark, add bool
 			for _, attr := range attrs {
 				values[attr.Name.Local] = attr.Value
 			}
-			value := bytes.Clone(data[dest.start:dest.end])
-			for _, key := range []string{"Type", "PageID", "Left", "Top", "Right", "Bottom", "Zoom"} {
-				parsed, err := parseEditorXML(value)
-				if err != nil {
-					return nil, err
-				}
+			keys := []string{"Type", "PageID", "Left", "Top", "Right", "Bottom", "Zoom"}
+			attrChanges := make([]editorXMLAttrChange, len(keys))
+			for i, key := range keys {
 				var replacement *string
 				if text, ok := values[key]; ok {
-					replacement = &text
+					v := text
+					replacement = &v
 				}
-				patch, err := editorXMLAttributeChange(value, parsed, key, replacement)
-				if err != nil {
-					return nil, err
-				}
-				value = editorPatchXML(value, []editorXMLPatch{patch})
+				attrChanges[i] = editorXMLAttrChange{name: key, value: replacement}
 			}
-			patches = append(patches, editorXMLPatch{dest.start, dest.end, value})
+			destPatch, err := editorXMLAttributesChange(data, dest, attrChanges)
+			if err != nil {
+				return nil, err
+			}
+			patches = append(patches, destPatch)
 		}
 		return editorPatchXML(data, patches), nil
 	}
@@ -558,7 +556,7 @@ func (e *Editor) editBookmark(name string, next *Bookmark, add bool) error {
 			}
 			if !needsSnapshot {
 				for i := range e.pages {
-					if isUnloadedSourcePage(e.pages[i]) {
+					if isUnloadedSourcePagePtr(&e.pages[i]) {
 						continue
 					}
 					if srcPage := base.page(e.pages[i].ID); srcPage != nil {

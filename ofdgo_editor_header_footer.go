@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1017,6 +1017,21 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 		shrinkMatrix Matrix
 		needShrink   bool
 	}
+	if e.source != nil && len(rangePages) >= 32 {
+		selected := make([]Page, 0, len(rangePages))
+		for _, pageIdx := range rangePages {
+			if isUnloadedSourcePagePtr(&e.pages[pageIdx]) {
+				if src := e.source.page(e.pages[pageIdx].ID); src != nil {
+					selected = append(selected, src.ref)
+				}
+			}
+		}
+		if len(selected) > 0 {
+			if err := e.source.reader.preloadPageHeadersContext(ctx, selected); err != nil {
+				return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+			}
+		}
+	}
 	plans := make([]pagePlan, 0, len(rangePages))
 	keepShrunk := make(map[string]headerFooterShrinkState)
 	applied := 0
@@ -1039,7 +1054,7 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 		isFirst := i == 0
 		headerSlots := resolveBandSlots(rule.Header, rule.DifferentFirst, rule.DifferentOddEven, isFirst, isEven)
 		footerSlots := resolveBandSlots(rule.Footer, rule.DifferentFirst, rule.DifferentOddEven, isFirst, isEven)
-		area, err := e.resolvedPageArea(pageIdx)
+		area, err := e.headerFooterPageArea(ctx, pageIdx)
 		if err != nil {
 			return headerFooterStoredEntry{}, HeaderFooterResult{}, err
 		}
@@ -1128,6 +1143,13 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 	nextShrunk := make(map[string]headerFooterShrinkState)
 	tplCache := make(map[pageTemplateTransformKey]string)
 	destTargets := make(map[string]Matrix)
+	if len(plans) > 0 {
+		if err := e.prepareSourceIDs(); err != nil {
+			return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+		}
+	}
+	validation := &editorValidation{Editor: e}
+	touchedPages := make([]int, 0, len(plans))
 	for _, plan := range plans {
 		if err := ctx.Err(); err != nil {
 			return headerFooterStoredEntry{}, HeaderFooterResult{}, err
@@ -1150,9 +1172,12 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 		pageObjects := make([]GraphicObject, 0, len(plan.headerRender.objects)+len(plan.footerRender.objects))
 		pageObjects = append(pageObjects, plan.headerRender.objects...)
 		pageObjects = append(pageObjects, plan.footerRender.objects...)
-		addedIDs, err := e.CopyObjectsContext(ctx, plan.pageIdx, pageObjects, 0, 0)
+		addedIDs, err := e.appendHeaderFooterPageObjects(ctx, validation, plan.pageIdx, pageObjects)
 		if err != nil {
 			return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+		}
+		if len(addedIDs) > 0 {
+			touchedPages = append(touchedPages, plan.pageIdx)
 		}
 		for _, id := range addedIDs {
 			if key := editorResourceID(id); key != "" {
@@ -1160,6 +1185,9 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 			}
 		}
 		headerCounts[plan.pid] = len(plan.headerRender.objects)
+	}
+	if len(touchedPages) > 0 {
+		e.recordChangeScope(EditorChanges{Pages: touchedPages})
 	}
 	if len(destTargets) > 0 {
 		if err := e.transformPageDestinationsBatch(destTargets); err != nil {
@@ -1184,6 +1212,103 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 		res.NextBates = batesStart + applied*batesStep
 	}
 	return entry, res, nil
+}
+
+// headerFooterPageArea 通过内存页或已预热的轻量页头读取单页物理区域，避免规划阶段解析整页正文
+// 入参: ctx 取消Context, pageIdx 零基页码
+// 返回: PageArea 页面有效区域, error 读取错误
+func (e *Editor) headerFooterPageArea(ctx context.Context, pageIdx int) (PageArea, error) {
+	if pageIdx < 0 || pageIdx >= len(e.pages) {
+		return PageArea{}, fmt.Errorf("page index %d out of range", pageIdx)
+	}
+	if e.source == nil {
+		return e.pages[pageIdx].Area, nil
+	}
+	if !isUnloadedSourcePagePtr(&e.pages[pageIdx]) {
+		return e.source.reader.resolvePageAreaContext(ctx, e.pages[pageIdx].Area, e.pages[pageIdx].Template)
+	}
+	src := e.source.page(e.pages[pageIdx].ID)
+	if src == nil {
+		return e.source.reader.resolvePageAreaContext(ctx, e.pages[pageIdx].Area, e.pages[pageIdx].Template)
+	}
+	header, err := e.source.reader.readPageHeaderContext(ctx, src.ref)
+	if err != nil {
+		return PageArea{}, err
+	}
+	return e.source.reader.resolvePageAreaContext(ctx, header.Area, header.Template)
+}
+
+// appendHeaderFooterPageObjects 在外层页眉页脚事务内无嵌套事务、零资源快照克隆地向单页追加标准图元
+// 入参: ctx 取消Context, validation 复用的对象校验会话, page 目标零基页码, objects 待追加的标准文字与路径对象
+// 返回: []string 分配的新对象标识, error 加载、校验或标识溢出错误
+func (e *Editor) appendHeaderFooterPageObjects(ctx context.Context, validation *editorValidation, page int, objects []GraphicObject) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(objects) == 0 {
+		return nil, nil
+	}
+	if _, err := e.pageContext(ctx, page); err != nil {
+		return nil, err
+	}
+	unbind, err := e.bindPageIndexContext(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	defer unbind()
+	if uint64(len(objects)) > maxUnitID-e.maxID {
+		return nil, fmt.Errorf("MaxUnitID exceeds uint32 range")
+	}
+	baseMaxID := e.maxID
+	e.maxID += uint64(len(objects))
+	dstScope := e.pageLocalScope(page)
+	prepared := make([]GraphicObject, len(objects))
+	result := make([]string, len(objects))
+	for i, object := range objects {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		id := formatUnitID(baseMaxID + uint64(i) + 1)
+		result[i] = id
+		copied, err := validation.prepareCopiedObject(id, object)
+		if err != nil {
+			return nil, err
+		}
+		if e.source != nil && len(dstScope) > 0 {
+			copied, _, err = e.remapCopiedObject(copied, nil, nil, dstScope, page)
+			if err != nil {
+				return nil, err
+			}
+		}
+		prepared[i] = copied
+	}
+	layers := copyEditorPage(e.pages[page]).Content.Layer
+	target := 0
+	if e.originalPage(page) {
+		target = len(e.source.page(e.pages[page].ID).original.Content.Layer)
+	}
+	if target < len(layers) {
+		target = len(layers) - 1
+	}
+	if target == len(layers) || layers[target].DrawParam != "" {
+		layerID, err := e.nextID()
+		if err != nil {
+			return nil, err
+		}
+		layers = append(layers, Layer{ID: layerID, Type: "Body"})
+		target = len(layers) - 1
+	}
+	if len(layers[target].Objects) == 0 {
+		layers[target].Objects = prepared
+	} else {
+		layers[target].Objects = append(layers[target].Objects, prepared...)
+	}
+	if e.maxID > maxUnitID {
+		return nil, fmt.Errorf("MaxUnitID %d exceeds uint32 range", e.maxID)
+	}
+	e.cowPreparePage(page)
+	e.pages[page].Content.Layer = layers
+	return result, nil
 }
 
 // HasHeaderFooterRules 轻量检查当前文档是否存在托管页眉页脚标引，不解析XML或页面内容

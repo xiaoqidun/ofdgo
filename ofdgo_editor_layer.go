@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -830,12 +830,8 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 	nextSource.origins = maps.Clone(e.source.origins)
 	nextSource.objectPage = maps.Clone(e.source.objectPage)
 	e.source = &nextSource
-	e.cowFreezeAll()
-	e.pages = slices.Clone(e.pages)
-	e.pageCOW.release()
-	e.pageCOW = editorPageCOW{}
-	originsCloned := false
 	for _, idx := range dirtyPages {
+		e.cowPreparePage(idx)
 		pageID := e.pages[idx].ID
 		oldSource := e.source.page(pageID)
 		wasLoaded := oldSource != nil && oldSource.original != nil
@@ -861,10 +857,7 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 			}
 			for id, origin := range e.origins {
 				if origin != nil && origin.page == oldSource {
-					if !originsCloned {
-						e.origins = maps.Clone(e.origins)
-						originsCloned = true
-					}
+					e.ensureMutableOrigins()
 					delete(e.origins, id)
 				}
 			}
@@ -892,7 +885,11 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 				}
 			}
 		} else {
+			wasUnloaded := isUnloadedSourcePagePtr(&e.pages[idx])
 			e.pages[idx] = PageContent{ID: pageID}
+			if !wasUnloaded {
+				e.markPageLoadedDirty(idx)
+			}
 		}
 	}
 	return nil

@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -3273,13 +3273,19 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 	}
 	id := p.fontIDs[font]
 	if reused {
-		id, err = p.editor.addFontResource(imported.resource, imported.checksum)
+		if p.sharedHub != nil {
+			id, err = p.registerHubFont(imported.resource, imported.metrics, imported.checksum)
+		} else {
+			id, err = p.editor.addFontResource(imported.resource, imported.checksum)
+			if err == nil {
+				p.editor.fontMetrics[id] = imported.metrics
+				if p.workerFontChecksums != nil {
+					p.workerFontChecksums[id] = imported.checksum
+				}
+			}
+		}
 		if err != nil {
 			return fmt.Errorf("PDF font %s resource: %w", font.Name, err)
-		}
-		p.editor.fontMetrics[id] = imported.metrics
-		if p.workerFontChecksums != nil {
-			p.workerFontChecksums[id] = imported.checksum
 		}
 	} else if id == "" {
 		var err error
@@ -3287,11 +3293,15 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			if imported.repairLimit != 0 {
 				p.addWarning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF embedded font lacks trailing side bearings; unused metrics reconstructed from glyph bounds"})
 			}
-			id, err = p.editor.addFontResource(imported.resource, imported.checksum)
-			if err == nil {
-				p.editor.fontMetrics[id] = imported.metrics
-				if p.workerFontChecksums != nil {
-					p.workerFontChecksums[id] = imported.checksum
+			if p.sharedHub != nil {
+				id, err = p.registerHubFont(imported.resource, imported.metrics, imported.checksum)
+			} else {
+				id, err = p.editor.addFontResource(imported.resource, imported.checksum)
+				if err == nil {
+					p.editor.fontMetrics[id] = imported.metrics
+					if p.workerFontChecksums != nil {
+						p.workerFontChecksums[id] = imported.checksum
+					}
 				}
 			}
 		} else {
@@ -3304,14 +3314,25 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			if descErr != nil {
 				return descErr
 			}
-			id, err = p.editor.addExternalFont(font.Name, family, "", bold, italic)
-			if err == nil {
-				if p.externalFonts == nil {
-					p.externalFonts = make(map[string]*Font)
+			if p.sharedHub != nil {
+				var extFont *Font
+				id, extFont, err = p.registerHubExternalFont(font.Name, family, "", bold, italic)
+				if err == nil && extFont != nil {
+					if p.externalFonts == nil {
+						p.externalFonts = make(map[string]*Font)
+					}
+					p.externalFonts[id] = extFont
 				}
-				if len(p.editor.resources) > 0 {
-					if last := p.editor.resources[len(p.editor.resources)-1]; last.font != nil && last.font.ID == id {
-						p.externalFonts[id] = last.font
+			} else {
+				id, err = p.editor.addExternalFont(font.Name, family, "", bold, italic)
+				if err == nil {
+					if p.externalFonts == nil {
+						p.externalFonts = make(map[string]*Font)
+					}
+					if len(p.editor.resources) > 0 {
+						if last := p.editor.resources[len(p.editor.resources)-1]; last.font != nil && last.font.ID == id {
+							p.externalFonts[id] = last.font
+						}
 					}
 				}
 			}

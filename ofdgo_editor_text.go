@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -451,6 +451,24 @@ func breakTextLinesWithOptions(runes []rune, sizes, advances []float64, width fl
 	if autoSpace || compressPunct {
 		work = slices.Clone(advances)
 		applyEastAsianTextSpacing(runes, sizes, work, autoSpace, compressPunct)
+	}
+	visibleAll := len(runes)
+	for visibleAll > 0 && runes[visibleAll-1] == ' ' {
+		visibleAll--
+	}
+	if visibleAll == 0 {
+		return [][2]int{{0, len(runes)}}
+	}
+	totalW, hasNeg := 0.0, false
+	for i := 0; i < visibleAll; i++ {
+		if work[i] < 0 {
+			hasNeg = true
+			break
+		}
+		totalW += work[i]
+	}
+	if !hasNeg && totalW-spacing <= width-indent {
+		return [][2]int{{0, len(runes)}}
 	}
 	var seg segmenter.Segmenter
 	seg.Init(runes)

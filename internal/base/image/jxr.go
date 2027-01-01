@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,9 +19,9 @@ import (
 	"context"
 	"fmt"
 	"image"
-	"image/color"
 	"io"
 
+	"github.com/xiaoqidun/jbig2"
 	"github.com/xiaoqidun/jxrgo"
 )
 
@@ -355,122 +355,70 @@ func DecodeJXRPagesContext(ctx context.Context, data []byte) ([]JXRPage, error) 
 	return pages, nil
 }
 
-// jxrImageIsOpaque 检查标准图像全部像素是否完全不透明，扫描过程响应上下文取消
+// jxrImageIsOpaque 检查标准图像全部像素是否完全不透明，常见布局走SWAR与多核条带快路
 // 入参: ctx 取消上下文, src 源图像
 // 返回: bool 是否完全不透明, error 取消错误
 func jxrImageIsOpaque(ctx context.Context, src image.Image) (bool, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	hasCancel := ctx != nil && ctx.Done() != nil
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	switch img := src.(type) {
+	case *image.Gray, *image.Gray16, *image.CMYK, *image.YCbCr, *tiffFaxImage, jbig2.PackedBitmap, *jbig2.PackedBitmap:
+		return true, nil
+	case *colorImage:
+		if img.opaque {
+			return true, nil
+		}
+		b := img.Bounds()
+		if b.Empty() {
+			return true, nil
+		}
+		return scanOpaque8(ctx, img.Pix[img.PixOffset(b.Min.X, b.Min.Y):], img.Stride, b.Dx(), b.Dy())
 	case *image.NRGBA:
 		b := img.Bounds()
 		if b.Empty() {
 			return true, nil
 		}
-		w := b.Dx()
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			if hasCancel {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
-			off := img.PixOffset(b.Min.X, y)
-			row := img.Pix[off : off+w*4]
-			for i := 3; i < len(row); i += 4 {
-				if row[i] != 0xff {
-					return false, nil
-				}
-			}
-		}
-		return true, nil
+		return scanOpaque4(ctx, img.Pix[img.PixOffset(b.Min.X, b.Min.Y):], img.Stride, b.Dx(), b.Dy())
 	case *image.RGBA:
 		b := img.Bounds()
 		if b.Empty() {
 			return true, nil
 		}
-		w := b.Dx()
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			if hasCancel {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
-			off := img.PixOffset(b.Min.X, y)
-			row := img.Pix[off : off+w*4]
-			for i := 3; i < len(row); i += 4 {
-				if row[i] != 0xff {
-					return false, nil
-				}
-			}
-		}
-		return true, nil
+		return scanOpaque4(ctx, img.Pix[img.PixOffset(b.Min.X, b.Min.Y):], img.Stride, b.Dx(), b.Dy())
 	case *image.NRGBA64:
 		b := img.Bounds()
 		if b.Empty() {
 			return true, nil
 		}
-		w := b.Dx()
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			if hasCancel {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
-			off := img.PixOffset(b.Min.X, y)
-			row := img.Pix[off : off+w*8]
-			for i := 6; i < len(row); i += 8 {
-				if row[i] != 0xff || row[i+1] != 0xff {
-					return false, nil
-				}
-			}
-		}
-		return true, nil
+		return scanOpaque8(ctx, img.Pix[img.PixOffset(b.Min.X, b.Min.Y):], img.Stride, b.Dx(), b.Dy())
 	case *image.RGBA64:
 		b := img.Bounds()
 		if b.Empty() {
 			return true, nil
 		}
-		w := b.Dx()
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			if hasCancel {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
-			off := img.PixOffset(b.Min.X, y)
-			row := img.Pix[off : off+w*8]
-			for i := 6; i < len(row); i += 8 {
-				if row[i] != 0xff || row[i+1] != 0xff {
-					return false, nil
-				}
-			}
+		return scanOpaque8(ctx, img.Pix[img.PixOffset(b.Min.X, b.Min.Y):], img.Stride, b.Dx(), b.Dy())
+	case *image.Alpha:
+		b := img.Bounds()
+		if b.Empty() {
+			return true, nil
 		}
-		return true, nil
+		return scanOpaque1(ctx, img.Pix[img.PixOffset(b.Min.X, b.Min.Y):], img.Stride, b.Dx(), b.Dy())
 	case *image.Alpha16:
 		b := img.Bounds()
 		if b.Empty() {
 			return true, nil
 		}
-		w := b.Dx()
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			if hasCancel {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
-			off := img.PixOffset(b.Min.X, y)
-			row := img.Pix[off : off+w*2]
-			for i := 0; i < len(row); i += 2 {
-				if row[i] != 0xff || row[i+1] != 0xff {
-					return false, nil
-				}
-			}
+		return scanOpaque2(ctx, img.Pix[img.PixOffset(b.Min.X, b.Min.Y):], img.Stride, b.Dx(), b.Dy())
+	case *image.Paletted:
+		b := img.Bounds()
+		if b.Empty() {
+			return true, nil
 		}
-		return true, nil
+		return scanPalettedOpaque(ctx, img, b.Dx(), b.Dy())
 	}
 	if op, ok := src.(interface{ Opaque() bool }); ok {
 		return op.Opaque(), nil
@@ -478,6 +426,22 @@ func jxrImageIsOpaque(ctx context.Context, src image.Image) (bool, error) {
 	b := src.Bounds()
 	if b.Empty() {
 		return true, nil
+	}
+	hasCancel := ctx.Done() != nil
+	if fast, ok := src.(image.RGBA64Image); ok {
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			for x := b.Min.X; x < b.Max.X; x++ {
+				if fast.RGBA64At(x, y).A != 0xffff {
+					return false, nil
+				}
+			}
+		}
+		return true, ctx.Err()
 	}
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		if hasCancel {
@@ -492,385 +456,219 @@ func jxrImageIsOpaque(ctx context.Context, src image.Image) (bool, error) {
 			}
 		}
 	}
-	return true, nil
+	return true, ctx.Err()
 }
 
-// jxrRasterFromImageWithLimits 将标准Go图像按指定资源限额转换为保留原生精度的JPEG XR Raster
-// 入参: ctx 取消上下文, src 源图像, imageType 容器图像类型标记, res 可选物理分辨率, limits 资源上限
-// 返回: *jxrgo.Raster 原生图像, error 转换或取消错误
-func jxrRasterFromImageWithLimits(ctx context.Context, src image.Image, imageType jxrgo.ImageType, res *jxrgo.Resolution, limits jxrgo.Limits) (*jxrgo.Raster, error) {
+// jxrImageInfo 计算标准Go图像映射为原生JPEG XR Raster的元信息与不透明标记
+// 入参: ctx 取消上下文, src 源图像, imageType 容器图像类型标记, res 可选物理分辨率
+// 返回: jxrgo.Info 目标元信息, bool 是否完全不透明, bool 是否高精度16位源, error 校验或取消错误
+func jxrImageInfo(ctx context.Context, src image.Image, imageType jxrgo.ImageType, res *jxrgo.Resolution) (jxrgo.Info, bool, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return jxrgo.Info{}, false, false, err
 	}
 	if src == nil {
-		return nil, fmt.Errorf("nil image")
+		return jxrgo.Info{}, false, false, fmt.Errorf("nil image")
 	}
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 {
-		return nil, fmt.Errorf("invalid image dimensions")
+		return jxrgo.Info{}, false, false, fmt.Errorf("invalid image dimensions")
 	}
 	rect := image.Rect(0, 0, w, h)
 	comp := jxrgo.ComponentInfo{Bounds: rect, Format: jxrgo.SampleUnsigned, Precision: 8}
 	comp16 := jxrgo.ComponentInfo{Bounds: rect, Format: jxrgo.SampleUnsigned, Precision: 16}
+	applyRes := func(info *jxrgo.Info) {
+		if res != nil {
+			info.Resolution = *res
+		}
+	}
 	switch img := src.(type) {
 	case *image.Gray:
-		info := jxrgo.Info{
-			ImageType:  imageType,
-			Bounds:     rect,
-			Channels:   1,
-			ColorSpace: jxrgo.ColorGray,
-			Components: []jxrgo.ComponentInfo{comp},
-		}
-		if res != nil {
-			info.Resolution = *res
-		}
-		r, err := jxrgo.NewRaster(info, limits)
-		if err != nil {
-			return nil, err
-		}
-		for y := range h {
-			if y&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			off := img.PixOffset(b.Min.X, b.Min.Y+y)
-			if err := r.WriteRowGray(y, img.Pix[off:off+w]); err != nil {
-				return nil, err
-			}
-		}
-		return r, nil
+		info := jxrgo.Info{ImageType: imageType, Bounds: rect, Channels: 1, ColorSpace: jxrgo.ColorGray, Components: []jxrgo.ComponentInfo{comp}}
+		applyRes(&info)
+		return info, true, false, nil
 	case *image.Gray16:
-		info := jxrgo.Info{
-			ImageType:  imageType,
-			Bounds:     rect,
-			Channels:   1,
-			ColorSpace: jxrgo.ColorGray,
-			Components: []jxrgo.ComponentInfo{comp16},
-		}
-		if res != nil {
-			info.Resolution = *res
-		}
-		r, err := jxrgo.NewRaster(info, limits)
-		if err != nil {
-			return nil, err
-		}
-		for y := range h {
-			if y&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			off := img.PixOffset(b.Min.X, b.Min.Y+y)
-			if err := r.WriteRowGray16(y, img.Pix[off:off+w*2]); err != nil {
-				return nil, err
-			}
-		}
-		return r, nil
+		info := jxrgo.Info{ImageType: imageType, Bounds: rect, Channels: 1, ColorSpace: jxrgo.ColorGray, Components: []jxrgo.ComponentInfo{comp16}}
+		applyRes(&info)
+		return info, true, true, nil
 	case *image.CMYK:
-		info := jxrgo.Info{
-			ImageType:  imageType,
-			Bounds:     rect,
-			Channels:   4,
-			ColorSpace: jxrgo.ColorCMYK,
-			Components: []jxrgo.ComponentInfo{comp, comp, comp, comp},
-		}
-		if res != nil {
-			info.Resolution = *res
-		}
-		r, err := jxrgo.NewRaster(info, limits)
-		if err != nil {
-			return nil, err
-		}
-		for y := range h {
-			if y&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			off := img.PixOffset(b.Min.X, b.Min.Y+y)
-			if err := r.WriteRowCMYK(y, img.Pix[off:off+w*4]); err != nil {
-				return nil, err
-			}
-		}
-		return r, nil
-	case *image.NRGBA64:
+		info := jxrgo.Info{ImageType: imageType, Bounds: rect, Channels: 4, ColorSpace: jxrgo.ColorCMYK, Components: []jxrgo.ComponentInfo{comp, comp, comp, comp}}
+		applyRes(&info)
+		return info, true, false, nil
+	case *image.NRGBA64, *colorImage:
 		opaque, err := jxrImageIsOpaque(ctx, img)
 		if err != nil {
-			return nil, err
+			return jxrgo.Info{}, false, false, err
 		}
-		info := jxrgo.Info{
-			ImageType:  imageType,
-			Bounds:     rect,
-			Channels:   3,
-			ColorSpace: jxrgo.ColorRGB,
-			ColorHint:  jxrgo.ColorHintSRGB,
-			Alpha:      !opaque,
-			Components: []jxrgo.ComponentInfo{comp16, comp16, comp16},
-		}
+		info := jxrgo.Info{ImageType: imageType, Bounds: rect, Channels: 3, ColorSpace: jxrgo.ColorRGB, ColorHint: jxrgo.ColorHintSRGB, Alpha: !opaque, Components: []jxrgo.ComponentInfo{comp16, comp16, comp16}}
 		if !opaque {
 			info.Components = append(info.Components, comp16)
 		}
-		if res != nil {
-			info.Resolution = *res
-		}
-		r, err := jxrgo.NewRaster(info, limits)
-		if err != nil {
-			return nil, err
-		}
-		for y := range h {
-			if y&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			off := img.PixOffset(b.Min.X, b.Min.Y+y)
-			if err := r.WriteRowNRGBA64(y, img.Pix[off:off+w*8]); err != nil {
-				return nil, err
-			}
-		}
-		return r, nil
-	case *image.RGBA64:
+		applyRes(&info)
+		return info, opaque, true, nil
+	case *image.RGBA64, *image.Alpha16:
 		opaque, err := jxrImageIsOpaque(ctx, img)
 		if err != nil {
-			return nil, err
+			return jxrgo.Info{}, false, false, err
 		}
-		info := jxrgo.Info{
-			ImageType:     imageType,
-			Bounds:        rect,
-			Channels:      3,
-			ColorSpace:    jxrgo.ColorRGB,
-			ColorHint:     jxrgo.ColorHintSRGB,
-			Alpha:         !opaque,
-			Premultiplied: !opaque,
-			Components:    []jxrgo.ComponentInfo{comp16, comp16, comp16},
-		}
+		info := jxrgo.Info{ImageType: imageType, Bounds: rect, Channels: 3, ColorSpace: jxrgo.ColorRGB, ColorHint: jxrgo.ColorHintSRGB, Alpha: !opaque, Premultiplied: !opaque, Components: []jxrgo.ComponentInfo{comp16, comp16, comp16}}
 		if !opaque {
 			info.Components = append(info.Components, comp16)
 		}
-		if res != nil {
-			info.Resolution = *res
-		}
-		r, err := jxrgo.NewRaster(info, limits)
-		if err != nil {
-			return nil, err
-		}
-		for y := range h {
-			if y&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			off := img.PixOffset(b.Min.X, b.Min.Y+y)
-			if opaque {
-				if err := r.WriteRowNRGBA64(y, img.Pix[off:off+w*8]); err != nil {
-					return nil, err
-				}
-			} else if err := r.WriteRowRGBA64(y, img.Pix[off:off+w*8]); err != nil {
-				return nil, err
-			}
-		}
-		return r, nil
-	case *image.Alpha16:
-		opaque, err := jxrImageIsOpaque(ctx, img)
-		if err != nil {
-			return nil, err
-		}
-		info := jxrgo.Info{
-			ImageType:     imageType,
-			Bounds:        rect,
-			Channels:      3,
-			ColorSpace:    jxrgo.ColorRGB,
-			ColorHint:     jxrgo.ColorHintSRGB,
-			Alpha:         !opaque,
-			Premultiplied: !opaque,
-			Components:    []jxrgo.ComponentInfo{comp16, comp16, comp16},
-		}
-		if !opaque {
-			info.Components = append(info.Components, comp16)
-		}
-		if res != nil {
-			info.Resolution = *res
-		}
-		r, err := jxrgo.NewRaster(info, limits)
-		if err != nil {
-			return nil, err
-		}
-		row := make([]byte, w*8)
-		if opaque {
-			for i := range row {
-				row[i] = 0xff
-			}
-		}
-		for y := range h {
-			if y&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			if opaque {
-				if err := r.WriteRowNRGBA64(y, row); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			off := img.PixOffset(b.Min.X, b.Min.Y+y)
-			srcRow := img.Pix[off : off+w*2]
-			for x := range w {
-				hi, lo := srcRow[x*2], srcRow[x*2+1]
-				p := x * 8
-				row[p], row[p+1] = hi, lo
-				row[p+2], row[p+3] = hi, lo
-				row[p+4], row[p+5] = hi, lo
-				row[p+6], row[p+7] = hi, lo
-			}
-			if err := r.WriteRowRGBA64(y, row); err != nil {
-				return nil, err
-			}
-		}
-		return r, nil
+		applyRes(&info)
+		return info, opaque, true, nil
 	}
 	opaque, err := jxrImageIsOpaque(ctx, src)
 	if err != nil {
-		return nil, err
+		return jxrgo.Info{}, false, false, err
 	}
-	if HighPrecision(src) {
-		info := jxrgo.Info{
-			ImageType:  imageType,
-			Bounds:     rect,
-			Channels:   3,
-			ColorSpace: jxrgo.ColorRGB,
-			ColorHint:  jxrgo.ColorHintSRGB,
-			Alpha:      !opaque,
-			Components: []jxrgo.ComponentInfo{comp16, comp16, comp16},
-		}
+	highPrec := HighPrecision(src)
+	if highPrec {
+		info := jxrgo.Info{ImageType: imageType, Bounds: rect, Channels: 3, ColorSpace: jxrgo.ColorRGB, ColorHint: jxrgo.ColorHintSRGB, Alpha: !opaque, Components: []jxrgo.ComponentInfo{comp16, comp16, comp16}}
 		if !opaque {
 			info.Components = append(info.Components, comp16)
 		}
-		if res != nil {
-			info.Resolution = *res
-		}
-		r, err := jxrgo.NewRaster(info, limits)
-		if err != nil {
-			return nil, err
-		}
-		row := make([]byte, w*8)
-		for y := range h {
-			if y&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			for x := range w {
-				c := NRGBA64At(src, b.Min.X+x, b.Min.Y+y)
-				p := x * 8
-				row[p], row[p+1] = byte(c.R>>8), byte(c.R)
-				row[p+2], row[p+3] = byte(c.G>>8), byte(c.G)
-				row[p+4], row[p+5] = byte(c.B>>8), byte(c.B)
-				row[p+6], row[p+7] = byte(c.A>>8), byte(c.A)
-			}
-			if err := r.WriteRowNRGBA64(y, row); err != nil {
-				return nil, err
-			}
-		}
-		return r, nil
+		applyRes(&info)
+		return info, opaque, true, nil
 	}
 	if opaque {
-		info := jxrgo.Info{
-			ImageType:  imageType,
-			Bounds:     rect,
-			Channels:   3,
-			ColorSpace: jxrgo.ColorRGB,
-			ColorHint:  jxrgo.ColorHintSRGB,
-			Components: []jxrgo.ComponentInfo{comp, comp, comp},
-		}
-		if res != nil {
-			info.Resolution = *res
-		}
-		r, err := jxrgo.NewRaster(info, limits)
-		if err != nil {
-			return nil, err
-		}
-		row := make([]byte, w*3)
-		rgbaImg, isRGBA := src.(*image.RGBA)
-		nrgbaImg, isNRGBA := src.(*image.NRGBA)
-		for y := range h {
-			if y&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			switch {
-			case isRGBA:
-				off := (b.Min.Y+y-rgbaImg.Rect.Min.Y)*rgbaImg.Stride + (b.Min.X-rgbaImg.Rect.Min.X)*4
-				pix := rgbaImg.Pix[off : off+w*4]
-				for x := range w {
-					s, d := x*4, x*3
-					row[d], row[d+1], row[d+2] = pix[s], pix[s+1], pix[s+2]
-				}
-			case isNRGBA:
-				off := (b.Min.Y+y-nrgbaImg.Rect.Min.Y)*nrgbaImg.Stride + (b.Min.X-nrgbaImg.Rect.Min.X)*4
-				pix := nrgbaImg.Pix[off : off+w*4]
-				for x := range w {
-					s, d := x*4, x*3
-					row[d], row[d+1], row[d+2] = pix[s], pix[s+1], pix[s+2]
-				}
-			default:
-				for x := range w {
-					c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
-					p := x * 3
-					row[p], row[p+1], row[p+2] = c.R, c.G, c.B
-				}
-			}
-			if err := r.WriteRowRGB(y, row); err != nil {
-				return nil, err
-			}
-		}
-		return r, nil
+		info := jxrgo.Info{ImageType: imageType, Bounds: rect, Channels: 3, ColorSpace: jxrgo.ColorRGB, ColorHint: jxrgo.ColorHintSRGB, Components: []jxrgo.ComponentInfo{comp, comp, comp}}
+		applyRes(&info)
+		return info, true, false, nil
 	}
-	info := jxrgo.Info{
-		ImageType:  imageType,
-		Bounds:     rect,
-		Channels:   3,
-		ColorSpace: jxrgo.ColorRGB,
-		ColorHint:  jxrgo.ColorHintSRGB,
-		Alpha:      true,
-		Components: []jxrgo.ComponentInfo{comp, comp, comp, comp},
-	}
-	if res != nil {
-		info.Resolution = *res
-	}
-	r, err := jxrgo.NewRaster(info, limits)
-	if err != nil {
-		return nil, err
-	}
-	row := make([]byte, w*4)
-	nrgbaImg, isNRGBA := src.(*image.NRGBA)
-	for y := range h {
-		if y&63 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		if isNRGBA {
-			off := (b.Min.Y+y-nrgbaImg.Rect.Min.Y)*nrgbaImg.Stride + (b.Min.X-nrgbaImg.Rect.Min.X)*4
-			copy(row, nrgbaImg.Pix[off:off+w*4])
-		} else {
-			for x := range w {
-				c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
-				p := x * 4
-				row[p], row[p+1], row[p+2], row[p+3] = c.R, c.G, c.B, c.A
-			}
-		}
-		if err := r.WriteRowNRGBA(y, row); err != nil {
-			return nil, err
-		}
-	}
-	return r, nil
+	info := jxrgo.Info{ImageType: imageType, Bounds: rect, Channels: 3, ColorSpace: jxrgo.ColorRGB, ColorHint: jxrgo.ColorHintSRGB, Alpha: true, Components: []jxrgo.ComponentInfo{comp, comp, comp, comp}}
+	applyRes(&info)
+	return info, false, false, nil
 }
 
-// EncodeMultiPageJXRContext 将多页标准图像编码为标准多图JPEG XR容器文件
+// jxrWriteSourceRow 将源图像第srcY行写入目标Raster的dstY行，常见布局走零拷贝与零装箱快路
+// 入参: target 目标Raster, dstY 目标行号, src 源图像, b 源边界, srcY 源相对行号, opaque 是否不透明, highPrec 是否高精度, scratch 可复用行暂存
+// 返回: error 写入错误
+func jxrWriteSourceRow(target *jxrgo.Raster, dstY int, src image.Image, b image.Rectangle, srcY int, opaque, highPrec bool, scratch []byte) error {
+	w := b.Dx()
+	absY := b.Min.Y + srcY
+	switch img := src.(type) {
+	case *image.Gray:
+		off := img.PixOffset(b.Min.X, absY)
+		return target.WriteRowGray(dstY, img.Pix[off:off+w])
+	case *image.Gray16:
+		off := img.PixOffset(b.Min.X, absY)
+		return target.WriteRowGray16(dstY, img.Pix[off:off+w*2])
+	case *image.CMYK:
+		off := img.PixOffset(b.Min.X, absY)
+		return target.WriteRowCMYK(dstY, img.Pix[off:off+w*4])
+	case *image.NRGBA64:
+		off := img.PixOffset(b.Min.X, absY)
+		return target.WriteRowNRGBA64(dstY, img.Pix[off:off+w*8])
+	case *colorImage:
+		off := img.PixOffset(b.Min.X, absY)
+		return target.WriteRowNRGBA64(dstY, img.Pix[off:off+w*8])
+	case *image.RGBA64:
+		off := img.PixOffset(b.Min.X, absY)
+		if opaque {
+			return target.WriteRowNRGBA64(dstY, img.Pix[off:off+w*8])
+		}
+		return target.WriteRowRGBA64(dstY, img.Pix[off:off+w*8])
+	case *image.Alpha16:
+		row := scratch[:w*8]
+		if opaque {
+			return target.WriteRowNRGBA64(dstY, row)
+		}
+		off := img.PixOffset(b.Min.X, absY)
+		srcRow := img.Pix[off : off+w*2]
+		for x := range w {
+			hi, lo := srcRow[x*2], srcRow[x*2+1]
+			p := x * 8
+			row[p], row[p+1] = hi, lo
+			row[p+2], row[p+3] = hi, lo
+			row[p+4], row[p+5] = hi, lo
+			row[p+6], row[p+7] = hi, lo
+		}
+		return target.WriteRowRGBA64(dstY, row)
+	case *image.NRGBA:
+		off := img.PixOffset(b.Min.X, absY)
+		return target.WriteRowNRGBA(dstY, img.Pix[off:off+w*4])
+	case *image.RGBA:
+		if opaque {
+			off := img.PixOffset(b.Min.X, absY)
+			return target.WriteRowNRGBA(dstY, img.Pix[off:off+w*4])
+		}
+	}
+	if highPrec {
+		row := scratch[:w*8]
+		for x := range w {
+			c := NRGBA64At(src, b.Min.X+x, absY)
+			p := x * 8
+			row[p], row[p+1] = byte(c.R>>8), byte(c.R)
+			row[p+2], row[p+3] = byte(c.G>>8), byte(c.G)
+			row[p+4], row[p+5] = byte(c.B>>8), byte(c.B)
+			row[p+6], row[p+7] = byte(c.A>>8), byte(c.A)
+		}
+		return target.WriteRowNRGBA64(dstY, row)
+	}
+	row := scratch[:w*4]
+	CopyRowToNRGBA(row, src, srcY)
+	return target.WriteRowNRGBA(dstY, row)
+}
+
+// jxrScratchSize 计算单行写入JPEG XR所需的暂存字节数，零拷贝源返回0
+// 入参: src 源图像, w 宽度, opaque 是否不透明, highPrec 是否高精度
+// 返回: int 暂存字节数
+func jxrScratchSize(src image.Image, w int, opaque, highPrec bool) int {
+	switch src.(type) {
+	case *image.Gray, *image.Gray16, *image.CMYK, *image.NRGBA64, *colorImage, *image.RGBA64, *image.NRGBA:
+		return 0
+	case *image.RGBA:
+		if opaque {
+			return 0
+		}
+		return w * 4
+	case *image.Alpha16:
+		return w * 8
+	}
+	if highPrec {
+		return w * 8
+	}
+	return w * 4
+}
+
+// jxrRowSourceFromImage 构造按行流式喂给jxrgo编码器的元信息与行读取器，不分配整图Raster
+// 入参: ctx 取消上下文, src 源图像, imageType 容器图像类型标记, res 可选物理分辨率
+// 返回: jxrgo.Info 目标元信息, jxrgo.RasterRowReader 行读取回调, error 校验或取消错误
+func jxrRowSourceFromImage(ctx context.Context, src image.Image, imageType jxrgo.ImageType, res *jxrgo.Resolution) (jxrgo.Info, jxrgo.RasterRowReader, error) {
+	info, opaque, highPrec, err := jxrImageInfo(ctx, src, imageType, res)
+	if err != nil {
+		return jxrgo.Info{}, nil, err
+	}
+	b := src.Bounds()
+	w := b.Dx()
+	scratchSize := jxrScratchSize(src, w, opaque, highPrec)
+	var scratch []byte
+	_, isAlpha16 := src.(*image.Alpha16)
+	reader := func(rowCtx context.Context, y int, target *jxrgo.Raster) error {
+		if err := rowCtx.Err(); err != nil {
+			return err
+		}
+		if scratchSize > 0 && len(scratch) < scratchSize {
+			scratch = make([]byte, scratchSize)
+			if isAlpha16 && opaque {
+				for i := range scratch {
+					scratch[i] = 0xff
+				}
+			}
+		}
+		rows := target.Bounds().Dy()
+		for dy := range rows {
+			if err := jxrWriteSourceRow(target, dy, src, b, y+dy, opaque, highPrec, scratch); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return info, reader, nil
+}
+
+// EncodeMultiPageJXRContext 通过RasterRowReader逐页流式将多页标准图像编码为标准多图JPEG XR容器文件
 // 入参: ctx 取消上下文, w 输出目标流, pages 图像页列表, opts 单页编码配置，可为nil
 // 返回: error 编码、写入或取消错误
 func EncodeMultiPageJXRContext(ctx context.Context, w io.Writer, pages []image.Image, opts *jxrgo.EncodeOptions) error {
@@ -905,7 +703,7 @@ func EncodeMultiPageJXRContext(ctx context.Context, w io.Writer, pages []image.I
 	}
 	inputs := make([]jxrgo.ImageInput, len(pages))
 	for i, page := range pages {
-		raster, err := jxrRasterFromImageWithLimits(ctx, page, imageType, res, limits)
+		info, rows, err := jxrRowSourceFromImage(ctx, page, imageType, res)
 		if err != nil {
 			return err
 		}
@@ -917,7 +715,7 @@ func EncodeMultiPageJXRContext(ctx context.Context, w io.Writer, pages []image.I
 		} else {
 			pageOpts = &jxrgo.EncodeOptions{Limits: limits}
 		}
-		inputs[i] = jxrgo.ImageInput{Raster: raster, Options: pageOpts}
+		inputs[i] = jxrgo.ImageInput{Info: info, Rows: rows, Options: pageOpts}
 	}
 	return jxrgo.EncodeImages(ctx, w, inputs, &jxrgo.FileEncodeOptions{Limits: limits})
 }

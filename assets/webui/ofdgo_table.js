@@ -7,6 +7,19 @@ const CELL_BLOCK_TAGS = new Set([
 ]);
 const BORDER_STYLE_RANK = { solid: 3, dashed: 2, dotted: 1, none: 0 };
 const MIXED_VALUE = Symbol();
+const LARGE_TABLE_CELL_THRESHOLD = 120;
+
+function findOffsetIndex(offsets, value) {
+	const last = offsets.length - 2;
+	if (last <= 0) return 0;
+	let low = 0, high = last;
+	while (low < high) {
+		const mid = (low + high) >>> 1;
+		if (offsets[mid + 1] <= value) low = mid + 1;
+		else high = mid;
+	}
+	return low;
+}
 
 function invertMatrix(m) {
 	const [a, b, c, d, e, f] = m;
@@ -239,6 +252,33 @@ export function createTableController(deps) {
 		return Boolean(item && st.tableID === item.id && st.pageIndex === item.index && st.mode === "cells" && st.sel);
 	}
 
+	function selectionSignature(item, cellStyle = null) {
+		if (!item?.table) return "";
+		const st = tabState();
+		const cellMode = isCellMode(item);
+		const sel = cellMode ? st.sel : null;
+		const anchor = cellMode ? st.anchor : null;
+		const focus = cellMode ? st.focus : null;
+		const tableStyle = cellStyle?.isTable ? cellStyle : null;
+		return [
+			cellMode ? 1 : 0,
+			item.table.rows ?? 0,
+			item.table.cols ?? 0,
+			item.table.cells?.length ?? 0,
+			sel ? `${sel.startRow},${sel.startCol},${sel.endRow},${sel.endCol}` : "",
+			anchor ? `${anchor.row},${anchor.col}` : "",
+			focus ? `${focus.row},${focus.col}` : "",
+			tableStyle?.fontName ?? "",
+			tableStyle?.cellBackground ?? "",
+			tableStyle?.cellHasBackground ?? "",
+			tableStyle?.valign ?? "",
+			tableStyle?.borderVisible ?? "",
+			tableStyle?.borderStyle ?? "",
+			tableStyle?.borderWidth ?? "",
+			tableStyle?.borderColor ?? "",
+		].join("~");
+	}
+
 	function clampCoord(table, coord) {
 		if (!table || !coord) return null;
 		return {
@@ -408,39 +448,61 @@ export function createTableController(deps) {
 		const selLayer = overlay._selLayer;
 		if (!selLayer) return;
 		if (!isCellMode(item)) {
-			selLayer.replaceChildren();
+			if (selLayer._rangeBox) selLayer._rangeBox.style.display = "none";
+			if (selLayer._primaryBox) selLayer._primaryBox.style.display = "none";
+			if (selLayer.children.length > (selLayer._rangeBox ? 1 : 0) + (selLayer._primaryBox ? 1 : 0)) {
+				selLayer.replaceChildren();
+				selLayer._rangeBox = null;
+				selLayer._primaryBox = null;
+			}
 			return;
 		}
 		const norm = expandRange(table, st.sel);
 		const primaryCoord = st.anchor || { row: norm.startRow, col: norm.startCol };
 		const primaryCell = cellAt(item, primaryCoord.row, primaryCoord.col);
+		const colOffsets = geom ? geom.colOffsets : table.colOffsets;
+		const rowOffsets = geom ? geom.rowOffsets : table.rowOffsets;
 		const totalW = geom ? geom.width : table.width;
 		const totalH = geom ? geom.height : table.height;
+		if (!(totalW > 0) || !(totalH > 0)) return;
 		const toPctX = x => (x / totalW) * 100;
 		const toPctY = y => (y / totalH) * 100;
 		const toPctW = w => (w / totalW) * 100;
 		const toPctH = h => (h / totalH) * 100;
-		const cells = selectedCells(item);
-		const reuse = geom && selLayer.children.length === cells.length;
-		if (!reuse) selLayer.replaceChildren();
-		for (let i = 0; i < cells.length; i++) {
-			const cell = cells[i];
-			const box = reuse ? selLayer.children[i] : document.createElement("div");
-			if (!reuse) {
-				box.className = "edit-table-cell-sel";
-				if (primaryCell ? cell === primaryCell : (cell.row === norm.startRow && cell.col === norm.startCol)) {
-					box.classList.add("is-primary");
-				}
-			}
-			const cx = geom ? geom.colOffsets[cell.col] : cell.x;
-			const cy = geom ? geom.rowOffsets[cell.row] : cell.y;
-			const cw = geom ? geom.colOffsets[cell.col + cell.colSpan] - cx : cell.width;
-			const ch = geom ? geom.rowOffsets[cell.row + cell.rowSpan] - cy : cell.height;
-			box.style.left = `${toPctX(cx)}%`;
-			box.style.top = `${toPctY(cy)}%`;
-			box.style.width = `${toPctW(cw)}%`;
-			box.style.height = `${toPctH(ch)}%`;
-			if (!reuse) selLayer.append(box);
+		const rx = colOffsets[norm.startCol];
+		const ry = rowOffsets[norm.startRow];
+		const rw = colOffsets[norm.endCol + 1] - rx;
+		const rh = rowOffsets[norm.endRow + 1] - ry;
+		const px = primaryCell ? colOffsets[primaryCell.col] : rx;
+		const py = primaryCell ? rowOffsets[primaryCell.row] : ry;
+		const pw = primaryCell ? colOffsets[primaryCell.col + primaryCell.colSpan] - px : rw;
+		const ph = primaryCell ? rowOffsets[primaryCell.row + primaryCell.rowSpan] - py : rh;
+		const sameBox = !primaryCell || (Math.abs(px - rx) < 1e-6 && Math.abs(py - ry) < 1e-6 && Math.abs(pw - rw) < 1e-6 && Math.abs(ph - rh) < 1e-6);
+		let rangeBox = selLayer._rangeBox;
+		let primaryBox = selLayer._primaryBox;
+		if (!rangeBox || rangeBox.parentNode !== selLayer) {
+			selLayer.replaceChildren();
+			rangeBox = document.createElement("div");
+			primaryBox = document.createElement("div");
+			selLayer.append(rangeBox, primaryBox);
+			selLayer._rangeBox = rangeBox;
+			selLayer._primaryBox = primaryBox;
+		}
+		rangeBox.className = sameBox ? "edit-table-cell-sel is-primary" : "edit-table-cell-sel";
+		rangeBox.style.display = "";
+		rangeBox.style.left = `${toPctX(rx)}%`;
+		rangeBox.style.top = `${toPctY(ry)}%`;
+		rangeBox.style.width = `${toPctW(rw)}%`;
+		rangeBox.style.height = `${toPctH(rh)}%`;
+		if (sameBox) {
+			primaryBox.style.display = "none";
+		} else {
+			primaryBox.className = "edit-table-cell-sel is-primary is-anchor-only";
+			primaryBox.style.display = "";
+			primaryBox.style.left = `${toPctX(px)}%`;
+			primaryBox.style.top = `${toPctY(py)}%`;
+			primaryBox.style.width = `${toPctW(pw)}%`;
+			primaryBox.style.height = `${toPctH(ph)}%`;
 		}
 	}
 
@@ -737,6 +799,180 @@ export function createTableController(deps) {
 		const baseRowOffsets = table.rowOffsets;
 		const isColDrag = dragAxis === "col" && dragIndex >= 0;
 		const isRowDrag = dragAxis === "row" && dragIndex >= 0;
+		const lightweight = table.cells.length > LARGE_TABLE_CELL_THRESHOLD;
+		if (lightweight) {
+			const invMatrix = invertMatrix(table.matrix);
+			const rotation = getState().rotation;
+			let mounted = false;
+			let resizedFrame = false;
+			let activeSvg = null;
+			let frameRect = null;
+			let gridPath = null;
+			let activeLine = null;
+			let cachedViewerRect = null;
+			const computeVisibleRange = (colOffsets, rowOffsets) => {
+				const surfRect = item.surface?.getBoundingClientRect();
+				if (!surfRect || !(surfRect.width > 0) || !(surfRect.height > 0)) {
+					return { c0: 0, c1: table.cols - 1, r0: 0, r1: table.rows - 1 };
+				}
+				if (!cachedViewerRect) {
+					const viewer = overlay.closest(".viewer-panel");
+					cachedViewerRect = viewer ? viewer.getBoundingClientRect() : { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+				}
+				const vRect = cachedViewerRect;
+				const pad = 96;
+				const left = vRect.left - pad, right = vRect.right + pad;
+				const top = vRect.top - pad, bottom = vRect.bottom + pad;
+				const toLocal = (cx, cy) => {
+					const pt = pagePoint(cx, cy, surfRect, item.page, rotation);
+					return applyPoint(invMatrix, pt.x, pt.y);
+				};
+				const corners = [
+					toLocal(left, top),
+					toLocal(right, top),
+					toLocal(left, bottom),
+					toLocal(right, bottom),
+				];
+				let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+				for (let i = 0; i < 4; i++) {
+					const pt = corners[i];
+					if (pt.x < minX) minX = pt.x;
+					if (pt.x > maxX) maxX = pt.x;
+					if (pt.y < minY) minY = pt.y;
+					if (pt.y > maxY) maxY = pt.y;
+				}
+				const c0 = Math.max(0, findOffsetIndex(colOffsets, minX) - 1);
+				const c1 = Math.min(table.cols - 1, findOffsetIndex(colOffsets, maxX) + 1);
+				const r0 = Math.max(0, findOffsetIndex(rowOffsets, minY) - 1);
+				const r1 = Math.min(table.rows - 1, findOffsetIndex(rowOffsets, maxY) + 1);
+				return { c0, c1, r0, r1 };
+			};
+			const mountLightweight = () => {
+				if (mounted) return;
+				mounted = true;
+				overlay.classList.add("is-resizing");
+				activeSvg = document.createElementNS(SVG_NAMESPACE, "svg");
+				activeSvg.setAttribute("class", "edit-table-active-guide");
+				activeSvg.setAttribute("preserveAspectRatio", "none");
+				frameRect = document.createElementNS(SVG_NAMESPACE, "rect");
+				frameRect.setAttribute("class", "edit-table-viewport-frame");
+				frameRect.setAttribute("x", "0");
+				frameRect.setAttribute("y", "0");
+				frameRect.style.display = "none";
+				gridPath = document.createElementNS(SVG_NAMESPACE, "path");
+				gridPath.setAttribute("class", "edit-table-viewport-grid");
+				activeLine = document.createElementNS(SVG_NAMESPACE, "line");
+				activeLine.setAttribute("class", "edit-table-active-line");
+				activeLine.setAttribute("vector-effect", "non-scaling-stroke");
+				activeSvg.append(frameRect, gridPath, activeLine);
+				overlay.prepend(activeSvg);
+			};
+			return {
+				update(colWidths, rowHeights, activeGuide) {
+					mountLightweight();
+					const colOffsets = new Array(colWidths.length + 1);
+					colOffsets[0] = 0;
+					for (let i = 0; i < colWidths.length; i++) colOffsets[i + 1] = colOffsets[i] + colWidths[i];
+					const rowOffsets = new Array(rowHeights.length + 1);
+					rowOffsets[0] = 0;
+					for (let i = 0; i < rowHeights.length; i++) rowOffsets[i + 1] = rowOffsets[i] + rowHeights[i];
+					const totalW = colOffsets[colWidths.length];
+					const totalH = rowOffsets[rowHeights.length];
+					const sizeChanged = Math.abs(totalW - table.width) > 1e-6 || Math.abs(totalH - table.height) > 1e-6;
+					if (resizedFrame || sizeChanged) {
+						resizedFrame = sizeChanged;
+						getCanvasEditor().placeTable(item, { x: 0, y: 0, width: totalW, height: totalH });
+					}
+					const viewBox = `0 0 ${totalW} ${totalH}`;
+					if (activeSvg.getAttribute("viewBox") !== viewBox) activeSvg.setAttribute("viewBox", viewBox);
+					if (sizeChanged) {
+						frameRect.style.display = "";
+						frameRect.setAttribute("width", String(totalW));
+						frameRect.setAttribute("height", String(totalH));
+					} else {
+						frameRect.style.display = "none";
+					}
+					const clip = computeVisibleRange(colOffsets, rowOffsets);
+					const visR0 = clip.r0, visR1 = clip.r1, visC0 = clip.c0, visC1 = clip.c1;
+					const segs = [];
+					if (isColDrag) {
+						const y0 = rowOffsets[visR0];
+						const y1 = rowOffsets[visR1 + 1];
+						const xLeft = colOffsets[dragIndex];
+						const xRight = colOffsets[Math.min(table.cols, dragIndex + 2)];
+						segs.push(`M${xLeft} ${y0}V${y1}M${xRight} ${y0}V${y1}`);
+						const endR = Math.min(table.rows, visR1 + 1);
+						const rowStep = Math.max(1, Math.ceil((endR - visR0 + 1) / 48));
+						for (let r = visR0; r <= endR; r += rowStep) {
+							segs.push(`M${xLeft} ${rowOffsets[r]}H${xRight}`);
+						}
+						if ((endR - visR0) % rowStep !== 0) segs.push(`M${xLeft} ${rowOffsets[endR]}H${xRight}`);
+					} else if (isRowDrag) {
+						const x0 = colOffsets[visC0];
+						const x1 = colOffsets[visC1 + 1];
+						const startR = Math.max(dragIndex, visR0);
+						const endR = Math.min(table.rows, visR1 + 1);
+						const rowStep = Math.max(1, Math.ceil((endR - startR + 1) / 48));
+						for (let r = startR; r <= endR; r += rowStep) {
+							segs.push(`M${x0} ${rowOffsets[r]}H${x1}`);
+						}
+						if (endR > startR && (endR - startR) % rowStep !== 0) segs.push(`M${x0} ${rowOffsets[endR]}H${x1}`);
+						if (endR > startR) {
+							const yStart = rowOffsets[startR];
+							const yEnd = rowOffsets[endR];
+							const endC = Math.min(table.cols, visC1 + 1);
+							const colStep = Math.max(1, Math.ceil((endC - visC0 + 1) / 32));
+							for (let c = visC0; c <= endC; c += colStep) {
+								segs.push(`M${colOffsets[c]} ${yStart}V${yEnd}`);
+							}
+							if ((endC - visC0) % colStep !== 0) segs.push(`M${colOffsets[endC]} ${yStart}V${yEnd}`);
+						}
+					}
+					gridPath.setAttribute("d", segs.join(""));
+					if (activeGuide?.axis === "col") {
+						activeLine.style.display = "";
+						activeLine.setAttribute("x1", String(activeGuide.pos));
+						activeLine.setAttribute("y1", String(rowOffsets[visR0]));
+						activeLine.setAttribute("x2", String(activeGuide.pos));
+						activeLine.setAttribute("y2", String(rowOffsets[visR1 + 1]));
+					} else if (activeGuide?.axis === "row") {
+						activeLine.style.display = "";
+						activeLine.setAttribute("x1", String(colOffsets[visC0]));
+						activeLine.setAttribute("y1", String(activeGuide.pos));
+						activeLine.setAttribute("x2", String(colOffsets[visC1 + 1]));
+						activeLine.setAttribute("y2", String(activeGuide.pos));
+					} else {
+						activeLine.style.display = "none";
+					}
+					const colRange = isColDrag ? [dragIndex, dragIndex + 2] : [0, 0];
+					const rowRange = isRowDrag ? [Math.max(dragIndex, visR0), visR1 + 1] : [0, 0];
+					layoutOverlayControls(overlay, colOffsets, colWidths, rowOffsets, rowHeights, totalW, totalH, colRange, rowRange);
+					syncOverlaySelection(overlay, item, { colOffsets, rowOffsets, width: totalW, height: totalH });
+				},
+				hideActiveLine() {
+					if (activeLine) activeLine.style.display = "none";
+					if (gridPath) gridPath.style.display = "none";
+				},
+				cleanupDetached() {
+					if (!mounted) return;
+					mounted = false;
+					overlay.classList.remove("is-resizing");
+					activeSvg?.remove();
+				},
+				restore() {
+					if (!mounted) return;
+					mounted = false;
+					overlay.classList.remove("is-resizing");
+					activeSvg?.remove();
+					if (resizedFrame) {
+						resizedFrame = false;
+						getCanvasEditor().placeTable(item, { x: 0, y: 0, width: table.width, height: table.height });
+					}
+					layoutOverlayControls(overlay, table.colOffsets, table.colWidths, table.rowOffsets, table.rowHeights, table.width, table.height);
+					syncOverlaySelection(overlay, item);
+				},
+			};
+		}
 		let mounted = false;
 		let resizedFrame = false;
 		let prevArtworkVisibility = "";
@@ -2449,6 +2685,7 @@ export function createTableController(deps) {
 	return {
 		activeItem,
 		isCellMode,
+		selectionSignature,
 		currentCellStyle,
 		syncToolbar,
 		syncOverlay,

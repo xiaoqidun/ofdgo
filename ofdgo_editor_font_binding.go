@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1669,6 +1669,7 @@ func (e *Editor) restoreResourceSnapshot(state Editor) {
 	state.saveTarget, state.sourceFile = e.saveTarget, e.sourceFile
 	state.fontRenderer, state.fontSourcesCache = nil, nil
 	state.fontMetrics = make(map[string]FontMetrics)
+	state.resetRichTextCaches()
 	e.cowFreezeAll()
 	e.pageCOW.release()
 	*e = state

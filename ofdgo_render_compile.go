@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
@@ -31,6 +32,24 @@ import (
 
 // sharedSmallImageThreshold 定义无需二次出现即纳入共享Surface缓存的小图像像素字节阈值
 const sharedSmallImageThreshold = 512 << 10
+
+// jpegScaledZigZag 记录JPEG标准ZigZag序号到自然8x8行列索引的映射
+var jpegScaledZigZag = [64]uint8{
+	0, 1, 8, 16, 9, 2, 3, 10,
+	17, 24, 32, 25, 18, 11, 4, 5,
+	12, 19, 26, 33, 40, 48, 41, 34,
+	27, 20, 13, 6, 7, 14, 21, 28,
+	35, 42, 49, 56, 57, 50, 43, 36,
+	29, 22, 15, 23, 30, 37, 44, 51,
+	58, 59, 52, 45, 38, 31, 39, 46,
+	53, 60, 61, 54, 47, 55, 62, 63,
+}
+
+// jpegScaledIDCT4Basis 保存1/2降阶4点精确盒平均IDCT的16位定点基矩阵(M[m][k] * 65536)
+var jpegScaledIDCT4Basis [4][4]int64
+
+// jpegScaledIDCT2Basis 保存1/4降阶2点精确盒平均IDCT的16位定点基矩阵(M[m][k] * 65536)
+var jpegScaledIDCT2Basis [2][2]int64
 
 // OFDCompiler 使用库自有页面语义，字体和几何操作交给当前后端配置
 type OFDCompiler struct{}
@@ -89,6 +108,24 @@ type semanticCompiler struct {
 	gfxNonSRGB                           bool
 	gfxPatterns                          map[gfxPatternSceneKey]*gfxgo.Scene
 	gfxStampStack                        map[stampContentKey]bool
+}
+
+// jpegScaledHuff 保存降阶JPEG解码使用的规范Huffman解码表
+type jpegScaledHuff struct {
+	valid     bool
+	lut       [256]uint16
+	maxCode   [16]int32
+	valOffset [16]int32
+	vals      [256]uint8
+}
+
+// jpegScaledBitReader 提供零分配JPEG熵流位读取与0xFF00字节填充剥离
+type jpegScaledBitReader struct {
+	data []byte
+	pos  int
+	bits uint64
+	nbit int
+	eof  bool
 }
 
 // patternTileBoundsValid 校验底纹平铺起止网格索引是否为有限值且处于安全整数范围，防止整型转换溢出
@@ -584,16 +621,544 @@ func semanticPaintToGfx(paint Paint, shadingMatrix Matrix) (gfxgo.Paint, error) 
 	}
 }
 
-// acquireCompiledImageSurface 为直录gfxgo场景获取图像表面，对无色彩空间转换的原始JPEG与PNG直接解码为Surface并在单页与批导出中池化回收
-// 入参: ctx 取消Context, img 图像, resPath 可选图像资源路径, shared 是否明确跨页共享, pagePrivate 是否页面私有资源, state 录制状态
-// 返回: *gfxgo.Surface 预乘表面, image.Rectangle 像素边界, error 解码或取消错误
-func acquireCompiledImageSurface(ctx context.Context, img image.Image, resPath string, shared, pagePrivate bool, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, error) {
+func init() {
+	const invSqrt2 = math.Sqrt2 / 2
+	for m := range 4 {
+		for k := range 4 {
+			alpha := 1.0
+			if k == 0 {
+				alpha = invSqrt2
+			}
+			v := (alpha * 0.5) * math.Cos(float64(k)*math.Pi/16.0) * math.Cos(float64(2*m+1)*float64(k)*math.Pi/8.0)
+			jpegScaledIDCT4Basis[m][k] = int64(math.Round(v * 65536.0))
+		}
+	}
+	for m := range 2 {
+		jpegScaledIDCT2Basis[m][0] = int64(math.Round((invSqrt2 * 0.5) * 65536.0))
+		sign := 1.0
+		if m == 1 {
+			sign = -1.0
+		}
+		v1 := sign * 0.5 * math.Cos(math.Pi/16.0) * math.Cos(math.Pi/8.0) * invSqrt2
+		jpegScaledIDCT2Basis[m][1] = int64(math.Round(v1 * 65536.0))
+	}
+}
+
+// buildJPEGScaledHuff 构建8位快查表与16位规范Huffman解码表
+// 入参: h 目标表, counts 各长度码字数, vals 符号值表
+// 返回: bool 表是否合法
+func buildJPEGScaledHuff(h *jpegScaledHuff, counts, vals []byte) bool {
+	*h = jpegScaledHuff{}
+	code := int32(0)
+	valIdx := 0
+	for bits := 1; bits <= 16; bits++ {
+		c := int(counts[bits-1])
+		if valIdx+c > len(vals) {
+			return false
+		}
+		if c == 0 {
+			h.maxCode[bits-1] = -1
+		} else {
+			h.valOffset[bits-1] = int32(valIdx) - code
+			for j := range c {
+				sym := vals[valIdx+j]
+				if bits <= 8 {
+					pad := 8 - bits
+					base := int(code) << uint(pad)
+					fill := 1 << uint(pad)
+					entry := uint16(bits)<<8 | uint16(sym)
+					for k := range fill {
+						h.lut[base+k] = entry
+					}
+				}
+				h.vals[valIdx+j] = sym
+				code++
+			}
+			h.maxCode[bits-1] = code - 1
+			valIdx += c
+		}
+		code <<= 1
+	}
+	h.valid = true
+	return true
+}
+
+// clampJPEGByte 将有符号采样值钳位至[0,255]字节范围
+// 入参: v 采样值
+// 返回: uint8 钳位像素值
+func clampJPEGByte(v int32) uint8 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= 255 {
+		return 255
+	}
+	return uint8(v)
+}
+
+// ycbcrScaledToRGB 按ITU-T T.871定点公式将单个YCbCr像素转换为RGB
+// 入参: y 亮度, cb 蓝差, cr 红差
+// 返回: uint8 R, uint8 G, uint8 B
+func ycbcrScaledToRGB(y, cb, cr uint8) (uint8, uint8, uint8) {
+	yy1 := int32(y) * 0x10101
+	cb1 := int32(cb) - 128
+	cr1 := int32(cr) - 128
+	r := yy1 + 91881*cr1
+	if uint32(r)&0xff000000 == 0 {
+		r >>= 16
+	} else {
+		r = ^(r >> 31)
+	}
+	g := yy1 - 22554*cb1 - 46802*cr1
+	if uint32(g)&0xff000000 == 0 {
+		g >>= 16
+	} else {
+		g = ^(g >> 31)
+	}
+	b := yy1 + 116130*cb1
+	if uint32(b)&0xff000000 == 0 {
+		b >>= 16
+	} else {
+		b = ^(b >> 31)
+	}
+	return uint8(r), uint8(g), uint8(b)
+}
+
+// chooseJPEGScaledDenom 根据源尺寸与目标显示像素矩阵选择满足2倍安全超采样的标准DCT降阶倍率(8、4或2)
+// 入参: bounds 源像素边界, pm 像素到目标画布矩阵, filter 滤波模式
+// 返回: int 降阶分母(8、4、2，不降阶返回1)
+func chooseJPEGScaledDenom(bounds image.Rectangle, pm RasterMatrix, filter gfxgo.FilterMode) int {
+	if filter == gfxgo.FilterNearest {
+		return 1
+	}
+	srcW, srcH := bounds.Dx(), bounds.Dy()
+	if srcW < 64 || srcH < 64 || (int64(srcW)*int64(srcH) < 2<<20 && srcW <= 2048 && srcH <= 2048) {
+		return 1
+	}
+	dstW := math.Hypot(pm[0], pm[1]) * float64(srcW)
+	dstH := math.Hypot(pm[2], pm[3]) * float64(srcH)
+	if !finite(dstW) || !finite(dstH) || dstW <= 0 || dstH <= 0 {
+		return 1
+	}
+	scaleX := float64(srcW) / (dstW * 2.0)
+	scaleY := float64(srcH) / (dstH * 2.0)
+	ratio := min(scaleX, scaleY)
+	if ratio >= 8.0 && (srcW+7)/8 >= 1 && (srcH+7)/8 >= 1 {
+		return 8
+	}
+	if ratio >= 4.0 && (srcW+3)/4 >= 1 && (srcH+3)/4 >= 1 {
+		return 4
+	}
+	if ratio >= 2.0 && (srcW+1)/2 >= 1 && (srcH+1)/2 >= 1 {
+		return 2
+	}
+	return 1
+}
+
+// decodeJPEGScaledBlock 解码单个8x8块并仅反量化目标降阶子块(1x1、2x2或4x4)内的有效系数
+// 入参: br 位读取器, dcH DC表, acH AC表, qt 量化表, prevDC 上块DC, blockDim 目标子块边长(1、2或4), dst 输出像素块
+// 返回: int32 新DC值, bool 是否解码成功
+func decodeJPEGScaledBlock(br *jpegScaledBitReader, dcH, acH *jpegScaledHuff, qt *[64]int32, prevDC int32, blockDim int, dst *[16]uint8) (int32, bool) {
+	s, ok := br.decodeHuff(dcH)
+	if !ok || s > 11 {
+		return 0, false
+	}
+	diff, ok := br.readExtend(int(s))
+	if !ok {
+		return 0, false
+	}
+	dc := prevDC + diff
+	var coeff [16]int32
+	coeff[0] = dc * qt[0]
+	hasAC := false
+	for k := 1; k < 64; {
+		rs, ok := br.decodeHuff(acH)
+		if !ok {
+			return 0, false
+		}
+		if rs == 0 {
+			break
+		}
+		run := int(rs >> 4)
+		size := int(rs & 0x0F)
+		if size == 0 {
+			if run == 15 {
+				k += 16
+				continue
+			}
+			break
+		}
+		k += run
+		if k >= 64 || size > 10 {
+			return 0, false
+		}
+		val, ok := br.readExtend(size)
+		if !ok {
+			return 0, false
+		}
+		if blockDim > 1 {
+			nat := jpegScaledZigZag[k]
+			row := int(nat >> 3)
+			col := int(nat & 7)
+			if row < blockDim && col < blockDim {
+				coeff[row*blockDim+col] = val * qt[nat]
+				hasAC = true
+			}
+		}
+		k++
+	}
+	if blockDim == 1 || !hasAC {
+		v := clampJPEGByte(((coeff[0] + 4) >> 3) + 128)
+		for i := range blockDim * blockDim {
+			dst[i] = v
+		}
+		return dc, true
+	}
+	if blockDim == 2 {
+		var tmp [4]int64
+		for r := range 2 {
+			c0, c1 := int64(coeff[r*2]), int64(coeff[r*2+1])
+			tmp[r*2] = c0*jpegScaledIDCT2Basis[0][0] + c1*jpegScaledIDCT2Basis[0][1]
+			tmp[r*2+1] = c0*jpegScaledIDCT2Basis[1][0] + c1*jpegScaledIDCT2Basis[1][1]
+		}
+		for c := range 2 {
+			t0, t1 := tmp[c], tmp[2+c]
+			for r := range 2 {
+				sum := t0*jpegScaledIDCT2Basis[r][0] + t1*jpegScaledIDCT2Basis[r][1]
+				dst[r*2+c] = clampJPEGByte(int32((sum+(1<<31))>>32) + 128)
+			}
+		}
+		return dc, true
+	}
+	var tmp [16]int64
+	for r := range 4 {
+		c0, c1, c2, c3 := int64(coeff[r*4]), int64(coeff[r*4+1]), int64(coeff[r*4+2]), int64(coeff[r*4+3])
+		for col := range 4 {
+			b := &jpegScaledIDCT4Basis[col]
+			tmp[r*4+col] = c0*b[0] + c1*b[1] + c2*b[2] + c3*b[3]
+		}
+	}
+	for col := range 4 {
+		t0, t1, t2, t3 := tmp[col], tmp[4+col], tmp[8+col], tmp[12+col]
+		for r := range 4 {
+			b := &jpegScaledIDCT4Basis[r]
+			sum := t0*b[0] + t1*b[1] + t2*b[2] + t3*b[3]
+			dst[r*4+col] = clampJPEGByte(int32((sum+(1<<31))>>32) + 128)
+		}
+	}
+	return dc, true
+}
+
+// decodeJPEGScaledSurfaceContext 对标准8位Baseline Gray/YCbCr JPEG执行1/2、1/4或1/8标准DCT降阶IDCT解码至Surface，不支持格式返回ok=false交由全量解码回退
+// 入参: ctx 取消上下文, data 原始JPEG字节, denom 降阶分母(2、4或8), pooled 是否分配池化Surface
+// 返回: *gfxgo.Surface 解码表面, bool 是否命中降阶快路径, error 取消错误
+func decodeJPEGScaledSurfaceContext(ctx context.Context, data []byte, denom int, pooled bool) (*gfxgo.Surface, bool, error) {
+	if denom != 2 && denom != 4 && denom != 8 {
+		return nil, false, nil
+	}
+	if len(data) < 20 || data[0] != 0xFF || data[1] != 0xD8 {
+		return nil, false, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+	}
+	type compSpec struct {
+		id    byte
+		h, v  int
+		qtIdx int
+		dcTab int
+		acTab int
+	}
+	var qt [4][64]int32
+	var qtValid [4]bool
+	var dcHuff [4]jpegScaledHuff
+	var acHuff [4]jpegScaledHuff
+	var comps [3]compSpec
+	var width, height, nComp, ri int
+	var hasSOF, hasJFIF, hasAdobe bool
+	var adobeTransform byte
+	pos := 2
+	sosPos := -1
+	for pos < len(data) {
+		for pos < len(data) && data[pos] != 0xFF {
+			pos++
+		}
+		for pos < len(data) && data[pos] == 0xFF {
+			pos++
+		}
+		if pos >= len(data) {
+			return nil, false, nil
+		}
+		marker := data[pos]
+		pos++
+		if marker == 0xD9 || marker == 0x00 || (marker >= 0xD0 && marker <= 0xD7) || marker == 0x01 {
+			continue
+		}
+		if pos+2 > len(data) {
+			return nil, false, nil
+		}
+		segLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+		if segLen < 2 || pos+segLen > len(data) {
+			return nil, false, nil
+		}
+		seg := data[pos+2 : pos+segLen]
+		pos += segLen
+		switch marker {
+		case 0xE0:
+			if len(seg) >= 5 && string(seg[:5]) == "JFIF\x00" {
+				hasJFIF = true
+			}
+		case 0xEE:
+			if len(seg) >= 12 && string(seg[:5]) == "Adobe" {
+				hasAdobe = true
+				adobeTransform = seg[11]
+			}
+		case 0xDB:
+			for p := 0; p < len(seg); {
+				pq := seg[p] >> 4
+				tq := int(seg[p] & 0x0F)
+				p++
+				if pq != 0 || tq >= 4 || p+64 > len(seg) {
+					return nil, false, nil
+				}
+				for i := range 64 {
+					qt[tq][jpegScaledZigZag[i]] = int32(seg[p+i])
+				}
+				qtValid[tq] = true
+				p += 64
+			}
+		case 0xC4:
+			for p := 0; p < len(seg); {
+				tc := seg[p] >> 4
+				th := int(seg[p] & 0x0F)
+				p++
+				if tc > 1 || th >= 4 || p+16 > len(seg) {
+					return nil, false, nil
+				}
+				counts := seg[p : p+16]
+				p += 16
+				total := 0
+				for _, c := range counts {
+					total += int(c)
+				}
+				if total > 256 || p+total > len(seg) {
+					return nil, false, nil
+				}
+				vals := seg[p : p+total]
+				p += total
+				if tc == 0 {
+					if !buildJPEGScaledHuff(&dcHuff[th], counts, vals) {
+						return nil, false, nil
+					}
+				} else if !buildJPEGScaledHuff(&acHuff[th], counts, vals) {
+					return nil, false, nil
+				}
+			}
+		case 0xDD:
+			if len(seg) != 2 {
+				return nil, false, nil
+			}
+			ri = int(binary.BigEndian.Uint16(seg))
+		case 0xC0:
+			if hasSOF || len(seg) < 6 || seg[0] != 8 {
+				return nil, false, nil
+			}
+			height = int(binary.BigEndian.Uint16(seg[1:3]))
+			width = int(binary.BigEndian.Uint16(seg[3:5]))
+			nComp = int(seg[5])
+			if width <= 0 || height <= 0 || (nComp != 1 && nComp != 3) || len(seg) != 6+nComp*3 {
+				return nil, false, nil
+			}
+			for i := range nComp {
+				id := seg[6+i*3]
+				hv := seg[6+i*3+1]
+				tq := int(seg[6+i*3+2])
+				h, v := int(hv>>4), int(hv&0x0F)
+				if h < 1 || h > 2 || v < 1 || v > 2 || tq >= 4 {
+					return nil, false, nil
+				}
+				comps[i] = compSpec{id: id, h: h, v: v, qtIdx: tq}
+			}
+			hasSOF = true
+		case 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF:
+			return nil, false, nil
+		case 0xDA:
+			if !hasSOF || len(seg) != 1+nComp*2+3 || int(seg[0]) != nComp {
+				return nil, false, nil
+			}
+			if seg[1+nComp*2] != 0 || seg[1+nComp*2+1] != 63 || seg[1+nComp*2+2] != 0 {
+				return nil, false, nil
+			}
+			for i := range nComp {
+				id := seg[1+i*2]
+				tdta := seg[1+i*2+1]
+				if comps[i].id != id {
+					return nil, false, nil
+				}
+				td, ta := int(tdta>>4), int(tdta&0x0F)
+				if td >= 4 || ta >= 4 {
+					return nil, false, nil
+				}
+				comps[i].dcTab = td
+				comps[i].acTab = ta
+			}
+			sosPos = pos
+		}
+		if sosPos >= 0 {
+			break
+		}
+	}
+	if !hasSOF || sosPos < 0 {
+		return nil, false, nil
+	}
+	if nComp == 3 {
+		if hasAdobe && adobeTransform == 0 {
+			return nil, false, nil
+		}
+		if !hasJFIF && !hasAdobe && comps[0].id == 'R' && comps[1].id == 'G' && comps[2].id == 'B' {
+			return nil, false, nil
+		}
+		if comps[1].h != 1 || comps[1].v != 1 || comps[2].h != 1 || comps[2].v != 1 {
+			return nil, false, nil
+		}
+	} else if comps[0].h != 1 || comps[0].v != 1 {
+		return nil, false, nil
+	}
+	for i := range nComp {
+		if !qtValid[comps[i].qtIdx] || !dcHuff[comps[i].dcTab].valid || !acHuff[comps[i].acTab].valid {
+			return nil, false, nil
+		}
+	}
+	blockDim := 8 / denom
+	outW := (width + denom - 1) / denom
+	outH := (height + denom - 1) / denom
+	if outW <= 0 || outH <= 0 {
+		return nil, false, nil
+	}
+	var surf *gfxgo.Surface
+	var sErr error
+	if pooled {
+		surf, sErr = gfxgo.AcquireSurface(outW, outH, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
+	} else {
+		surf, sErr = gfxgo.NewSurface(outW, outH, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
+	}
+	if sErr != nil || surf == nil {
+		return nil, false, nil
+	}
+	releaseOnFail := func() {
+		if pooled {
+			surf.Release()
+		}
+	}
+	h0, v0 := comps[0].h, comps[0].v
+	mcuCols := (width + h0*8 - 1) / (h0 * 8)
+	mcuRows := (height + v0*8 - 1) / (v0 * 8)
+	br := jpegScaledBitReader{data: data, pos: sosPos}
+	var prevDC [3]int32
+	var yBlks [4][16]uint8
+	var cbBlk, crBlk [16]uint8
+	mcuCount := 0
+	rstExpected := byte(0)
+	hasCancel := ctx != nil && ctx.Done() != nil
+	for my := range mcuRows {
+		if hasCancel && (my&15) == 0 {
+			if err := ctx.Err(); err != nil {
+				releaseOnFail()
+				return nil, false, err
+			}
+		}
+		for mx := range mcuCols {
+			if ri > 0 && mcuCount > 0 && mcuCount%ri == 0 {
+				if !br.syncRST(rstExpected) {
+					releaseOnFail()
+					return nil, false, nil
+				}
+				rstExpected = (rstExpected + 1) & 7
+				prevDC = [3]int32{}
+			}
+			mcuCount++
+			bi := 0
+			for range v0 {
+				for range h0 {
+					dc, ok := decodeJPEGScaledBlock(&br, &dcHuff[comps[0].dcTab], &acHuff[comps[0].acTab], &qt[comps[0].qtIdx], prevDC[0], blockDim, &yBlks[bi])
+					if !ok {
+						releaseOnFail()
+						return nil, false, nil
+					}
+					prevDC[0] = dc
+					bi++
+				}
+			}
+			if nComp == 1 {
+				baseY := my * blockDim
+				baseX := mx * blockDim
+				maxY := min(blockDim, outH-baseY)
+				maxX := min(blockDim, outW-baseX)
+				for dy := range maxY {
+					row := surf.Data[(baseY+dy)*surf.Stride+baseX*4:]
+					src := yBlks[0][dy*blockDim:]
+					for dx := range maxX {
+						v := src[dx]
+						o := dx * 4
+						row[o], row[o+1], row[o+2], row[o+3] = v, v, v, 255
+					}
+				}
+				continue
+			}
+			dcCb, ok := decodeJPEGScaledBlock(&br, &dcHuff[comps[1].dcTab], &acHuff[comps[1].acTab], &qt[comps[1].qtIdx], prevDC[1], blockDim, &cbBlk)
+			if !ok {
+				releaseOnFail()
+				return nil, false, nil
+			}
+			prevDC[1] = dcCb
+			dcCr, ok := decodeJPEGScaledBlock(&br, &dcHuff[comps[2].dcTab], &acHuff[comps[2].acTab], &qt[comps[2].qtIdx], prevDC[2], blockDim, &crBlk)
+			if !ok {
+				releaseOnFail()
+				return nil, false, nil
+			}
+			prevDC[2] = dcCr
+			mcuOutW := h0 * blockDim
+			mcuOutH := v0 * blockDim
+			baseY := my * mcuOutH
+			baseX := mx * mcuOutW
+			maxY := min(mcuOutH, outH-baseY)
+			maxX := min(mcuOutW, outW-baseX)
+			shiftX := h0 - 1
+			shiftY := v0 - 1
+			for dy := range maxY {
+				row := surf.Data[(baseY+dy)*surf.Stride+baseX*4:]
+				bv := dy / blockDim
+				ly := dy - bv*blockDim
+				cy := dy >> uint(shiftY)
+				cRowOff := cy * blockDim
+				for dx := range maxX {
+					bh := dx / blockDim
+					lx := dx - bh*blockDim
+					cx := dx >> uint(shiftX)
+					yv := yBlks[bv*h0+bh][ly*blockDim+lx]
+					r, g, b := ycbcrScaledToRGB(yv, cbBlk[cRowOff+cx], crBlk[cRowOff+cx])
+					o := dx * 4
+					row[o], row[o+1], row[o+2], row[o+3] = r, g, b, 255
+				}
+			}
+		}
+	}
+	return surf, true, nil
+}
+
+// acquireCompiledImageSurfaceForDisplay 为直录gfxgo场景获取图像表面，对大图缩小显示的原始Baseline JPEG按目标倍率启用标准DCT 1/2/1/4/1/8降阶IDCT
+// 入参: ctx 取消Context, img 图像, resPath 可选图像资源路径, shared 是否明确跨页共享, pagePrivate 是否页面私有资源, state 录制状态, pm 目标显示像素矩阵, filter 滤波模式
+// 返回: *gfxgo.Surface 预乘表面, image.Rectangle 像素边界, float64 横向降阶补偿比例, float64 纵向降阶补偿比例, error 解码或取消错误
+func acquireCompiledImageSurfaceForDisplay(ctx context.Context, img image.Image, resPath string, shared, pagePrivate bool, state *gfxRecordState, pm RasterMatrix, filter gfxgo.FilterMode) (*gfxgo.Surface, image.Rectangle, float64, float64, error) {
 	rawKey := unwrapEncodedImage(img)
 	encoded, ok := rawKey.(*baseimage.EncodedImage)
 	isJPEG := ok && encoded.MIME() == "image/jpeg" && !encoded.NeedsColorTransform()
 	isPNG := ok && encoded.MIME() == "image/png" && !encoded.NeedsColorTransform()
 	if !isJPEG && !isPNG {
-		return acquireImageSurface(ctx, img, resPath, shared, pagePrivate, state)
+		surf, bounds, err := acquireImageSurface(ctx, img, resPath, shared, pagePrivate, state)
+		return surf, bounds, 1, 1, err
 	}
 	if state.pageSurfaces != nil {
 		if cached, hit := state.pageSurfaces[rawKey]; hit {
@@ -601,7 +1166,7 @@ func acquireCompiledImageSurface(ctx context.Context, img image.Image, resPath s
 			if bounds.Dx() != cached.Width || bounds.Dy() != cached.Height {
 				bounds = image.Rect(bounds.Min.X, bounds.Min.Y, bounds.Min.X+cached.Width, bounds.Min.Y+cached.Height)
 			}
-			return cached, bounds, nil
+			return cached, bounds, 1, 1, nil
 		}
 	}
 	bounds := img.Bounds()
@@ -612,6 +1177,21 @@ func acquireCompiledImageSurface(ctx context.Context, img image.Image, resPath s
 		useSharedCache = canCache && (shared || state.surfaceCache.markAndCheckShared(resPath))
 	} else {
 		useSharedCache = canCache && (shared || (!pagePrivate && pxBytes < sharedSmallImageThreshold) || state.surfaceCache.markAndCheckShared(resPath))
+	}
+	if isJPEG && !useSharedCache && (bounds.Min.X == 0 && bounds.Min.Y == 0) {
+		if denom := chooseJPEGScaledDenom(bounds, pm, filter); denom > 1 {
+			pooled := state.transient
+			if scaled, hit, sErr := decodeJPEGScaledSurfaceContext(ctx, encoded.Bytes(), denom, pooled); sErr != nil {
+				return nil, image.Rectangle{}, 1, 1, sErr
+			} else if hit && scaled != nil {
+				if pooled {
+					state.pooledSurfaces = append(state.pooledSurfaces, scaled)
+				}
+				sx := float64(bounds.Dx()) / float64(scaled.Width)
+				sy := float64(bounds.Dy()) / float64(scaled.Height)
+				return scaled, image.Rect(0, 0, scaled.Width, scaled.Height), sx, sy, nil
+			}
+		}
 	}
 	opts := gfxgo.JPEGDecodeOptions{Workers: renderJPEGWorkers(ctx)}
 	decodeDirect := func(pooled bool) (*gfxgo.Surface, error) {
@@ -642,7 +1222,7 @@ func acquireCompiledImageSurface(ctx context.Context, img image.Image, resPath s
 		surf, err = decodeDirect(false)
 	}
 	if err != nil {
-		return nil, image.Rectangle{}, err
+		return nil, image.Rectangle{}, 1, 1, err
 	}
 	if bounds.Dx() != surf.Width || bounds.Dy() != surf.Height {
 		bounds = image.Rect(bounds.Min.X, bounds.Min.Y, bounds.Min.X+surf.Width, bounds.Min.Y+surf.Height)
@@ -651,7 +1231,120 @@ func acquireCompiledImageSurface(ctx context.Context, img image.Image, resPath s
 		state.pageSurfaces = make(map[image.Image]*gfxgo.Surface)
 	}
 	state.pageSurfaces[rawKey] = surf
-	return surf, bounds, nil
+	return surf, bounds, 1, 1, nil
+}
+
+// acquireCompiledImageSurface 为直录gfxgo场景获取图像表面，对无色彩空间转换的原始JPEG与PNG直接解码为Surface并在单页与批导出中池化回收
+// 入参: ctx 取消Context, img 图像, resPath 可选图像资源路径, shared 是否明确跨页共享, pagePrivate 是否页面私有资源, state 录制状态
+// 返回: *gfxgo.Surface 预乘表面, image.Rectangle 像素边界, error 解码或取消错误
+func acquireCompiledImageSurface(ctx context.Context, img image.Image, resPath string, shared, pagePrivate bool, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, error) {
+	surf, bounds, _, _, err := acquireCompiledImageSurfaceForDisplay(ctx, img, resPath, shared, pagePrivate, state, RasterMatrix{}, gfxgo.FilterNearest)
+	return surf, bounds, err
+}
+
+// refill 将位缓冲补充至至少24位，遇到非填充标记停止前移
+func (r *jpegScaledBitReader) refill() {
+	for r.nbit <= 56 && !r.eof {
+		if r.pos >= len(r.data) {
+			r.eof = true
+			return
+		}
+		b := r.data[r.pos]
+		if b == 0xFF {
+			if r.pos+1 >= len(r.data) {
+				r.eof = true
+				return
+			}
+			next := r.data[r.pos+1]
+			if next == 0x00 {
+				r.pos += 2
+				r.bits = (r.bits << 8) | 0xFF
+				r.nbit += 8
+				continue
+			}
+			r.eof = true
+			return
+		}
+		r.pos++
+		r.bits = (r.bits << 8) | uint64(b)
+		r.nbit += 8
+	}
+}
+
+// decodeHuff 从位流解码单个Huffman符号
+// 入参: h Huffman表
+// 返回: byte 符号值, bool 是否解码成功
+func (r *jpegScaledBitReader) decodeHuff(h *jpegScaledHuff) (byte, bool) {
+	if r.nbit < 16 && !r.eof {
+		r.refill()
+	}
+	if r.nbit >= 8 {
+		peek := (r.bits >> uint(r.nbit-8)) & 0xFF
+		if entry := h.lut[peek]; entry != 0 {
+			r.nbit -= int(entry >> 8)
+			return byte(entry), true
+		}
+	}
+	code := int32(0)
+	for length := 1; length <= 16; length++ {
+		if r.nbit == 0 {
+			r.refill()
+			if r.nbit == 0 {
+				return 0, false
+			}
+		}
+		r.nbit--
+		code = (code << 1) | int32((r.bits>>uint(r.nbit))&1)
+		if code <= h.maxCode[length-1] {
+			idx := code + h.valOffset[length-1]
+			if idx < 0 || idx >= 256 {
+				return 0, false
+			}
+			return h.vals[idx], true
+		}
+	}
+	return 0, false
+}
+
+// readExtend 读取n位无符号值并按ITU-T T.81表F.12扩展为有符号差分或AC幅值
+// 入参: n 位数
+// 返回: int32 有符号数值, bool 是否读取成功
+func (r *jpegScaledBitReader) readExtend(n int) (int32, bool) {
+	if n == 0 {
+		return 0, true
+	}
+	if r.nbit < n {
+		r.refill()
+		if r.nbit < n {
+			return 0, false
+		}
+	}
+	r.nbit -= n
+	v := int32((r.bits >> uint(r.nbit)) & ((uint64(1) << uint(n)) - 1))
+	if v < (int32(1) << uint(n-1)) {
+		v -= (int32(1) << uint(n)) - 1
+	}
+	return v, true
+}
+
+// syncRST 跳过填充位并对齐至预期RSTm复位标记
+// 入参: expected 期望RST编号(0..7)
+// 返回: bool 是否对齐成功
+func (r *jpegScaledBitReader) syncRST(expected byte) bool {
+	r.bits = 0
+	r.nbit = 0
+	r.eof = false
+	for r.pos < len(r.data) && r.data[r.pos] != 0xFF {
+		r.pos++
+	}
+	for r.pos < len(r.data) && r.data[r.pos] == 0xFF {
+		r.pos++
+	}
+	if r.pos >= len(r.data) || r.data[r.pos] != 0xD0+expected {
+		return false
+	}
+	r.pos++
+	return true
 }
 
 // Name 返回页面编译器标识
@@ -2401,7 +3094,7 @@ imageBorder:
 	return nil
 }
 
-// fillPatternGfxShared 在直录底纹前后对接跨页共享底纹子场景缓存，仅缓存不含页面局部资源依赖的只读子场景
+// fillPatternGfxShared 在直录底纹前后以单飞并发去重对接跨页共享底纹子场景缓存，仅缓存不含页面局部资源依赖的只读子场景
 // 入参: path 页面路径, evenOdd 是否奇偶填充规则, clip 可选页面裁剪, pattern 底纹画刷, object 对象原点矩阵
 // 返回: error 编译或取消错误
 func (c *semanticCompiler) fillPatternGfxShared(path GeometryPath, evenOdd bool, clip *GeometryPath, pattern *PatternPaint, object Matrix) error {
@@ -2441,26 +3134,61 @@ func (c *semanticCompiler) fillPatternGfxShared(path GeometryPath, evenOdd bool,
 		renderingStamp: c.renderer.renderingStamp,
 	}
 	sharedCache := c.renderer.gfxSharedPatterns()
-	_, inPage := c.gfxPatterns[sceneKey]
-	fromShared := false
-	if !inPage {
-		if cached, ok := sharedCache.get(sharedKey); ok && cached != nil {
-			if c.gfxPatterns == nil {
-				c.gfxPatterns = make(map[gfxPatternSceneKey]*gfxgo.Scene)
+	if _, inPage := c.gfxPatterns[sceneKey]; !inPage {
+		cols, rows := 1, 1
+		switch pattern.ReflectMethod {
+		case "Column":
+			cols = 2
+		case "Row":
+			rows = 2
+		case "RowAndColumn":
+			cols, rows = 2, 2
+		}
+		reflected := cols > 1 || rows > 1
+		canNative := patternCellNativeSafe(c.renderer, pattern, matrix)
+		if canNative && reflected && (pattern.Width > xstep+1e-9 || pattern.Height > ystep+1e-9) {
+			canNative = false
+		}
+		if canNative && !reflected && pattern.Width > xstep+1e-9 && pattern.Height > ystep+1e-9 {
+			canNative = false
+		}
+		if canNative && !reflected && (pattern.Width > 7*xstep || pattern.Height > 7*ystep) {
+			canNative = false
+		}
+		if canNative {
+			var tileW, tileH float64
+			if reflected {
+				tileW, tileH = float64(cols)*xstep, float64(rows)*ystep
+			} else {
+				tileW, tileH = min(pattern.Width, xstep), min(pattern.Height, ystep)
 			}
-			c.gfxPatterns[sceneKey] = cached
-			fromShared = true
+			devScaleX := max(math.Hypot(matrix.a, matrix.b)*c.gfxScale, 1)
+			devScaleY := max(math.Hypot(matrix.c, matrix.d)*c.gfxScale, 1)
+			if tileW*devScaleX <= 2048 && tileH*devScaleY <= 2048 {
+				ctx := c.renderer.pageContext
+				if ctx == nil {
+					ctx = context.Background()
+				}
+				scene, loadErr := sharedCache.load(ctx, sharedKey, func() (*gfxgo.Scene, int, error) {
+					built, bErr := c.buildNativePatternScene(ctx, pattern, xstep, ystep, cols, rows, tileScale)
+					if bErr != nil {
+						return nil, 0, bErr
+					}
+					return built, estimateGfxPatternSceneCost(c.renderer, pattern, built, tileScale), nil
+				})
+				if loadErr != nil {
+					return loadErr
+				}
+				if scene != nil {
+					if c.gfxPatterns == nil {
+						c.gfxPatterns = make(map[gfxPatternSceneKey]*gfxgo.Scene)
+					}
+					c.gfxPatterns[sceneKey] = scene
+				}
+			}
 		}
 	}
-	if err := c.fillPatternGfx(path, evenOdd, clip, pattern, object); err != nil {
-		return err
-	}
-	if !inPage && !fromShared {
-		if built, ok := c.gfxPatterns[sceneKey]; ok && built != nil {
-			sharedCache.put(sharedKey, built, estimateGfxPatternSceneCost(c.renderer, pattern, built, tileScale))
-		}
-	}
-	return nil
+	return c.fillPatternGfx(path, evenOdd, clip, pattern, object)
 }
 
 // addImageWithLocality 保留图像资源与跨页复用标记，指导光栅层在池化临时解码与共享Surface缓存间分流
@@ -2494,7 +3222,17 @@ func (c *semanticCompiler) addImageWithLocality(img image.Image, resPath string,
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		surf, bounds, err := acquireCompiledImageSurface(ctx, img, resPath, shared, pagePrivate, c.gfxState)
+		pm := RasterMatrix(matrix.Values())
+		for i := range pm {
+			pm[i] *= c.gfxScale
+		}
+		pm[5] += float64(c.gfxPixelH) - c.gfxPageH*c.gfxScale
+		initBounds := img.Bounds()
+		filter := gfxgo.FilterAuto
+		if baseimage.UseNearestNeighbor(initBounds, [6]float64(pm), interpolate) {
+			filter = gfxgo.FilterNearest
+		}
+		surf, bounds, scaleX, scaleY, err := acquireCompiledImageSurfaceForDisplay(ctx, img, resPath, shared, pagePrivate, c.gfxState, pm, filter)
 		if err != nil {
 			return err
 		}
@@ -2508,16 +3246,17 @@ func (c *semanticCompiler) addImageWithLocality(img image.Image, resPath string,
 				return nil
 			}
 		}
-		pm := RasterMatrix(matrix.Values())
-		for i := range pm {
-			pm[i] *= c.gfxScale
-		}
-		pm[5] += float64(c.gfxPixelH) - c.gfxPageH*c.gfxScale
-		filter := gfxgo.FilterAuto
 		if baseimage.UseNearestNeighbor(bounds, [6]float64(pm), interpolate) {
 			filter = gfxgo.FilterNearest
 		}
 		m := c.gfxPxScale.Mul(gfxgo.Affine(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f))
+		if scaleX != 1 || scaleY != 1 {
+			m = m.Mul(gfxgo.Scale(scaleX, scaleY))
+			pm[0] *= scaleX
+			pm[1] *= scaleX
+			pm[2] *= scaleY
+			pm[3] *= scaleY
+		}
 		if bounds.Min.X != 0 || bounds.Min.Y != 0 {
 			m = m.Mul(gfxgo.Translate(float64(bounds.Min.X), float64(bounds.Min.Y)))
 		}

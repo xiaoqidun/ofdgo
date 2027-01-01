@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -287,6 +287,18 @@ type svgTagAttr struct {
 	name  string
 	val   string
 	quote byte
+}
+
+// svgTextWriter 抽象支持字符串和单字节写入的流式输出目标
+type svgTextWriter interface {
+	WriteString(string) (int, error)
+	WriteByte(byte) error
+}
+
+// svgErrWriter 封装bufio.Writer并记录首次写入错误以支持流式SVG改写
+type svgErrWriter struct {
+	out *bufio.Writer
+	err *error
 }
 
 // PlanPrint 仅根据源页面区域和选项计算打印布局，不读取文档或调用设备
@@ -734,11 +746,11 @@ func stripSVGOuterTag(raw string) string {
 }
 
 // walkSVGFragment 顺序扫描SVG片段，将非元素内容透传至out并对开始或自闭合元素标签调用回调
-// 入参: fragment SVG内部片段, out 非元素片段输出缓冲(可为nil), onTag 元素标签回调
-func walkSVGFragment(fragment string, out *strings.Builder, onTag func(string)) {
+// 入参: fragment SVG内部片段, out 非元素片段输出目标(可为nil), onTag 元素标签回调
+func walkSVGFragment(fragment string, out svgTextWriter, onTag func(string)) {
 	writeRaw := func(s string) {
 		if out != nil {
-			out.WriteString(s)
+			_, _ = out.WriteString(s)
 		}
 	}
 	pos := 0
@@ -791,16 +803,18 @@ func walkSVGFragment(fragment string, out *strings.Builder, onTag func(string)) 
 	}
 }
 
-// namespaceSVGFragment 仅在SVG标签属性内部重写局部标识与共享图片引用，绝不篡改标签外正文文本
-// 入参: fragment SVG内部片段, prefix 唯一前缀, imageURLs 共享图片DataURL映射, sharedImages 顶层复用图片标识映射
-// 返回: string 重写后的SVG片段
-func namespaceSVGFragment(fragment, prefix string, imageURLs map[string]string, sharedImages map[printSharedImageKey]string) string {
-	var b strings.Builder
-	b.Grow(len(fragment) + len(fragment)/8)
-	walkSVGFragment(fragment, &b, func(tag string) {
-		rewriteSVGTag(&b, tag, prefix, imageURLs, sharedImages)
+// writeNamespacedSVGFragment 流式重写SVG标签属性中的局部标识与共享图片引用并直接写入输出流
+// 入参: out 缓冲输出流, fragment SVG内部片段, prefix 唯一前缀, imageURLs 共享图片DataURL映射, sharedImages 顶层复用图片标识映射
+// 返回: error 写入错误
+func writeNamespacedSVGFragment(out *bufio.Writer, fragment, prefix string, imageURLs map[string]string, sharedImages map[printSharedImageKey]string) error {
+	var firstErr error
+	w := &svgErrWriter{out: out, err: &firstErr}
+	walkSVGFragment(fragment, w, func(tag string) {
+		if firstErr == nil {
+			rewriteSVGTag(w, tag, prefix, imageURLs, sharedImages)
+		}
 	})
-	return b.String()
+	return firstErr
 }
 
 // collectSVGImageKeys 收集单页SVG片段中可复用的自闭合图片标签键
@@ -911,29 +925,29 @@ func findSVGTagEnd(s string) int {
 }
 
 // rewriteSVGTag 扫描单个XML元素标签并重写id、href、xlink:href与url(#...)属性引用
-// 入参: out 输出缓冲, tag 单个完整XML元素标签, prefix 唯一前缀, imageURLs 共享图片DataURL映射, sharedImages 顶层复用图片标识映射
-func rewriteSVGTag(out *strings.Builder, tag, prefix string, imageURLs map[string]string, sharedImages map[printSharedImageKey]string) {
+// 入参: out 输出目标, tag 单个完整XML元素标签, prefix 唯一前缀, imageURLs 共享图片DataURL映射, sharedImages 顶层复用图片标识映射
+func rewriteSVGTag(out svgTextWriter, tag, prefix string, imageURLs map[string]string, sharedImages map[printSharedImageKey]string) {
 	if len(sharedImages) != 0 {
 		if key, attrs, ok := parseSharedSVGImageTag(tag, nil); ok {
 			if sharedID, exists := sharedImages[key]; exists {
-				out.WriteString("<use")
+				_, _ = out.WriteString("<use")
 				for _, attr := range attrs {
 					if attr.name == "width" || attr.name == "height" || attr.name == "href" || attr.name == "xlink:href" {
 						continue
 					}
 					val := rewriteSVGAttrValue(attr.name, attr.val, prefix, nil)
-					out.WriteByte(' ')
-					out.WriteString(attr.name)
-					out.WriteByte('=')
-					out.WriteByte(attr.quote)
-					out.WriteString(val)
-					out.WriteByte(attr.quote)
+					_ = out.WriteByte(' ')
+					_, _ = out.WriteString(attr.name)
+					_ = out.WriteByte('=')
+					_ = out.WriteByte(attr.quote)
+					_, _ = out.WriteString(val)
+					_ = out.WriteByte(attr.quote)
 				}
-				out.WriteString(` href="#`)
-				out.WriteString(sharedID)
-				out.WriteString(`" xlink:href="#`)
-				out.WriteString(sharedID)
-				out.WriteString(`"/>`)
+				_, _ = out.WriteString(` href="#`)
+				_, _ = out.WriteString(sharedID)
+				_, _ = out.WriteString(`" xlink:href="#`)
+				_, _ = out.WriteString(sharedID)
+				_, _ = out.WriteString(`"/>`)
 				return
 			}
 		}
@@ -942,15 +956,15 @@ func rewriteSVGTag(out *strings.Builder, tag, prefix string, imageURLs map[strin
 	for i < len(tag) && !isSVGAttrSpace(tag[i]) && tag[i] != '/' && tag[i] != '>' {
 		i++
 	}
-	out.WriteString(tag[:i])
+	_, _ = out.WriteString(tag[:i])
 	for i < len(tag) {
 		wsStart := i
 		for i < len(tag) && isSVGAttrSpace(tag[i]) {
 			i++
 		}
-		out.WriteString(tag[wsStart:i])
+		_, _ = out.WriteString(tag[wsStart:i])
 		if i >= len(tag) || tag[i] == '>' || tag[i] == '/' {
-			out.WriteString(tag[i:])
+			_, _ = out.WriteString(tag[i:])
 			return
 		}
 		nameStart := i
@@ -958,27 +972,27 @@ func rewriteSVGTag(out *strings.Builder, tag, prefix string, imageURLs map[strin
 			i++
 		}
 		if i == nameStart {
-			out.WriteByte(tag[i])
+			_ = out.WriteByte(tag[i])
 			i++
 			continue
 		}
 		name := tag[nameStart:i]
-		out.WriteString(name)
+		_, _ = out.WriteString(name)
 		wsEq := i
 		for i < len(tag) && isSVGAttrSpace(tag[i]) {
 			i++
 		}
-		out.WriteString(tag[wsEq:i])
+		_, _ = out.WriteString(tag[wsEq:i])
 		if i >= len(tag) || tag[i] != '=' {
 			continue
 		}
-		out.WriteByte('=')
+		_ = out.WriteByte('=')
 		i++
 		wsVal := i
 		for i < len(tag) && isSVGAttrSpace(tag[i]) {
 			i++
 		}
-		out.WriteString(tag[wsVal:i])
+		_, _ = out.WriteString(tag[wsVal:i])
 		if i >= len(tag) {
 			return
 		}
@@ -987,14 +1001,14 @@ func rewriteSVGTag(out *strings.Builder, tag, prefix string, imageURLs map[strin
 			valStart := i + 1
 			relEnd := strings.IndexByte(tag[valStart:], quote)
 			if relEnd < 0 {
-				out.WriteString(tag[i:])
+				_, _ = out.WriteString(tag[i:])
 				return
 			}
 			val := tag[valStart : valStart+relEnd]
 			val = rewriteSVGAttrValue(name, val, prefix, imageURLs)
-			out.WriteByte(quote)
-			out.WriteString(val)
-			out.WriteByte(quote)
+			_ = out.WriteByte(quote)
+			_, _ = out.WriteString(val)
+			_ = out.WriteByte(quote)
 			i = valStart + relEnd + 1
 			continue
 		}
@@ -1002,7 +1016,7 @@ func rewriteSVGTag(out *strings.Builder, tag, prefix string, imageURLs map[strin
 		for i < len(tag) && !isSVGAttrSpace(tag[i]) && tag[i] != '/' && tag[i] != '>' {
 			i++
 		}
-		out.WriteString(tag[rawStart:i])
+		_, _ = out.WriteString(tag[rawStart:i])
 	}
 }
 
@@ -1036,6 +1050,34 @@ func rewriteSVGAttrValue(name, val, prefix string, imageURLs map[string]string) 
 // 返回: bool 是否为空白字符
 func isSVGAttrSpace(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+}
+
+// WriteString 向底层缓冲写入字符串并在已出错时短路
+// 入参: s 待写字符串
+// 返回: int 写入字节数, error 写入错误
+func (w *svgErrWriter) WriteString(s string) (int, error) {
+	if *w.err != nil {
+		return 0, *w.err
+	}
+	n, err := w.out.WriteString(s)
+	if err != nil {
+		*w.err = err
+	}
+	return n, err
+}
+
+// WriteByte 向底层缓冲写入单字节并在已出错时短路
+// 入参: b 待写字节
+// 返回: error 写入错误
+func (w *svgErrWriter) WriteByte(b byte) error {
+	if *w.err != nil {
+		return *w.err
+	}
+	if err := w.out.WriteByte(b); err != nil {
+		*w.err = err
+		return err
+	}
+	return nil
 }
 
 // Layout 返回可供第三方预览和检查的独立布局副本
@@ -1160,6 +1202,155 @@ func (p *PrintDocument) acquireWorker(ctx context.Context) (*Renderer, func(bool
 		p.stateMu.RUnlock()
 	}
 	return worker, release, nil
+}
+
+// acquireWorkerLocked 在调用方已持stateMu读锁时借用或派生额外渲染器，避免嵌套RLock死锁
+// 入参: ctx 输出Context
+// 返回: *Renderer 独立渲染器, func(bool) 归还回调, error 派生或取消错误
+func (p *PrintDocument) acquireWorkerLocked(ctx context.Context) (*Renderer, func(bool), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	var worker *Renderer
+	p.poolMu.Lock()
+	if n := len(p.pool); n > 0 {
+		worker = p.pool[n-1]
+		p.pool[n-1] = nil
+		p.pool = p.pool[:n-1]
+	}
+	p.poolMu.Unlock()
+	if worker == nil {
+		p.forkMu.Lock()
+		var err error
+		worker, err = p.renderer.Fork(ctx)
+		p.forkMu.Unlock()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	released := false
+	release := func(reusable bool) {
+		if released {
+			return
+		}
+		released = true
+		worker.pageContext = nil
+		if reusable && ctx.Err() == nil {
+			p.poolMu.Lock()
+			if len(p.pool) < p.maxPool {
+				p.pool = append(p.pool, worker)
+				worker = nil
+			}
+			p.poolMu.Unlock()
+		}
+		if worker != nil {
+			_ = worker.Close()
+		}
+	}
+	return worker, release, nil
+}
+
+// renderPrintImagesOrdered 激活并发渲染池执行有界有序滑窗光栅预渲染，调用方须在结束时调用cleanup
+// 入参: ctx 输出Context, primary 调用方已持有的主渲染器, dpi 目标DPI, count 总纸面数
+// 返回: func(int) (image.Image, error) 按序获取纸面图像回调, func() 资源回收函数
+func (p *PrintDocument) renderPrintImagesOrdered(ctx context.Context, primary *Renderer, dpi float64, count int) (func(int) (image.Image, error), func()) {
+	workers := min(p.maxPool, count)
+	if rt := primary.runtime(); rt != nil && rt.options.Parallelism > 0 && rt.options.Parallelism < workers {
+		workers = rt.options.Parallelism
+	}
+	if count < 2 || workers <= 1 {
+		return func(i int) (image.Image, error) {
+			return p.renderPrintImageWith(ctx, primary, i, dpi)
+		}, func() {}
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	extra := make([]*Renderer, 0, workers-1)
+	releases := make([]func(bool), 0, workers-1)
+	for range workers - 1 {
+		w, rel, err := p.acquireWorkerLocked(workCtx)
+		if err != nil {
+			break
+		}
+		extra = append(extra, w)
+		releases = append(releases, rel)
+	}
+	if len(extra) == 0 {
+		cancel()
+		return func(i int) (image.Image, error) {
+			return p.renderPrintImageWith(ctx, primary, i, dpi)
+		}, func() {}
+	}
+	allWorkers := make([]*Renderer, 0, 1+len(extra))
+	allWorkers = append(allWorkers, primary)
+	allWorkers = append(allWorkers, extra...)
+	type rasterSlot struct {
+		img image.Image
+		err error
+	}
+	window := min(len(allWorkers), 8)
+	slots := make([]chan rasterSlot, count)
+	for i := range slots {
+		slots[i] = make(chan rasterSlot, 1)
+	}
+	jobs := make(chan int, window)
+	var wg sync.WaitGroup
+	wg.Add(len(allWorkers))
+	for _, w := range allWorkers {
+		worker := w
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if workCtx.Err() != nil {
+					slots[idx] <- rasterSlot{err: workCtx.Err()}
+					continue
+				}
+				img, err := p.renderPrintImageWith(workCtx, worker, idx, dpi)
+				slots[idx] <- rasterSlot{img: img, err: err}
+			}
+		}()
+	}
+	nextSubmit := 0
+	submitUpTo := func(limit int) {
+		for nextSubmit < count && nextSubmit < limit {
+			if workCtx.Err() != nil {
+				return
+			}
+			jobs <- nextSubmit
+			nextSubmit++
+		}
+	}
+	submitUpTo(window)
+	cleaned := false
+	cleanup := func() {
+		if cleaned {
+			return
+		}
+		cleaned = true
+		cancel()
+		close(jobs)
+		wg.Wait()
+		ok := ctx.Err() == nil
+		for _, rel := range releases {
+			rel(ok)
+		}
+	}
+	get := func(i int) (image.Image, error) {
+		if i < 0 || i >= count {
+			return nil, fmt.Errorf("print side outside layout")
+		}
+		if i >= nextSubmit {
+			submitUpTo(i + 1)
+		}
+		res := <-slots[i]
+		slots[i] = nil
+		if res.err != nil {
+			cancel()
+			return nil, res.err
+		}
+		submitUpTo(i + 1 + window)
+		return res.img, nil
+	}
+	return get, cleanup
 }
 
 // PreparePrint 固定当前阅读入口、版本及配置，底层输入由调用方保持存活
@@ -1325,39 +1516,59 @@ func (p *PrintDocument) WriteHTML(ctx context.Context, writer io.Writer, title s
 	if writer == nil {
 		return fmt.Errorf("missing print writer")
 	}
-	out := convertWriter{ctx: ctx, writer: writer, count: new(int64)}
-	if _, err := fmt.Fprintf(out, `<!doctype html><html><head><meta charset="utf-8"><meta name="generator" content="`+ofdCreator+`"><title>%s</title><style>html,body{margin:0;padding:0;background:white}*{box-sizing:border-box}section{break-after:page;overflow:hidden;print-color-adjust:exact;-webkit-print-color-adjust:exact}section:last-child{break-after:auto}svg.sheet{display:block;width:100%%;height:100%%}@media screen{section{margin:12px auto;box-shadow:0 0 4px #888}}</style><style>`, html.EscapeString(title)); err != nil {
+	bw := bufio.NewWriterSize(convertWriter{ctx: ctx, writer: writer, count: new(int64)}, 64<<10)
+	if _, err := fmt.Fprintf(bw, `<!doctype html><html><head><meta charset="utf-8"><meta name="generator" content="`+ofdCreator+`"><title>%s</title><style>html,body{margin:0;padding:0;background:white}*{box-sizing:border-box}section{break-after:page;overflow:hidden;print-color-adjust:exact;-webkit-print-color-adjust:exact}section:last-child{break-after:auto}svg.sheet{display:block;width:100%%;height:100%%}@media screen{section{margin:12px auto;box-shadow:0 0 4px #888}}</style><style>`, html.EscapeString(title)); err != nil {
 		return err
 	}
 	for i, side := range p.layout.Sides {
-		if _, err := fmt.Fprintf(out, "@page s%d{size:%gmm %gmm;margin:0}.s%d{page:s%d;width:%gmm;height:%gmm}", i, side.Width, side.Height, i, i, side.Width, side.Height); err != nil {
+		if _, err := fmt.Fprintf(bw, "@page s%d{size:%gmm %gmm;margin:0}.s%d{page:s%d;width:%gmm;height:%gmm}", i, side.Width, side.Height, i, i, side.Width, side.Height); err != nil {
 			return err
 		}
 	}
 	if p.options.Raster || p.options.Grayscale {
-		if _, err := io.WriteString(out, "</style></head><body>"); err != nil {
+		if worker.backends.SVG == nil {
+			return fmt.Errorf("svg: %w", ErrBackendUnavailable)
+		}
+		if _, err := bw.WriteString("</style></head><body>"); err != nil {
 			return err
 		}
-		for i := range p.layout.Sides {
-			if _, err := fmt.Fprintf(out, `<section class="s%d">`, i); err != nil {
+		nextImg, stopRender := p.renderPrintImagesOrdered(ctx, worker, p.options.DPI, len(p.layout.Sides))
+		defer stopRender()
+		for i, side := range p.layout.Sides {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			var svg bytes.Buffer
-			if err := p.renderPrintSVGWith(ctx, worker, i, &svg); err != nil {
+			img, err := nextImg(i)
+			if err != nil {
 				return err
 			}
-			body := strings.Replace(svg.String(), "<svg ", `<svg class="sheet" `, 1)
-			if _, err := io.WriteString(out, body+"</section>"); err != nil {
+			if _, err := fmt.Fprintf(bw, `<section class="s%d"><svg class="sheet" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%gmm" height="%gmm" viewBox="0 0 %g %g">`+svgCreatorMetadata+`<rect width="100%%" height="100%%" fill="white"/><image width="%g" height="%g" xlink:href="data:image/png;base64,`, i, side.Width, side.Height, side.Width, side.Height, side.Width, side.Height); err != nil {
+				return err
+			}
+			encoder := base64.NewEncoder(base64.StdEncoding, bw)
+			if err := png.Encode(encoder, img); err != nil {
+				return err
+			}
+			if err := encoder.Close(); err != nil {
+				return err
+			}
+			if _, err := bw.WriteString(`"/></svg></section>`); err != nil {
 				return err
 			}
 		}
-		if _, err := io.WriteString(out, "</body></html>"); err != nil {
+		if _, err := bw.WriteString("</body></html>"); err != nil {
+			return err
+		}
+		if err := bw.Flush(); err != nil {
 			return err
 		}
 		ok = true
 		return nil
 	}
-	if err := p.writeVectorPrintHTMLWith(ctx, worker, out); err != nil {
+	if err := p.writeVectorPrintHTMLWith(ctx, worker, bw); err != nil {
+		return err
+	}
+	if err := bw.Flush(); err != nil {
 		return err
 	}
 	ok = true
@@ -1406,7 +1617,9 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 		return err
 	}
 	if raster {
-		if err := codecpdf.WritePrintImages(ctx, writer, sheets, info, func(i int) (image.Image, error) { return p.renderPrintImageWith(ctx, worker, i, p.options.DPI) }); err != nil {
+		nextImg, stopRender := p.renderPrintImagesOrdered(ctx, worker, p.options.DPI, len(sheets))
+		defer stopRender()
+		if err := codecpdf.WritePrintImages(ctx, writer, sheets, info, nextImg); err != nil {
 			return err
 		}
 		ok = true
@@ -1514,9 +1727,9 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 		}
 	}
 	if raster {
-		if err := codecxps.WritePrintImages(ctx, writer, xpsFormat, swOpts, ticket, worker.compression.ImageQuality(), worker.compression.Mode == CompressionLossy, sheets, func(i int) (image.Image, error) {
-			return p.renderPrintImageWith(ctx, worker, i, p.options.DPI)
-		}); err != nil {
+		nextImg, stopRender := p.renderPrintImagesOrdered(ctx, worker, p.options.DPI, len(sheets))
+		defer stopRender()
+		if err := codecxps.WritePrintImages(ctx, writer, xpsFormat, swOpts, ticket, worker.compression.ImageQuality(), worker.compression.Mode == CompressionLossy, sheets, nextImg); err != nil {
 			return err
 		}
 		ok = true
@@ -1832,14 +2045,17 @@ func (p *PrintDocument) renderPrintImageWith(ctx context.Context, worker *Render
 		xdraw.CatmullRom.Scale(dst, image.Rect(x, y, x+max(1, width), y+height), label, label.Bounds(), draw.Over, nil)
 	}
 	if p.options.Grayscale {
+		rowBytes := w * 4
 		for y := 0; y < h; y++ {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 			}
-			for x := 0; x < w; x++ {
-				i := dst.PixOffset(x, y)
-				v := uint8((uint32(dst.Pix[i])*19595 + uint32(dst.Pix[i+1])*38470 + uint32(dst.Pix[i+2])*7471 + 32768) >> 16)
-				dst.Pix[i], dst.Pix[i+1], dst.Pix[i+2] = v, v, v
+			row := dst.Pix[y*dst.Stride : y*dst.Stride+rowBytes]
+			for i := 0; i < len(row); i += 4 {
+				v := uint8((uint32(row[i])*19595 + uint32(row[i+1])*38470 + uint32(row[i+2])*7471 + 32768) >> 16)
+				row[i], row[i+1], row[i+2] = v, v, v
 			}
 		}
 	}
@@ -1909,16 +2125,19 @@ func (p *PrintDocument) printLines(side PrintSide) [][4]float64 {
 	return result
 }
 
-// writeVectorPrintHTMLWith 使用独立渲染器以跨页共享单份字体和内联SVG输出矢量打印文档，避免多层Base64膨胀
-// 入参: ctx 输出Context, worker 独立渲染器, out 输出流
+// writeVectorPrintHTMLWith 使用独立渲染器以跨页共享单份字体和流式内联SVG输出矢量打印文档，降低峰值内存占用
+// 入参: ctx 输出Context, worker 独立渲染器, out 缓冲输出流
 // 返回: error 渲染或写入错误
-func (p *PrintDocument) writeVectorPrintHTMLWith(ctx context.Context, worker *Renderer, out io.Writer) error {
+func (p *PrintDocument) writeVectorPrintHTMLWith(ctx context.Context, worker *Renderer, out *bufio.Writer) error {
 	emitted := make(map[string]bool)
 	pageFragments := make(map[int]string)
 	pageBoxes := make(map[int]Box)
+	pageRemUses := make(map[int]int)
 	imageURLs := make(map[string]string)
+	var buf bytes.Buffer
 	for _, side := range p.layout.Sides {
 		for _, placement := range side.Placements {
+			pageRemUses[placement.PageIndex]++
 			if _, exists := pageFragments[placement.PageIndex]; exists {
 				continue
 			}
@@ -1933,7 +2152,7 @@ func (p *PrintDocument) writeVectorPrintHTMLWith(ctx context.Context, worker *Re
 			if err != nil {
 				return err
 			}
-			var buf bytes.Buffer
+			buf.Reset()
 			res, err := worker.RenderPreviewContext(ctx, page, &buf, PreviewOptions{KnownResources: maps.Clone(emitted)})
 			if err != nil {
 				return err
@@ -1954,8 +2173,12 @@ func (p *PrintDocument) writeVectorPrintHTMLWith(ctx context.Context, worker *Re
 			}
 			pageBoxes[placement.PageIndex] = box
 			pageFragments[placement.PageIndex] = stripSVGOuterTag(buf.String())
+			if buf.Cap() > 4<<20 {
+				buf = bytes.Buffer{}
+			}
 		}
 	}
+	buf = bytes.Buffer{}
 	pageImageKeys := make(map[int][]printSharedImageKey, len(pageFragments))
 	for pageIdx, fragment := range pageFragments {
 		pageImageKeys[pageIdx] = collectSVGImageKeys(fragment, imageURLs)
@@ -1968,6 +2191,7 @@ func (p *PrintDocument) writeVectorPrintHTMLWith(ctx context.Context, worker *Re
 			}
 		}
 	}
+	clear(pageImageKeys)
 	var sharedKeys []printSharedImageKey
 	for key, count := range imageUseCounts {
 		if count > 1 {
@@ -1990,7 +2214,7 @@ func (p *PrintDocument) writeVectorPrintHTMLWith(ctx context.Context, worker *Re
 		sharedImages[key] = id
 		sharedDefs[i] = printSharedImageDef{id: id, width: key.width, height: key.height, url: imageURLs[key.name]}
 	}
-	if _, err := io.WriteString(out, "</style></head><body>"); err != nil {
+	if _, err := out.WriteString("</style></head><body>"); err != nil {
 		return err
 	}
 	for sIdx, side := range p.layout.Sides {
@@ -2001,7 +2225,7 @@ func (p *PrintDocument) writeVectorPrintHTMLWith(ctx context.Context, worker *Re
 			return err
 		}
 		if sIdx == 0 && len(sharedDefs) != 0 {
-			if _, err := io.WriteString(out, `<defs>`); err != nil {
+			if _, err := out.WriteString(`<defs>`); err != nil {
 				return err
 			}
 			for _, def := range sharedDefs {
@@ -2009,21 +2233,31 @@ func (p *PrintDocument) writeVectorPrintHTMLWith(ctx context.Context, worker *Re
 					return err
 				}
 			}
-			if _, err := io.WriteString(out, `</defs>`); err != nil {
+			if _, err := out.WriteString(`</defs>`); err != nil {
 				return err
 			}
+			sharedDefs = nil
 		}
-		if _, err := io.WriteString(out, `<rect width="100%" height="100%" fill="white"/>`); err != nil {
+		if _, err := out.WriteString(`<rect width="100%" height="100%" fill="white"/>`); err != nil {
 			return err
 		}
 		for pIdx, placement := range side.Placements {
 			c, m := placement.Clip, placement.Transform
 			box := pageBoxes[placement.PageIndex]
 			prefix := fmt.Sprintf("s%dp%d_", sIdx, pIdx)
-			fragment := namespaceSVGFragment(pageFragments[placement.PageIndex], prefix, imageURLs, sharedImages)
 			clipID := fmt.Sprintf("pclip_%d_%d", sIdx, pIdx)
-			if _, err := fmt.Fprintf(out, `<defs><clipPath id="%s"><rect x="%g" y="%g" width="%g" height="%g"/></clipPath></defs><g clip-path="url(#%s)"><g transform="matrix(%g %g %g %g %g %g)"><svg width="%g" height="%g" viewBox="0 0 %g %g" overflow="hidden">%s</svg></g></g>`, clipID, c.X, c.Y, c.W, c.H, clipID, m[0], m[1], m[2], m[3], m[4], m[5], placement.Width, placement.Height, box.W, box.H, fragment); err != nil {
+			if _, err := fmt.Fprintf(out, `<defs><clipPath id="%s"><rect x="%g" y="%g" width="%g" height="%g"/></clipPath></defs><g clip-path="url(#%s)"><g transform="matrix(%g %g %g %g %g %g)"><svg width="%g" height="%g" viewBox="0 0 %g %g" overflow="hidden">`, clipID, c.X, c.Y, c.W, c.H, clipID, m[0], m[1], m[2], m[3], m[4], m[5], placement.Width, placement.Height, box.W, box.H); err != nil {
 				return err
+			}
+			if err := writeNamespacedSVGFragment(out, pageFragments[placement.PageIndex], prefix, imageURLs, sharedImages); err != nil {
+				return err
+			}
+			if _, err := out.WriteString(`</svg></g></g>`); err != nil {
+				return err
+			}
+			pageRemUses[placement.PageIndex]--
+			if pageRemUses[placement.PageIndex] <= 0 {
+				delete(pageFragments, placement.PageIndex)
 			}
 		}
 		for _, line := range p.printLines(side) {
@@ -2036,10 +2270,10 @@ func (p *PrintDocument) writeVectorPrintHTMLWith(ctx context.Context, worker *Re
 				return err
 			}
 		}
-		if _, err := io.WriteString(out, "</svg></section>"); err != nil {
+		if _, err := out.WriteString("</svg></section>"); err != nil {
 			return err
 		}
 	}
-	_, err := io.WriteString(out, "</body></html>")
+	_, err := out.WriteString("</body></html>")
 	return err
 }

@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -255,7 +255,7 @@ type gfxSurfaceCall struct {
 // gfxSurfaceCache 管理跨页复用的文档公共与模板图像Surface预算缓存及跨页复现探测
 type gfxSurfaceCache struct {
 	cache    *renderCache[image.Image, *gfxgo.Surface]
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	seenPath map[string]struct{}
 	seenSVG  map[svgImageResourceKey]struct{}
 	byPath   map[string]weak.Pointer[gfxgo.Surface]
@@ -1399,30 +1399,31 @@ func (c *gfxSurfaceCache) clear() {
 	c.mu.Unlock()
 }
 
-// getByPath 按规范资源路径查询仍在共享Surface缓存中存活的只读Surface
+// getByPath 按规范资源路径以读锁快路查询仍在共享Surface缓存中存活的只读Surface
 // 入参: resPath 规范化图像资源路径
 // 返回: *gfxgo.Surface 共享表面, bool 是否命中
 func (c *gfxSurfaceCache) getByPath(resPath string) (*gfxgo.Surface, bool) {
 	if c == nil || resPath == "" {
 		return nil, false
 	}
-	c.mu.Lock()
+	c.mu.RLock()
 	ptr, ok := c.byPath[resPath]
+	c.mu.RUnlock()
 	if !ok {
-		c.mu.Unlock()
 		return nil, false
 	}
-	surf := ptr.Value()
-	if surf == nil {
+	if surf := ptr.Value(); surf != nil {
+		return surf, true
+	}
+	c.mu.Lock()
+	if cur, exists := c.byPath[resPath]; exists && cur.Value() == nil {
 		delete(c.byPath, resPath)
-		c.mu.Unlock()
-		return nil, false
 	}
 	c.mu.Unlock()
-	return surf, true
+	return nil, false
 }
 
-// loadShared 按规范资源路径并发合并同一图像的Surface解码与缓存写入，防止并发不同指针重复占位
+// loadShared 按规范资源路径并发合并同一图像的Surface解码与缓存写入，命中走读锁快路
 // 入参: ctx 取消上下文, resPath 规范化图像资源路径, rawKey 源图像指针键, loader 表面构建回调
 // 返回: *gfxgo.Surface 共享只读表面, error 解码或取消错误
 func (c *gfxSurfaceCache) loadShared(ctx context.Context, resPath string, rawKey image.Image, loader func() (*gfxgo.Surface, int, error)) (*gfxgo.Surface, error) {
@@ -1437,6 +1438,14 @@ func (c *gfxSurfaceCache) loadShared(ctx context.Context, resPath string, rawKey
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return nil, err
+			}
+		}
+		c.mu.RLock()
+		ptr, ok := c.byPath[resPath]
+		c.mu.RUnlock()
+		if ok {
+			if surf := ptr.Value(); surf != nil {
+				return surf, nil
 			}
 		}
 		c.mu.Lock()
@@ -1519,18 +1528,24 @@ func (c *gfxSurfaceCache) isSeen(resPath string) bool {
 	if c == nil || resPath == "" {
 		return false
 	}
-	c.mu.Lock()
+	c.mu.RLock()
 	_, ok := c.seenPath[resPath]
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	return ok
 }
 
-// markAndCheckShared 记录文档图像资源路径并在第二次及以上跨页复现时返回true
+// markAndCheckShared 记录文档图像资源路径并在第二次及以上跨页复现时返回true，已见路径走读锁快路
 // 入参: resPath 规范化图像资源路径
 // 返回: bool 是否已被跨页复用
 func (c *gfxSurfaceCache) markAndCheckShared(resPath string) bool {
 	if c == nil || resPath == "" {
 		return false
+	}
+	c.mu.RLock()
+	_, seen := c.seenPath[resPath]
+	c.mu.RUnlock()
+	if seen {
+		return true
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1553,12 +1568,18 @@ func (c *gfxSurfaceCache) markAndCheckShared(resPath string) bool {
 	return false
 }
 
-// markAndCheckSharedSVGKey 记录SVG编码图像键并在第二次及以上出现时返回true，用于批量SVG/HTML导出二次命中缓存策略
+// markAndCheckSharedSVGKey 记录SVG编码图像键并在第二次及以上出现时返回true，已见键走读锁快路
 // 入参: key SVG图像编码缓存键
 // 返回: bool 是否已二次复现
 func (c *gfxSurfaceCache) markAndCheckSharedSVGKey(key svgImageResourceKey) bool {
 	if c == nil {
 		return false
+	}
+	c.mu.RLock()
+	_, seen := c.seenSVG[key]
+	c.mu.RUnlock()
+	if seen {
+		return true
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -168,15 +168,43 @@ func invoiceSourceConflicts(report *InvoiceReport) {
 	}
 }
 
-// invoiceExtensionData 提取扩展Data直接子树，复用XML片段编码并保留继承的命名空间
+// validateInvoiceExtensionTree 单遍校验扩展XML节点树的嵌套深度与属性唯一性
+// 入参: ctx 取消上下文, node 当前节点, depth 当前嵌套深度
+// 返回: error 限额、重复属性或取消错误
+func validateInvoiceExtensionTree(ctx context.Context, node *editorXML, depth int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if depth > structureMaxDepth {
+		return fmt.Errorf("custom tag structure limit exceeded")
+	}
+	if len(node.attrs) > 1 {
+		for i := 1; i < len(node.attrs); i++ {
+			cur := node.attrs[i].Name
+			for j := 0; j < i; j++ {
+				if node.attrs[j].Name == cur {
+					return fmt.Errorf("duplicate custom tag attribute")
+				}
+			}
+		}
+	}
+	for _, child := range node.children {
+		if err := validateInvoiceExtensionTree(ctx, child, depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// invoiceExtensionData 单遍解析并提取扩展Data直接子树，复用XML片段编码并保留继承的命名空间
 // 入参: ctx 取消上下文, data 扩展或文档XML, location 包内位置, consume 候选处理函数
 // 返回: error XML、限额或取消错误
 func invoiceExtensionData(ctx context.Context, data []byte, location string, consume func(InvoiceSource, []byte, error) error) error {
-	if _, err := parseStructure(ctx, data, CustomTag{}); err != nil {
-		return err
-	}
 	root, err := parseEditorXMLContext(ctx, data)
 	if err != nil {
+		return err
+	}
+	if err := validateInvoiceExtensionTree(ctx, root, 1); err != nil {
 		return err
 	}
 	if root.name.Local == "Document" {

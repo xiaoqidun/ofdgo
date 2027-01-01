@@ -776,10 +776,18 @@ export class RichTextSession {
 		const verticalAligned = Math.abs(mb) <= eps && Math.abs(mc) <= eps && Math.abs(ma) > eps && Math.abs(md) > eps;
 		const horizontalAligned = Math.abs(ma) <= eps && Math.abs(md) <= eps && Math.abs(mb) > eps && Math.abs(mc) > eps;
 		const axisAligned = verticalAligned || horizontalAligned;
+		const paraHeightCache = new WeakMap();
+		const getParaHeight = para => {
+			const cached = paraHeightCache.get(para);
+			if (cached !== undefined) return cached;
+			const h = para.offsetHeight;
+			paraHeightCache.set(para, h);
+			return h;
+		};
 		const projectLocalYSpans = (para, rects) => {
 			if (!rects.length || !(Math.abs(det) > 1e-12)) return null;
 			const pRect = para.getBoundingClientRect();
-			const pHeight = para.offsetHeight;
+			const pHeight = getParaHeight(para);
 			if (!(pHeight > 0)) return null;
 			if (verticalAligned) {
 				const scaleY = pRect.height / pHeight;
@@ -828,11 +836,49 @@ export class RichTextSession {
 			}
 			return true;
 		};
+		const measureEdge = (index, wantTop, wantBottom, preSpans = null) => {
+			const entry = rendered[index];
+			const para = entry?.node;
+			if (!para) return { para: null, top: 0, bottom: 0 };
+			const paraLayout = { ...this.model.layout, ...this.model.paragraphs?.[index] };
+			if (!(paraLayout.lineHeight > 0)) return { para, top: 0, bottom: 0 };
+			const leadSize = entry.leadSize || this.typing.size || 0;
+			let top = 0, bottom = 0;
+			if (axisAligned) {
+				const pHeight = getParaHeight(para);
+				const spans = pHeight > 0 ? (preSpans || projectLocalYSpans(para, collectParagraphInkRects(para))) : null;
+				if (spans && spans.length) {
+					if (wantTop) {
+						let minTop = Infinity;
+						for (let i = 0; i < spans.length; i++) if (spans[i].top < minTop) minTop = spans[i].top;
+						top = minTop;
+					}
+					if (wantBottom) {
+						let maxBottom = -Infinity;
+						for (let i = 0; i < spans.length; i++) if (spans[i].bottom > maxBottom) maxBottom = spans[i].bottom;
+						bottom = pHeight - maxBottom;
+					}
+				} else if (leadSize > 0) {
+					let est = Math.max(0, (paraLayout.lineHeight - leadSize * 1.18) * PX_PER_MM / 2);
+					if (pHeight > 0) est = Math.min(est, Math.max(0, pHeight - leadSize * PX_PER_MM) / 2);
+					if (wantTop) top = est;
+					if (wantBottom) bottom = est;
+				}
+			} else if (leadSize > 0) {
+				const est = Math.max(0, (paraLayout.lineHeight - leadSize * 1.18) * PX_PER_MM / 2);
+				if (wantTop) top = est;
+				if (wantBottom) bottom = est;
+			}
+			return { para, top: Number.isFinite(top) && top > 0.1 ? top : 0, bottom: Number.isFinite(bottom) && bottom > 0.1 ? bottom : 0 };
+		};
 		const explicitInputLineHeight = this.model.layout.lineHeight ? `${this.model.layout.lineHeight * PX_PER_MM}px` : "normal";
 		let cachedFirstSpans = null;
 		let singleLineTrimmed = false;
 		let singleLineRestore = null;
 		let needRestoreInputLH = false;
+		let singleEdge = null;
+		let first = null;
+		let last = null;
 		if (singlePara) {
 			const p0 = rendered[0]?.node;
 			const p0Layout = { ...this.model.layout, ...this.model.paragraphs?.[0] };
@@ -875,8 +921,15 @@ export class RichTextSession {
 					}
 				}
 			}
-		} else if (this.model.layout.lineHeight > 0 && input.style.lineHeight === "normal") {
-			needRestoreInputLH = true;
+			if (!singleLineTrimmed && !singleLineRestore) {
+				singleEdge = measureEdge(0, true, true, cachedFirstSpans);
+			}
+		} else {
+			if (this.model.layout.lineHeight > 0 && input.style.lineHeight === "normal") {
+				needRestoreInputLH = true;
+			}
+			first = checkFirst ? measureEdge(0, true, false) : null;
+			last = checkLast ? measureEdge(lastIdx, false, true) : null;
 		}
 		if (singleLineTrimmed) {
 			const p0 = rendered[0].node;
@@ -898,56 +951,21 @@ export class RichTextSession {
 			p0.style.fontFamily = expectedFontFamily;
 			input.style.lineHeight = explicitInputLineHeight;
 			rendered[0].trimmedSingleLine = false;
-		} else if (needRestoreInputLH) {
-			input.style.lineHeight = explicitInputLineHeight;
+			paraHeightCache.delete(p0);
+			singleEdge = measureEdge(0, true, true, null);
 		}
-		const measureEdge = (index, wantTop, wantBottom, preSpans = null) => {
-			const entry = rendered[index];
-			const para = entry?.node;
-			if (!para) return { para: null, top: 0, bottom: 0 };
-			const paraLayout = { ...this.model.layout, ...this.model.paragraphs?.[index] };
-			if (!(paraLayout.lineHeight > 0)) return { para, top: 0, bottom: 0 };
-			const leadSize = entry.leadSize || this.typing.size || 0;
-			let top = 0, bottom = 0;
-			if (axisAligned) {
-				const pHeight = para.offsetHeight;
-				const spans = pHeight > 0 ? (preSpans || projectLocalYSpans(para, collectParagraphInkRects(para))) : null;
-				if (spans && spans.length) {
-					if (wantTop) {
-						let minTop = Infinity;
-						for (let i = 0; i < spans.length; i++) if (spans[i].top < minTop) minTop = spans[i].top;
-						top = minTop;
-					}
-					if (wantBottom) {
-						let maxBottom = -Infinity;
-						for (let i = 0; i < spans.length; i++) if (spans[i].bottom > maxBottom) maxBottom = spans[i].bottom;
-						bottom = pHeight - maxBottom;
-					}
-				} else if (leadSize > 0) {
-					let est = Math.max(0, (paraLayout.lineHeight - leadSize * 1.18) * PX_PER_MM / 2);
-					if (pHeight > 0) est = Math.min(est, Math.max(0, pHeight - leadSize * PX_PER_MM) / 2);
-					if (wantTop) top = est;
-					if (wantBottom) bottom = est;
-				}
-			} else if (leadSize > 0) {
-				const est = Math.max(0, (paraLayout.lineHeight - leadSize * 1.18) * PX_PER_MM / 2);
-				if (wantTop) top = est;
-				if (wantBottom) bottom = est;
-			}
-			return { para, top: Number.isFinite(top) && top > 0.1 ? top : 0, bottom: Number.isFinite(bottom) && bottom > 0.1 ? bottom : 0 };
-		};
 		if (singlePara) {
-			const edge = measureEdge(0, true, true, cachedFirstSpans);
-			if (edge.para) {
-				const nextTop = edge.top > 0 ? `${-edge.top}px` : "";
-				const nextBottom = edge.bottom > 0 ? `${-edge.bottom}px` : "";
-				if (edge.para.style.marginTop !== nextTop) edge.para.style.marginTop = nextTop;
-				if (edge.para.style.marginBottom !== nextBottom) edge.para.style.marginBottom = nextBottom;
+			if (singleEdge?.para) {
+				const nextTop = singleEdge.top > 0 ? `${-singleEdge.top}px` : "";
+				const nextBottom = singleEdge.bottom > 0 ? `${-singleEdge.bottom}px` : "";
+				if (singleEdge.para.style.marginTop !== nextTop) singleEdge.para.style.marginTop = nextTop;
+				if (singleEdge.para.style.marginBottom !== nextBottom) singleEdge.para.style.marginBottom = nextBottom;
 			}
 			return;
 		}
-		const first = checkFirst ? measureEdge(0, true, false) : null;
-		const last = checkLast ? measureEdge(lastIdx, false, true) : null;
+		if (needRestoreInputLH) {
+			input.style.lineHeight = explicitInputLineHeight;
+		}
 		if (dirtyIndex < 0) {
 			for (let i = 1; i < lastIdx; i++) {
 				const node = rendered[i]?.node;
@@ -1390,6 +1408,7 @@ export class CanvasEditor {
 		this.inkFlushPromise = null;
 		this.nudgeTimer = null;
 		this.pendingNudge = null;
+		this.handlePool = new Map();
 		viewer.addEventListener("pointerdown", (event) => this.start(event));
 		viewer.addEventListener("pointermove", (event) => { if (!this.drag) this.move(event); });
 		viewer.addEventListener("pointerleave", () => this.setHovered(null));
@@ -1762,6 +1781,42 @@ export class CanvasEditor {
 		this.syncActiveEditShells();
 	}
 
+	acquireHandle(corner) {
+		const bucket = this.handlePool.get(corner);
+		let handle = bucket?.length ? bucket.pop() : null;
+		if (!handle) {
+			handle = document.createElement("span");
+			handle.className = `edit-handle edit-${corner}`;
+			handle.dataset.corner = corner;
+		} else {
+			clearSelectionHandleStyle(handle);
+			if (handle.title) handle.removeAttribute("title");
+		}
+		return handle;
+	}
+
+	releaseHandle(handle) {
+		if (!handle) return;
+		const corner = handle.dataset?.corner;
+		handle.remove();
+		if (!corner) return;
+		clearSelectionHandleStyle(handle);
+		if (handle.title) handle.removeAttribute("title");
+		let bucket = this.handlePool.get(corner);
+		if (!bucket) {
+			bucket = [];
+			this.handlePool.set(corner, bucket);
+		}
+		if (bucket.length < 16) bucket.push(handle);
+	}
+
+	releaseHandlesIn(node) {
+		if (!node) return;
+		for (const child of [...node.children]) {
+			if (child.dataset?.corner) this.releaseHandle(child);
+		}
+	}
+
 	singleSelectionHandles(item) {
 		const handles = !canEditObject(item, "transform") ? [] : lineShape(item.shape) ? ["start", "end"]
 			: item.shape || item.oriented || canEditObject(item, "stretch") ? ["nw", "n", "ne", "e", "se", "s", "sw", "w"]
@@ -1779,14 +1834,12 @@ export class CanvasEditor {
 			const corner = child.dataset.corner;
 			if (!corner) continue;
 			if (wanted.includes(corner) && !existing.has(corner)) existing.set(corner, child);
-			else child.remove();
+			else this.releaseHandle(child);
 		}
 		for (const corner of wanted) {
 			let handle = existing.get(corner);
 			if (!handle) {
-				handle = document.createElement("span");
-				handle.className = `edit-handle edit-${corner}`;
-				handle.dataset.corner = corner;
+				handle = this.acquireHandle(corner);
 				item.node.append(handle);
 			} else {
 				clearSelectionHandleStyle(handle);
@@ -1889,13 +1942,9 @@ export class CanvasEditor {
 		if (canRotateObject(selected)) corners.push("rotate");
 		const existing = [...selected.node.children].map(handle => handle.dataset.corner || "");
 		if (existing.length !== corners.length || existing.some((corner, idx) => corner !== corners[idx])) {
+			this.releaseHandlesIn(selected.node);
 			selected.node.replaceChildren();
-			for (const corner of corners) {
-				const handle = document.createElement("span");
-				handle.className = `edit-handle edit-${corner}`;
-				handle.dataset.corner = corner;
-				selected.node.append(handle);
-			}
+			for (const corner of corners) selected.node.append(this.acquireHandle(corner));
 		}
 		this.place(selected);
 	}
@@ -2661,7 +2710,10 @@ export class CanvasEditor {
 		if (this.crop && (items.length !== 1 || items[0] !== this.crop.item)) this.closeCrop();
 		if (this.selected?.items) {
 			if (this.selected._dragGroup) this.unmountMultiDragGroup(this.selected);
-			if (this.selected.node?.classList.contains("edit-selection")) this.selected.node.remove();
+			if (this.selected.node?.classList.contains("edit-selection")) {
+				this.releaseHandlesIn(this.selected.node);
+				this.selected.node.remove();
+			}
 		}
 		this.selectedSet = new Set(items);
 		this.selectedParentPrefixes.clear();
@@ -2678,9 +2730,7 @@ export class CanvasEditor {
 				item.node.classList.remove("selected", "multi-selected");
 				item.node.setAttribute("data-pressed", "false");
 				item.node.querySelector(".edit-table-overlay")?.remove();
-				for (const handle of [...item.node.children]) {
-					if (handle.dataset.corner) handle.remove();
-				}
+				this.releaseHandlesIn(item.node);
 			}
 			if (!this.selectedSet.has(item) || !mountMembers) this.syncItemDOM(item);
 		}
@@ -2691,12 +2741,7 @@ export class CanvasEditor {
 			node.className = "edit-layer edit-selection";
 			const corners = canEditObject(this.selected, "transform") ? ["nw", "ne", "sw", "se"] : [];
 			if (canRotateObject(this.selected)) corners.push("rotate");
-			for (const corner of corners) {
-				const handle = document.createElement("span");
-				handle.className = `edit-handle edit-${corner}`;
-				handle.dataset.corner = corner;
-				node.append(handle);
-			}
+			for (const corner of corners) node.append(this.acquireHandle(corner));
 			this.selected.node = node;
 			this.nodes.set(node, this.selected);
 			if (mountMembers) {
@@ -3275,7 +3320,15 @@ export class CanvasEditor {
 				if (baseInv) {
 					const sx = drag.box.width / table.width, sy = drag.box.height / table.height;
 					const m = composeFrameScaleTransform(base, baseInv, drag.box.x, drag.box.y, sx, sy);
-					drag.item.artwork?.setAttribute("transform", `matrix(${m[0]} ${m[1]} ${m[2]} ${m[3]} ${m[4]} ${m[5]})`);
+					if (!drag.proxyOverlay) this.mountDragProxy(drag);
+					if (drag.proxyOverlay) {
+						drag.proxyOverlay.style.transformOrigin = "0 0";
+						drag.proxyOverlay.style.transform = Math.abs(m[1]) <= 1e-5 && Math.abs(m[2]) <= 1e-5
+							? `translate3d(${m[4] * PX_PER_MM}px, ${m[5] * PX_PER_MM}px, 0) scale(${m[0]}, ${m[3]})`
+							: `matrix(${m[0]}, ${m[1]}, ${m[2]}, ${m[3]}, ${m[4] * PX_PER_MM}, ${m[5] * PX_PER_MM}) translateZ(0)`;
+					} else {
+						drag.item.artwork?.setAttribute("transform", `matrix(${m[0]} ${m[1]} ${m[2]} ${m[3]} ${m[4]} ${m[5]})`);
+					}
 				}
 			}
 			return;
@@ -3289,7 +3342,14 @@ export class CanvasEditor {
 			Object.assign(drag.item.node.style, { left: `${drag.box.x * PX_PER_MM}px`, top: `${drag.box.y * PX_PER_MM}px`,
 				width: `${drag.box.width * PX_PER_MM}px`, height: `${drag.box.height * PX_PER_MM}px` });
 			if (drag.item.width > 1e-6 && drag.item.height > 1e-6) {
-				drag.item.artwork?.setAttribute("transform", `translate(${drag.box.x - drag.item.x * sx} ${drag.box.y - drag.item.y * sy}) scale(${sx} ${sy})`);
+				if (!drag.proxyOverlay) this.mountDragProxy(drag);
+				const tx = drag.box.x - drag.item.x * sx, ty = drag.box.y - drag.item.y * sy;
+				if (drag.proxyOverlay) {
+					drag.proxyOverlay.style.transformOrigin = "0 0";
+					drag.proxyOverlay.style.transform = `translate3d(${tx * PX_PER_MM}px, ${ty * PX_PER_MM}px, 0) scale(${sx}, ${sy})`;
+				} else {
+					drag.item.artwork?.setAttribute("transform", `translate(${tx} ${ty}) scale(${sx} ${sy})`);
+				}
 			}
 			return;
 		}
@@ -3304,7 +3364,15 @@ export class CanvasEditor {
 				if (baseInv) {
 					const sx = drag.box.width / frame.box.width, sy = drag.box.height / frame.box.height;
 					const m = composeFrameScaleTransform(base, baseInv, drag.box.x - frame.box.x * sx, drag.box.y - frame.box.y * sy, sx, sy);
-					drag.item.artwork?.setAttribute("transform", `matrix(${m[0]} ${m[1]} ${m[2]} ${m[3]} ${m[4]} ${m[5]})`);
+					if (!drag.proxyOverlay) this.mountDragProxy(drag);
+					if (drag.proxyOverlay) {
+						drag.proxyOverlay.style.transformOrigin = "0 0";
+						drag.proxyOverlay.style.transform = Math.abs(m[1]) <= 1e-5 && Math.abs(m[2]) <= 1e-5
+							? `translate3d(${m[4] * PX_PER_MM}px, ${m[5] * PX_PER_MM}px, 0) scale(${m[0]}, ${m[3]})`
+							: `matrix(${m[0]}, ${m[1]}, ${m[2]}, ${m[3]}, ${m[4] * PX_PER_MM}, ${m[5] * PX_PER_MM}) translateZ(0)`;
+					} else {
+						drag.item.artwork?.setAttribute("transform", `matrix(${m[0]} ${m[1]} ${m[2]} ${m[3]} ${m[4]} ${m[5]})`);
+					}
 				}
 			}
 			return;
@@ -3353,7 +3421,13 @@ export class CanvasEditor {
 			if (original.width > 1e-6 && original.height > 1e-6) {
 				const a = drawBox.width / original.width, d = drawBox.height / original.height;
 				const x = drawBox.x - a * original.x, y = drawBox.y - d * original.y;
-				drag.item.artwork?.setAttribute("transform", `matrix(${a} 0 0 ${d} ${x} ${y})`);
+				if (!drag.proxyOverlay) this.mountDragProxy(drag);
+				if (drag.proxyOverlay) {
+					drag.proxyOverlay.style.transformOrigin = "0 0";
+					drag.proxyOverlay.style.transform = `translate3d(${x * PX_PER_MM}px, ${y * PX_PER_MM}px, 0) scale(${a}, ${d})`;
+				} else {
+					drag.item.artwork?.setAttribute("transform", `matrix(${a} 0 0 ${d} ${x} ${y})`);
+				}
 			}
 			return;
 		}
@@ -3750,6 +3824,7 @@ export class CanvasEditor {
 			const cleanupPreview = () => {
 				drag.preview?.remove();
 				if (drag.hiddenArtwork) drag.hiddenArtwork.style.visibility = drag.artworkVisibility;
+				this.unmountDragProxy(drag);
 			};
 			Promise.resolve(changed && apply(drag.item, drag.box)).then(
 				() => {
@@ -5476,12 +5551,7 @@ export class CanvasEditor {
 		mask.setAttribute("fill-rule", "evenodd");
 		const node = document.createElement("div");
 		node.className = "edit-layer edit-crop";
-		for (const corner of ["nw", "n", "ne", "e", "se", "s", "sw", "w"]) {
-			const handle = document.createElement("span");
-			handle.className = `edit-handle edit-${corner}`;
-			handle.dataset.corner = corner;
-			node.append(handle);
-		}
+		for (const corner of ["nw", "n", "ne", "e", "se", "s", "sw", "w"]) node.append(this.acquireHandle(corner));
 		item.surface.append(node);
 		item.surface.classList.add("cropping");
 		this.crop = { item, box, initialBox: { ...box }, node, mask, preview, original, pagePreview };
@@ -5534,6 +5604,7 @@ export class CanvasEditor {
 		if (this.drag?.crop) this.cancel();
 		const crop = this.crop;
 		this.crop = null;
+		this.releaseHandlesIn(crop.node);
 		crop.node.remove();
 		crop.preview.remove();
 		const committed = Boolean(keepPreview && crop.committing);
@@ -6106,44 +6177,119 @@ function measureDistributedParagraphs(input, entries, containerWidth) {
 			if (autoSpace || compressPunct || syntheticBoldAdvance) {
 				return measureEastAsianParagraph(copy, range, spacing, wordSpacing, mode, wrap, autoSpace, compressPunct, syntheticBoldAdvance, firstIndent);
 			}
-			const lines = [];
 			const copyRect = copy.getBoundingClientRect();
 			if (!(copyRect.width > 0)) return undefined;
 			if (style.direction === "rtl") return null;
+			const tokens = [];
 			for (const span of copy.children) {
 				const node = span.firstChild;
 				if (node?.nodeType !== 3) continue;
+				const css = span.style.cssText;
 				for (const part of graphemes.segment(node.textContent)) {
-					range.setStart(node, part.index);
-					range.setEnd(node, part.index + part.segment.length);
-					const rect = range.getBoundingClientRect();
-					let line = lines.at(-1);
-					if (!line || rect.top >= line.bottom - 0.5 || rect.bottom <= line.top + 0.5) {
-						line = { top: rect.top, bottom: rect.bottom, parts: [] };
-						lines.push(line);
-					} else {
-						line.top = Math.min(line.top, rect.top);
-						line.bottom = Math.max(line.bottom, rect.bottom);
-					}
-					line.parts.push({ text: part.segment, right: rect.right, style: span.style.cssText });
+					tokens.push({ node, start: part.index, end: part.index + part.segment.length, text: part.segment, style: css });
 				}
+			}
+			const total = tokens.length;
+			if (!total) return [];
+			const rectCache = new Array(total);
+			const rectAt = idx => {
+				let r = rectCache[idx];
+				if (!r) {
+					const t = tokens[idx];
+					range.setStart(t.node, t.start);
+					range.setEnd(t.node, t.end);
+					r = range.getBoundingClientRect();
+					rectCache[idx] = r;
+				}
+				return r;
+			};
+			const isZeroRect = r => r.width === 0 && r.height === 0;
+			const resolveValidIdx = (idx, minIdx) => {
+				let cur = idx;
+				while (cur > minIdx && isZeroRect(rectAt(cur))) cur--;
+				return cur;
+			};
+			const onSameLine = (top, bottom, idx, minIdx) => {
+				const r = rectAt(resolveValidIdx(idx, minIdx));
+				if (isZeroRect(r)) return false;
+				return r.top < bottom - 0.5 && r.bottom > top + 0.5;
+			};
+			const lines = [];
+			let lineStart = 0;
+			let prevLineLen = 0;
+			while (lineStart < total) {
+				let anchorIdx = lineStart;
+				while (anchorIdx < total && isZeroRect(rectAt(anchorIdx))) anchorIdx++;
+				if (anchorIdx >= total) {
+					lines.push({ start: lineStart, end: total });
+					break;
+				}
+				const r0 = rectAt(anchorIdx);
+				let lineTop = r0.top, lineBottom = r0.bottom;
+				let lineEnd;
+				if (lineStart === total - 1 || onSameLine(lineTop, lineBottom, total - 1, anchorIdx)) {
+					lineEnd = total - 1;
+				} else {
+					let lo = anchorIdx;
+					let step = prevLineLen > 1 ? prevLineLen : 16;
+					let hi = Math.min(total - 1, lo + step);
+					while (hi < total - 1 && onSameLine(lineTop, lineBottom, hi, anchorIdx)) {
+						const rh = rectAt(resolveValidIdx(hi, anchorIdx));
+						if (!isZeroRect(rh)) {
+							if (rh.top < lineTop) lineTop = rh.top;
+							if (rh.bottom > lineBottom) lineBottom = rh.bottom;
+						}
+						lo = hi;
+						step <<= 1;
+						hi = Math.min(total - 1, lo + step);
+					}
+					if (hi === total - 1 && onSameLine(lineTop, lineBottom, hi, anchorIdx)) {
+						lo = hi;
+					} else {
+						while (lo + 1 < hi) {
+							const mid = (lo + hi) >>> 1;
+							if (onSameLine(lineTop, lineBottom, mid, anchorIdx)) {
+								const rm = rectAt(resolveValidIdx(mid, anchorIdx));
+								if (!isZeroRect(rm)) {
+									if (rm.top < lineTop) lineTop = rm.top;
+									if (rm.bottom > lineBottom) lineBottom = rm.bottom;
+								}
+								lo = mid;
+							} else {
+								hi = mid;
+							}
+						}
+					}
+					lineEnd = lo;
+				}
+				prevLineLen = lineEnd - lineStart + 1;
+				lines.push({ start: lineStart, end: lineEnd + 1 });
+				lineStart = lineEnd + 1;
 			}
 			if (mode === "justify" && lines.length <= 1) return null;
 			return lines.map((line, index) => {
-				let end = line.parts.length;
-				while (end && line.parts[end - 1].text === " ") end--;
+				let end = line.end;
+				while (end > line.start && tokens[end - 1].text === " ") end--;
+				const visCount = end - line.start;
 				let lineRight = 0;
-				for (let i = 0; i < end; i++) lineRight = Math.max(lineRight, line.parts[i].right);
-				const remain = end > 1 ? Math.max(0, copyRect.right - lineRight + spacing - 0.15) : 0;
+				if (visCount > 0) {
+					const firstVis = tokens[line.start];
+					const lastVis = tokens[end - 1];
+					range.setStart(firstVis.node, firstVis.start);
+					range.setEnd(lastVis.node, lastVis.end);
+					const lastRect = rectAt(resolveValidIdx(end - 1, line.start));
+					lineRight = Math.max(range.getBoundingClientRect().right, isZeroRect(lastRect) ? 0 : lastRect.right);
+				}
+				const remain = visCount > 1 ? Math.max(0, copyRect.right - lineRight + spacing - 0.15) : 0;
 				let gapSet = null;
 				let extra = 0;
 				if (mode === "distributed") {
-					extra = end > 1 ? remain / (end - 1) : 0;
-				} else if (mode === "justify" && index < lines.length - 1 && end > 1 && remain > 0.1) {
+					extra = visCount > 1 ? remain / (visCount - 1) : 0;
+				} else if (mode === "justify" && index < lines.length - 1 && visCount > 1 && remain > 0.1) {
 					const preferred = new Set();
 					const fallback = new Set();
-					for (let i = 0; i < end - 1; i++) {
-						const cur = line.parts[i].text, next = line.parts[i + 1].text;
+					for (let i = 0; i < visCount - 1; i++) {
+						const cur = tokens[line.start + i].text, next = tokens[line.start + i + 1].text;
 						if (isJustifyWordPart(cur) && isJustifyWordPart(next)) continue;
 						fallback.add(i);
 						if (!isJustifyNoBreakAfter(cur) && !isJustifyNoBreakBefore(next)) preferred.add(i);
@@ -6152,10 +6298,12 @@ function measureDistributedParagraphs(input, entries, containerWidth) {
 					if (gapSet.size) extra = remain / gapSet.size;
 				}
 				const spans = [];
-				for (const [i, part] of line.parts.entries()) {
+				for (let idx = line.start; idx < line.end; idx++) {
+					const i = idx - line.start;
+					const part = tokens[idx];
 					let tracking = spacing;
-					if (i === end - 1) tracking = 0;
-					else if (i < end - 1) tracking = gapSet ? (gapSet.has(i) ? spacing + extra : spacing) : spacing + extra;
+					if (i === visCount - 1) tracking = 0;
+					else if (i < visCount - 1) tracking = gapSet ? (gapSet.has(i) ? spacing + extra : spacing) : spacing + extra;
 					const prev = spans.at(-1);
 					if (prev && prev.style === part.style && prev.tracking === tracking) prev.text += part.text;
 					else spans.push({ style: part.style, tracking, text: part.text });

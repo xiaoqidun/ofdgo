@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -561,7 +561,8 @@ func ooxApplyClipMaskToTransformedImage(ctx context.Context, src image.Image, un
 	if sErr != nil || surf == nil {
 		return nil, "", gfxgo.Rect{}, false
 	}
-	rec := gfxgo.NewRecorder()
+	rec := acquireOOXGfxRecorder()
+	defer releaseOOXGfxRecorder(rec)
 	if !clipPathPt.Empty() {
 		rec.PushClip(clipPathPt, clipRule)
 	}
@@ -638,7 +639,8 @@ func ooxApplyClipMasksToTransformedImage(ctx context.Context, src image.Image, u
 	if sErr != nil || surf == nil {
 		return nil, "", gfxgo.Rect{}, false
 	}
-	rec := gfxgo.NewRecorder()
+	rec := acquireOOXGfxRecorder()
+	defer releaseOOXGfxRecorder(rec)
 	pushed := 0
 	for _, cl := range clips {
 		if !cl.path.Empty() {

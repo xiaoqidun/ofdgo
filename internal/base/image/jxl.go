@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -114,28 +114,26 @@ func DecodeJXLFramesContext(ctx context.Context, data []byte) ([]image.Image, jx
 		}
 		return []image.Image{img}, info, nil
 	}
-	anim, err := dec.DecodeAll(ctx)
-	if err != nil {
-		return nil, jxlgo.Info{}, err
-	}
-	if anim == nil || len(anim.Frames) == 0 {
-		return nil, jxlgo.Info{}, fmt.Errorf("empty JPEG XL animation")
-	}
-	frames := make([]image.Image, 0, len(anim.Frames))
+	var frames []image.Image
 	displayOpts := &jxlgo.DisplayOptions{ApplyICC: true, UnpremultiplyAlpha: true, Limits: jxlLimits(ctx)}
-	for _, f := range anim.Frames {
+	err = dec.DecodeFrames(ctx, func(f jxlgo.Frame) error {
 		if err := ctx.Err(); err != nil {
-			return nil, jxlgo.Info{}, err
+			return err
 		}
 		if f.Raster != nil {
 			img, dErr := f.Raster.Display(ctx, displayOpts)
+			f.Raster = nil
 			if dErr != nil {
-				return nil, jxlgo.Info{}, dErr
+				return dErr
 			}
 			frames = append(frames, img)
 		} else if f.Image != nil {
 			frames = append(frames, f.Image)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, jxlgo.Info{}, err
 	}
 	if len(frames) == 0 {
 		return nil, jxlgo.Info{}, fmt.Errorf("empty JPEG XL frames")

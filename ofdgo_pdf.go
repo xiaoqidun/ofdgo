@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -149,6 +149,45 @@ type pdfImport struct {
 	finished          bool
 	transferred       bool
 	oneShot           bool
+	streamSink        *pdfStreamOFDSink
+}
+
+// pdfHubExtFontKey 唯一标识共享中心中的外部引用字体声明
+type pdfHubExtFontKey struct {
+	name    string
+	family  string
+	charset string
+	bold    bool
+	italic  bool
+}
+
+// pdfHubResource 保存文档级原子分配最终ID的共享字体或图像资源，供跨工作协程零重映射复用
+type pdfHubResource struct {
+	id           string
+	isFont       bool
+	isExtFont    bool
+	isImage      bool
+	parsedFont   *FontResource
+	fontMetrics  FontMetrics
+	extFont      *Font
+	fontChecksum [32]byte
+	imgData      []byte
+	imgSize      image.Point
+	imgFormat    string
+	imgChecksum  [32]byte
+	optimized    CompressionOptions
+	hasOptimized bool
+}
+
+// pdfSharedResHub 维护文档级原子递增ID分配器与并发安全全局字体/图像去重表，消除并行工作协程每页清表与全量remapGraphicObjects
+type pdfSharedResHub struct {
+	nextID      atomic.Uint64
+	mu          sync.Mutex
+	fontsByKey  map[editorResourceKey]*pdfHubResource
+	extFonts    map[pdfHubExtFontKey]*pdfHubResource
+	imagesByKey map[editorResourceKey]*pdfHubResource
+	byID        map[string]*pdfHubResource
+	synced      map[string]bool
 }
 
 // pdfPageWorker 保存可复用的PDF并发页面转换工作协程上下文及主编辑器资源映射表
@@ -362,6 +401,9 @@ type pdfImporter struct {
 	sharedImages            *pdfSharedImageCache
 	sharedFonts             *pdfSharedFontCache
 	sharedThreeD            *pdfSharedThreeDCache
+	sharedHub               *pdfSharedResHub
+	hubAddedIDs             []string
+	hubShellIDs             map[string]bool
 	formRefCounts           map[pdfgo.Reference]int
 	seenFormPages           map[pdfgo.Reference]int
 	pageSeenForms           map[pdfgo.Reference]bool
@@ -423,6 +465,7 @@ type pdfPageWorkResult struct {
 	bindings            []pdfStructureBinding
 	observed            []*pdfgo.ContentSequence
 	addedResources      []editorResource
+	hubAddedIDs         []string
 	addedFonts          map[string]*FontResource
 	addedFontHashes     map[string][32]byte
 	addedMetrics        map[string]FontMetrics
@@ -460,6 +503,55 @@ type pdfRemapState struct {
 	seenPat    map[*Pattern]struct{}
 	seenClips  map[*Clips]struct{}
 	seenBorder map[*ImageBorder]struct{}
+}
+
+// newPDFSharedResHub 基于主编辑器当前最大ID与已有字体图像索引初始化并发共享资源中心
+// 入参: mainEditor 主编辑器
+// 返回: *pdfSharedResHub 共享资源中心
+func newPDFSharedResHub(mainEditor *Editor) *pdfSharedResHub {
+	h := &pdfSharedResHub{
+		fontsByKey:  make(map[editorResourceKey]*pdfHubResource),
+		extFonts:    make(map[pdfHubExtFontKey]*pdfHubResource),
+		imagesByKey: make(map[editorResourceKey]*pdfHubResource),
+		byID:        make(map[string]*pdfHubResource),
+		synced:      make(map[string]bool),
+	}
+	if mainEditor == nil {
+		return h
+	}
+	h.nextID.Store(mainEditor.currentMaxID())
+	for _, res := range mainEditor.resources {
+		if res.font != nil {
+			h.synced[res.font.ID] = true
+			if res.font.FontFile == "" {
+				ek := pdfHubExtFontKey{name: res.font.FontName, family: res.font.FamilyName, charset: res.font.Charset, bold: res.font.Bold, italic: res.font.Italic}
+				entry := &pdfHubResource{id: res.font.ID, isFont: true, isExtFont: true, extFont: res.font}
+				h.extFonts[ek] = entry
+				h.byID[res.font.ID] = entry
+			} else if parsed := mainEditor.fonts[res.font.ID]; parsed != nil {
+				entry := &pdfHubResource{id: res.font.ID, isFont: true, parsedFont: parsed, fontMetrics: mainEditor.fontMetrics[res.font.ID]}
+				h.byID[res.font.ID] = entry
+			}
+		} else if res.image != nil {
+			h.synced[res.image.ID] = true
+			entry := &pdfHubResource{id: res.image.ID, isImage: true, imgSize: mainEditor.images[res.image.ID], imgFormat: strings.ToLower(res.image.Format)}
+			h.byID[res.image.ID] = entry
+		}
+	}
+	for k, id := range mainEditor.resourceID {
+		entry := h.byID[id]
+		if entry == nil {
+			continue
+		}
+		if k.index == -1 && k.kind == "" && entry.isImage {
+			entry.imgChecksum = k.checksum
+			h.imagesByKey[k] = entry
+		} else if k.index == 0 && k.kind == "" && entry.isFont && !entry.isExtFont {
+			entry.fontChecksum = k.checksum
+			h.fontsByKey[k] = entry
+		}
+	}
+	return h
 }
 
 // newPDFInputPageCache 仅在底层输入非纯内存源时创建固定块只读页缓存
@@ -517,6 +609,67 @@ func importPDFForConvert(ctx context.Context, input *Input, options ImportOption
 	defer session.Close()
 	editor, report, err := session.Finish(ctx)
 	return editor, report, hasSelection, err
+}
+
+// convertPDFToOFDStreaming 在oneShot明文PDF转OFD路径下按页流式压写ZIP并当场释放AST，不满足流式前提时无缝复用会话完成写出
+// 入参: ctx 取消Context, input 随机输入源, options 导入选项, pages 零基页索引, pageRange 一基页码表达式, writer 输出流, writeProgress 写出进度回调
+// 返回: ImportReport 导入报告, int 导出页数, error 转换或写入错误
+func convertPDFToOFDStreaming(ctx context.Context, input *Input, options ImportOptions, pages []int, pageRange string, writer io.Writer, writeProgress func(string, int, int) error) (ImportReport, int, error) {
+	session, err := newPDFImportWithConfig(ctx, input, options, pdfImportConfig{
+		pages:     pages,
+		pageRange: pageRange,
+		oneShot:   true,
+	})
+	if err != nil {
+		return ImportReport{}, 0, err
+	}
+	defer session.Close()
+	if session.navigationPending {
+		if err := session.ensureNavigation(ctx); err != nil {
+			return ImportReport{}, 0, err
+		}
+	}
+	importer := session.importer
+	editor := importer.editor
+	importer.ctx = importer.runtime.context(ctx)
+	if err := importer.prepareStructure(importer.ctx); err != nil {
+		return ImportReport{}, 0, fmt.Errorf("import PDF structure: %w", err)
+	}
+	canStream := editor != nil && editor.source == nil && len(editor.origins) == 0 && len(session.ready) >= 4 && importer.pendingAuxiliaryLen() == 0 && !importer.hasDocumentStructure() && !importer.catalogHasEmbeddedOrForm() && !importer.hasStreamBlockingFeatures(importer.ctx)
+	if canStream {
+		sink := newPDFStreamOFDSink(importer.ctx, editor, writer)
+		session.streamSink = sink
+		if err := session.finishPages(importer.ctx); err != nil {
+			sink.abort()
+			return ImportReport{}, 0, err
+		}
+		if editor.source == nil && importer.pendingAuxiliaryLen() == 0 {
+			if !sink.hasStreamedPages() {
+				if err := importer.promoteTemplatePages(importer.ctx); err != nil {
+					sink.abort()
+					return ImportReport{}, 0, fmt.Errorf("promote PDF templates: %w", err)
+				}
+			}
+			report := importer.report
+			pageCount := len(editor.pages)
+			if _, err := sink.finish(importer.ctx, editor, importer.pendingAnnotations, editorProgress(writeProgress).withContext(importer.ctx)); err != nil {
+				return ImportReport{}, 0, err
+			}
+			session.finished = true
+			return report, pageCount, nil
+		}
+		sink.abort()
+		session.streamSink = nil
+		return ImportReport{}, 0, fmt.Errorf("PDF streaming conversion interrupted by source mutation")
+	}
+	editor, report, err := session.Finish(ctx)
+	if err != nil {
+		return ImportReport{}, 0, err
+	}
+	defer editor.Close()
+	editor.OnWriteProgress = writeProgress
+	_, err = editor.writeConvertedPDF(ctx, writer, options.Compression)
+	return report, editor.PageCount(), err
 }
 
 // newPDFImportWithConfig 建立PDF页面索引与文档信息，支持按需选页前置校验下推与一次性模式
@@ -1109,10 +1262,13 @@ func cloneResourceFilesByKind(src map[string]map[string]string) map[string]map[s
 	return dst
 }
 
-// pdfAdaptivePageWorkers 按待转换页数与源PDF体积自适应收敛并行工作协程数，避免小中文档冷启动过度并发
+// pdfAdaptivePageWorkers 按待转换页数与源PDF体积自适应收敛并行工作协程数，小文档零Fork串行直通
 // 入参: ctx 取消上下文, pageCount 待转换页数, inputBytes 源PDF字节数
 // 返回: int 推荐并行工作协程数
 func pdfAdaptivePageWorkers(ctx context.Context, pageCount int, inputBytes int64) int {
+	if pageCount <= 4 && inputBytes > 0 && inputBytes < 512<<10 {
+		return 1
+	}
 	workers := min(pageCount, conversionWorkers(ctx))
 	if workers <= 1 {
 		return 1
@@ -1125,6 +1281,326 @@ func pdfAdaptivePageWorkers(ctx context.Context, pageCount int, inputBytes int64
 		}
 	}
 	return max(1, workers)
+}
+
+// allocID 原子分配文档级全局唯一单元标识并严格校验ST_ID上限
+// 返回: string 全局唯一单元标识, error 标识耗尽错误
+func (h *pdfSharedResHub) allocID() (string, error) {
+	for {
+		cur := h.nextID.Load()
+		if cur >= maxUnitID {
+			return "", fmt.Errorf("MaxUnitID exceeds uint32 range")
+		}
+		if h.nextID.CompareAndSwap(cur, cur+1) {
+			return formatUnitID(cur + 1), nil
+		}
+	}
+}
+
+// registerFont 并发去重登记嵌入字体并返回最终文档级ID
+// 入参: parsed 已解析字体资源, metrics 字体度量, checksum 字体摘要
+// 返回: *pdfHubResource 共享字体条目, error 标识耗尽错误
+func (h *pdfSharedResHub) registerFont(parsed *FontResource, metrics FontMetrics, checksum [32]byte) (*pdfHubResource, error) {
+	key := editorResourceKey{checksum: checksum}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if existing, ok := h.fontsByKey[key]; ok {
+		return existing, nil
+	}
+	id, err := h.allocID()
+	if err != nil {
+		return nil, err
+	}
+	entry := &pdfHubResource{
+		id:           id,
+		isFont:       true,
+		parsedFont:   parsed,
+		fontMetrics:  metrics,
+		fontChecksum: checksum,
+	}
+	h.fontsByKey[key] = entry
+	h.byID[id] = entry
+	return entry, nil
+}
+
+// registerExternalFont 并发去重登记外部字体并返回最终文档级ID
+// 入参: name 字体名, family 族名, charset 字符集, bold 粗体, italic 斜体
+// 返回: *pdfHubResource 共享外部字体条目, error 参数或标识错误
+func (h *pdfSharedResHub) registerExternalFont(name, family, charset string, bold, italic bool) (*pdfHubResource, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, fmt.Errorf("empty external font name")
+	}
+	family = strings.TrimSpace(family)
+	if family == "" {
+		family = name
+	}
+	charset = strings.TrimSpace(charset)
+	ek := pdfHubExtFontKey{name: name, family: family, charset: charset, bold: bold, italic: italic}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if existing, ok := h.extFonts[ek]; ok {
+		return existing, nil
+	}
+	id, err := h.allocID()
+	if err != nil {
+		return nil, err
+	}
+	fontDef := &Font{ID: id, FontName: name, FamilyName: family, Charset: charset, Bold: bold, Italic: italic}
+	entry := &pdfHubResource{
+		id:        id,
+		isFont:    true,
+		isExtFont: true,
+		extFont:   fontDef,
+	}
+	h.extFonts[ek] = entry
+	h.byID[id] = entry
+	return entry, nil
+}
+
+// registerPreparedImage 并发去重登记已预处理图像并返回最终文档级ID
+// 入参: data 图像字节, size 像素尺寸, format 格式名, checksum SHA-256摘要, opt 压缩配置, hasOpt 是否已执行有损优化
+// 返回: *pdfHubResource 共享图像条目, error 格式或标识错误
+func (h *pdfSharedResHub) registerPreparedImage(data []byte, size image.Point, format string, checksum [32]byte, opt CompressionOptions, hasOpt bool) (*pdfHubResource, error) {
+	if (format != "png" && format != "jpeg" && format != "bmp" && format != "tiff" && format != "jbig2") || size.X <= 0 || size.Y <= 0 {
+		return nil, fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF and JBIG2 images are supported")
+	}
+	key := editorResourceKey{checksum: checksum, index: -1}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if existing, ok := h.imagesByKey[key]; ok {
+		return existing, nil
+	}
+	id, err := h.allocID()
+	if err != nil {
+		return nil, err
+	}
+	entry := &pdfHubResource{
+		id:           id,
+		isImage:      true,
+		imgData:      data,
+		imgSize:      size,
+		imgFormat:    format,
+		imgChecksum:  checksum,
+		optimized:    opt,
+		hasOptimized: hasOpt,
+	}
+	h.imagesByKey[key] = entry
+	h.byID[id] = entry
+	return entry, nil
+}
+
+// get 根据最终ID读取共享资源条目
+// 入参: id 文档级资源ID
+// 返回: *pdfHubResource 资源条目
+func (h *pdfSharedResHub) get(id string) *pdfHubResource {
+	h.mu.Lock()
+	entry := h.byID[id]
+	h.mu.Unlock()
+	return entry
+}
+
+// recordHubFontShell 在工作编辑器中登记零字节轻壳字体定义，主编辑器调用时直接挂载完整资源
+// 入参: entry 共享字体条目
+func (p *pdfImporter) recordHubFontShell(entry *pdfHubResource) {
+	if entry == nil || p.editor == nil {
+		return
+	}
+	if p.editor.tempIDPrefix == "" {
+		if p.sharedHub != nil && !p.sharedHub.synced[entry.id] {
+			if entry.isExtFont && entry.extFont != nil {
+				p.editor.attachPreallocatedExternalFont(entry.id, entry.extFont)
+			} else if entry.parsedFont != nil {
+				p.editor.attachPreallocatedFont(entry.id, entry.parsedFont, entry.fontMetrics, entry.fontChecksum)
+			}
+			p.sharedHub.synced[entry.id] = true
+		}
+		return
+	}
+	if p.hubShellIDs == nil {
+		p.hubShellIDs = make(map[string]bool)
+	}
+	if !p.hubShellIDs[entry.id] {
+		p.hubShellIDs[entry.id] = true
+		var def Font
+		if entry.isExtFont && entry.extFont != nil {
+			def = *entry.extFont
+		} else if entry.parsedFont != nil {
+			def = entry.parsedFont.Font
+			def.ID = entry.id
+		}
+		p.editor.resources = append(p.editor.resources, editorResource{font: &def})
+		p.editor.recordFontResource(&def)
+		if entry.parsedFont != nil {
+			p.editor.fonts[entry.id] = entry.parsedFont
+		}
+		if entry.fontMetrics != nil {
+			p.editor.fontMetrics[entry.id] = entry.fontMetrics
+		}
+	}
+	p.hubAddedIDs = append(p.hubAddedIDs, entry.id)
+}
+
+// recordHubImageShell 在工作编辑器中登记零字节轻壳图像定义，主编辑器调用时直接挂载完整资源
+// 入参: id 文档级图像ID
+func (p *pdfImporter) recordHubImageShell(id string) {
+	if p.sharedHub == nil || p.editor == nil || id == "" {
+		return
+	}
+	if p.editor.tempIDPrefix == "" {
+		if !p.sharedHub.synced[id] {
+			if entry := p.sharedHub.get(id); entry != nil {
+				p.editor.attachPreallocatedImage(entry.id, entry.imgData, entry.imgSize, entry.imgFormat, entry.imgChecksum, entry.optimized, entry.hasOptimized)
+				p.sharedHub.synced[id] = true
+			}
+		}
+		return
+	}
+	if p.hubShellIDs == nil {
+		p.hubShellIDs = make(map[string]bool)
+	}
+	if !p.hubShellIDs[id] {
+		entry := p.sharedHub.get(id)
+		if entry == nil {
+			return
+		}
+		p.hubShellIDs[id] = true
+		p.editor.resources = append(p.editor.resources, editorResource{
+			image: &MultiMedia{ID: id, Type: "Image", Format: strings.ToUpper(entry.imgFormat)},
+		})
+		p.editor.images[id] = entry.imgSize
+	}
+	p.hubAddedIDs = append(p.hubAddedIDs, id)
+}
+
+// registerHubFont 通过文档级共享中心并发去重注册嵌入字体并返回最终文档级ID
+// 入参: parsed 已解析字体, metrics 字体度量, checksum 内容摘要
+// 返回: string 最终文档级字体ID, error 错误信息
+func (p *pdfImporter) registerHubFont(parsed *FontResource, metrics FontMetrics, checksum [32]byte) (string, error) {
+	if parsed == nil {
+		return "", fmt.Errorf("missing font resource")
+	}
+	entry, err := p.sharedHub.registerFont(parsed, metrics, checksum)
+	if err != nil {
+		return "", err
+	}
+	p.recordHubFontShell(entry)
+	return entry.id, nil
+}
+
+// registerHubExternalFont 通过文档级共享中心并发去重注册外部字体并返回最终文档级ID与定义
+// 入参: name 字体名, family 族名, charset 字符集, bold 粗体, italic 斜体
+// 返回: string 最终文档级字体ID, *Font 字体定义, error 错误信息
+func (p *pdfImporter) registerHubExternalFont(name, family, charset string, bold, italic bool) (string, *Font, error) {
+	entry, err := p.sharedHub.registerExternalFont(name, family, charset, bold, italic)
+	if err != nil {
+		return "", nil, err
+	}
+	p.recordHubFontShell(entry)
+	return entry.id, entry.extFont, nil
+}
+
+// registerHubPreparedImage 通过文档级共享中心并发去重注册已预处理图像并返回最终文档级ID
+// 入参: data 图像字节, size 像素尺寸, format 格式名, checksum SHA-256摘要, optimized 是否已优化
+// 返回: string 最终文档级图像ID, error 格式错误
+func (p *pdfImporter) registerHubPreparedImage(data []byte, size image.Point, format string, checksum [32]byte, optimized bool) (string, error) {
+	entry, err := p.sharedHub.registerPreparedImage(data, size, format, checksum, p.compression, optimized)
+	if err != nil {
+		return "", err
+	}
+	p.recordHubImageShell(entry.id)
+	return entry.id, nil
+}
+
+// catalogHasEmbeddedOrForm 轻量检测PDF目录是否声明了AcroForm、Names或Collection等可能触发源快照变更的结构
+// 返回: bool 是否存在需回退常规写出的目录特性
+func (p *pdfImporter) catalogHasEmbeddedOrForm() bool {
+	if p == nil || p.reader == nil {
+		return true
+	}
+	for _, key := range []pdfgo.Name{"AcroForm", "Collection", "AF", "OutputIntents", "AA"} {
+		if obj, err := p.pdfCatalogObject(key); err != nil || obj != nil {
+			return true
+		}
+	}
+	if obj, err := p.pdfCatalogObject("Names"); err != nil {
+		return true
+	} else if names, ok := obj.(pdfgo.Dictionary); ok && names["EmbeddedFiles"] != nil {
+		return true
+	}
+	return false
+}
+
+// hasStreamBlockingFeatures 轻量扫描各页字典与注释列表，提前识别会触发source变更或辅助标引的结构以回退常规路径
+// 入参: ctx 取消上下文
+// 返回: bool 是否存在需回退常规写出的页级特性
+func (p *pdfImporter) hasStreamBlockingFeatures(ctx context.Context) bool {
+	if p == nil || p.reader == nil {
+		return true
+	}
+	for _, page := range p.pageOrder {
+		if ctx.Err() != nil {
+			return true
+		}
+		if page == nil {
+			continue
+		}
+		if page.Dictionary["AA"] != nil || page.Dictionary["AF"] != nil {
+			return true
+		}
+		rawAnnots := page.Dictionary["Annots"]
+		if rawAnnots == nil {
+			continue
+		}
+		resolved, err := p.reader.Resolve(rawAnnots)
+		if err != nil {
+			return true
+		}
+		arr, ok := resolved.(pdfgo.Array)
+		if !ok {
+			return true
+		}
+		for _, item := range arr {
+			if ctx.Err() != nil {
+				return true
+			}
+			annotObj, err := p.reader.Resolve(item)
+			if err != nil {
+				return true
+			}
+			dict, ok := annotObj.(pdfgo.Dictionary)
+			if !ok {
+				return true
+			}
+			subtype, _ := dict["Subtype"].(pdfgo.Name)
+			switch string(subtype) {
+			case "Link", "Text", "FreeText", "Line", "Square", "Circle", "Polygon", "PolyLine", "Highlight", "Underline", "Squiggly", "StrikeOut", "Stamp", "Caret", "Ink", "Popup":
+			default:
+				return true
+			}
+			if dict["AA"] != nil || dict["AF"] != nil {
+				return true
+			}
+			if dict["AP"] == nil && dict["BS"] == nil && dict["Border"] != nil {
+				return true
+			}
+			if dict["A"] != nil {
+				actObj, err := p.reader.Resolve(dict["A"])
+				if err != nil {
+					return true
+				}
+				actDict, ok := actObj.(pdfgo.Dictionary)
+				if !ok {
+					return true
+				}
+				actType, _ := actDict["S"].(pdfgo.Name)
+				if actType != "URI" && actType != "GoTo" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // readAt 并发安全地从32KB直接映射只读页缓存读取区间字节，超大块直接透传避免污染缓存
@@ -2911,7 +3387,7 @@ func (p *pdfImport) convertPages(ctx context.Context, pages []int) error {
 		}
 		return importer.flushPendingAnnotations(runCtx)
 	}
-	if err := p.finishPagesParallel(runCtx, pending, pending, nil, workers); err != nil {
+	if err := p.finishPagesParallel(runCtx, pending, pending, nil, nil, workers); err != nil {
 		if !isPDFImportCanceled(ctx, err) {
 			p.err = err
 		}
@@ -3596,9 +4072,16 @@ func (p *pdfImport) finishPagesList(ctx context.Context, pending []int, applyTem
 			if err := p.ConvertPage(ctx, index); err != nil {
 				return err
 			}
+			if p.streamSink != nil && len(duplicateGroups[index]) == 0 {
+				if targetIdx := importer.targetEditorPage(); targetIdx >= 0 {
+					if err := p.streamSink.offerPage(ctx, importer.editor, targetIdx); err != nil {
+						return err
+					}
+				}
+			}
 		}
 	} else {
-		if err := p.finishPagesParallel(ctx, pending, leaders, duplicateOf, workers); err != nil {
+		if err := p.finishPagesParallel(ctx, pending, leaders, duplicateOf, duplicateGroups, workers); err != nil {
 			return err
 		}
 	}
@@ -3607,13 +4090,16 @@ func (p *pdfImport) finishPagesList(ctx context.Context, pending []int, applyTem
 			return err
 		}
 	}
+	if p.streamSink != nil {
+		return nil
+	}
 	return importer.flushPendingAnnotations(ctx)
 }
 
 // finishPagesParallel 启动有界工作Goroutine池并发执行代表页主体转换，主Goroutine按页序确定性归并资源与注释
-// 入参: ctx 取消Context, pending 待转换页序, leaders 唯一内容代表页, duplicateOf 重复页到代表页映射, workers 工作Goroutine数
+// 入参: ctx 取消Context, pending 待转换页序, leaders 唯一内容代表页, duplicateOf 重复页到代表页映射, duplicateGroups 代表页重复组, workers 工作Goroutine数
 // 返回: error 转换或取消错误
-func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []int, duplicateOf map[int]int, workers int) error {
+func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []int, duplicateOf map[int]int, duplicateGroups map[int][]int, workers int) error {
 	importer := p.importer
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -3655,15 +4141,30 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 	if p.workerPool == nil {
 		p.workerPool = &pdfPageWorkerPool{}
 	}
+	var sharedHub *pdfSharedResHub
+	if importer.editor != nil && importer.editor.source == nil && len(importer.editor.origins) == 0 {
+		sharedHub = newPDFSharedResHub(importer.editor)
+		importer.sharedHub = sharedHub
+		importer.editor.sharedIDAlloc = &sharedHub.nextID
+		defer func() {
+			importer.editor.sharedIDAlloc = nil
+			if hi := sharedHub.nextID.Load(); hi > importer.editor.maxID {
+				importer.editor.maxID = hi
+			}
+			importer.sharedHub = nil
+		}()
+	}
 	imgWorkers := max(1, conversionWorkers(workCtx)/max(1, workers))
 	poolWorkers := p.workerPool.acquire(p, workCtx, workers, imgWorkers, sharedImages, sharedFonts, sharedThreeD)
 	var activePages atomic.Int32
 	for _, w := range poolWorkers {
 		w.importer.activePageWorkers = &activePages
+		w.importer.sharedHub = sharedHub
 	}
 	defer func() {
 		for _, w := range poolWorkers {
 			w.importer.activePageWorkers = nil
+			w.importer.sharedHub = nil
 		}
 	}()
 	window := min(len(leaders), workers*2)
@@ -3753,6 +4254,14 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 				firstErr = err
 				break
 			}
+			if p.streamSink != nil && len(duplicateGroups[index]) == 0 {
+				if targetIdx := importer.targetEditorPage(); targetIdx >= 0 {
+					if err := p.streamSink.offerPage(ctx, importer.editor, targetIdx); err != nil {
+						firstErr = err
+						break
+					}
+				}
+			}
 			committedLeaders++
 			nextPos++
 			continue
@@ -3810,6 +4319,7 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 	mainPage := mainImporter.pageOrder[pageIndex]
 	page := workerReader.BindPage(mainPage)
 	workerImporter.beginPage(ctx, pageIndex, page)
+	workerImporter.hubAddedIDs = workerImporter.hubAddedIDs[:0]
 	workerImporter.report = ImportReport{}
 	workerImporter.resetWarnings()
 	workerImporter.halftoneWarnings = make(map[*pdfgo.Halftone]bool)
@@ -3985,8 +4495,22 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 			}
 		}
 	}
+	if len(workerImporter.hubAddedIDs) > 0 {
+		res.hubAddedIDs = slices.Clone(workerImporter.hubAddedIDs)
+		workerImporter.hubAddedIDs = workerImporter.hubAddedIDs[:0]
+	}
 	if len(workerEditor.resources) > resStart {
-		added := slices.Clone(workerEditor.resources[resStart:])
+		var added []editorResource
+		for i := resStart; i < len(workerEditor.resources); i++ {
+			item := workerEditor.resources[i]
+			if item.font != nil && workerImporter.hubShellIDs[item.font.ID] {
+				continue
+			}
+			if item.image != nil && workerImporter.hubShellIDs[item.image.ID] {
+				continue
+			}
+			added = append(added, item)
+		}
 		res.addedResources = added
 		for i := range added {
 			item := added[i]
@@ -4058,17 +4582,23 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 			resItem := workerEditor.resources[i]
 			drop := false
 			if resItem.image != nil {
-				id := resItem.image.ID
-				if clearedIDs == nil {
-					clearedIDs = make(map[string]bool)
+				if workerImporter.hubShellIDs[resItem.image.ID] {
+					drop = false
+				} else {
+					id := resItem.image.ID
+					if clearedIDs == nil {
+						clearedIDs = make(map[string]bool)
+					}
+					clearedIDs[id] = true
+					clearedImage = true
+					delete(workerEditor.images, id)
+					delete(workerImporter.workerImageChecksums, id)
+					drop = true
 				}
-				clearedIDs[id] = true
-				clearedImage = true
-				delete(workerEditor.images, id)
-				delete(workerImporter.workerImageChecksums, id)
-				drop = true
 			} else if resItem.font != nil {
-				if len(resItem.data) != 0 || resItem.font.FontFile != "" {
+				if workerImporter.hubShellIDs[resItem.font.ID] {
+					drop = false
+				} else if len(resItem.data) != 0 || resItem.font.FontFile != "" {
 					id := resItem.font.ID
 					if clearedIDs == nil {
 						clearedIDs = make(map[string]bool)
@@ -4171,6 +4701,38 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 	importer.transferModel = res.transferModel
 	importer.transferBackdrop = res.transferBackdrop
 	importer.compositeBackdropPage = page
+	if hub := importer.sharedHub; hub != nil && len(res.hubAddedIDs) > 0 {
+		var syncedNow []string
+		for _, hubID := range res.hubAddedIDs {
+			if hub.synced[hubID] {
+				continue
+			}
+			entry := hub.get(hubID)
+			if entry == nil {
+				continue
+			}
+			if entry.isFont {
+				if entry.isExtFont && entry.extFont != nil {
+					importer.editor.attachPreallocatedExternalFont(entry.id, entry.extFont)
+				} else if entry.parsedFont != nil {
+					importer.editor.attachPreallocatedFont(entry.id, entry.parsedFont, entry.fontMetrics, entry.fontChecksum)
+				}
+			} else if entry.isImage {
+				importer.editor.attachPreallocatedImage(entry.id, entry.imgData, entry.imgSize, entry.imgFormat, entry.imgChecksum, entry.optimized, entry.hasOptimized)
+			}
+			hub.synced[hubID] = true
+			syncedNow = append(syncedNow, hubID)
+		}
+		if len(syncedNow) > 0 {
+			defer func() {
+				if err != nil {
+					for _, hubID := range syncedNow {
+						delete(hub.synced, hubID)
+					}
+				}
+			}()
+		}
+	}
 	for _, resource := range res.addedResources {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -4245,7 +4807,9 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 				return fmt.Errorf("missing parallel composite form %s", resource.composite)
 			}
 			remapped := cloneEditorData(rec.objects)
-			remapGraphicObjects(remapped, idMap)
+			if len(idMap) != 0 {
+				remapGraphicObjects(remapped, idMap)
+			}
 			mainID, err := importer.registerMergedForm(ctx, remapped, rec.width, rec.height)
 			if err != nil {
 				return err
@@ -4262,7 +4826,9 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 		return nil
 	}
 	if len(res.objects) != 0 {
-		remapGraphicObjects(res.objects, idMap)
+		if len(idMap) != 0 {
+			remapGraphicObjects(res.objects, idMap)
+		}
 		if err := importer.objectValidation().appendOwnedObjects(ctx, targetIdx, res.objects); err != nil {
 			return fmt.Errorf("import PDF page %d: %w", index+1, err)
 		}
@@ -4280,7 +4846,7 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 	if res.annotationsHandled {
 		for i := range res.preparedAnnotations {
 			prep := res.preparedAnnotations[i]
-			if prep.annotation.Appearance != nil && len(prep.annotation.Appearance.Objects) != 0 {
+			if len(idMap) != 0 && prep.annotation.Appearance != nil && len(prep.annotation.Appearance.Objects) != 0 {
 				remapGraphicObjects(prep.annotation.Appearance.Objects, idMap)
 			}
 			_, objectIDs, data, err := importer.editor.prepareAnnotationWithIDs(targetIdx, prep.annotation)
@@ -4300,10 +4866,12 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 		}
 	} else {
 		if len(res.preRenderedWidgets) != 0 {
-			for idx, pw := range res.preRenderedWidgets {
-				if len(pw.objects) != 0 {
-					remapGraphicObjects(pw.objects, idMap)
-					res.preRenderedWidgets[idx] = pw
+			if len(idMap) != 0 {
+				for idx, pw := range res.preRenderedWidgets {
+					if len(pw.objects) != 0 {
+						remapGraphicObjects(pw.objects, idMap)
+						res.preRenderedWidgets[idx] = pw
+					}
 				}
 			}
 			importer.preRenderedWidgets = res.preRenderedWidgets
@@ -5310,12 +5878,13 @@ func (l *pdfLiveReader) syncPages(ctx context.Context, editor *Editor, pages []i
 		if nextMemPages == nil {
 			nextMemPages = make(map[string]*PageContent, len(pendingMemPages))
 		}
+		if target.pageHeaders == nil {
+			target.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
+		}
 		for _, item := range pendingMemPages {
 			nextMemPages[item.path] = item.page
 			delete(target.pageHeaderCache, item.path)
-			if target.pageHeaders != nil {
-				target.pageHeaders.put(item.path, item.header, nil)
-			}
+			target.pageHeaders.put(item.path, item.header, nil)
 		}
 		nextSnap.memPages = nextMemPages
 		snapChanged = true
@@ -5690,6 +6259,7 @@ func (pool *pdfPageWorkerPool) newWorker(p *pdfImport, ctx context.Context, slot
 		workerRenderer = NewRenderer(&Reader{runtime: mainImporter.runtime}, p.options.RendererOptions...)
 	}
 	workerEditor := NewEditor()
+	workerEditor.tempIDPrefix = "w"
 	workerEditor.runtime = mainImporter.runtime
 	workerEditor.SetRenderBackends(workerRenderer.Backends())
 	workerEditor.fontDirs, workerEditor.fontFS = workerRenderer.FontSources()

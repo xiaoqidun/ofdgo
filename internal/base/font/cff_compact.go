@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -152,18 +152,21 @@ func compactCFFGlyphs(data []byte, keep map[uint16]bool) ([]byte, []uint16, erro
 // 入参: data 原始CFF数据, expectedGlyphs 期望字形总数，小于等于0时跳过校验, glyphs 按目标CID排列的原字形编号
 // 返回: []byte 紧凑CFF数据, []uint16 新编号对应的原编号, error 结构或编码错误
 func compactCFFOrdered(data []byte, expectedGlyphs int, glyphs []uint16) ([]byte, []uint16, error) {
-	ids := []uint16{0}
-	keep := map[uint16]bool{0: true}
+	ids := make([]uint16, 1, len(glyphs)+1)
+	keep := make(map[uint16]bool, len(glyphs)+1)
+	seen := make(map[uint16]bool, len(glyphs)+1)
+	keep[0], seen[0] = true, true
 	for _, gid := range glyphs {
 		if !keep[gid] {
 			keep[gid] = true
+			seen[gid] = true
 			ids = append(ids, gid)
 		}
 	}
 	appendDeps := func() {
 		var extra []uint16
 		for gid, used := range keep {
-			if used && !slices.Contains(ids, gid) {
+			if used && !seen[gid] {
 				extra = append(extra, gid)
 			}
 		}
@@ -306,13 +309,25 @@ func compactNamedCFFOrder(data []byte, font *type2Font, keep map[uint16]bool) ([
 // 入参: font 原字体, cff 紧凑CFF数据, ids 新编号对应的原编号, sourceMapping 指定字符映射(nil时按原映射反查), variations 格式14变体子表
 // 返回: []byte 独立OpenType字体, error 封装错误
 func compactCFFTables(font *SFNT, cff []byte, ids []uint16, sourceMapping map[rune]uint16, variations []byte) ([]byte, error) {
+	return compactCFFTablesMode(font, cff, ids, sourceMapping, variations, true)
+}
+
+// compactCFFTablesMode 重建按字形编号索引的紧凑CFF字体表，PDF模式跳过name、cmap与全量reverseCmap构建
+// 入参: font 原字体, cff 紧凑CFF数据, ids 新编号对应的原编号, sourceMapping 指定字符映射, variations 格式14变体子表, includeCmapAndName 是否生成cmap与name表
+// 返回: []byte 独立OpenType字体, error 封装错误
+func compactCFFTablesMode(font *SFNT, cff []byte, ids []uint16, sourceMapping map[rune]uint16, variations []byte, includeCmapAndName bool) ([]byte, error) {
 	if len(ids) == 0 || len(ids) > 0xFFFF {
 		return nil, fmt.Errorf("invalid compact CFF glyph count")
 	}
-	tables := make(map[string][]byte)
-	for _, tag := range []string{"head", "hhea", "OS/2", "post", "name", "vhea", "gasp"} {
+	tables := make(map[string][]byte, 12)
+	for _, tag := range []string{"head", "hhea", "OS/2", "post", "vhea", "gasp"} {
 		if data := font.Tables[tag]; data != nil {
 			tables[tag] = bytes.Clone(data)
+		}
+	}
+	if includeCmapAndName {
+		if data := font.Tables["name"]; data != nil {
+			tables["name"] = bytes.Clone(data)
 		}
 	}
 	hmtx := make([]byte, 0, len(ids)*4)
@@ -320,9 +335,14 @@ func compactCFFTables(font *SFNT, cff []byte, ids []uint16, sourceMapping map[ru
 	if font.vertical != 0 {
 		vmtx = make([]byte, 0, len(ids)*4)
 	}
-	remap := make(map[uint16]uint16, len(ids))
+	var remap map[uint16]uint16
+	if includeCmapAndName {
+		remap = make(map[uint16]uint16, len(ids))
+	}
 	for index, gid := range ids {
-		remap[gid] = uint16(index)
+		if includeCmapAndName {
+			remap[gid] = uint16(index)
+		}
 		hmtx = binary.BigEndian.AppendUint16(hmtx, font.GlyphAdvance(gid))
 		hmtx = binary.BigEndian.AppendUint16(hmtx, uint16(font.sideBearing(gid, false)))
 		if font.vertical != 0 {
@@ -330,11 +350,14 @@ func compactCFFTables(font *SFNT, cff []byte, ids []uint16, sourceMapping map[ru
 			vmtx = binary.BigEndian.AppendUint16(vmtx, uint16(font.sideBearing(gid, true)))
 		}
 	}
-	cmap, err := buildCompactCmap(font, ids, remap, sourceMapping, variations)
-	if err != nil {
-		return nil, err
+	tables["CFF "], tables["hmtx"] = cff, hmtx
+	if includeCmapAndName {
+		cmap, err := buildCompactCmap(font, ids, remap, sourceMapping, variations)
+		if err != nil {
+			return nil, err
+		}
+		tables["cmap"] = cmap
 	}
-	tables["CFF "], tables["hmtx"], tables["cmap"] = cff, hmtx, cmap
 	binary.BigEndian.PutUint16(tables["hhea"][34:], uint16(len(ids)))
 	tables["maxp"] = buildCFFMaxpTable(uint16(len(ids)))
 	if len(tables["post"]) >= 32 {
@@ -342,8 +365,9 @@ func compactCFFTables(font *SFNT, cff []byte, ids []uint16, sourceMapping map[ru
 		binary.BigEndian.PutUint32(tables["post"], 0x30000)
 	}
 	if font.vertical != 0 {
+		tableVhea := tables["vhea"]
 		tables["vmtx"] = vmtx
-		binary.BigEndian.PutUint16(tables["vhea"][34:], uint16(len(ids)))
+		binary.BigEndian.PutUint16(tableVhea[34:], uint16(len(ids)))
 	}
 	if data := font.Tables["VORG"]; data != nil {
 		var err error
@@ -352,7 +376,7 @@ func compactCFFTables(font *SFNT, cff []byte, ids []uint16, sourceMapping map[ru
 			return nil, err
 		}
 	}
-	normalizeSubsetTables(tables, true)
+	normalizeSubsetTablesMode(tables, true, includeCmapAndName)
 	return SerializeOTF(tables)
 }
 

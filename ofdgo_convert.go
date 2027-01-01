@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -678,6 +678,16 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 				}
 				outPassword = keptPwd
 			}
+			if format == FormatOFD && !rasterDoc && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && len(outPassword) == 0 && options.ResolveFile == nil && options.ResolveReference == nil {
+				countingWriter := convertWriter{ctx: ctx, writer: writer, count: &report.Bytes}
+				streamReport, streamPages, streamErr := convertPDFToOFDStreaming(ctx, operationInput, importOpts, options.Pages, options.PageRange, countingWriter, writeProgress)
+				report.Warnings = streamReport.Warnings
+				if len(streamReport.Signatures) > 0 {
+					report.Signatures = slices.Clone(streamReport.Signatures)
+				}
+				report.Pages = streamPages
+				return report, streamErr
+			}
 			editor, importReport, pushedPages, err = importPDFForConvert(ctx, operationInput, importOpts, options.Pages, options.PageRange)
 		} else if isOOXInput {
 			editor, importReport, pushedPages, err = importOOXForConvert(ctx, operationInput, importOpts, options.Pages, options.PageRange)
@@ -950,7 +960,7 @@ func mergeEditorDocumentsToFirst(ctx context.Context, editor *Editor) error {
 	return nil
 }
 
-// convertXPSNative 执行XPS与OpenXPS同家族的原生直通优化、选页提取、单文档提取或方言互转，遇受限字体无法原生修改时返回handled=false交由标准渲染重封路径处理
+// convertXPSNative 执行XPS与OpenXPS同家族的原生直通优化、选页提取、单文档提取或方言互转
 // 入参: ctx 取消上下文, input 随机读取输入, size 输入长度, output 输出流, targetFormat 目标格式, options 转换选项, rt 生效运行时策略, report 报告模板, progress 进度回调
 // 返回: bool 是否已由原生路径完成处理, ConvertReport 转换报告, error 转换错误
 func convertXPSNative(ctx context.Context, input *Input, size int64, output io.Writer, targetFormat string, options ConvertOptions, rt *Runtime, report ConvertReport, progress func(string, int, int) error) (handled bool, result ConvertReport, err error) {
@@ -1095,25 +1105,11 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 		pkg, err = xpsReader.Edit(ctx, &pkgOpts)
 	}
 	if err != nil {
-		if errors.Is(err, xpsgo.ErrRestricted) {
-			return false, report, nil
-		}
 		return true, result, err
 	}
 	result.Pages = pkg.PageCount()
 	writeOpts := xpsgo.DefaultWriteOptions()
 	writeOpts.Compression = xpsgo.CompressionDeflate
-	recordRestrictedWarning := func(stepErr error, part string) {
-		if options.Strict {
-			return
-		}
-		diag := Diagnostic{Part: part, Message: stepErr.Error()}
-		var partErr *xpsgo.PartError
-		if errors.As(stepErr, &partErr) && partErr.Part != "" {
-			diag.Part = partErr.Part
-		}
-		addWarning(diag)
-	}
 	if options.Compression.Mode != CompressionUnchanged {
 		opt := xpsgo.DefaultOptimizationOptions()
 		if options.Compression.Mode == CompressionLossy {
@@ -1123,46 +1119,14 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 		}
 		if !composed {
 			if _, err = pkg.PruneResources(ctx, &opt); err != nil {
-				if errors.Is(err, xpsgo.ErrRestricted) {
-					if options.Strict {
-						return false, report, nil
-					}
-					recordRestrictedWarning(err, "")
-					err = nil
-				} else {
-					return true, result, err
-				}
-			}
-		}
-		recompResults, recompErr := pkg.RecompressImages(ctx, &opt)
-		if recompErr != nil {
-			if errors.Is(recompErr, xpsgo.ErrRestricted) {
-				if options.Strict {
-					return false, report, nil
-				}
-				recordRestrictedWarning(recompErr, "")
-			} else {
-				return true, result, recompErr
-			}
-		}
-		for _, item := range recompResults {
-			if item.Err != nil && errors.Is(item.Err, xpsgo.ErrRestricted) {
-				if options.Strict {
-					return false, report, nil
-				}
-				recordRestrictedWarning(item.Err, item.Part)
-			}
-		}
-		if _, err = pkg.DeduplicateResources(ctx, &opt); err != nil {
-			if errors.Is(err, xpsgo.ErrRestricted) {
-				if options.Strict {
-					return false, report, nil
-				}
-				recordRestrictedWarning(err, "")
-				err = nil
-			} else {
 				return true, result, err
 			}
+		}
+		if _, recompErr := pkg.RecompressImages(ctx, &opt); recompErr != nil {
+			return true, result, recompErr
+		}
+		if _, err = pkg.DeduplicateResources(ctx, &opt); err != nil {
+			return true, result, err
 		}
 		writeOpts.SubsetFonts = true
 		writeOpts.CompactFontGIDs = true
@@ -1172,15 +1136,6 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 		return true, result, err
 	}
 	_, err = pkg.Write(ctx, writer, &writeOpts)
-	if err != nil && writeOpts.SubsetFonts && errors.Is(err, xpsgo.ErrRestricted) && result.Bytes == 0 {
-		recordRestrictedWarning(err, "")
-		writeOpts.SubsetFonts = false
-		writeOpts.CompactFontGIDs = false
-		_, err = pkg.Write(ctx, writer, &writeOpts)
-	}
-	if err != nil && errors.Is(err, xpsgo.ErrRestricted) && result.Bytes == 0 {
-		return false, report, nil
-	}
 	if err == nil {
 		err = progress("write", result.Pages, result.Pages)
 	}
@@ -1580,11 +1535,6 @@ func renderMultiDocCustomXPS(ctx context.Context, xpsFormat xpsgo.Format, format
 		writeOpts.Compression = xpsgo.CompressionDeflate
 	}
 	_, err = pkg.Write(ctx, writer, &writeOpts)
-	if err != nil && writeOpts.SubsetFonts && errors.Is(err, xpsgo.ErrRestricted) {
-		writeOpts.SubsetFonts = false
-		writeOpts.CompactFontGIDs = false
-		_, err = pkg.Write(ctx, writer, &writeOpts)
-	}
 	return totalPages, err
 }
 

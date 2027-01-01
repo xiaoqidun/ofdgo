@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
+	"image"
 	"image/color"
 	"maps"
 	"math"
@@ -899,7 +900,28 @@ func (e *Editor) addOwnedVector(ctx context.Context, objects []GraphicObject, wi
 	return (&editorValidation{Editor: e}).addOwnedVector(ctx, objects, width, height)
 }
 
-// addOwnedVector 在资源不变的构建会话内登记矢量资源，复用资源校验结果
+// addOwnedVectorWithDigest 注册标准矢量资源并直接基于规范化内存对象计算内容摘要，避免二次XML解析
+// 入参: ctx 取消上下文, objects 无原文和标识的对象, width 资源宽度, height 资源高度
+// 返回: string 资源编号, string 内容摘要, error 校验、编码或取消错误
+func (e *Editor) addOwnedVectorWithDigest(ctx context.Context, objects []GraphicObject, width, height float64) (string, string, error) {
+	id, err := (&editorValidation{Editor: e}).addOwnedVector(ctx, objects, width, height)
+	if err != nil {
+		return "", "", err
+	}
+	if digest, ok := richTextDigestNormalized(objects); ok {
+		return id, digest, nil
+	}
+	unit, err := e.compositeDefinition(id)
+	if err != nil {
+		return "", "", err
+	}
+	if unit == nil || unit.unit == nil {
+		return "", "", fmt.Errorf("composite resource %q is empty", id)
+	}
+	return id, richTextDigest(unit.unit.Objects), nil
+}
+
+// addOwnedVector 在资源不变的构建会话内登记矢量资源，复用资源校验结果并精准回滚
 // 入参: ctx 取消上下文, objects 无原文和标识的对象, width 资源宽度, height 资源高度
 // 返回: string 资源编号, error 校验、编码或取消错误
 func (v *editorValidation) addOwnedVector(ctx context.Context, objects []GraphicObject, width, height float64) (string, error) {
@@ -907,11 +929,34 @@ func (v *editorValidation) addOwnedVector(ctx context.Context, objects []Graphic
 	if !finite(width) || !finite(height) || width < 0 || height < 0 {
 		return "", fmt.Errorf("invalid vector dimensions")
 	}
-	rollback := e.snapshotResources()
+	resLen := len(e.resources)
+	prevMaxID := e.maxID
+	prevIDsReady := e.source != nil && e.source.idsReady
+	var prevImages map[string]image.Point
+	hasImages := false
+	for i := range objects {
+		if objects[i].Type == "ImageObject" || objects[i].Type == "CompositeObject" {
+			hasImages = true
+			break
+		}
+	}
+	if hasImages {
+		prevImages = maps.Clone(e.images)
+	}
 	committed := false
 	defer func() {
 		if !committed {
-			e.restoreResources(rollback)
+			clear(e.resources[resLen:])
+			e.resources = e.resources[:resLen]
+			if e.sharedIDAlloc == nil {
+				e.maxID = prevMaxID
+			}
+			if e.source != nil {
+				e.source.idsReady = prevIDsReady
+			}
+			if hasImages {
+				e.images = prevImages
+			}
 		}
 	}()
 	for index, object := range objects {
@@ -968,6 +1013,12 @@ func (v *editorValidation) addOwnedVector(ctx context.Context, objects []Graphic
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if len(e.pageScope) == 0 {
+		resource.ownedValidated = true
+		resource.ownedFontRev = e.fontRevision
+		resource.ownedSourceEpoch = e.sourceEpoch
+		resource.ownedDocID = e.documentIdentity()
 	}
 	e.resources = append(e.resources, resource)
 	if v.vectors == nil {

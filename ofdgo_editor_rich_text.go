@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -300,6 +300,315 @@ func richTextDigest(objects []GraphicObject) string {
 	data, _ := json.Marshal(copy)
 	hash := sha256.Sum256(data)
 	return hex.EncodeToString(hash[:])
+}
+
+// compactListString 按OFD紧凑数字列表规则规范化属性字符串
+// 入参: value 原始列表文本
+// 返回: string 规范化结果
+func compactListString(value string) string {
+	if value == "" || isCompactNumberList(value) {
+		return value
+	}
+	var stack [128]byte
+	if out, ok := appendCompactList(stack[:0], value); ok {
+		return string(out)
+	}
+	return value
+}
+
+// compactCTMString 按OFD紧凑变换矩阵规则规范化CTM属性
+// 入参: value 原始CTM文本, omitIdentity 是否省略单位阵
+// 返回: string 规范化结果
+func compactCTMString(value string, omitIdentity bool) string {
+	if compact, omit := isCompactCTMString(value, omitIdentity); compact {
+		if omit {
+			return ""
+		}
+		return value
+	}
+	var stack [128]byte
+	if out, valid, omit := appendCompactCTM(stack[:0], value, omitIdentity); valid {
+		if omit {
+			return ""
+		}
+		return string(out)
+	}
+	return value
+}
+
+// compactDeltaString 按OFD紧凑位移数组规则规范化DeltaX或DeltaY属性
+// 入参: value 原始位移数组文本
+// 返回: string 规范化结果
+func compactDeltaString(value string) string {
+	if value == "" || isCompactDeltaFast(value) {
+		return value
+	}
+	var stack [256]byte
+	if out, ok := appendCompactDelta(stack[:0], value); ok {
+		return string(out)
+	}
+	return value
+}
+
+// compactFloat64 按OFD6位小数规则量化非零浮点数
+// 入参: value 原始浮点数
+// 返回: float64 量化并还原后的浮点数
+func compactFloat64(value float64) float64 {
+	if value == 0 {
+		return 0
+	}
+	var buf [32]byte
+	out := appendCompactNumber(buf[:0], value)
+	v, err := strconv.ParseFloat(string(out), 64)
+	if err != nil {
+		return value
+	}
+	return v
+}
+
+// normDigestFlagDefault 省略等于XML规范默认值的布尔指针
+// 入参: value 原始布尔指针, def XML规范默认值
+// 返回: *bool 规范化布尔指针
+func normDigestFlagDefault(value *bool, def bool) *bool {
+	if value == nil || *value == def {
+		return nil
+	}
+	v := *value
+	return &v
+}
+
+// normDigestAlphaDefault 省略等于255默认值的透明度指针
+// 入参: value 原始透明度指针
+// 返回: *int 规范化透明度指针
+func normDigestAlphaDefault(value *int) *int {
+	if value == nil || *value == 255 {
+		return nil
+	}
+	v := *value
+	return &v
+}
+
+// normDigestColor 规范化纯色节点并清除颜色空间，含渐变或图案时返回false交由XML路径兜底
+// 入参: c 原颜色指针
+// 返回: *FillColor 规范化纯色, bool 是否支持内存直算
+func normDigestColor(c *FillColor) (*FillColor, bool) {
+	if c == nil {
+		return nil, true
+	}
+	if c.Pattern != nil || c.AxialShd != nil || c.RadialShd != nil || c.GouraudShd != nil || c.LaGouraudShd != nil || c.unsupported {
+		return nil, false
+	}
+	out := &FillColor{
+		Value: c.Value,
+		Alpha: normDigestAlphaDefault(c.Alpha),
+	}
+	if c.Index != nil {
+		idx := *c.Index
+		out.Index = &idx
+	}
+	return out, true
+}
+
+// normDigestPathObject 规范化路径对象使其与XML往返反序列化结果逐字段一致
+// 入参: src 源路径对象, omitDefaults 是否按PathObject规则省略Stroke和Fill默认值
+// 返回: PathObject 规范化路径对象, bool 是否支持内存直算
+func normDigestPathObject(src PathObject, omitDefaults bool) (PathObject, bool) {
+	if len(src.Actions) != 0 {
+		return PathObject{}, false
+	}
+	fillColor, ok := normDigestColor(src.FillColor)
+	if !ok {
+		return PathObject{}, false
+	}
+	strokeColor, ok := normDigestColor((*FillColor)(src.StrokeColor))
+	if !ok {
+		return PathObject{}, false
+	}
+	var clips *Clips
+	if omitDefaults && src.Clips != nil {
+		var okClips bool
+		clips, okClips = normDigestClips(src.Clips, src.CTM)
+		if !okClips {
+			return PathObject{}, false
+		}
+	}
+	dst := PathObject{
+		Name:            src.Name,
+		Boundary:        compactListString(src.Boundary),
+		DrawParam:       src.DrawParam,
+		LineWidth:       src.LineWidth,
+		Join:            src.Join,
+		Cap:             src.Cap,
+		DashOffset:      src.DashOffset,
+		DashPattern:     src.DashPattern,
+		MiterLimit:      src.MiterLimit,
+		CTM:             compactCTMString(src.CTM, true),
+		Alpha:           normDigestAlphaDefault(src.Alpha),
+		Visible:         normDigestFlagDefault(src.Visible, true),
+		Rule:            src.Rule,
+		FillColor:       fillColor,
+		StrokeColor:     (*StrokeColor)(strokeColor),
+		AbbreviatedData: src.AbbreviatedData,
+		Clips:           clips,
+		LineWidthSet:    src.LineWidth == 0 && src.LineWidthSet,
+		MiterLimitSet:   src.MiterLimit == 0 && src.MiterLimitSet,
+		DashPatternSet:  src.DashPattern == "" && src.DashPatternSet,
+	}
+	if omitDefaults {
+		dst.Stroke = normDigestFlagDefault(src.Stroke, true)
+		dst.Fill = normDigestFlagDefault(src.Fill, false)
+	} else {
+		dst.Stroke = src.Stroke
+		dst.Fill = src.Fill
+	}
+	return dst, true
+}
+
+// normDigestClips 规范化纯路径裁剪集合使其与XML往返结果一致
+// 入参: src 源裁剪集合, ctm 宿主对象CTM
+// 返回: *Clips 规范化裁剪集合, bool 是否支持内存直算
+func normDigestClips(src *Clips, ctm string) (*Clips, bool) {
+	if src == nil {
+		return nil, true
+	}
+	useObjMat := src.usesObjectMatrix()
+	var objMat Matrix
+	if useObjMat {
+		objMat = NewMatrix(ctm)
+	}
+	var clips []Clip
+	if len(src.Clip) != 0 {
+		clips = make([]Clip, len(src.Clip))
+		for i, c := range src.Clip {
+			var areas []ClipArea
+			for _, a := range c.Area {
+				if len(a.Text) != 0 {
+					return nil, false
+				}
+				areaCTM := a.CTM
+				if useObjMat {
+					areaCTM = objMat.Multiply(NewMatrix(a.CTM)).String()
+				}
+				for _, p := range a.Path {
+					np, ok := normDigestPathObject(p, false)
+					if !ok {
+						return nil, false
+					}
+					areas = append(areas, ClipArea{
+						DrawParam: a.DrawParam,
+						CTM:       areaCTM,
+						Path:      []PathObject{np},
+					})
+				}
+			}
+			clips[i] = Clip{Area: areas}
+		}
+	}
+	return &Clips{Clip: clips}, true
+}
+
+// richTextDigestNormalized 直接对规范化后的内存标准图元计算内容摘要，与XML往返后的richTextDigest完全等价
+// 入参: objects 已通过prepareObject校验的标准子对象切片
+// 返回: string 稳定内容摘要, bool 是否命中内存直算
+func richTextDigestNormalized(objects []GraphicObject) (string, bool) {
+	norm := make([]GraphicObject, len(objects))
+	for i := range objects {
+		src := objects[i]
+		switch src.Type {
+		case "TextObject":
+			if src.TextObject == nil || len(src.TextObject.Actions) != 0 {
+				return "", false
+			}
+			t := src.TextObject
+			fillColor, ok := normDigestColor(t.FillColor)
+			if !ok {
+				return "", false
+			}
+			strokeColor, ok := normDigestColor((*FillColor)(t.StrokeColor))
+			if !ok {
+				return "", false
+			}
+			clips, ok := normDigestClips(t.Clips, t.CTM)
+			if !ok {
+				return "", false
+			}
+			var codes []TextCode
+			if len(t.TextCode) != 0 {
+				codes = make([]TextCode, len(t.TextCode))
+				preserve := t.layout != nil
+				for j, c := range t.TextCode {
+					val := textCodeXMLValue(c.Value)
+					if strings.ContainsRune(val, '\r') {
+						return "", false
+					}
+					if preserve {
+						codes[j] = TextCode{X: c.X, Y: c.Y, DeltaX: c.DeltaX, DeltaY: c.DeltaY, Value: val}
+					} else {
+						codes[j] = TextCode{
+							X:      compactListString(c.X),
+							Y:      compactListString(c.Y),
+							DeltaX: compactDeltaString(c.DeltaX),
+							DeltaY: compactDeltaString(c.DeltaY),
+							Value:  val,
+						}
+					}
+				}
+			}
+			hscale := t.HScale
+			if hscale == 1 {
+				hscale = 0
+			}
+			nt := &TextObject{
+				Name:           t.Name,
+				Boundary:       compactListString(t.Boundary),
+				DrawParam:      t.DrawParam,
+				LineWidth:      t.LineWidth,
+				Cap:            t.Cap,
+				DashPattern:    t.DashPattern,
+				DashOffset:     t.DashOffset,
+				Join:           t.Join,
+				MiterLimit:     t.MiterLimit,
+				Size:           compactFloat64(t.Size),
+				Weight:         t.Weight,
+				Italic:         t.Italic,
+				HScale:         hscale,
+				ReadDirection:  t.ReadDirection,
+				CharDirection:  t.CharDirection,
+				CTM:            compactCTMString(t.CTM, true),
+				Alpha:          normDigestAlphaDefault(t.Alpha),
+				Visible:        normDigestFlagDefault(t.Visible, true),
+				Fill:           normDigestFlagDefault(t.Fill, true),
+				Stroke:         normDigestFlagDefault(t.Stroke, false),
+				StrokeColor:    (*StrokeColor)(strokeColor),
+				FillColor:      fillColor,
+				TextCode:       codes,
+				Clips:          clips,
+				LineWidthSet:   t.LineWidth == 0 && t.LineWidthSet,
+				MiterLimitSet:  t.MiterLimit == 0 && t.MiterLimitSet,
+				WeightSet:      t.Weight != 0 || t.WeightSet,
+				ItalicSet:      t.Italic || t.ItalicSet,
+				DashPatternSet: t.DashPattern == "" && t.DashPatternSet,
+			}
+			norm[i] = GraphicObject{Type: "TextObject", TextObject: nt}
+		case "PathObject":
+			if src.PathObject == nil {
+				return "", false
+			}
+			np, ok := normDigestPathObject(*src.PathObject, true)
+			if !ok {
+				return "", false
+			}
+			norm[i] = GraphicObject{Type: "PathObject", PathObject: &np}
+		default:
+			return "", false
+		}
+	}
+	data, err := json.Marshal(norm)
+	if err != nil {
+		return "", false
+	}
+	hash := sha256.Sum256(data)
+	return hex.EncodeToString(hash[:]), true
 }
 
 // buildTextLayoutNode 构造独立命名空间下的普通文字自定义标引树
@@ -1188,15 +1497,11 @@ func (e *Editor) prepareRichTextFromLayout(box Box, value RichText, result richL
 			result.objects[i].TextObject.Font = mapped
 		}
 	}
-	resource, err := e.addOwnedVector(context.Background(), result.objects, extent.W, extent.H)
+	resource, digest, err := e.addOwnedVectorWithDigest(context.Background(), result.objects, extent.W, extent.H)
 	if err != nil {
 		return GraphicObject{}, richTextMetadata{}, err
 	}
-	unit, err := e.compositeDefinition(resource)
-	if err != nil || unit.unit == nil {
-		return GraphicObject{}, richTextMetadata{}, err
-	}
-	meta := richTextMetadata{Version: 1, Value: cloneEditorData(value), Frame: Box{W: box.W, H: box.H}, Extent: extent, Offset: [2]float64{padX, padY}, Anchors: result.anchors, Digest: richTextDigest(unit.unit.Objects)}
+	meta := richTextMetadata{Version: 1, Value: cloneEditorData(value), Frame: Box{W: box.W, H: box.H}, Extent: extent, Offset: [2]float64{padX, padY}, Anchors: result.anchors, Digest: digest}
 	for i := range meta.Value.Runs {
 		meta.Value.Runs[i].Format.Font = ""
 	}
@@ -3772,6 +4077,7 @@ func (e *Editor) copyImportedTextLayouts(ctx context.Context, source *Editor, so
 				if copiedOrigin.object.Type == "TextObject" {
 					copiedOrigin.object.TextObject.layout = captured[0].layout
 				}
+				e.ensureMutableOrigins()
 				e.origins[copied[i]] = &copiedOrigin
 			}
 		} else if target.Type == "CompositeObject" {
@@ -3782,6 +4088,7 @@ func (e *Editor) copyImportedTextLayouts(ctx context.Context, source *Editor, so
 				if copiedOrigin.object.Type == "CompositeObject" {
 					copiedOrigin.object.CompositeObject.states = target.CompositeObject.states
 				}
+				e.ensureMutableOrigins()
 				e.origins[copied[i]] = &copiedOrigin
 			}
 		}

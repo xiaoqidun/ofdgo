@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -166,18 +166,17 @@ type crossLineStream struct {
 	sources []crossLineChar
 }
 
-// searchPageResult 保存并发搜索单页的预筛或完整文字提取结果
+// searchPageResult 保存并发页面搜索构建的索引，由主协程严格按页序流式匹配回调
 type searchPageResult struct {
-	index   int
-	text    *PageText
-	matched bool
-	err     error
+	index       int
+	searchIndex *TextSearchIndex
+	err         error
 }
 
 // searchPageJob 表示并发搜索队列中的单个页面任务
 type searchPageJob struct {
+	pos   int
 	index int
-	done  chan searchPageResult
 }
 
 // pageTextEntry 将页面原文和派生搜索索引放在同一预算与失效范围内
@@ -260,7 +259,7 @@ func foldText(text string) string {
 	return strings.Map(foldRune, text)
 }
 
-// foldRune 统一单个Unicode大小写等价字符
+// foldRune 统一单个Unicode大小写等价字符，对CJK等无大小写区段走直通快路
 // 入参: char 原字符
 // 返回: rune 匹配字符
 func foldRune(char rune) rune {
@@ -268,6 +267,9 @@ func foldRune(char rune) rune {
 		if char >= 'a' && char <= 'z' {
 			return char - ('a' - 'A')
 		}
+		return char
+	}
+	if char >= 0x2E80 && char <= 0xA4CF || char >= 0xAC00 && char <= 0xD7AF || char >= 0xF900 && char <= 0xFAFF || char >= 0xFE30 && char <= 0xFE6F || char >= 0x20000 && char <= 0x323AF {
 		return char
 	}
 	folded := char
@@ -1983,7 +1985,7 @@ func (r *Renderer) SearchTextWithOptions(ctx context.Context, query string, opti
 		if !matched || text == nil {
 			continue
 		}
-		if err := text.searchCompiled(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
+		if err := text.searchCompiledDirect(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
 			return err
 		}
 	}
@@ -2056,7 +2058,7 @@ func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices
 				if !matched || text == nil {
 					continue
 				}
-				if err := text.searchCompiled(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
+				if err := text.searchCompiledDirect(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
 					return err
 				}
 			}
@@ -2066,7 +2068,12 @@ func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices
 	}
 	window := min(len(indices), workers*2)
 	jobs := make(chan searchPageJob, window)
-	ordered := make(chan (<-chan searchPageResult), window)
+	slots := make([]chan searchPageResult, window)
+	for i := range slots {
+		slots[i] = make(chan searchPageResult, 1)
+	}
+	preserveNewlines := compiled.options.Regex || strings.Contains(compiled.raw, "\n")
+	queryHasSpace := !compiled.options.Regex && strings.ContainsRune(compiled.raw, ' ')
 	var wg sync.WaitGroup
 	for _, worker := range clones {
 		wg.Add(1)
@@ -2074,67 +2081,55 @@ func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices
 			defer wg.Done()
 			for job := range jobs {
 				if err := searchCtx.Err(); err != nil {
-					job.done <- searchPageResult{index: job.index, err: err}
+					slots[job.pos%window] <- searchPageResult{index: job.index, err: err}
 					continue
 				}
 				text, matched, err := renderer.searchPageTextByIndexContext(searchCtx, pages[job.index], compiled)
-				job.done <- searchPageResult{index: job.index, text: text, matched: matched, err: err}
+				var searchIndex *TextSearchIndex
+				if err == nil && matched && text != nil {
+					searchIndex, err = text.searchIndex(searchCtx)
+					if err == nil && compiled.options.CrossLine {
+						_ = searchIndex.crossLineStreamCached(preserveNewlines, queryHasSpace)
+					}
+				}
+				slots[job.pos%window] <- searchPageResult{index: job.index, searchIndex: searchIndex, err: err}
 			}
 		}(worker)
 	}
-	var dispatchWG sync.WaitGroup
-	dispatchWG.Add(1)
-	go func() {
-		defer dispatchWG.Done()
-		defer close(jobs)
-		defer close(ordered)
-		for _, index := range indices {
-			done := make(chan searchPageResult, 1)
-			select {
-			case <-searchCtx.Done():
-				return
-			case ordered <- done:
-			}
-			select {
-			case <-searchCtx.Done():
-				return
-			case jobs <- searchPageJob{index: index, done: done}:
-			}
-		}
-	}()
+	nextSend := 0
+	for nextSend < window {
+		jobs <- searchPageJob{pos: nextSend, index: indices[nextSend]}
+		nextSend++
+	}
 	var firstErr error
-	for slot := range ordered {
-		if firstErr != nil {
-			break
-		}
-		if err := searchCtx.Err(); err != nil {
-			firstErr = err
-			break
-		}
-		var res searchPageResult
-		select {
-		case <-searchCtx.Done():
-			firstErr = searchCtx.Err()
-		case res = <-slot:
+	for nextRecv := 0; nextRecv < len(indices); nextRecv++ {
+		res := <-slots[nextRecv%window]
+		if firstErr == nil {
 			if res.err != nil {
 				if ctx.Err() != nil {
 					firstErr = ctx.Err()
 				} else {
 					firstErr = fmt.Errorf("failed to search page %d: %w", res.index+1, res.err)
 				}
-			} else if res.matched && res.text != nil {
-				if err := res.text.searchCompiled(searchCtx, compiled, func(match TextMatch) error { return visit(res.index, match) }); err != nil {
+				cancel()
+			} else if res.searchIndex != nil {
+				if err := res.searchIndex.searchCompiled(searchCtx, compiled, func(match TextMatch) error {
+					return visit(res.index, match)
+				}); err != nil {
 					firstErr = err
+					cancel()
 				}
 			}
 		}
-		if firstErr != nil {
-			cancel()
+		if firstErr == nil && nextSend < len(indices) {
+			jobs <- searchPageJob{pos: nextSend, index: indices[nextSend]}
+			nextSend++
+		} else if nextRecv+1 >= nextSend {
 			break
 		}
 	}
 	cancel()
-	dispatchWG.Wait()
+	close(jobs)
 	wg.Wait()
 	if firstErr != nil {
 		return firstErr
@@ -3347,6 +3342,20 @@ func (p *PageText) writeTo(writer io.Writer, separator bool) (int64, error) {
 		hasPrev = true
 	}
 	return written, nil
+}
+
+// searchCompiledDirect 对一次性即抛页面文字直接构建搜索索引并匹配，跳过指纹计算与缓存回写
+// 入参: ctx 取消Context, compiled 预编译查询条件, visit 匹配访问函数
+// 返回: error 取消或访问错误
+func (p *PageText) searchCompiledDirect(ctx context.Context, compiled *compiledSearchQuery, visit func(TextMatch) error) error {
+	if compiled == nil {
+		return ctx.Err()
+	}
+	index, err := p.searchIndex(ctx)
+	if err != nil {
+		return err
+	}
+	return index.searchCompiled(ctx, compiled, visit)
 }
 
 // searchCompiled 使用预编译查询条件执行页面搜索，惰性复用索引与跨行匹配流

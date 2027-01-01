@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,7 +20,10 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -40,8 +43,11 @@ import (
 
 	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/jbig2"
+	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
+	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
 	"github.com/xiaoqidun/pdfgo"
+	"github.com/xiaoqidun/xpsgo"
 )
 
 // PNG无损压缩等级常量，支持无压缩Stored块及Deflate 1至9等级，独立于底层编码库类型
@@ -119,11 +125,12 @@ type pdfPageBaseLocKey struct {
 	box     Box
 }
 
-// pdfSharedPageRef 记录可跨页直接复用的PDF内容流、资源字典引用与透明标记
+// pdfSharedPageRef 记录可跨页直接复用的PDF内容流、资源字典引用、透明标记与真实页框
 type pdfSharedPageRef struct {
 	contentRef       pdfgo.Reference
 	resourcesRef     pdfgo.Reference
 	usesTransparency bool
+	box              Box
 }
 
 // pdfContentHashKey 使用128位高速非加密哈希与字节长度去重压缩后的PDF页面内容流
@@ -136,6 +143,7 @@ type pdfContentHashKey struct {
 type pdfCompiledPage struct {
 	digest           pdfContentHashKey
 	compressed       []byte
+	box              Box
 	resRef           pdfgo.Reference
 	resKey           []byte
 	resources        *codecpdf.ContentResources
@@ -159,6 +167,85 @@ type pdfExportWorker struct {
 type pdfDeferredPage struct {
 	index int
 	dict  pdfgo.Dictionary
+}
+
+// rasterStreamPage 保存有界滑窗流式纯图导出单页编码后的轻量输出
+type rasterStreamPage struct {
+	widthMM  float64
+	heightMM float64
+	pixelW   int
+	pixelH   int
+	format   string
+	data     []byte
+	err      error
+}
+
+// isDefaultPDFBackend 判断PDF后端是否为内置默认实现
+// 入参: backend PDF后端
+// 返回: bool 是否为内置默认后端
+func isDefaultPDFBackend(backend PDFBackend) bool {
+	switch backend.(type) {
+	case DefaultBackend, *DefaultBackend:
+		return true
+	default:
+		return false
+	}
+}
+
+// encodeRasterPDFImageStream 将滑窗生成的单页JPEG/PNG/JBIG2字节零重编码直通或编码为PDF图像流
+// 入参: ctx 取消上下文, slot 单页光栅结果, comp 压缩配置, compressLevel zlib等级
+// 返回: codecpdf.EncodedImageStream 已编码PDF图像流, error 编码或取消错误
+func encodeRasterPDFImageStream(ctx context.Context, slot rasterStreamPage, comp CompressionOptions, compressLevel int) (codecpdf.EncodedImageStream, error) {
+	pdfOpts := comp.pdfOptions()
+	switch slot.format {
+	case "jpg":
+		raw := codecpdf.RawImage{
+			Data:             slot.data,
+			Width:            slot.pixelW,
+			Height:           slot.pixelH,
+			Filter:           "DCTDecode",
+			ColorSpace:       "DeviceRGB",
+			BitsPerComponent: 8,
+		}
+		if info, err := jpeg.DecodeConfig(bytes.NewReader(slot.data)); err == nil && info.ColorModel == color.GrayModel {
+			raw.ColorSpace = "DeviceGray"
+		}
+		return codecpdf.EncodeRawImageStream(ctx, &raw, pdfOpts, image.Point{})
+	case "jb2":
+		raw := codecpdf.RawImage{
+			Data:             slot.data,
+			Width:            slot.pixelW,
+			Height:           slot.pixelH,
+			Filter:           "JBIG2Decode",
+			ColorSpace:       "DeviceGray",
+			BitsPerComponent: 1,
+		}
+		return codecpdf.EncodeRawImageStream(ctx, &raw, pdfOpts, image.Point{})
+	case "png":
+		if probed := probePDFRawPNG(ctx, slot.data, false); probed != nil {
+			if enc, err := codecpdf.EncodeRawImageStream(ctx, probed, pdfOpts, image.Point{}); err == nil {
+				return enc, nil
+			}
+		}
+	}
+	decoded, _, err := baseimage.DecodeContext(ctx, slot.data)
+	if err != nil {
+		return codecpdf.EncodedImageStream{}, err
+	}
+	return codecpdf.EncodePDFImageStreamInterpolate(ctx, decoded, pdfOpts, image.Point{}, compressLevel, nil)
+}
+
+// writeStreamOFDZipEntry 向流式OFD ZIP写出单个条目
+// 入参: zw ZIP写出器, name 规范化包路径, method 压缩方法, data 条目字节
+// 返回: error 写入错误
+func writeStreamOFDZipEntry(zw *zip.Writer, name string, method uint16, data []byte) error {
+	hdr := &zip.FileHeader{Name: name, Method: method}
+	w, err := zw.CreateHeader(hdr)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(data)
+	return err
 }
 
 // withBatchRasterExport 附加多页批量光栅导出上下文标记
@@ -479,12 +566,21 @@ func compilePDFPage(ctx context.Context, r *Renderer, w *pdfExportWorker, page R
 	if err != nil {
 		return pdfCompiledPage{err: fmt.Errorf("failed to read page: %w", err)}, 0
 	}
+	box := page.Box
+	if !rasterPositive(box.W) || !rasterPositive(box.H) {
+		box, err = r.PageBoxContext(ctx, content)
+		if err != nil {
+			return pdfCompiledPage{err: fmt.Errorf("failed to read page area: %w", err)}, 0
+		}
+		if !rasterPositive(box.W) || !rasterPositive(box.H) {
+			return pdfCompiledPage{err: fmt.Errorf("invalid PDF page size: %g x %g", box.W, box.H)}, 0
+		}
+	}
 	if w.pdfOut == nil {
-		w.pdfOut = newPDFPageRenderer(w.session, ctx, r, page.Box.W, page.Box.H)
-		w.pdfOut.localFontSources = make(map[pdfFontSourceKey]*codecpdf.FontSource, 8)
+		w.pdfOut = w.session.acquirePageRenderer(ctx, r, box.W, box.H)
 		w.pdfOut.zw = w.zw
 	} else {
-		w.pdfOut.resetForPage(ctx, r, page.Box.W, page.Box.H)
+		w.pdfOut.resetForPage(ctx, r, box.W, box.H)
 		w.pdfOut.zw = w.zw
 	}
 	renderErr := w.pdfOut.renderPage(content, false)
@@ -527,6 +623,7 @@ func compilePDFPage(ctx context.Context, r *Renderer, w *pdfExportWorker, page R
 	return pdfCompiledPage{
 		digest:           digest,
 		compressed:       compressed,
+		box:              box,
 		resRef:           resRef,
 		resKey:           resKey,
 		resources:        clonedRes,
@@ -764,110 +861,18 @@ func renderJPEGWorkers(ctx context.Context) int {
 	return 0
 }
 
-// collectPDFSharedTemplates 预统计导出页面集合中被引用至少2次的模板页并预加载其共享指针，单次引用模板留待页面直接内联
-// 入参: ctx 取消上下文, r 渲染器, doc 文档定义, pages 待导出页面切片
-// 返回: map[*PageContent]bool 允许编译为共享PDF Form XObject的模板页集合
-func collectPDFSharedTemplates(ctx context.Context, r *Renderer, doc *Document, pages []RenderDocumentPage) map[*PageContent]bool {
-	if r == nil || r.OnPageText != nil || r.reader == nil || doc == nil {
-		return nil
-	}
-	templates := r.reader.currentTemplates()
-	if len(templates) == 0 {
-		return nil
-	}
-	var counts map[string]int
-	if hint := r.reader.exportTemplates; hint != nil {
-		r.reader.exportTemplates = nil
-		if hint.doc == doc && hint.length == len(pages) && len(r.reader.currentFiles()) == 0 {
-			matched := true
-			if hint.allPages {
-				if len(doc.Pages.Page) != len(pages) {
-					matched = false
-				} else {
-					for i, page := range pages {
-						if page.Content != nil || page.Source.BaseLoc != doc.Pages.Page[i].BaseLoc {
-							matched = false
-							break
-						}
-					}
-				}
-			} else if len(hint.indices) == len(pages) {
-				for i, page := range pages {
-					idx := hint.indices[i]
-					if page.Content != nil || idx < 0 || idx >= len(doc.Pages.Page) || page.Source.BaseLoc != doc.Pages.Page[idx].BaseLoc {
-						matched = false
-						break
-					}
-				}
-			} else {
-				matched = false
-			}
-			if matched {
-				counts = hint.counts
-			}
-		}
-	}
-	if counts == nil {
-		counts = make(map[string]int, len(templates))
-		var refsByLoc map[string][]Template
-		if len(pages) > 1 {
-			refsByLoc = make(map[string][]Template, min(len(pages), 1024))
-		}
-		for _, page := range pages {
-			var refs []Template
-			if page.Content != nil {
-				refs = page.Content.Template
-			} else if page.Source.BaseLoc != "" {
-				if refsByLoc != nil {
-					if cached, ok := refsByLoc[page.Source.BaseLoc]; ok {
-						refs = cached
-					} else {
-						hdr, err := r.reader.readPageHeaderContext(ctx, page.Source)
-						if err != nil {
-							return nil
-						}
-						refs = hdr.Template
-						refsByLoc[page.Source.BaseLoc] = refs
-					}
-				} else {
-					hdr, err := r.reader.readPageHeaderContext(ctx, page.Source)
-					if err != nil {
-						return nil
-					}
-					refs = hdr.Template
-				}
-			}
-			for _, ref := range refs {
-				key := editorResourceID(ref.TemplateID)
-				if key == "" {
-					key = ref.TemplateID
-				}
-				counts[key]++
-			}
-		}
-	}
-	shared := make(map[*PageContent]bool)
-	for tplID, count := range counts {
-		if count < 2 {
-			continue
-		}
-		if tpl := r.loadTemplate(tplID); tpl != nil {
-			shared[tpl] = true
-		}
-	}
-	return shared
-}
-
-// encodeRasterPageImage 按内容形态与压缩档位将光栅页图像编码为JPEG、PNG或JBIG2字节
+// encodeRasterPageImageWithFormat 按内容形态与压缩档位将光栅页图像编码为JPEG、PNG或JBIG2字节，并返回图像格式与像素尺寸
 // 入参: ctx 取消上下文, img 页面像素图, format 目标文档格式, mode 内容形态, comp 压缩配置, dpi 物理DPI
-// 返回: []byte 编码后图像字节, error 编码或取消错误
-func encodeRasterPageImage(ctx context.Context, img image.Image, format string, mode ContentMode, comp CompressionOptions, dpi float64) ([]byte, error) {
+// 返回: []byte 编码后图像字节, string 图像格式("jpg"、"png"或"jb2"), int 像素宽度, int 像素高度, error 编码或取消错误
+func encodeRasterPageImageWithFormat(ctx context.Context, img image.Image, format string, mode ContentMode, comp CompressionOptions, dpi float64) ([]byte, string, int, int, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, "", 0, 0, err
 	}
 	if img == nil {
-		return nil, fmt.Errorf("nil rendered page image")
+		return nil, "", 0, 0, fmt.Errorf("nil rendered page image")
 	}
+	bounds := img.Bounds()
+	pw, ph := bounds.Dx(), bounds.Dy()
 	white := color.RGBA{R: 255, G: 255, B: 255, A: 255}
 	pngLevel := PNGDefaultCompression
 	if comp.Mode == CompressionLossless {
@@ -891,37 +896,38 @@ func encodeRasterPageImage(ctx context.Context, img image.Image, format string, 
 	case ContentModeMono:
 		mono, err := applyImageColorMode(ctx, img, ImageColorMono)
 		if err != nil {
-			return nil, err
+			return nil, "", 0, 0, err
 		}
 		pngBytes, err := encodePNG(mono)
 		if err != nil {
-			return nil, err
+			return nil, "", 0, 0, err
 		}
 		if format == FormatOFD || format == FormatPDF {
 			jbOpts := jbig2EncodeOptionsForTool(dpi)
 			jbOpts.MaxPageBytes = uint64(len(pngBytes))
 			var jbBuf bytes.Buffer
 			if jbErr := jbig2.EncodeContext(ctx, &jbBuf, mono, jbOpts); jbErr == nil && jbBuf.Len() > 0 && jbBuf.Len() < len(pngBytes) {
-				return jbBuf.Bytes(), nil
+				return jbBuf.Bytes(), "jb2", pw, ph, nil
 			}
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, "", 0, 0, err
 			}
 		}
-		return pngBytes, nil
+		return pngBytes, "png", pw, ph, nil
 	case ContentModeGray:
 		gray, err := applyImageColorMode(ctx, img, ImageColorGray)
 		if err != nil {
-			return nil, err
+			return nil, "", 0, 0, err
 		}
 		if comp.Mode == CompressionLossy {
 			var buf bytes.Buffer
 			if err := gfxgo.EncodeJPEGContext(ctx, &buf, gray, gfxgo.JPEGEncodeOptions{Quality: comp.ImageQuality(), Workers: jpegWorkers}); err != nil {
-				return nil, err
+				return nil, "", 0, 0, err
 			}
-			return buf.Bytes(), nil
+			return buf.Bytes(), "jpg", pw, ph, nil
 		}
-		return encodePNG(gray)
+		data, err := encodePNG(gray)
+		return data, "png", pw, ph, err
 	default:
 		if imageHasAlpha(img) {
 			img = flattenImageOpaque(img, white)
@@ -929,12 +935,21 @@ func encodeRasterPageImage(ctx context.Context, img image.Image, format string, 
 		if comp.Mode == CompressionLossy {
 			var buf bytes.Buffer
 			if err := gfxgo.EncodeJPEGContext(ctx, &buf, img, gfxgo.JPEGEncodeOptions{Quality: comp.ImageQuality(), Workers: jpegWorkers}); err != nil {
-				return nil, err
+				return nil, "", 0, 0, err
 			}
-			return buf.Bytes(), nil
+			return buf.Bytes(), "jpg", pw, ph, nil
 		}
-		return encodePNG(img)
+		data, err := encodePNG(img)
+		return data, "png", pw, ph, err
 	}
+}
+
+// encodeRasterPageImage 按内容形态与压缩档位将光栅页图像编码为JPEG、PNG或JBIG2字节
+// 入参: ctx 取消上下文, img 页面像素图, format 目标文档格式, mode 内容形态, comp 压缩配置, dpi 物理DPI
+// 返回: []byte 编码后图像字节, error 编码或取消错误
+func encodeRasterPageImage(ctx context.Context, img image.Image, format string, mode ContentMode, comp CompressionOptions, dpi float64) ([]byte, error) {
+	data, _, _, _, err := encodeRasterPageImageWithFormat(ctx, img, format, mode, comp, dpi)
+	return data, err
 }
 
 // RenderTo 按格式渲染单页，JPEG使用95画质
@@ -2074,6 +2089,13 @@ func (r *Renderer) RenderToMultiPagePDFContext(ctx context.Context, writer io.Wr
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if r.contentMode == ContentModeVector && isDefaultPDFBackend(r.backends.PDF) {
+		pages, err := r.collectPDFExportPages(ctx, indices)
+		if err != nil {
+			return err
+		}
+		return r.renderPDFPagesContext(ctx, pages, writer, r.OnExportProgress)
+	}
 	pages, err := r.collectExportPages(ctx, indices)
 	if err != nil {
 		return err
@@ -2276,6 +2298,9 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 					}
 					if pool != nil && raster {
 						estimated = estimateRasterPageBytes(w.renderer, page)
+						if streamingPNG {
+							estimated = max(estimated/4+int64(6<<20), int64(10<<20))
+						}
 						if err := pool.acquire(runCtx, true, estimated); err != nil {
 							pageRelease()
 							task.err = err
@@ -2730,6 +2755,29 @@ func (r *Renderer) collectRenderPagesFromContents(ctx context.Context, contents 
 	return pages, nil
 }
 
+// collectPDFExportPages 零预扫构建PDF导出页面描述列表，文档具备默认页框时跳过千页页头预读并延后至单页渲染阶段确定实际页框
+// 入参: ctx 取消上下文, indices 可选零基页码索引
+// 返回: []RenderDocumentPage 页面描述列表, error 索引或文档错误
+func (r *Renderer) collectPDFExportPages(ctx context.Context, indices []int) ([]RenderDocumentPage, error) {
+	doc, err := r.reader.docStructureContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	indices, err = exportPageIndices(len(doc.Pages.Page), indices)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.exportProgress(0, len(indices)); err != nil {
+		return nil, err
+	}
+	pages := make([]RenderDocumentPage, len(indices))
+	for i, index := range indices {
+		pages[i] = RenderDocumentPage{Source: doc.Pages.Page[index]}
+	}
+	r.reader.exportTemplates = nil
+	return pages, nil
+}
+
 // collectExportPages 收集多页导出所需的页面引用与物理区域，大文档并行流式扫头并复用默认页框
 // 入参: ctx 取消上下文, indices 可选页面索引
 // 返回: []RenderDocumentPage 页面描述列表, error 读取错误
@@ -3049,7 +3097,20 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 	if len(pages) == 0 {
 		return fmt.Errorf("no pages found")
 	}
+	var defaultBox Box
+	hasDefaultBox := false
+	if r.reader != nil && r.reader.doc != nil {
+		if b, bErr := parsePageAreaBox(r.reader.doc.CommonData.PageArea); bErr == nil && rasterPositive(b.W) && rasterPositive(b.H) {
+			defaultBox = b
+			hasDefaultBox = true
+		}
+	}
+	allExplicitBoxes := true
 	for i, page := range pages {
+		if page.Box == (Box{}) && page.Source.BaseLoc != "" {
+			allExplicitBoxes = false
+			continue
+		}
 		if !rasterPositive(page.Box.W) || !rasterPositive(page.Box.H) {
 			return fmt.Errorf("invalid PDF page %d size: %g x %g", i+1, page.Box.W, page.Box.H)
 		}
@@ -3073,7 +3134,8 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		compressLevel = zlib.BestCompression
 	}
 	var commonMediaBox pdfgo.Array
-	if len(pages) > 0 {
+	var commonBoxW, commonBoxH float64
+	if allExplicitBoxes && len(pages) > 0 {
 		w0, h0 := pages[0].Box.W, pages[0].Box.H
 		sameBox := true
 		for i := 1; i < len(pages); i++ {
@@ -3083,8 +3145,12 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 			}
 		}
 		if sameBox {
+			commonBoxW, commonBoxH = w0, h0
 			commonMediaBox = pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(0), pdfgo.Real(w0 * codecpdf.PtPerMM), pdfgo.Real(h0 * codecpdf.PtPerMM)}
 		}
+	} else if hasDefaultBox {
+		commonBoxW, commonBoxH = defaultBox.W, defaultBox.H
+		commonMediaBox = pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(0), pdfgo.Real(defaultBox.W * codecpdf.PtPerMM), pdfgo.Real(defaultBox.H * codecpdf.PtPerMM)}
 	}
 	var enc *pdfgo.EncryptionOptions
 	if len(r.outputPassword) > 0 {
@@ -3098,7 +3164,6 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 	}
 	session := newPDFStreamSession(sw, r.compression)
 	defer session.close()
-	session.sharedTemplates = collectPDFSharedTemplates(ctx, r, doc, pages)
 	navWriter := codecpdf.NewNavWriter(sw)
 	if !r.printing && len(navigation.attachments) > 0 {
 		navWriter.ReserveAttachments(slices.Sorted(maps.Keys(navigation.attachments)))
@@ -3144,9 +3209,12 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 	var firstPageDict pdfgo.Dictionary
 	firstPagePending := false
 	commonResResolved := len(pages) < 2
-	writeSinglePage := func(i int, contentRef, resRef pdfgo.Reference, usesTransparency bool, contentForNav *PageContent) error {
+	writeSinglePage := func(i int, pageBox Box, contentRef, resRef pdfgo.Reference, usesTransparency bool, contentForNav *PageContent) error {
 		if err := session.flushPending(); err != nil {
 			return err
+		}
+		if rasterPositive(pageBox.W) && rasterPositive(pageBox.H) {
+			pages[i].Box = pageBox
 		}
 		if !r.printing && contentForNav != nil {
 			if err := navigation.addPage(r, i, contentForNav, pages); err != nil {
@@ -3187,7 +3255,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		if i == 0 || commonResRef == (pdfgo.Reference{}) || resRef != commonResRef {
 			pageDict["Resources"] = resRef
 		}
-		if len(commonMediaBox) == 0 {
+		if len(commonMediaBox) == 0 || pages[i].Box.W != commonBoxW || pages[i].Box.H != commonBoxH {
 			pageDict["MediaBox"] = pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(0), pdfgo.Real(pages[i].Box.W * codecpdf.PtPerMM), pdfgo.Real(pages[i].Box.H * codecpdf.PtPerMM)}
 		}
 		if usesTransparency {
@@ -3271,9 +3339,9 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		return err
 	}
 	if firstRes.contentForNav == nil && pages[0].Source.BaseLoc != "" && canReusePDFBaseLoc(r, pages[0]) {
-		baseLocCache[pdfPageBaseLocKey{baseLoc: pages[0].Source.BaseLoc, box: pages[0].Box}] = pdfSharedPageRef{contentRef: firstContentRef, resourcesRef: firstResRef, usesTransparency: firstRes.usesTransparency}
+		baseLocCache[pdfPageBaseLocKey{baseLoc: pages[0].Source.BaseLoc, box: pages[0].Box}] = pdfSharedPageRef{contentRef: firstContentRef, resourcesRef: firstResRef, usesTransparency: firstRes.usesTransparency, box: firstRes.box}
 	}
-	if err := writeSinglePage(0, firstContentRef, firstResRef, firstRes.usesTransparency, firstRes.contentForNav); err != nil {
+	if err := writeSinglePage(0, firstRes.box, firstContentRef, firstResRef, firstRes.usesTransparency, firstRes.contentForNav); err != nil {
 		return err
 	}
 	var forkedRenderers []*Renderer
@@ -3309,7 +3377,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 			locKey := pdfPageBaseLocKey{baseLoc: page.Source.BaseLoc, box: page.Box}
 			if canReusePDFBaseLoc(r, page) {
 				if shared, ok := baseLocCache[locKey]; ok {
-					if err := writeSinglePage(i, shared.contentRef, shared.resourcesRef, shared.usesTransparency, nil); err != nil {
+					if err := writeSinglePage(i, shared.box, shared.contentRef, shared.resourcesRef, shared.usesTransparency, nil); err != nil {
 						return err
 					}
 					continue
@@ -3324,9 +3392,9 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 				return err
 			}
 			if res.contentForNav == nil && page.Source.BaseLoc != "" && canReusePDFBaseLoc(r, page) {
-				baseLocCache[locKey] = pdfSharedPageRef{contentRef: contentRef, resourcesRef: resRef, usesTransparency: res.usesTransparency}
+				baseLocCache[locKey] = pdfSharedPageRef{contentRef: contentRef, resourcesRef: resRef, usesTransparency: res.usesTransparency, box: res.box}
 			}
-			if err := writeSinglePage(i, contentRef, resRef, res.usesTransparency, res.contentForNav); err != nil {
+			if err := writeSinglePage(i, res.box, contentRef, resRef, res.usesTransparency, res.contentForNav); err != nil {
 				return err
 			}
 		}
@@ -3359,7 +3427,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 				locKey := pdfPageBaseLocKey{baseLoc: page.Source.BaseLoc, box: page.Box}
 				if reuseLeader[i] >= 0 {
 					if shared, ok := baseLocCache[locKey]; ok {
-						if err := writeSinglePage(i, shared.contentRef, shared.resourcesRef, shared.usesTransparency, nil); err != nil {
+						if err := writeSinglePage(i, shared.box, shared.contentRef, shared.resourcesRef, shared.usesTransparency, nil); err != nil {
 							return err
 						}
 						continue
@@ -3374,9 +3442,9 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 					return err
 				}
 				if res.contentForNav == nil && canReuse[i] {
-					baseLocCache[locKey] = pdfSharedPageRef{contentRef: contentRef, resourcesRef: resRef, usesTransparency: res.usesTransparency}
+					baseLocCache[locKey] = pdfSharedPageRef{contentRef: contentRef, resourcesRef: resRef, usesTransparency: res.usesTransparency, box: res.box}
 				}
-				if err := writeSinglePage(i, contentRef, resRef, res.usesTransparency, res.contentForNav); err != nil {
+				if err := writeSinglePage(i, res.box, contentRef, resRef, res.usesTransparency, res.contentForNav); err != nil {
 					return err
 				}
 			}
@@ -3431,7 +3499,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 				locKey := pdfPageBaseLocKey{baseLoc: pages[i].Source.BaseLoc, box: pages[i].Box}
 				if reuseLeader[i] >= 0 {
 					if shared, ok := baseLocCache[locKey]; ok {
-						if err := writeSinglePage(i, shared.contentRef, shared.resourcesRef, shared.usesTransparency, nil); err != nil {
+						if err := writeSinglePage(i, shared.box, shared.contentRef, shared.resourcesRef, shared.usesTransparency, nil); err != nil {
 							loopErr = err
 							break
 						}
@@ -3447,7 +3515,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 						loopErr = err
 						break
 					}
-					if err := writeSinglePage(i, contentRef, resRef, res.usesTransparency, res.contentForNav); err != nil {
+					if err := writeSinglePage(i, res.box, contentRef, resRef, res.usesTransparency, res.contentForNav); err != nil {
 						loopErr = err
 						break
 					}
@@ -3467,9 +3535,9 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 						loopErr = err
 					} else {
 						if res.contentForNav == nil && canReuse[i] {
-							baseLocCache[locKey] = pdfSharedPageRef{contentRef: contentRef, resourcesRef: resRef, usesTransparency: res.usesTransparency}
+							baseLocCache[locKey] = pdfSharedPageRef{contentRef: contentRef, resourcesRef: resRef, usesTransparency: res.usesTransparency, box: res.box}
 						}
-						if err := writeSinglePage(i, contentRef, resRef, res.usesTransparency, res.contentForNav); err != nil {
+						if err := writeSinglePage(i, res.box, contentRef, resRef, res.usesTransparency, res.contentForNav); err != nil {
 							loopErr = err
 						}
 					}
@@ -3851,7 +3919,779 @@ func (r *Renderer) resolveOFDOutputPassword(ctx context.Context) ([]byte, error)
 	return nil, fmt.Errorf("cannot export encrypted OFD without output password: %w", ErrEncryptionPolicyRequired)
 }
 
-// renderRasterDocumentPagesContext 将页面集合按内容形态并发光栅化并封装为OFD、PDF、XPS或OpenXPS
+// runRasterPageSlidingWindow 使用有界滑窗并发光栅化并编码页面，按页序交付给流式写出回调后即时释放单页字节缓冲
+// 入参: ctx 取消上下文, format 目标文档格式, pages 待导出页面列表, progress 页面进度回调, onPage 按页序消费回调
+// 返回: error 渲染、消费或取消错误
+func (r *Renderer) runRasterPageSlidingWindow(ctx context.Context, format string, pages []RenderDocumentPage, progress func(int, int) error, onPage func(index int, page rasterStreamPage) error) error {
+	if r == nil || r.reader == nil {
+		return fmt.Errorf("reader is nil")
+	}
+	if len(pages) == 0 {
+		return fmt.Errorf("no pages found")
+	}
+	if progress != nil {
+		if err := progress(0, len(pages)); err != nil {
+			return err
+		}
+	}
+	dpi := r.dpi
+	if !finite(dpi) || dpi <= 0 {
+		dpi = 300
+	}
+	mode := r.contentMode
+	comp := r.compression
+	if comp.Mode == CompressionLossy {
+		if maxDPI := float64(comp.ImageDPI()); maxDPI > 0 && dpi > maxDPI {
+			dpi = maxDPI
+		}
+	}
+	pool, _ := ctx.Value(conversionPoolKey{}).(*ConversionPool)
+	renderOne := func(runCtx context.Context, worker *Renderer, item RenderDocumentPage) rasterStreamPage {
+		if err := runCtx.Err(); err != nil {
+			return rasterStreamPage{err: err}
+		}
+		page, err := item.ReadContent(runCtx, worker.reader)
+		if err != nil {
+			return rasterStreamPage{err: err}
+		}
+		box := item.Box
+		if !finite(box.W) || !finite(box.H) || box.W <= 0 || box.H <= 0 {
+			box, err = worker.PageBoxContext(runCtx, page)
+			if err != nil {
+				return rasterStreamPage{err: err}
+			}
+		}
+		if !finite(box.W) || !finite(box.H) || box.W <= 0 || box.H <= 0 {
+			box.W, box.H = 210, 297
+		}
+		var mem int64
+		if pool != nil {
+			mem = estimateRasterPageBytes(worker, page)
+			if err := pool.acquire(runCtx, true, mem); err != nil {
+				return rasterStreamPage{err: err}
+			}
+			defer pool.release(true, mem)
+		}
+		img, err := worker.RenderToImageContext(runCtx, page)
+		if err != nil {
+			return rasterStreamPage{err: err}
+		}
+		data, imgFmt, pw, ph, err := encodeRasterPageImageWithFormat(runCtx, img, format, mode, comp, dpi)
+		img = nil
+		if err != nil {
+			return rasterStreamPage{err: err}
+		}
+		return rasterStreamPage{widthMM: box.W, heightMM: box.H, pixelW: pw, pixelH: ph, format: imgFmt, data: data}
+	}
+	totalWorkers := max(1, conversionWorkers(ctx))
+	canParallel := len(pages) > 1 && totalWorkers > 1 && r.OnPageText == nil && rendererUsesDefaultBackends(r.backends)
+	pageWorkers := 1
+	innerWorkers := totalWorkers
+	if canParallel {
+		pageWorkers = min(len(pages), totalWorkers)
+		if r.reader.doc != nil {
+			indices := make([]int, len(pages))
+			for i := range pages {
+				indices[i] = i
+			}
+			pageWorkers, innerWorkers = planRasterParallelWorkersMode(ctx, r, r.reader.doc, indices, totalWorkers, pool, false)
+		} else {
+			innerWorkers = max(1, totalWorkers/pageWorkers)
+		}
+	}
+	var forked []*Renderer
+	if canParallel && pageWorkers > 1 {
+		forked = make([]*Renderer, 0, pageWorkers)
+		defer func() {
+			for _, w := range forked {
+				_ = w.Close()
+			}
+		}()
+		for range pageWorkers {
+			w, fErr := r.Fork(ctx)
+			if fErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				break
+			}
+			w.transparentBackground = false
+			w.contentMode = ContentModeVector
+			w.dpi = dpi
+			forked = append(forked, w)
+		}
+	}
+	if len(forked) <= 1 {
+		seqWorker := newDerivedRenderer(r, r.reader, true, true)
+		defer seqWorker.Close()
+		seqWorker.transparentBackground = false
+		seqWorker.contentMode = ContentModeVector
+		seqWorker.dpi = dpi
+		seqCtx := withBatchRasterExport(ctx)
+		for i, item := range pages {
+			slot := renderOne(seqCtx, seqWorker, item)
+			if slot.err != nil {
+				return slot.err
+			}
+			if err := onPage(i, slot); err != nil {
+				return err
+			}
+			slot.data = nil
+			if progress != nil {
+				if err := progress(i+1, len(pages)); err != nil {
+					return err
+				}
+			}
+		}
+		return ctx.Err()
+	}
+	window := min(len(pages), min(len(forked)*2, 8))
+	if window < 1 {
+		window = 1
+	}
+	tileWorkers := max(1, innerWorkers)
+	pngWorkers := 1
+	jpegWorkers := min(tileWorkers, 4)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	workerCtx := withBatchRasterExport(withRenderWorkerQuota(runCtx, renderWorkerQuota{
+		tileWorkers: tileWorkers,
+		pngWorkers:  pngWorkers,
+		jpegWorkers: jpegWorkers,
+	}))
+	jobs := make(chan int, window)
+	slots := make([]chan rasterStreamPage, window)
+	for k := range window {
+		slots[k] = make(chan rasterStreamPage, 1)
+	}
+	var wg sync.WaitGroup
+	activeWorkers := min(len(forked), window)
+	for wi := range activeWorkers {
+		worker := forked[wi]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if runCtx.Err() != nil {
+					slots[idx%window] <- rasterStreamPage{err: runCtx.Err()}
+					continue
+				}
+				slots[idx%window] <- renderOne(workerCtx, worker, pages[idx])
+			}
+		}()
+	}
+	nextSend := 0
+	for nextSend < window {
+		jobs <- nextSend
+		nextSend++
+	}
+	var closeJobsOnce sync.Once
+	closeJobs := func() {
+		closeJobsOnce.Do(func() { close(jobs) })
+	}
+	var loopErr error
+	for i := range len(pages) {
+		slot := <-slots[i%window]
+		if slot.err != nil {
+			loopErr = slot.err
+			cancelRun()
+			closeJobs()
+			for k := i + 1; k < nextSend; k++ {
+				<-slots[k%window]
+			}
+			break
+		}
+		if nextSend < len(pages) {
+			jobs <- nextSend
+			nextSend++
+		}
+		if err := onPage(i, slot); err != nil {
+			slot.data = nil
+			loopErr = err
+			cancelRun()
+			closeJobs()
+			for k := i + 1; k < nextSend; k++ {
+				<-slots[k%window]
+			}
+			break
+		}
+		slot.data = nil
+		if progress != nil {
+			if err := progress(i+1, len(pages)); err != nil {
+				loopErr = err
+				cancelRun()
+				closeJobs()
+				for k := i + 1; k < nextSend; k++ {
+					<-slots[k%window]
+				}
+				break
+			}
+		}
+	}
+	closeJobs()
+	wg.Wait()
+	if loopErr != nil {
+		return loopErr
+	}
+	return ctx.Err()
+}
+
+// collectRasterMappedOutlines 读取源OFD大纲树并映射到导出页列表的1基页码
+// 入参: ctx 取消上下文, pages 待导出页面列表
+// 返回: []OutlineInfo 重映射大纲, error 取消错误
+func (r *Renderer) collectRasterMappedOutlines(ctx context.Context, pages []RenderDocumentPage) ([]OutlineInfo, error) {
+	if r == nil || r.reader == nil {
+		return nil, nil
+	}
+	srcOutlines, oErr := r.reader.OutlinesContext(ctx)
+	if oErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}
+	if len(srcOutlines) == 0 {
+		return nil, nil
+	}
+	dstPageByID := make(map[string]int, len(pages))
+	for i, item := range pages {
+		pageID := item.Source.ID
+		if pageID == "" && item.Content != nil {
+			pageID = item.Content.ID
+		}
+		if key := editorResourceID(pageID); key != "" {
+			if _, exists := dstPageByID[key]; !exists {
+				dstPageByID[key] = i + 1
+			}
+		}
+	}
+	return remapOFDOutlinesByPageID(srcOutlines, dstPageByID), nil
+}
+
+// streamRasterPagesPDF 通过有界滑窗并发光栅化并逐页流式直出纯图PDF，保留DocInfo、Outlines、加密与压缩级别
+// 入参: ctx 取消上下文, pages 页面列表, writer 输出流, progress 进度回调
+// 返回: error 导出或取消错误
+func (r *Renderer) streamRasterPagesPDF(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
+	compressLevel := zlib.DefaultCompression
+	if r.compression.Mode != CompressionUnchanged {
+		compressLevel = zlib.BestCompression
+	}
+	var enc *pdfgo.EncryptionOptions
+	if len(r.outputPassword) > 0 {
+		pw := bytes.Clone(r.outputPassword)
+		defer clear(pw)
+		enc = &pdfgo.EncryptionOptions{UserPassword: pw, OwnerPassword: pw}
+	}
+	sw, err := pdfgo.NewStreamWriter(ctx, writer, pdfgo.StreamWriterOptions{PageCount: len(pages), CompressionLevel: compressLevel, Encryption: enc})
+	if err != nil {
+		return err
+	}
+	defer sw.Close()
+	info, err := buildPDFInfoDict(r)
+	if err != nil {
+		return err
+	}
+	pageRefs := sw.PageRefs()
+	streamComp := CompressionOptions{Mode: CompressionUnchanged}
+	if r.compression.Mode == CompressionLossless {
+		streamComp = CompressionOptions{Mode: CompressionLossless}
+	}
+	contentBuf := make([]byte, 0, 128)
+	err = r.runRasterPageSlidingWindow(ctx, FormatPDF, pages, progress, func(i int, slot rasterStreamPage) error {
+		encoded, eErr := encodeRasterPDFImageStream(ctx, slot, streamComp, compressLevel)
+		if eErr != nil {
+			return eErr
+		}
+		imgRef := sw.AllocRef()
+		if len(encoded.SMaskData) > 0 {
+			smaskRef := sw.AllocRef()
+			encoded.Dict["SMask"] = smaskRef
+			if wErr := sw.WritePreencodedStream(smaskRef, encoded.SMaskDict, encoded.SMaskData); wErr != nil {
+				return wErr
+			}
+		}
+		if wErr := sw.WritePreencodedStream(imgRef, encoded.Dict, encoded.Data); wErr != nil {
+			return wErr
+		}
+		wPt := slot.widthMM * codecpdf.PtPerMM
+		hPt := slot.heightMM * codecpdf.PtPerMM
+		contentBuf = contentBuf[:0]
+		contentBuf = append(contentBuf, "q "...)
+		contentBuf = pdfgo.AppendNumber(contentBuf, wPt, 4)
+		contentBuf = append(contentBuf, " 0 0 "...)
+		contentBuf = pdfgo.AppendNumber(contentBuf, hPt, 4)
+		contentBuf = append(contentBuf, " 0 0 cm /Im0 Do Q"...)
+		contentRef := sw.AllocRef()
+		if wErr := sw.WriteStream(contentRef, pdfgo.Dictionary{}, contentBuf, true); wErr != nil {
+			return wErr
+		}
+		resRef := sw.AllocRef()
+		if wErr := sw.WriteObject(resRef, pdfgo.Dictionary{
+			"XObject": pdfgo.Dictionary{"Im0": imgRef},
+		}); wErr != nil {
+			return wErr
+		}
+		pageDict := pdfgo.Dictionary{
+			"Type":      pdfgo.Name("Page"),
+			"Parent":    sw.PageParent(i),
+			"MediaBox":  pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(0), pdfgo.Real(wPt), pdfgo.Real(hPt)},
+			"Resources": resRef,
+			"Contents":  contentRef,
+		}
+		return sw.WriteObject(pageRefs[i], pageDict)
+	})
+	if err != nil {
+		return err
+	}
+	catalog := make(pdfgo.Dictionary)
+	if !r.printing {
+		mappedOutlines, oErr := r.collectRasterMappedOutlines(ctx, pages)
+		if oErr != nil {
+			return oErr
+		}
+		if len(mappedOutlines) > 0 {
+			var navItems []codecpdf.NavOutline
+			var walk func(items []OutlineInfo, level int)
+			walk = func(items []OutlineInfo, level int) {
+				for _, item := range items {
+					var actions []pdfgo.NavigationAction
+					if item.Page >= 1 && item.Page <= len(pageRefs) {
+						actions = []pdfgo.NavigationAction{{
+							Destination: &pdfgo.Destination{
+								Page: pageRefs[item.Page-1],
+								Mode: pdfgo.Name("Fit"),
+							},
+						}}
+					}
+					navItems = append(navItems, codecpdf.NavOutline{
+						Title:     item.Title,
+						Level:     level,
+						Collapsed: !item.Expanded,
+						Actions:   actions,
+					})
+					if len(item.Children) > 0 {
+						walk(item.Children, level+1)
+					}
+				}
+			}
+			walk(mappedOutlines, 0)
+			if len(navItems) > 0 {
+				navWriter := codecpdf.NewNavWriter(sw)
+				outlineRef, ok, wErr := navWriter.WriteOutlines(ctx, navItems)
+				if wErr != nil {
+					return wErr
+				}
+				if ok {
+					catalog["Outlines"] = outlineRef
+				}
+			}
+		}
+	}
+	return sw.Finish(catalog, info)
+}
+
+// streamRasterPagesXPS 通过有界滑窗并发光栅化并逐页流式直出纯图XPS或OpenXPS，保留DocInfo、Outlines与压缩级别
+// 入参: ctx 取消上下文, format 目标格式(xps或oxps), pages 页面列表, writer 输出流, progress 进度回调
+// 返回: error 导出或取消错误
+func (r *Renderer) streamRasterPagesXPS(ctx context.Context, format string, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
+	xpsFormat, err := codecxps.OutputFormat(format)
+	if err != nil {
+		return err
+	}
+	swOpts := xpsStreamWriteOptions(r.compression, false)
+	r.runtime().applyXPSLimits(&swOpts.Limits)
+	sw, err := xpsgo.NewStreamWriter(ctx, writer, xpsFormat, &swOpts)
+	if err != nil {
+		return err
+	}
+	swClosed := false
+	defer func() {
+		if !swClosed {
+			abortedCtx, cancelAbort := context.WithCancel(context.Background())
+			cancelAbort()
+			_ = sw.Close(abortedCtx)
+		}
+	}()
+	session := newXPSStreamSession(ctx, sw, r, r.compression)
+	defer session.close()
+	docIdx, err := sw.BeginDocument(ctx)
+	if err != nil {
+		return err
+	}
+	docPart, _ := sw.DocumentPart(docIdx)
+	var mappedOutlines []OutlineInfo
+	anchorByPage := make(map[int]string)
+	if !r.printing {
+		mappedOutlines, err = r.collectRasterMappedOutlines(ctx, pages)
+		if err != nil {
+			return err
+		}
+		var collectAnchors func(items []OutlineInfo)
+		collectAnchors = func(items []OutlineInfo) {
+			for _, item := range items {
+				if item.Page >= 1 && item.Page <= len(pages) {
+					idx := item.Page - 1
+					if _, exists := anchorByPage[idx]; !exists {
+						anchorByPage[idx] = fmt.Sprintf("OFD_P%d", item.Page)
+					}
+				}
+				if len(item.Children) > 0 {
+					collectAnchors(item.Children)
+				}
+			}
+		}
+		collectAnchors(mappedOutlines)
+	}
+	docBase := ""
+	if slash := strings.LastIndexByte(docPart, '/'); slash >= 0 {
+		docBase = docPart[:slash+1]
+	}
+	pathGB := xpsgo.NewGeometryBuilder(xpsgo.GeometryNonZero)
+	err = r.runRasterPageSlidingWindow(ctx, format, pages, progress, func(i int, slot rasterStreamPage) error {
+		uri, addErr := sw.AddImageWithOptions(ctx, slot.data, &xpsgo.AddImageOptions{Deduplicate: false})
+		if addErr != nil {
+			return addErr
+		}
+		vbW, vbH, ok := xpsRawImageViewbox(slot.data, slot.pixelW, slot.pixelH)
+		if !ok {
+			vbW, vbH = float64(slot.pixelW), float64(slot.pixelH)
+		}
+		w96 := slot.widthMM * codecxps.UnitPerMM
+		h96 := slot.heightMM * codecxps.UnitPerMM
+		pagePart := fmt.Sprintf("/Documents/%d/Pages/%d.fpage", docIdx+1, i+1)
+		if docBase != "" {
+			pagePart = fmt.Sprintf("%sPages/%d.fpage", docBase, i+1)
+		}
+		var pageOpts *xpsgo.DirectPageOptions
+		if anchor := anchorByPage[i]; anchor != "" {
+			pageOpts = &xpsgo.DirectPageOptions{Name: anchor, LinkTargets: []string{anchor}}
+		}
+		builder, bErr := sw.NewDirectPageBuilder(pagePart, w96, h96, "zh-CN", pageOpts)
+		if bErr != nil {
+			return bErr
+		}
+		defer builder.Close()
+		geo, gErr := pathGB.Reset(xpsgo.GeometryNonZero).Rect(xpsgo.Rect{Width: w96, Height: h96}).View()
+		if gErr != nil {
+			return gErr
+		}
+		opts := &xpsgo.DirectPathOptions{
+			Fill: xpsgo.ImageDirectBrush(uri, xpsgo.Rect{Width: vbW, Height: vbH}, xpsgo.Rect{Width: w96, Height: h96}),
+		}
+		if wErr := builder.WritePathDirect(geo, opts); wErr != nil {
+			return wErr
+		}
+		prepared, pErr := builder.FinishPreparedPage(ctx)
+		if pErr != nil {
+			return pErr
+		}
+		_, addPageErr := sw.AddPreparedPage(ctx, prepared)
+		return addPageErr
+	})
+	if err != nil {
+		return err
+	}
+	if !r.printing {
+		if len(mappedOutlines) > 0 && docPart != "" {
+			var entries []xpsgo.OutlineEntry
+			var walk func(items []OutlineInfo, level int32)
+			walk = func(items []OutlineInfo, level int32) {
+				for _, item := range items {
+					if item.Page >= 1 && item.Page <= len(pages) {
+						idx := item.Page - 1
+						anchor := anchorByPage[idx]
+						desc := strings.TrimSpace(sanitizeXMLString(item.Title))
+						if desc == "" {
+							desc = fmt.Sprintf("Page %d", item.Page)
+						}
+						entries = append(entries, xpsgo.OutlineEntry{
+							Level:       level,
+							Target:      fmt.Sprintf("%s#%s", docPart, anchor),
+							Description: desc,
+						})
+					}
+					if len(item.Children) > 0 {
+						walk(item.Children, level+1)
+					}
+				}
+			}
+			walk(mappedOutlines, 1)
+			if len(entries) > 0 {
+				if err := sw.SetDocumentStructure(ctx, docIdx, &xpsgo.DocumentStructure{
+					Outline: &xpsgo.DocumentOutline{Language: "zh-CN", Entries: entries},
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		if err := session.writeMetadata(ctx, r); err != nil {
+			return err
+		}
+	}
+	swClosed = true
+	return sw.Close(ctx)
+}
+
+// streamRasterPagesOFDPlain 通过有界滑窗并发光栅化并逐页流式写出明文纯图OFD ZIP，单页写完即释放像素与编码缓冲
+// 入参: ctx 取消上下文, pages 页面列表, writer 目标输出流, storeOnly 是否仅存储不压缩, progress 进度回调
+// 返回: error 导出或取消错误
+func (r *Renderer) streamRasterPagesOFDPlain(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, storeOnly bool, progress func(int, int) error) error {
+	zw := zip.NewWriter(writer)
+	xmlMethod := zip.Deflate
+	if storeOnly {
+		xmlMethod = zip.Store
+	}
+	nextID := uint64(1)
+	allocID := func() string {
+		id := strconv.FormatUint(nextID, 10)
+		nextID++
+		return id
+	}
+	var docPages []Page
+	var multiMedias []MultiMedia
+	var firstW, firstH float64
+	xmlBuf := make([]byte, 0, 512)
+	err := r.runRasterPageSlidingWindow(ctx, FormatOFD, pages, progress, func(i int, slot rasterStreamPage) error {
+		if i == 0 {
+			firstW, firstH = slot.widthMM, slot.heightMM
+		}
+		ext, mediaFmt := ".png", "PNG"
+		switch slot.format {
+		case "jpg":
+			ext, mediaFmt = ".jpg", "JPG"
+		case "jb2":
+			ext, mediaFmt = ".jb2", "JBIG2"
+		}
+		resID := allocID()
+		pageID := allocID()
+		layerID := allocID()
+		imgObjID := allocID()
+		mediaFile := fmt.Sprintf("image_%d%s", i+1, ext)
+		if wErr := writeStreamOFDZipEntry(zw, "Doc_0/Res/"+mediaFile, zip.Store, slot.data); wErr != nil {
+			return wErr
+		}
+		wStr := ofdNumber(slot.widthMM)
+		hStr := ofdNumber(slot.heightMM)
+		xmlBuf = xmlBuf[:0]
+		xmlBuf = append(xmlBuf, xml.Header...)
+		xmlBuf = append(xmlBuf, `<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">`...)
+		if slot.widthMM != firstW || slot.heightMM != firstH {
+			xmlBuf = append(xmlBuf, `<ofd:Area><ofd:PhysicalBox>0 0 `...)
+			xmlBuf = append(xmlBuf, wStr...)
+			xmlBuf = append(xmlBuf, ' ')
+			xmlBuf = append(xmlBuf, hStr...)
+			xmlBuf = append(xmlBuf, `</ofd:PhysicalBox></ofd:Area>`...)
+		}
+		xmlBuf = append(xmlBuf, `<ofd:Content><ofd:Layer ID="`...)
+		xmlBuf = append(xmlBuf, layerID...)
+		xmlBuf = append(xmlBuf, `"><ofd:ImageObject ID="`...)
+		xmlBuf = append(xmlBuf, imgObjID...)
+		xmlBuf = append(xmlBuf, `" Boundary="0 0 `...)
+		xmlBuf = append(xmlBuf, wStr...)
+		xmlBuf = append(xmlBuf, ' ')
+		xmlBuf = append(xmlBuf, hStr...)
+		xmlBuf = append(xmlBuf, `" CTM="`...)
+		xmlBuf = append(xmlBuf, wStr...)
+		xmlBuf = append(xmlBuf, ` 0 0 `...)
+		xmlBuf = append(xmlBuf, hStr...)
+		xmlBuf = append(xmlBuf, ` 0 0" ResourceID="`...)
+		xmlBuf = append(xmlBuf, resID...)
+		xmlBuf = append(xmlBuf, `"/></ofd:Layer></ofd:Content></ofd:Page>`...)
+		pageLoc := fmt.Sprintf("Pages/Page_%d/Content.xml", i)
+		if wErr := writeStreamOFDZipEntry(zw, "Doc_0/"+pageLoc, xmlMethod, xmlBuf); wErr != nil {
+			return wErr
+		}
+		docPages = append(docPages, Page{ID: pageID, BaseLoc: pageLoc})
+		multiMedias = append(multiMedias, MultiMedia{ID: resID, Type: "Image", Format: mediaFmt, MediaFile: mediaFile})
+		return nil
+	})
+	if err != nil {
+		_ = zw.Close()
+		return err
+	}
+	if firstW <= 0 || firstH <= 0 {
+		firstW, firstH = 210, 297
+	}
+	var docInfo DocInfo
+	if r.reader != nil {
+		if info, infoErr := r.reader.DocInfo(); infoErr == nil && info != nil {
+			docInfo = *info
+		}
+	}
+	if docInfo.DocID == "" {
+		var rawID [16]byte
+		_, _ = rand.Read(rawID[:])
+		rawID[6] = rawID[6]&0x0f | 0x40
+		rawID[8] = rawID[8]&0x3f | 0x80
+		docInfo.DocID = hex.EncodeToString(rawID[:])
+	}
+	if docInfo.CreationDate == "" {
+		docInfo.CreationDate = time.Now().Format("2006-01-02")
+	}
+	docInfo.Creator = ofdCreator
+	mappedOutlines, oErr := r.collectRasterMappedOutlines(ctx, pages)
+	if oErr != nil {
+		_ = zw.Close()
+		return oErr
+	}
+	resImages := make([]editorResource, len(multiMedias))
+	for i := range multiMedias {
+		resImages[i] = editorResource{image: &multiMedias[i]}
+	}
+	docResXML, err := encodeOFDXMLContext(ctx, func(x *ofdXML) {
+		x.resources(nil, resImages, nil)
+	})
+	if err != nil {
+		_ = zw.Close()
+		return err
+	}
+	if err := writeStreamOFDZipEntry(zw, "Doc_0/DocumentRes.xml", xmlMethod, docResXML); err != nil {
+		_ = zw.Close()
+		return err
+	}
+	var writeOutlineItems func(x *ofdXML, items []OutlineInfo)
+	writeOutlineItems = func(x *ofdXML, items []OutlineInfo) {
+		for _, item := range items {
+			var attrs ofdAttrs
+			attrs.add("Title", item.Title)
+			if !item.Expanded {
+				attrs.add("Expanded", "false")
+			}
+			x.start("OutlineElem", attrs)
+			if item.Page >= 1 && item.Page <= len(docPages) {
+				x.start("Actions", nil)
+				x.start("Action", ofdAttrs{{Name: xml.Name{Local: "Event"}, Value: "CLICK"}})
+				x.start("Goto", nil)
+				x.start("Dest", ofdAttrs{{Name: xml.Name{Local: "Type"}, Value: "Fit"}, {Name: xml.Name{Local: "PageID"}, Value: docPages[item.Page-1].ID}})
+				x.end("Dest")
+				x.end("Goto")
+				x.end("Action")
+				x.end("Actions")
+			}
+			if len(item.Children) > 0 {
+				writeOutlineItems(x, item.Children)
+			}
+			x.end("OutlineElem")
+		}
+	}
+	docXML, err := encodeOFDXMLContext(ctx, func(x *ofdXML) {
+		x.root("Document", nil)
+		x.start("CommonData", nil)
+		x.text("MaxUnitID", formatUnitID(nextID))
+		x.pageArea("PageArea", PageArea{PhysicalBox: fmt.Sprintf("0 0 %s %s", ofdNumber(firstW), ofdNumber(firstH))})
+		if len(resImages) != 0 {
+			x.text("DocumentRes", "DocumentRes.xml")
+		}
+		x.end("CommonData")
+		x.start("Pages", nil)
+		for _, pg := range docPages {
+			var attrs ofdAttrs
+			attrs.add("ID", pg.ID)
+			attrs.add("BaseLoc", pg.BaseLoc)
+			x.start("Page", attrs)
+			x.end("Page")
+		}
+		x.end("Pages")
+		if len(mappedOutlines) > 0 {
+			x.start("Outlines", nil)
+			writeOutlineItems(x, mappedOutlines)
+			x.end("Outlines")
+		}
+		x.end("Document")
+	})
+	if err != nil {
+		_ = zw.Close()
+		return err
+	}
+	if err := writeStreamOFDZipEntry(zw, "Doc_0/Document.xml", xmlMethod, docXML); err != nil {
+		_ = zw.Close()
+		return err
+	}
+	ofdXML, err := encodeOFDXMLContext(ctx, func(x *ofdXML) {
+		x.root("OFD", ofdAttrs{{Name: xml.Name{Local: "Version"}, Value: "1.0"}, {Name: xml.Name{Local: "DocType"}, Value: "OFD"}})
+		x.start("DocBody", nil)
+		x.start("DocInfo", nil)
+		for _, field := range [][2]string{
+			{"DocID", docInfo.DocID}, {"Title", docInfo.Title}, {"Author", docInfo.Author},
+			{"Subject", docInfo.Subject}, {"Abstract", docInfo.Abstract},
+			{"CreationDate", docInfo.CreationDate}, {"ModDate", docInfo.ModDate},
+			{"DocUsage", docInfo.DocUsage}, {"Cover", docInfo.Cover},
+		} {
+			if field[1] != "" {
+				x.text(field[0], field[1])
+			}
+		}
+		if len(docInfo.Keywords) != 0 {
+			x.start("Keywords", nil)
+			for _, kw := range docInfo.Keywords {
+				x.text("Keyword", kw)
+			}
+			x.end("Keywords")
+		}
+		for _, field := range [][2]string{{"Creator", docInfo.Creator}, {"CreatorVersion", docInfo.CreatorVersion}} {
+			if field[1] != "" {
+				x.text(field[0], field[1])
+			}
+		}
+		if docInfo.CustomDatas != nil && len(docInfo.CustomDatas.CustomData) != 0 {
+			x.start("CustomDatas", nil)
+			for _, item := range docInfo.CustomDatas.CustomData {
+				x.start("CustomData", ofdAttrs{{Name: xml.Name{Local: "Name"}, Value: item.Name}})
+				x.token(xml.CharData(item.Value))
+				x.end("CustomData")
+			}
+			x.end("CustomDatas")
+		}
+		x.end("DocInfo")
+		x.text("DocRoot", "Doc_0/Document.xml")
+		x.end("DocBody")
+		x.end("OFD")
+	})
+	if err != nil {
+		_ = zw.Close()
+		return err
+	}
+	if err := writeStreamOFDZipEntry(zw, "OFD.xml", xmlMethod, ofdXML); err != nil {
+		_ = zw.Close()
+		return err
+	}
+	return zw.Close()
+}
+
+// streamRasterPagesOFD 通过有界滑窗并发光栅化并流式写出纯图OFD，支持口令加密与溢盘低内存保护
+// 入参: ctx 取消上下文, pages 页面列表, writer 目标输出流, password 可选输出口令, progress 进度回调
+// 返回: error 导出或取消错误
+func (r *Renderer) streamRasterPagesOFD(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, password []byte, progress func(int, int) error) error {
+	if len(password) == 0 {
+		return r.streamRasterPagesOFDPlain(ctx, pages, writer, false, progress)
+	}
+	encOpts := EncryptionOptions{Password: password, Runtime: r.runtime()}
+	if err := validateEncryptionOptions(encOpts); err != nil {
+		return err
+	}
+	limit := r.runtime().snapshotSpillLimit()
+	plain := editorSnapshotBuffer{spillLimit: limit, encryptSpill: true}
+	defer func() { _ = plain.Close() }()
+	if err := r.streamRasterPagesOFDPlain(ctx, pages, &plain, true, progress); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var readerOpts []ReaderOption
+	if rt := r.runtime(); rt != nil {
+		readerOpts = append(readerOpts, WithRuntime(rt))
+	}
+	plainReader, err := NewReaderContext(ctx, &Input{reader: &plain, size: plain.size}, readerOpts...)
+	if err != nil {
+		return err
+	}
+	defer plainReader.Close()
+	_, err = encryptPackageToWriter(ctx, writer, plainReader, encOpts, nil)
+	return err
+}
+
+// renderRasterDocumentPagesContext 将页面集合按内容形态通过有界滑窗并发光栅化并直接流式写出为OFD、PDF、XPS或OpenXPS
 // 入参: ctx 取消上下文, format 目标文档格式, pages 待导出页面列表, writer 输出流, progress 页面进度回调
 // 返回: error 渲染、封装或取消错误
 func (r *Renderer) renderRasterDocumentPagesContext(ctx context.Context, format string, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
@@ -3861,51 +4701,18 @@ func (r *Renderer) renderRasterDocumentPagesContext(ctx context.Context, format 
 	if !formatSupportsContentMode(format) {
 		return fmt.Errorf("content mode requires OFD, PDF, XPS or OXPS output")
 	}
-	var ofdOutPwd []byte
-	if format == FormatOFD {
-		var pwdErr error
-		ofdOutPwd, pwdErr = r.resolveOFDOutputPassword(ctx)
+	switch format {
+	case FormatOFD:
+		ofdOutPwd, pwdErr := r.resolveOFDOutputPassword(ctx)
 		if pwdErr != nil {
 			return pwdErr
 		}
 		defer clear(ofdOutPwd)
-	}
-	ed, err := r.buildRasterDocumentEditorContext(ctx, format, pages, progress)
-	if err != nil {
-		return err
-	}
-	defer ed.Close()
-	if format == FormatOFD {
-		if len(ofdOutPwd) > 0 {
-			if err := ed.SetEncryption(&EncryptionOptions{Password: ofdOutPwd}); err != nil {
-				return err
-			}
-		}
-		_, err = ed.WriteToWithOptions(ctx, writer, WriteOptions{})
-		return err
-	}
-	outReader, err := ed.readerContext(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer outReader.Close()
-	outRenderer := NewRenderer(outReader, WithRenderCompatibility(r.compatibility), WithRenderBackends(r.Backends()))
-	defer outRenderer.Close()
-	outRenderer.printing = r.printing
-	if r.compression.Mode == CompressionLossless {
-		outRenderer.SetCompression(CompressionOptions{Mode: CompressionLossless})
-	}
-	if len(r.outputPassword) > 0 {
-		outRenderer.SetOutputPassword(r.outputPassword)
-		defer outRenderer.SetOutputPassword(nil)
-	}
-	switch format {
+		return r.streamRasterPagesOFD(ctx, pages, writer, ofdOutPwd, progress)
 	case FormatPDF:
-		return outRenderer.RenderToMultiPagePDFContext(ctx, writer)
-	case FormatXPS:
-		return outRenderer.RenderToMultiPageXPSContext(ctx, writer)
-	case FormatOXPS:
-		return outRenderer.RenderToMultiPageOpenXPSContext(ctx, writer)
+		return r.streamRasterPagesPDF(ctx, pages, writer, progress)
+	case FormatXPS, FormatOXPS:
+		return r.streamRasterPagesXPS(ctx, format, pages, writer, progress)
 	default:
 		return fmt.Errorf("unsupported output format %s", format)
 	}
@@ -4172,9 +4979,16 @@ func (r *Renderer) buildRasterDocumentEditorContext(ctx context.Context, format 
 	return ed, nil
 }
 
-// close 归还工作Goroutine独占复用的zlib压缩器至gfxgo池
+// close 归还工作Goroutine独占复用的页面渲染器与zlib压缩器至对应对象池
 func (w *pdfExportWorker) close() {
-	if w != nil && w.zw != nil {
+	if w == nil {
+		return
+	}
+	if w.pdfOut != nil && w.session != nil {
+		w.session.releasePageRenderer(w.pdfOut)
+		w.pdfOut = nil
+	}
+	if w.zw != nil {
 		gfxgo.ReleaseZlibWriter(w.zw)
 		w.zw = nil
 	}

@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -32,6 +32,12 @@ import (
 	"github.com/go-text/typesetting/shaping"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	"golang.org/x/text/unicode/bidi"
+)
+
+// 富文本字形墨迹外接框与双向分段字体有界缓存容量常量
+const (
+	richGlyphBoundsCacheLimit = 4096
+	richBidiFaceCacheLimit    = 16
 )
 
 // ErrNotRichText 表示对象没有富文本信息且不属于可提升的普通文字
@@ -112,9 +118,40 @@ type richLayout struct {
 	spanBoxes []richLayoutSpanBox
 }
 
+// richGlyphBoundsKey 标识单个字形在特定字体、字号与合成样式下的原点外接框缓存键
+type richGlyphBoundsKey struct {
+	fontID   uint32
+	sizeBits uint64
+	gid      uint16
+	bold     bool
+	italic   bool
+}
+
+// richGlyphBoundsEntry 保存单个字形在原点处的墨迹外接框及空路径标记
+type richGlyphBoundsEntry struct {
+	box   Box
+	empty bool
+}
+
+// richGlyphBoundsCache 为编辑器提供4096项有界字形墨迹外接框环形缓存
+type richGlyphBoundsCache struct {
+	fontIDs map[string]uint32
+	entries map[richGlyphBoundsKey]richGlyphBoundsEntry
+	ring    []richGlyphBoundsKey
+	pos     int
+}
+
+// richBidiFaceCache 为编辑器提供16项有界双向分段字体环形缓存
+type richBidiFaceCache struct {
+	entries map[string]*typefont.Face
+	ring    []string
+	pos     int
+}
+
 // richMetrics 保存片段字体、共用基线度量和实际需要的合成样式
 type richMetrics struct {
 	font                    FontMetrics
+	fontKey                 string
 	ascent, descent, height float64
 	bold, italic            bool
 	outlines                map[uint16]GeometryPath
@@ -394,12 +431,15 @@ func richSpanText(chars []rune, span richSpan, format TextFormat, font FontMetri
 }
 
 // richSpanOutline 使用现有字体及几何后端生成与文字合成样式一致的墨迹
-// 入参: span 塑形片段, format 文字格式, metrics 字体度量, geometry 几何后端, baseline 基线纵坐标
+// 入参: span 塑形片段, format 文字格式, metrics 字体度量指针, geometry 几何后端, baseline 基线纵坐标
 // 返回: GeometryPath 合成轮廓路径, error 轮廓计算错误
-func richSpanOutline(span richSpan, format TextFormat, metrics richMetrics, geometry GeometryBackend, baseline float64) (GeometryPath, error) {
+func richSpanOutline(span richSpan, format TextFormat, metrics *richMetrics, geometry GeometryBackend, baseline float64) (GeometryPath, error) {
 	font, ok := metrics.font.(FontOutlines)
 	if !ok {
 		return nil, fmt.Errorf("rich text outlines: %w", ErrBackendUnavailable)
+	}
+	if metrics.outlines == nil {
+		metrics.outlines = make(map[uint16]GeometryPath)
 	}
 	var result GeometryPath
 	for _, glyph := range span.glyphs {
@@ -476,6 +516,147 @@ func richRectangle(box Box, color string) GraphicObject {
 	return GraphicObject{Type: "PathObject", PathObject: &PathObject{Boundary: editorBoxString(box), Fill: &fill, Stroke: &stroke, FillColor: fillColorFromString(color), AbbreviatedData: fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdNumber(box.W), ofdNumber(box.W), ofdNumber(box.H), ofdNumber(box.H))}}
 }
 
+// resetRichTextCaches 清空编辑器富文本墨迹外接框与双向分段字体有界缓存
+func (e *Editor) resetRichTextCaches() {
+	e.richGlyphBounds = nil
+	e.richBidiFaces = nil
+}
+
+// richBidiFace 从有界缓存获取或按需解析双向分段字体，避免重复重序列化整份TTF
+// 入参: fontKey 字体作用域缓存键, font 字体度量接口
+// 返回: *typefont.Face 分段字体, error 解析错误
+func (e *Editor) richBidiFace(fontKey string, font FontMetrics) (*typefont.Face, error) {
+	if e.richBidiFaces != nil {
+		if cached, ok := e.richBidiFaces.entries[fontKey]; ok {
+			return cached, nil
+		}
+	}
+	parsed, err := typefont.ParseTTF(bytes.NewReader(font.Write()))
+	if err != nil {
+		return nil, err
+	}
+	if e.richBidiFaces == nil {
+		e.richBidiFaces = &richBidiFaceCache{
+			entries: make(map[string]*typefont.Face, 4),
+			ring:    make([]string, 0, richBidiFaceCacheLimit),
+		}
+	}
+	cache := e.richBidiFaces
+	if len(cache.ring) < richBidiFaceCacheLimit {
+		cache.ring = append(cache.ring, fontKey)
+	} else {
+		delete(cache.entries, cache.ring[cache.pos])
+		cache.ring[cache.pos] = fontKey
+		cache.pos = (cache.pos + 1) % richBidiFaceCacheLimit
+	}
+	cache.entries[fontKey] = parsed
+	return parsed, nil
+}
+
+// richGlyphBoundsEntry 查询或计算单个字形在原点处的墨迹外接框，不构造整行轮廓与粗体布尔并集
+// 入参: font 轮廓字体, fontKey 字体作用域缓存键, size 字号, sizeBits 字号位表示, bold 是否合成加粗, italic 是否合成斜体, gid 字形编号, geometry 几何后端
+// 返回: richGlyphBoundsEntry 原点墨迹外接框, error 轮廓或几何错误
+func (e *Editor) richGlyphBoundsEntry(font FontOutlines, fontKey string, size float64, sizeBits uint64, bold, italic bool, gid uint16, geometry GeometryBackend) (richGlyphBoundsEntry, error) {
+	cache := e.richGlyphBounds
+	if cache == nil {
+		cache = &richGlyphBoundsCache{
+			fontIDs: make(map[string]uint32, 4),
+			entries: make(map[richGlyphBoundsKey]richGlyphBoundsEntry, 128),
+			ring:    make([]richGlyphBoundsKey, 0, 128),
+		}
+		e.richGlyphBounds = cache
+	}
+	fid, ok := cache.fontIDs[fontKey]
+	if !ok {
+		fid = uint32(len(cache.fontIDs) + 1)
+		cache.fontIDs[fontKey] = fid
+	}
+	key := richGlyphBoundsKey{fontID: fid, sizeBits: sizeBits, gid: gid, bold: bold, italic: italic}
+	if entry, hit := cache.entries[key]; hit {
+		return entry, nil
+	}
+	path, err := font.GlyphOutline(gid, size)
+	if err != nil {
+		return richGlyphBoundsEntry{}, err
+	}
+	var entry richGlyphBoundsEntry
+	if len(path) == 0 {
+		entry.empty = true
+	} else {
+		var stroke GeometryPath
+		if bold {
+			stroke, err = geometry.Stroke(path, StrokeOptions{Width: size * 0.04, Join: "Round", Cap: "Round"})
+			if err != nil {
+				return richGlyphBoundsEntry{}, err
+			}
+		}
+		if italic {
+			shear := Matrix{a: 1, c: -0.3, d: 1}
+			path, err = geometry.Transform(path, shear)
+			if err != nil {
+				return richGlyphBoundsEntry{}, err
+			}
+			if len(stroke) > 0 {
+				stroke, err = geometry.Transform(stroke, shear)
+				if err != nil {
+					return richGlyphBoundsEntry{}, err
+				}
+			}
+		}
+		box, err := geometry.Bounds(path)
+		if err != nil {
+			return richGlyphBoundsEntry{}, err
+		}
+		if len(stroke) > 0 {
+			strokeBox, err := geometry.Bounds(stroke)
+			if err != nil {
+				return richGlyphBoundsEntry{}, err
+			}
+			box = richUnion(box, strokeBox)
+		}
+		entry.box = box
+	}
+	if len(cache.ring) < richGlyphBoundsCacheLimit {
+		cache.ring = append(cache.ring, key)
+	} else {
+		delete(cache.entries, cache.ring[cache.pos])
+		cache.ring[cache.pos] = key
+		cache.pos = (cache.pos + 1) % richGlyphBoundsCacheLimit
+	}
+	cache.entries[key] = entry
+	return entry, nil
+}
+
+// richSpanBounds 利用仿射平移不变性直接叠加有界字形原点外接框，不构造整行墨迹路径
+// 入参: span 塑形片段, format 文字格式, metrics 字体度量, geometry 几何后端, baseline 基线纵坐标
+// 返回: Box 片段墨迹外接框, bool 是否包含非空墨迹, error 轮廓或几何错误
+func (e *Editor) richSpanBounds(span richSpan, format TextFormat, metrics richMetrics, geometry GeometryBackend, baseline float64) (Box, bool, error) {
+	font, ok := metrics.font.(FontOutlines)
+	if !ok {
+		return Box{}, false, fmt.Errorf("rich text outlines: %w", ErrBackendUnavailable)
+	}
+	var bounds Box
+	hasBounds := false
+	sizeBits := math.Float64bits(format.Size)
+	for _, glyph := range span.glyphs {
+		entry, err := e.richGlyphBoundsEntry(font, metrics.fontKey, format.Size, sizeBits, metrics.bold, metrics.italic, glyph.Glyph, geometry)
+		if err != nil {
+			return Box{}, false, err
+		}
+		if entry.empty {
+			continue
+		}
+		placed := Box{X: entry.box.X + glyph.X, Y: entry.box.Y + baseline + glyph.Y, W: entry.box.W, H: entry.box.H}
+		if !hasBounds {
+			bounds = placed
+			hasBounds = true
+		} else {
+			bounds = richUnion(bounds, placed)
+		}
+	}
+	return bounds, hasBounds, nil
+}
+
 // ParagraphLayout 返回指定段落覆盖后的排版选项
 // 入参: index 段落序号
 // 返回: TextLayout 有效段落选项
@@ -499,6 +680,9 @@ func (v RichText) ParagraphLayout(index int) TextLayout {
 // Text 返回包含显式换行的原文，不包含排版产生的软换行
 // 返回: string 完整原文
 func (v RichText) Text() string {
+	if len(v.Runs) == 1 {
+		return v.Runs[0].Text
+	}
 	var text strings.Builder
 	for _, run := range v.Runs {
 		text.WriteString(run.Text)
@@ -508,7 +692,13 @@ func (v RichText) Text() string {
 
 // Len 返回原文的Unicode码点数量
 // 返回: int 码点数量
-func (v RichText) Len() int { return utf8.RuneCountInString(v.Text()) }
+func (v RichText) Len() int {
+	total := 0
+	for _, run := range v.Runs {
+		total += utf8.RuneCountInString(run.Text)
+	}
+	return total
+}
 
 // Validate 校验文字、格式、段落选项及跨片段的字素边界，不加载字体
 // 返回: error 无效文字、格式或边界
@@ -519,21 +709,30 @@ func (v RichText) Validate() error {
 	if err := validateRichLayout(v.Layout); err != nil {
 		return err
 	}
-	if len(v.Paragraphs) != 0 && len(v.Paragraphs) != strings.Count(v.Text(), "\n")+1 {
-		return fmt.Errorf("rich text paragraph count does not match text")
+	if len(v.Paragraphs) != 0 {
+		breaks := 0
+		for _, run := range v.Runs {
+			breaks += strings.Count(run.Text, "\n")
+		}
+		if len(v.Paragraphs) != breaks+1 {
+			return fmt.Errorf("rich text paragraph count does not match text")
+		}
 	}
 	for index := range v.Paragraphs {
 		if err := validateRichLayout(v.ParagraphLayout(index)); err != nil {
 			return err
 		}
 	}
-	bounds := richTextBoundaries(v.Text())
+	var bounds map[int]bool
+	if len(v.Runs) > 1 {
+		bounds = richTextBoundaries(v.Text())
+	}
 	position := 0
 	for _, run := range v.Runs {
 		if !utf8.ValidString(run.Text) || !structureXMLText(run.Text) || strings.ContainsAny(run.Text, "\r\t") {
 			return fmt.Errorf("rich text requires XML-compatible UTF-8 and LF line breaks without tabs")
 		}
-		if !bounds[position] {
+		if bounds != nil && !bounds[position] {
 			return fmt.Errorf("rich text format boundary splits a grapheme")
 		}
 		position += utf8.RuneCountInString(run.Text)
@@ -907,7 +1106,7 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 	result := richLayout{anchors: make([]int, len(value.Runs))}
 	owners := make([]int, 0, value.Len())
 	for i, run := range value.Runs {
-		font, err := e.editorFont(run.Format.Font)
+		font, fontKey, err := e.editorFontWithKey(run.Format.Font)
 		if err != nil {
 			return richLayout{}, err
 		}
@@ -917,7 +1116,7 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 		a, d, g := font.VerticalMetrics()
 		unit := run.Format.Size / float64(font.UnitsPerEm())
 		bold, italic := e.richSynthetic(run.Format)
-		metrics[i] = richMetrics{font: font, ascent: float64(a) * unit, descent: float64(d) * unit, height: max(run.Format.Size, float64(int(a)+int(d)+int(g))*unit), bold: bold, italic: italic, outlines: make(map[uint16]GeometryPath)}
+		metrics[i] = richMetrics{font: font, fontKey: fontKey, ascent: float64(a) * unit, descent: float64(d) * unit, height: max(run.Format.Size, float64(int(a)+int(d)+int(g))*unit), bold: bold, italic: italic}
 		if !finite(metrics[i].height) {
 			return richLayout{}, fmt.Errorf("rich text metrics overflow")
 		}
@@ -928,6 +1127,11 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 	}
 	chars := []rune(value.Text())
 	var face *typefont.Face
+	type shapedParagraph struct {
+		spans    []richSpan
+		advances []float64
+	}
+	var preShaped []shapedParagraph
 	if value.AutoWidth && !options.Wrap {
 		width = 1
 		for start, paragraphIndex := 0, 0; start <= len(chars); paragraphIndex++ {
@@ -938,23 +1142,27 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 			paragraph := chars[start:end]
 			local := richParagraphOptions(paragraph, value.ParagraphLayout(paragraphIndex))
 			if local.Shaping.Bidi && face == nil && len(paragraph) > 0 {
-				face, err = typefont.ParseTTF(bytes.NewReader(metrics[owners[start]].font.Write()))
+				m0 := metrics[owners[start]]
+				face, err = e.richBidiFace(m0.fontKey, m0.font)
 				if err != nil {
 					return richLayout{}, err
 				}
 			}
-			_, advances, err := richShapeLine(paragraph, owners[start:end], value, metrics, local, face)
+			paraSpans, advances, err := richShapeLine(paragraph, owners[start:end], value, metrics, local, face)
 			if err != nil {
 				return richLayout{}, err
 			}
+			preShaped = append(preShaped, shapedParagraph{spans: paraSpans, advances: advances})
+			measureAdv := advances
 			if local.AutoSpace || local.CompressPunct {
+				measureAdv = slices.Clone(advances)
 				paraSizes := make([]float64, len(paragraph))
 				for pi := range paragraph {
 					paraSizes[pi] = value.Runs[owners[start+pi]].Format.Size
 				}
-				applyEastAsianTextSpacing(paragraph, paraSizes, advances, local.AutoSpace, local.CompressPunct)
+				applyEastAsianTextSpacing(paragraph, paraSizes, measureAdv, local.AutoSpace, local.CompressPunct)
 			}
-			length := shapedLineWidth(paragraph, advances, local.LetterSpacing)
+			length := shapedLineWidth(paragraph, measureAdv, local.LetterSpacing)
 			width = max(width, local.LeftIndent+local.RightIndent+max(0, local.FirstLineIndent)+1, local.LeftIndent+local.RightIndent+local.FirstLineIndent+length)
 			if end == len(chars) {
 				break
@@ -979,14 +1187,21 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 		}
 		local = richParagraphOptions(paragraph, local)
 		if local.Shaping.Bidi && face == nil && len(paragraph) > 0 {
-			face, err = typefont.ParseTTF(bytes.NewReader(metrics[owners[start]].font.Write()))
+			m0 := metrics[owners[start]]
+			face, err = e.richBidiFace(m0.fontKey, m0.font)
 			if err != nil {
 				return richLayout{}, fmt.Errorf("rich text segmentation font: %w", err)
 			}
 		}
-		_, advances, err := richShapeLine(paragraph, owners[start:end], value, metrics, local, face)
-		if err != nil {
-			return richLayout{}, err
+		var paraSpans []richSpan
+		var advances []float64
+		if paragraphIndex < len(preShaped) {
+			paraSpans, advances = preShaped[paragraphIndex].spans, preShaped[paragraphIndex].advances
+		} else {
+			paraSpans, advances, err = richShapeLine(paragraph, owners[start:end], value, metrics, local, face)
+			if err != nil {
+				return richLayout{}, err
+			}
 		}
 		var paraSizes []float64
 		if local.AutoSpace || local.CompressPunct {
@@ -996,6 +1211,7 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 			}
 		}
 		lines := breakTextLinesWithOptions(paragraph, paraSizes, advances, available, local.Wrap, local.LetterSpacing, local.FirstLineIndent, local.AutoSpace, local.CompressPunct)
+		canReusePara := len(lines) == 1 && lines[0][0] == 0 && lines[0][1] == len(paragraph)
 		for lineIndex := 0; lineIndex < len(lines); lineIndex++ {
 			line := lines[lineIndex]
 			indent := 0.0
@@ -1007,9 +1223,14 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 			var lineSizes []float64
 			for {
 				lineRunes := paragraph[line[0]:line[1]]
-				spans, steps, err = richShapeLine(lineRunes, owners[start+line[0]:start+line[1]], value, metrics, local, face)
-				if err != nil {
-					return richLayout{}, err
+				if canReusePara {
+					spans, steps = paraSpans, advances
+					canReusePara = false
+				} else {
+					spans, steps, err = richShapeLine(lineRunes, owners[start+line[0]:start+line[1]], value, metrics, local, face)
+					if err != nil {
+						return richLayout{}, err
+					}
 				}
 				if local.AutoSpace || local.CompressPunct {
 					lineSizes = paraSizes[line[0]:line[1]]
@@ -1090,16 +1311,27 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 					}
 				}
 				text := richSpanText(chars[from:to], span, format, metrics[span.owner].font, y+ascent)
-				ink, err := richSpanOutline(span, format, metrics[span.owner], geometry, y+ascent)
-				if err != nil {
-					return richLayout{}, err
-				}
-				if len(ink) > 0 {
-					box, err := geometry.Bounds(ink)
+				var ink GeometryPath
+				if format.Shadow {
+					ink, err = richSpanOutline(span, format, &metrics[span.owner], geometry, y+ascent)
 					if err != nil {
 						return richLayout{}, err
 					}
-					result.bounds = richUnion(result.bounds, box)
+					if len(ink) > 0 {
+						box, err := geometry.Bounds(ink)
+						if err != nil {
+							return richLayout{}, err
+						}
+						result.bounds = richUnion(result.bounds, box)
+					}
+				} else {
+					box, hasInk, err := e.richSpanBounds(span, format, metrics[span.owner], geometry, y+ascent)
+					if err != nil {
+						return richLayout{}, err
+					}
+					if hasInk {
+						result.bounds = richUnion(result.bounds, box)
+					}
 				}
 				decorationWidth := max(0, span.width-local.LetterSpacing)
 				if format.Background != "" && decorationWidth > 0 {

@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"bytes"
 	"cmp"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -44,7 +45,55 @@ import (
 )
 
 // fontShapingBufferLimit 限制字体实例长期保留的字形缓冲容量
-const fontShapingBufferLimit = 4096
+const (
+	fontShapingBufferLimit     = 4096
+	shapeFontCacheMaxEntries   = 64
+	shapeFontCacheMaxBytes     = 64 << 20
+	shapeFontCacheMaxItemBytes = 32 << 20
+)
+
+// globalShapeFontCache与bidiShapeStatePool缓存进程级只读塑形字体并复用双向塑形状态
+var (
+	globalShapeFontCache = &shapeFontLRUCache{
+		entries: make(map[shapeFontCacheKey]*list.Element, shapeFontCacheMaxEntries),
+		order:   list.New(),
+	}
+	bidiShapeStatePool = sync.Pool{
+		New: func() any {
+			state := &bidiShapeState{}
+			state.shaper.SetFontCacheSize(4)
+			return state
+		},
+	}
+)
+
+// shapeFontCacheKey 按内容SHA-256摘要和字节数标识进程级塑形字体缓存条目
+type shapeFontCacheKey struct {
+	digest [32]byte
+	size   int
+}
+
+// shapeFontCacheEntry 保存有界LRU缓存中的只读塑形字库实例及估算字节占用
+type shapeFontCacheEntry struct {
+	key  shapeFontCacheKey
+	font *typefont.Font
+	cost int
+}
+
+// shapeFontLRUCache 为不可变*typefont.Font提供并发安全的64MB有界LRU共享缓存
+type shapeFontLRUCache struct {
+	mu      sync.Mutex
+	entries map[shapeFontCacheKey]*list.Element
+	order   *list.List
+	bytes   int
+}
+
+// bidiShapeState 池化单行双向塑形使用的分段器、HarfBuzz塑形器与行排列器
+type bidiShapeState struct {
+	segmenter shaping.Segmenter
+	shaper    shaping.HarfbuzzShaper
+	wrapper   shaping.LineWrapper
+}
 
 // FontMetrics 提供不依赖绘图库的字体度量，所有整数尺寸使用字体设计单位
 // VerticalMetrics依次返回非负的上升高度、下降高度和行间隙
@@ -238,6 +287,7 @@ type sfntFontMetrics struct {
 	*basefont.SFNT
 	*fontShaper
 	raw      []byte
+	digest   [32]byte
 	outlines *basefont.Outliner
 	bounds   *sfntFontBounds
 }
@@ -697,7 +747,7 @@ func openSFNTFontResource(file FontFile, index int, digest [32]byte, immutable b
 	}, nil
 }
 
-// newSFNTFontMetricsFromCached 基于已缓存的只读SFNT与完整只读字节构造字体度量实例
+// newSFNTFontMetricsFromCached 基于已缓存的只读SFNT与完整只读字节构造字体度量实例，跨渲染器复用托管于globalSFNTCache的Outliner与sfntFontBounds
 // 入参: sfnt 只读SFNT实例, raw 完整只读独立字体字节, digest 内容摘要
 // 返回: *sfntFontMetrics 字体度量实例
 func newSFNTFontMetricsFromCached(sfnt *basefont.SFNT, raw []byte, digest [32]byte) *sfntFontMetrics {
@@ -705,21 +755,24 @@ func newSFNTFontMetricsFromCached(sfnt *basefont.SFNT, raw []byte, digest [32]by
 	if len(raw) >= 12 && !bytes.HasPrefix(raw, []byte("ttcf")) {
 		singleRaw = raw
 	}
-	metrics := &sfntFontMetrics{SFNT: sfnt, raw: singleRaw, outlines: &basefont.Outliner{Font: sfnt}, bounds: &sfntFontBounds{}}
+	bounds := sfnt.SharedAux(func() any { return &sfntFontBounds{} }).(*sfntFontBounds)
 	if digest != ([32]byte{}) && len(singleRaw) > 0 {
-		metrics.bounds.written = singleRaw
-		metrics.bounds.digest = digest
-		metrics.bounds.writeOnce.Do(func() {})
+		bounds.writeOnce.Do(func() {
+			bounds.written = singleRaw
+			bounds.digest = digest
+		})
 	}
+	metrics := &sfntFontMetrics{SFNT: sfnt, raw: singleRaw, digest: digest, outlines: sfnt.SharedOutliner(), bounds: bounds}
 	metrics.fontShaper = &fontShaper{metrics: metrics}
 	return metrics
 }
 
-// newLazySFNTFontMetrics 基于表级按需SFNT与元数据表目录指纹构造零整文件读盘的字体度量实例
+// newLazySFNTFontMetrics 基于表级按需SFNT与元数据表目录指纹构造零整文件读盘的字体度量实例，跨渲染器复用托管于globalSFNTCache的Outliner与sfntFontBounds
 // 入参: sfnt 表级按需SFNT实例, digest 元数据表目录指纹
 // 返回: *sfntFontMetrics 懒加载字体度量实例
 func newLazySFNTFontMetrics(sfnt *basefont.SFNT, digest [32]byte) *sfntFontMetrics {
-	metrics := &sfntFontMetrics{SFNT: sfnt, outlines: &basefont.Outliner{Font: sfnt}, bounds: &sfntFontBounds{digest: digest}}
+	bounds := sfnt.SharedAux(func() any { return &sfntFontBounds{digest: digest} }).(*sfntFontBounds)
+	metrics := &sfntFontMetrics{SFNT: sfnt, digest: digest, outlines: sfnt.SharedOutliner(), bounds: bounds}
 	metrics.fontShaper = &fontShaper{metrics: metrics}
 	return metrics
 }
@@ -803,6 +856,57 @@ func canonicalLanguageTag(raw string) (string, error) {
 	return strings.Join(parts, "-"), nil
 }
 
+// getOrParse 从64MB有界LRU缓存读取或解析只读*typefont.Font，免除跨渲染器重复解析整字体
+// 入参: data 只读字体字节, digest 可选内容SHA-256摘要
+// 返回: *typefont.Font 只读字库, error 解析错误
+func (c *shapeFontLRUCache) getOrParse(data []byte, digest [32]byte) (*typefont.Font, error) {
+	if len(data) == 0 {
+		return nil, fmt.Errorf("empty shaping font data")
+	}
+	if len(data) > shapeFontCacheMaxItemBytes {
+		face, err := typefont.ParseTTF(bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		return face.Font, nil
+	}
+	if digest == ([32]byte{}) {
+		digest = sha256.Sum256(data)
+	}
+	key := shapeFontCacheKey{digest: digest, size: len(data)}
+	c.mu.Lock()
+	if elem, ok := c.entries[key]; ok {
+		c.order.MoveToFront(elem)
+		font := elem.Value.(*shapeFontCacheEntry).font
+		c.mu.Unlock()
+		return font, nil
+	}
+	c.mu.Unlock()
+	face, err := typefont.ParseTTF(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	parsed := face.Font
+	cost := len(data) + 4096
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[key]; ok {
+		c.order.MoveToFront(elem)
+		return elem.Value.(*shapeFontCacheEntry).font, nil
+	}
+	for c.order.Len() > 0 && (c.order.Len() >= shapeFontCacheMaxEntries || c.bytes+cost > shapeFontCacheMaxBytes) {
+		tail := c.order.Back()
+		c.order.Remove(tail)
+		evicted := tail.Value.(*shapeFontCacheEntry)
+		delete(c.entries, evicted.key)
+		c.bytes -= evicted.cost
+	}
+	elem := c.order.PushFront(&shapeFontCacheEntry{key: key, font: parsed, cost: cost})
+	c.entries[key] = elem
+	c.bytes += cost
+	return parsed, nil
+}
+
 // available 判断已准备字体是否具备可用字库数据或表级按需度量实例
 // 返回: bool 是否可用
 func (p *PreparedFont) available() bool {
@@ -872,16 +976,14 @@ func (r *Renderer) PrepareFont(id string) (*PreparedFont, error) {
 	return r.prepareFont(id, true)
 }
 
-// prepareFontNative 为库内原生渲染与导出准备字体，默认后端跳过私用区cmap重建
+// prepareFontNative 为库内原生渲染与导出准备字体，默认后端跳过私用区cmap重建并启用系统字体表级懒读
 // 入参: id 字体资源标识
 // 返回: *PreparedFont 绘制字体, error 字体解析错误
 func (r *Renderer) prepareFontNative(id string) (*PreparedFont, error) {
-	switch r.backends.Fonts.(type) {
-	case SFNTBackend, *SFNTBackend:
+	if isBuiltinSFNTBackend(r.backends.Fonts) {
 		return r.prepareFontLazy(id)
-	default:
-		return r.prepareFont(id, true)
 	}
+	return r.prepareFont(id, true)
 }
 
 // prepareFontLazy 为支持表级懒加载的原生渲染与导出路径准备字体，外部磁盘字体零整文件物化
@@ -1226,9 +1328,20 @@ func (f sfntFontMetrics) cachedWrite() ([]byte, [32]byte) {
 			f.bounds.written = data
 		}
 		if f.bounds.digest == ([32]byte{}) {
-			f.bounds.digest = sha256.Sum256(f.bounds.written)
+			if f.digest != ([32]byte{}) {
+				f.bounds.digest = f.digest
+			} else {
+				f.bounds.digest = sha256.Sum256(f.bounds.written)
+			}
 		}
 	})
+	if len(f.raw) > 0 {
+		digest := f.digest
+		if digest == ([32]byte{}) {
+			digest = f.bounds.digest
+		}
+		return f.raw, digest
+	}
 	return f.bounds.written, f.bounds.digest
 }
 
@@ -1664,12 +1777,22 @@ func (f *fontShaper) shapeTextRun(runes []rune, start, end int, size float64, op
 		return nil, nil
 	}
 	f.shapeOnce.Do(func() {
-		face, err := typefont.ParseTTF(bytes.NewReader(f.metrics.Write()))
+		var data []byte
+		var digest [32]byte
+		if typed, ok := f.metrics.(*sfntFontMetrics); ok && typed != nil {
+			data, digest = typed.cachedWrite()
+		} else if typed, ok := f.metrics.(sfntFontMetrics); ok {
+			data, digest = typed.cachedWrite()
+		} else {
+			data = f.metrics.Write()
+		}
+		otFont, err := globalShapeFontCache.getOrParse(data, digest)
 		if err != nil {
 			f.shapeErr = fmt.Errorf("shaping font: %w", err)
 			return
 		}
-		f.shapeOTFont = face.Font
+		f.shapeOTFont = otFont
+		face := typefont.NewFace(otFont)
 		f.shapePool.Put(&fontShapeState{face: face, font: harfbuzz.NewFont(face), buf: harfbuzz.NewBuffer()})
 	})
 	if f.shapeErr != nil {
@@ -1755,19 +1878,19 @@ func (f *fontShaper) shapeBidiText(face *typefont.Face, runes []rune, size float
 	for _, feature := range features {
 		input.FontFeatures = append(input.FontFeatures, shaping.FontFeature{Tag: feature.Tag, Value: feature.Value})
 	}
-	var segmenter shaping.Segmenter
-	var shaper shaping.HarfbuzzShaper
-	var wrapper shaping.LineWrapper
-	var runs []shaping.Output
+	state := bidiShapeStatePool.Get().(*bidiShapeState)
+	defer bidiShapeStatePool.Put(state)
+	parts := state.segmenter.Split(input, shapingFace{face})
+	runs := make([]shaping.Output, 0, len(parts))
 	var advance int64
-	for _, part := range segmenter.Split(input, shapingFace{face}) {
+	for _, part := range parts {
 		if props.Script != 0 {
 			part.Script = props.Script
 		}
 		if props.Language != "" {
 			part.Language = props.Language
 		}
-		run := shaper.Shape(part)
+		run := state.shaper.Shape(part)
 		for _, glyph := range run.Glyphs {
 			advance += int64(glyph.Advance)
 		}
@@ -1776,15 +1899,15 @@ func (f *fontShaper) shapeBidiText(face *typefont.Face, runes []rune, size float
 		}
 		runs = append(runs, run)
 	}
-	lines, truncated := wrapper.WrapParagraphF(shaping.WrapConfig{Direction: direction, DisableTrailingWhitespaceTrim: true}, fixed.Int26_6(math.MaxInt32), runes, shaping.NewSliceIterator(runs))
+	lines, truncated := state.wrapper.WrapParagraphF(shaping.WrapConfig{Direction: direction, DisableTrailingWhitespaceTrim: true}, fixed.Int26_6(math.MaxInt32), runes, shaping.NewSliceIterator(runs))
 	if truncated != 0 || len(lines) != 1 {
 		return nil, fmt.Errorf("shaping requires a single text line")
 	}
 	slices.SortFunc(lines[0], func(a, b shaping.Output) int { return cmp.Compare(a.VisualIndex, b.VisualIndex) })
 	unit := size / float64(f.metrics.UnitsPerEm()) / 64
-	var result []ShapedGlyph
+	result := make([]ShapedGlyph, 0, len(runes))
 	var x float64
-	visual := make(map[int]int)
+	visual := make(map[int]int, len(runes))
 	for _, run := range lines[0] {
 		for _, glyph := range run.Glyphs {
 			if glyph.GlyphID >= typefont.GID(f.metrics.NumGlyphs()) {

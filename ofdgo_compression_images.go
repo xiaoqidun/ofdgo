@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"image"
@@ -27,6 +28,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"strings"
 	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
@@ -237,6 +239,13 @@ func gfxImageWorkers(ctx context.Context) int {
 // 入参: ctx 取消Context, dst 目标输出流, pixels 像素图像, options 压缩选项
 // 返回: error 编码或取消错误
 func encodePNGWithGFX(ctx context.Context, dst io.Writer, pixels image.Image, options CompressionOptions) error {
+	return encodePNGWithGFXKnownOpaque(ctx, dst, pixels, options, imageIsOpaque(pixels))
+}
+
+// encodePNGWithGFXKnownOpaque 使用已判定的不透明标记编码PNG，避免重复全图像素扫描
+// 入参: ctx 取消Context, dst 目标输出流, pixels 像素图像, options 压缩选项, knownOpaque 是否已知不透明
+// 返回: error 编码或取消错误
+func encodePNGWithGFXKnownOpaque(ctx context.Context, dst io.Writer, pixels image.Image, options CompressionOptions, knownOpaque bool) error {
 	if is16BitImage(pixels) {
 		return pdfgo.EncodePNGWithOptions(ctx, dst, pixels, options.pdfOptions())
 	}
@@ -244,7 +253,7 @@ func encodePNGWithGFX(ctx context.Context, dst io.Writer, pixels image.Image, op
 		CompressionLevel: gfxCompressionLevel(options),
 		Workers:          gfxImageWorkers(ctx),
 		Encoder:          compressionPNGEncoder,
-		KnownOpaque:      imageIsOpaque(pixels),
+		KnownOpaque:      knownOpaque,
 	})
 }
 
@@ -252,13 +261,20 @@ func encodePNGWithGFX(ctx context.Context, dst io.Writer, pixels image.Image, op
 // 入参: ctx 取消Context, pixels 像素图像, options 压缩选项, limit 最大候选字节数
 // 返回: []byte PNG编码字节, error 编码、超限或取消错误
 func encodePNGToBytesBounded(ctx context.Context, pixels image.Image, options CompressionOptions, limit int) ([]byte, error) {
+	return encodePNGToBytesBoundedKnownOpaque(ctx, pixels, options, limit, imageIsOpaque(pixels))
+}
+
+// encodePNGToBytesBoundedKnownOpaque 透传已判定不透明标记执行有界PNG编码
+// 入参: ctx 取消Context, pixels 像素图像, options 压缩选项, limit 最大候选字节数, knownOpaque 是否已知不透明
+// 返回: []byte PNG编码字节, error 编码、超限或取消错误
+func encodePNGToBytesBoundedKnownOpaque(ctx context.Context, pixels image.Image, options CompressionOptions, limit int, knownOpaque bool) ([]byte, error) {
 	if limit <= 0 {
 		return nil, io.ErrShortBuffer
 	}
 	buf := acquireOutputBytesBuf(min(limit, 512<<10))
 	defer releaseOutputBytesBuf(buf)
 	bounded := &outputCompressionBuffer{buffer: buf, limit: limit}
-	if err := encodePNGWithGFX(ctx, bounded, pixels, options); err != nil {
+	if err := encodePNGWithGFXKnownOpaque(ctx, bounded, pixels, options, knownOpaque); err != nil {
 		return nil, err
 	}
 	return bytes.Clone(buf.Bytes()), nil
@@ -268,10 +284,16 @@ func encodePNGToBytesBounded(ctx context.Context, pixels image.Image, options Co
 // 入参: ctx 取消Context, pixels 像素图像, options 压缩选项, limit 最大候选字节数
 // 返回: []byte 图像编码, error 编码、超限或取消错误
 func encodeImageWithGFX(ctx context.Context, pixels image.Image, options CompressionOptions, limit int) ([]byte, error) {
+	return encodeImageWithGFXKnownOpaque(ctx, pixels, options, limit, imageIsOpaque(pixels))
+}
+
+// encodeImageWithGFXKnownOpaque 透传不透明标记执行有界JPEG/PNG编码，消除多次整图Alpha扫描
+// 入参: ctx 取消Context, pixels 像素图像, options 压缩选项, limit 最大候选字节数, opaque 是否已知不透明
+// 返回: []byte 图像编码, error 编码、超限或取消错误
+func encodeImageWithGFXKnownOpaque(ctx context.Context, pixels image.Image, options CompressionOptions, limit int, opaque bool) ([]byte, error) {
 	if limit <= 0 {
 		return nil, io.ErrShortBuffer
 	}
-	opaque := imageIsOpaque(pixels)
 	if options.Mode == CompressionLossy && opaque {
 		jpgBuf := acquireOutputBytesBuf(min(limit, 256<<10))
 		defer releaseOutputBytesBuf(jpgBuf)
@@ -283,7 +305,7 @@ func encodeImageWithGFX(ctx context.Context, pixels image.Image, options Compres
 		})
 		if err != nil {
 			if errors.Is(err, io.ErrShortBuffer) {
-				return encodePNGToBytesBounded(ctx, pixels, options, limit)
+				return encodePNGToBytesBoundedKnownOpaque(ctx, pixels, options, limit, opaque)
 			}
 			return nil, err
 		}
@@ -293,12 +315,12 @@ func encodeImageWithGFX(ctx context.Context, pixels image.Image, options Compres
 			return bytes.Clone(jpgBuf.Bytes()), nil
 		}
 		pngLimit := min(limit, jpgBuf.Len()-1)
-		if pngData, pngErr := encodePNGToBytesBounded(ctx, pixels, options, pngLimit); pngErr == nil && len(pngData) < jpgBuf.Len() {
+		if pngData, pngErr := encodePNGToBytesBoundedKnownOpaque(ctx, pixels, options, pngLimit, opaque); pngErr == nil && len(pngData) < jpgBuf.Len() {
 			return pngData, nil
 		}
 		return bytes.Clone(jpgBuf.Bytes()), nil
 	}
-	return encodePNGToBytesBounded(ctx, pixels, options, limit)
+	return encodePNGToBytesBoundedKnownOpaque(ctx, pixels, options, limit, opaque)
 }
 
 // gifHasMultipleFrames 仅扫描GIF块头以检测是否包含多帧图像描述符，多帧立即跳过免全帧解码
@@ -632,10 +654,11 @@ func optimizeRasterResource(ctx context.Context, data []byte, pixels image.Image
 	}
 	var candidate []byte
 	var err error
+	opaque := imageIsOpaque(pixels)
 	if hasDensity && options.Mode != CompressionLossy {
-		candidate, err = encodePNGToBytesBounded(ctx, pixels, options, maxLimit-baseimage.PNGDensityChunkSize)
+		candidate, err = encodePNGToBytesBoundedKnownOpaque(ctx, pixels, options, maxLimit-baseimage.PNGDensityChunkSize, opaque)
 	} else {
-		candidate, err = encodeImageWithGFX(ctx, pixels, options, maxLimit)
+		candidate, err = encodeImageWithGFXKnownOpaque(ctx, pixels, options, maxLimit, opaque)
 	}
 	if err != nil {
 		if errors.Is(err, io.ErrShortBuffer) {
@@ -651,7 +674,7 @@ func optimizeRasterResource(ctx context.Context, data []byte, pixels image.Image
 				densityWritten = true
 			} else {
 				var pngErr error
-				candidate, pngErr = encodePNGToBytesBounded(ctx, pixels, options, maxLimit-baseimage.PNGDensityChunkSize)
+				candidate, pngErr = encodePNGToBytesBoundedKnownOpaque(ctx, pixels, options, maxLimit-baseimage.PNGDensityChunkSize, opaque)
 				if pngErr != nil {
 					if errors.Is(pngErr, io.ErrShortBuffer) {
 						return data, ctx.Err()
@@ -1275,9 +1298,9 @@ func (r *Reader) compressionImagePlanProtected(ctx context.Context, options Comp
 			continue
 		}
 		var demands map[string]image.Point
-		masks, geometry, err := document.compressionImageSafety(ctx, catalog)
+		masks, geometry, activePages, err := document.compressionImageSafetyWithPages(ctx, catalog)
 		if err == nil && geometry {
-			demands, err = document.compressionImageSizes(ctx, catalog, options.ImageDPI())
+			demands, err = document.compressionImageSizesWithActive(ctx, catalog, options.ImageDPI(), activePages)
 		}
 		if document != r {
 			document.Close()
@@ -1339,12 +1362,46 @@ func (r *Reader) compressionImagePlanProtected(ctx context.Context, options Comp
 // 入参: ctx 取消Context, images 图片资源, dpi 分辨率上限
 // 返回: map[string]image.Point 资源像素需求, error 取消错误
 func (r *Reader) compressionImageSizes(ctx context.Context, images []ImageInfo, dpi int) (map[string]image.Point, error) {
+	return r.compressionImageSizesWithActive(ctx, images, dpi, nil)
+}
+
+// compressionImageSizesWithActive 按含图/底纹/复合对象活跃文件集合跳过纯文本页汇总图片像素需求
+// 入参: ctx 取消Context, images 图片资源, dpi 分辨率上限, activeFiles 含图/底纹/复合对象结构文件集合，为nil时遍历全部页面
+// 返回: map[string]image.Point 资源像素需求, error 取消错误
+func (r *Reader) compressionImageSizesWithActive(ctx context.Context, images []ImageInfo, dpi int, activeFiles map[string]bool) (map[string]image.Point, error) {
 	if dpi == 0 {
 		return nil, nil
 	}
 	doc, err := r.docContext(ctx)
 	if err != nil {
 		return nil, ctx.Err()
+	}
+	var activeAnnotPages map[string]bool
+	if activeFiles != nil && strings.TrimSpace(doc.Annotations) != "" {
+		annotListPath := cleanPackagePath(r.ResPath(doc.Annotations))
+		if data, readErr := r.readFileViewContext(ctx, annotListPath); readErr == nil {
+			var annots Annotations
+			if xml.Unmarshal(data, &annots) == nil {
+				for _, ap := range annots.Page {
+					apPath := cleanPackagePath(resolveResourcePath(annotListPath, "", ap.FileLoc))
+					if activeFiles[apPath] || activeFiles[r.resolvePackagePath(apPath)] {
+						if activeAnnotPages == nil {
+							activeAnnotPages = make(map[string]bool)
+						}
+						activeAnnotPages[ap.PageID] = true
+						if normID := editorResourceID(ap.PageID); normID != "" {
+							activeAnnotPages[normID] = true
+						}
+					}
+				}
+			} else {
+				activeFiles = nil
+			}
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
+		} else {
+			activeFiles = nil
+		}
 	}
 	renderer := NewRenderer(r, WithRenderBackends(RenderBackends{}))
 	renderer.pageContext = ctx
@@ -1353,6 +1410,12 @@ func (r *Reader) compressionImageSizes(ctx context.Context, images []ImageInfo, 
 	for _, ref := range doc.Pages.Page {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if activeFiles != nil {
+			pageLoc := cleanPackagePath(r.ResPath(ref.BaseLoc))
+			if !activeFiles[pageLoc] && !activeFiles[r.resolvePackagePath(pageLoc)] && !activeAnnotPages[ref.ID] && !activeAnnotPages[editorResourceID(ref.ID)] {
+				continue
+			}
 		}
 		page, err := r.readPageContentReadOnly(ctx, ref, false, false)
 		if err != nil {

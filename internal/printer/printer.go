@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -46,7 +46,7 @@ const (
 	maxConvertWorkers   = 16
 	staleJobAgeSec      = 600
 	maxIPPHeaderBytes   = 1 << 20
-	spoolCopyBufSize    = 32 << 10
+	spoolCopyBufSize    = 128 << 10
 	maxSaveNameAttempts = 10000
 )
 
@@ -117,25 +117,27 @@ type queuedJob struct {
 
 // Server 提供基于标准库net/http的IPP 2.0虚拟打印服务与异步OFD转换队列
 type Server struct {
-	options     Options
-	uuid        string
-	startedAt   time.Time
-	tempDir     string
-	listener    net.Listener
-	httpSrv     *http.Server
-	ctx         context.Context
-	cancel      context.CancelFunc
-	queueMu     sync.Mutex
-	queue       []queuedJob
-	queueHead   int
-	queueNotify chan struct{}
-	wg          sync.WaitGroup
-	reqWG       sync.WaitGroup
-	mu          sync.Mutex
-	nextJobID   int32
-	jobs        map[int32]*jobState
-	jobOrder    []int32
-	closed      bool
+	options            Options
+	uuid               string
+	startedAt          time.Time
+	tempDir            string
+	listener           net.Listener
+	httpSrv            *http.Server
+	ctx                context.Context
+	cancel             context.CancelFunc
+	queueMu            sync.Mutex
+	queue              []queuedJob
+	queueHead          int
+	queueNotify        chan struct{}
+	wg                 sync.WaitGroup
+	reqWG              sync.WaitGroup
+	mu                 sync.Mutex
+	nextJobID          int32
+	jobs               map[int32]*jobState
+	jobOrder           []int32
+	closed             bool
+	printerAttrsMid    []byte
+	printerAttrsSuffix []byte
 }
 
 // ValidateListenAddr 校验并规范化host:port监听地址，端口需在1至65535之间
@@ -370,6 +372,7 @@ func Start(parent context.Context, options Options) (*Server, error) {
 		nextJobID:   1,
 		jobs:        make(map[int32]*jobState),
 	}
+	s.initPrinterAttrCache()
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
 		ReadHeaderTimeout: 10 * time.Second,

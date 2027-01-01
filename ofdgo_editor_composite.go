@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1791,6 +1791,13 @@ func (v *editorValidation) validateVector(id string) error {
 		return fmt.Errorf("cyclic composite resource %q", id)
 	}
 	if v.vectors[id] {
+		return nil
+	}
+	if res, ok := v.lookupCompositeResourceEntry(id); ok && res.ownedValidated && len(v.pageScope) == 0 && res.ownedFontRev == v.fontRevision && res.ownedSourceEpoch == v.sourceEpoch && v.documentIdentity().matches(res.ownedDocID) {
+		if v.vectors == nil {
+			v.vectors = make(map[string]bool)
+		}
+		v.vectors[id] = true
 		return nil
 	}
 	if v.composites == nil {

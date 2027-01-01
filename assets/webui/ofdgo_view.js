@@ -33,6 +33,15 @@ const RECENT_OFFSCREEN_PROTECT_MS = 3000;
 const TRIM_BATCH_BUDGET_MS = 4;
 const HOVER_HYDRATE_THROTTLE = 100;
 const TEXT_LAYER_ACTIVE_LIMIT = 4;
+const TEXT_LAYER_OFFSCREEN_RANGE_SINGLE = 2;
+const TEXT_LAYER_OFFSCREEN_RANGE_DOUBLE = 4;
+const SEARCH_HIGHLIGHT_ACTIVE_LIMIT = 8;
+const SEARCH_HIGHLIGHT_FRAME_BUDGET = 4;
+const LAYOUT_BLOCK_SIZE = 128;
+const CANVAS_POOL_MAX_COUNT = 6;
+const CANVAS_POOL_MAX_PIXELS = 24 * 1024 * 1024;
+const HAIRLINE_SYNC_PAGE_BUDGET = 2;
+const HAIRLINE_FRAME_BUDGET_MS = 4;
 const MAX_OVERSCAN_ROWS_SINGLE = 2;
 const MAX_OVERSCAN_ROWS_DOUBLE = 1;
 const NATIVE_PAGE_CACHE_CAP_SVG = 192 * 1024 * 1024;
@@ -250,6 +259,10 @@ function getRuntimeState(state) {
 			textHydrateFrame: 0,
 			hydratedTextPages: new Set(),
 			textInFlight: new Map(),
+			searchHighlightQueue: new Set(),
+			searchHighlightFrame: 0,
+			hydratedSearchPages: new Set(),
+			dirtySizePages: new Set(),
 			thumbPresentQueue: new Map(),
 			thumbPresentFrame: 0,
 			thumbSettleTimer: 0,
@@ -316,6 +329,79 @@ function clearDetachedThumbs(state) {
 	detached.clear();
 }
 
+const canvasPool = [];
+let canvasPoolPixels = 0;
+
+function acquirePooledCanvas(targetW = 0, targetH = 0) {
+	if (canvasPool.length) {
+		let bestIdx = -1;
+		let bestDiff = Infinity;
+		const wantPixels = targetW > 0 && targetH > 0 ? targetW * targetH : 0;
+		for (let i = canvasPool.length - 1; i >= 0; i--) {
+			const c = canvasPool[i];
+			if (targetW > 0 && targetH > 0 && c.width === targetW && c.height === targetH) {
+				bestIdx = i;
+				break;
+			}
+			const diff = wantPixels ? Math.abs(c.width * c.height - wantPixels) : (canvasPool.length - 1 - i);
+			if (diff < bestDiff) {
+				bestDiff = diff;
+				bestIdx = i;
+			}
+		}
+		if (bestIdx >= 0) {
+			const picked = canvasPool.splice(bestIdx, 1)[0];
+			canvasPoolPixels = Math.max(0, canvasPoolPixels - picked.width * picked.height);
+			picked.className = "ofd-canvas";
+			picked.style.cssText = "";
+			return picked;
+		}
+	}
+	const canvas = document.createElement("canvas");
+	canvas.className = "ofd-canvas";
+	return canvas;
+}
+
+function recyclePooledCanvas(canvas) {
+	if (!canvas || canvas.tagName !== "CANVAS") return;
+	if (canvas.isConnected) canvas.remove();
+	const w = canvas.width || 0;
+	const h = canvas.height || 0;
+	const pixels = w * h;
+	if (typeof document !== "undefined" && document.visibilityState === "hidden" || !(pixels > 0) || pixels > CANVAS_POOL_MAX_PIXELS >> 1) {
+		canvas.width = 0;
+		canvas.height = 0;
+		return;
+	}
+	for (let i = 0; i < canvasPool.length; i++) {
+		if (canvasPool[i] === canvas) return;
+	}
+	while (canvasPool.length >= CANVAS_POOL_MAX_COUNT || (canvasPool.length > 0 && canvasPoolPixels + pixels > CANVAS_POOL_MAX_PIXELS)) {
+		const evicted = canvasPool.shift();
+		canvasPoolPixels = Math.max(0, canvasPoolPixels - evicted.width * evicted.height);
+		evicted.width = 0;
+		evicted.height = 0;
+	}
+	canvas.style.cssText = "";
+	canvasPool.push(canvas);
+	canvasPoolPixels += pixels;
+}
+
+function drainCanvasPool() {
+	while (canvasPool.length) {
+		const canvas = canvasPool.pop();
+		canvas.width = 0;
+		canvas.height = 0;
+	}
+	canvasPoolPixels = 0;
+}
+
+if (typeof document !== "undefined") {
+	document.addEventListener("visibilitychange", () => {
+		if (document.visibilityState === "hidden") drainCanvasPool();
+	});
+}
+
 function closePageBitmap(page) {
 	if (page?.bitmap && typeof page.bitmap.close === "function") {
 		try { page.bitmap.close(); } catch {}
@@ -327,10 +413,7 @@ function releaseFragmentCanvas(fragment) {
 	if (!fragment) return;
 	const canvases = fragment.querySelectorAll?.(".ofd-canvas");
 	if (canvases?.length) {
-		for (const canvas of canvases) {
-			canvas.width = 0;
-			canvas.height = 0;
-		}
+		for (const canvas of canvases) recyclePooledCanvas(canvas);
 	}
 }
 
@@ -1136,6 +1219,118 @@ function findRunByTop(runs, top) {
 	return runs[low] || null;
 }
 
+class BlockPrefixLayout {
+	constructor(rowCount, rowHeights, rowWidths, gap, blockSize = LAYOUT_BLOCK_SIZE) {
+		this.blockSize = blockSize;
+		this.rowCount = rowCount;
+		this.gap = gap;
+		this.rowHeights = rowHeights;
+		this.rowWidths = rowWidths;
+		this.blockCount = Math.ceil(rowCount / blockSize);
+		this.blockSums = new Float64Array(this.blockCount + 1);
+		this.blockMaxWidth = new Float64Array(this.blockCount);
+		let total = 0;
+		let maxW = 1;
+		for (let b = 0; b < this.blockCount; b++) {
+			this.blockSums[b] = total;
+			const start = b * blockSize;
+			const end = Math.min(rowCount, start + blockSize);
+			let sum = 0;
+			let bMaxW = 1;
+			for (let r = start; r < end; r++) {
+				sum += rowHeights[r] + gap;
+				if (rowWidths && rowWidths[r] > bMaxW) bMaxW = rowWidths[r];
+			}
+			total += sum;
+			this.blockMaxWidth[b] = bMaxW;
+			if (bMaxW > maxW) maxW = bMaxW;
+		}
+		this.blockSums[this.blockCount] = total;
+		this.total = Math.max(0, total - gap);
+		this.maxWidth = maxW;
+	}
+
+	rowTop(rowIdx) {
+		if (rowIdx <= 0) return 0;
+		if (rowIdx >= this.rowCount) return this.blockSums[this.blockCount];
+		const b = Math.floor(rowIdx / this.blockSize);
+		const start = b * this.blockSize;
+		let top = this.blockSums[b];
+		const gap = this.gap;
+		const heights = this.rowHeights;
+		for (let r = start; r < rowIdx; r++) top += heights[r] + gap;
+		return top;
+	}
+
+	findRowByTop(top) {
+		if (this.rowCount < 2 || top <= 0) return 0;
+		if (top >= this.blockSums[this.blockCount]) return this.rowCount - 1;
+		let low = 0, high = this.blockCount - 1;
+		const sums = this.blockSums;
+		while (low < high) {
+			const mid = (low + high + 1) >>> 1;
+			if (sums[mid] <= top) low = mid;
+			else high = mid - 1;
+		}
+		const start = low * this.blockSize;
+		const end = Math.min(this.rowCount, start + this.blockSize);
+		let acc = sums[low];
+		const gap = this.gap;
+		const heights = this.rowHeights;
+		for (let r = start; r < end; r++) {
+			const next = acc + heights[r] + gap;
+			if (top < next || r === end - 1) return r;
+			acc = next;
+		}
+		return end - 1;
+	}
+
+	updateRow(rowIdx, newHeight, newWidth) {
+		if (rowIdx < 0 || rowIdx >= this.rowCount) return { heightChanged: false, maxWidthChanged: false };
+		const oldHeight = this.rowHeights[rowIdx];
+		const deltaH = newHeight - oldHeight;
+		const heightChanged = Math.abs(deltaH) > 1e-6;
+		if (heightChanged) {
+			this.rowHeights[rowIdx] = newHeight;
+			const b = Math.floor(rowIdx / this.blockSize);
+			for (let k = b + 1; k <= this.blockCount; k++) this.blockSums[k] += deltaH;
+			this.total = Math.max(0, this.blockSums[this.blockCount] - this.gap);
+		}
+		let maxWidthChanged = false;
+		if (this.rowWidths && newWidth !== undefined) {
+			const oldW = this.rowWidths[rowIdx];
+			if (Math.abs(newWidth - oldW) > 1e-6) {
+				this.rowWidths[rowIdx] = newWidth;
+				const b = Math.floor(rowIdx / this.blockSize);
+				const prevBlockMax = this.blockMaxWidth[b];
+				if (newWidth >= prevBlockMax) {
+					this.blockMaxWidth[b] = newWidth;
+				} else if (Math.abs(oldW - prevBlockMax) <= 1e-6) {
+					const start = b * this.blockSize;
+					const end = Math.min(this.rowCount, start + this.blockSize);
+					let bMax = 1;
+					for (let r = start; r < end; r++) {
+						if (this.rowWidths[r] > bMax) bMax = this.rowWidths[r];
+					}
+					this.blockMaxWidth[b] = bMax;
+				}
+				const prevMax = this.maxWidth;
+				if (this.blockMaxWidth[b] >= prevMax) {
+					this.maxWidth = this.blockMaxWidth[b];
+				} else if (Math.abs(prevBlockMax - prevMax) <= 1e-6) {
+					let nextMax = 1;
+					for (let k = 0; k < this.blockCount; k++) {
+						if (this.blockMaxWidth[k] > nextMax) nextMax = this.blockMaxWidth[k];
+					}
+					this.maxWidth = nextMax;
+				}
+				maxWidthChanged = Math.abs(this.maxWidth - prevMax) > 1e-6;
+			}
+		}
+		return { heightChanged, maxWidthChanged };
+	}
+}
+
 function rowMetrics(view, rowIdx) {
 	if (!view || rowIdx < 0 || rowIdx >= view.rowCount) return null;
 	const stride = view.columns > 1 ? view.columns : 1;
@@ -1153,6 +1348,9 @@ function rowMetrics(view, rowIdx) {
 		const width = stride > 1 && end === start && run.uniform ? run.singleWidth : run.rowWidth;
 		return { row: rowIdx, start, end, top, height: run.rowHeight, width };
 	}
+	if (view.blockLayout) {
+		return { row: rowIdx, start, end, top: view.blockLayout.rowTop(rowIdx), height: view.rowHeights[rowIdx], width: view.rowWidths ? view.rowWidths[rowIdx] : view.width };
+	}
 	return { row: rowIdx, start, end, top: view.rowOffsets[rowIdx], height: view.rowHeights[rowIdx], width: view.rowWidths ? view.rowWidths[rowIdx] : view.width };
 }
 
@@ -1169,6 +1367,11 @@ function itemOffset(view, index) {
 		const rowIdx = Math.floor(index / stride);
 		const run = findRunByRow(view.runs, rowIdx);
 		return run ? run.top + (rowIdx - run.startRow) * run.step : 0;
+	}
+	if (view.blockLayout) {
+		if (index >= view.pageCount) return view.blockLayout.blockSums[view.blockLayout.blockCount];
+		const stride = view.columns > 1 ? view.columns : 1;
+		return view.blockLayout.rowTop(Math.floor(index / stride));
 	}
 	return view.offsets[index];
 }
@@ -1213,6 +1416,14 @@ function itemLeft(view, index) {
 			return run.left1;
 		}
 		return index % 2 === 0 ? run.left0 : run.left1;
+	}
+	if (view.blockLayout && view.columns > 1 && view.rowWidths && view.widths) {
+		const rowIdx = index >> 1;
+		const start = rowIdx * 2;
+		const rowLeft = (view.hostWidth - view.rowWidths[rowIdx]) / 2;
+		if (index === start) return rowLeft;
+		const spacing = view.rowWidths[rowIdx] - view.widths[start] - view.widths[index];
+		return rowLeft + view.widths[start] + Math.max(0, spacing);
 	}
 	return view.lefts ? view.lefts[index] : 0;
 }
@@ -2205,6 +2416,7 @@ export function restoreSVGHairlineSnap(svg) {
 		snapped.clear();
 	}
 	svg._hairlineSnapKey = "";
+	svg._hairlineQuickKey = "";
 }
 
 function findCrossSnap(rawVal, isMinEnd, orthPos, selfHalfW, selfRawHalf, cap, refs, maxRefHalf) {
@@ -2457,6 +2669,10 @@ function deriveSVGRootCTM(svg, hint = null) {
 
 function computeSVGHairlineWrites(svg, dpr, hint = null) {
 	if (!svg || !(dpr > 0 && Number.isFinite(dpr))) return null;
+	const quickKey = hint && hint.scale > 0 && hint.widthPx > 0 && hint.heightPx > 0 && typeof hint.rotation === "number"
+		? `${dpr.toFixed(4)}|${hint.scale.toFixed(5)}|${hint.rotation}|${hint.widthPx.toFixed(2)}|${hint.heightPx.toFixed(2)}`
+		: "";
+	if (quickKey && svg._hairlineQuickKey === quickKey) return null;
 	let rootCTM = deriveSVGRootCTM(svg, hint);
 	if (!rootCTM) {
 		if (!svg.isConnected) return null;
@@ -2469,11 +2685,15 @@ function computeSVGHairlineWrites(svg, dpr, hint = null) {
 	const rootMapper = makePhysMapper(rootCTM, dpr);
 	if (!rootMapper) return null;
 	const snapKey = `${dpr.toFixed(4)}|${rootMapper.key}`;
-	if (svg._hairlineSnapKey === snapKey) return null;
+	if (svg._hairlineSnapKey === snapKey) {
+		if (quickKey) svg._hairlineQuickKey = quickKey;
+		return null;
+	}
 	const prevSnapped = svg._snappedPaths;
 	const candidates = getSVGHairlineCandidates(svg);
 	if (!candidates.length && !prevSnapped?.size) {
 		svg._hairlineSnapKey = snapKey;
+		if (quickKey) svg._hairlineQuickKey = quickKey;
 		return null;
 	}
 	const hRefs = [];
@@ -2482,6 +2702,7 @@ function computeSVGHairlineWrites(svg, dpr, hint = null) {
 	let maxVHalf = 0;
 	const work = [];
 	let nodeCTMCache = null;
+	let rootInv = null;
 	let skippedDisconnectedCTM = false;
 	for (let i = 0; i < candidates.length; i++) {
 		const item = candidates[i];
@@ -2489,19 +2710,30 @@ function computeSVGHairlineWrites(svg, dpr, hint = null) {
 		if (item.ctmNode || item.localMatrix) {
 			let baseCTM = rootCTM;
 			if (item.ctmNode) {
-				if (!svg.isConnected) {
-					skippedDisconnectedCTM = true;
-					continue;
-				}
-				if (!nodeCTMCache) nodeCTMCache = new Map();
-				if (nodeCTMCache.has(item.ctmNode)) {
-					baseCTM = nodeCTMCache.get(item.ctmNode);
+				if (item._ctmRelMatrix) {
+					baseCTM = mulSVGMatrix(rootCTM, item._ctmRelMatrix);
 				} else {
-					try { baseCTM = item.ctmNode.getScreenCTM?.() || null; }
-					catch { baseCTM = null; }
-					nodeCTMCache.set(item.ctmNode, baseCTM);
+					if (!svg.isConnected) {
+						skippedDisconnectedCTM = true;
+						continue;
+					}
+					if (!nodeCTMCache) nodeCTMCache = new Map();
+					if (nodeCTMCache.has(item.ctmNode)) {
+						baseCTM = nodeCTMCache.get(item.ctmNode);
+					} else {
+						try { baseCTM = item.ctmNode.getScreenCTM?.() || null; }
+						catch { baseCTM = null; }
+						nodeCTMCache.set(item.ctmNode, baseCTM);
+					}
+					if (!baseCTM) continue;
+					if (rootInv === null) {
+						const det = rootCTM.a * rootCTM.d - rootCTM.b * rootCTM.c;
+						rootInv = Number.isFinite(det) && Math.abs(det) > 1e-12
+							? { a: rootCTM.d / det, b: -rootCTM.b / det, c: -rootCTM.c / det, d: rootCTM.a / det, e: (rootCTM.c * rootCTM.f - rootCTM.d * rootCTM.e) / det, f: (rootCTM.b * rootCTM.e - rootCTM.a * rootCTM.f) / det }
+							: false;
+					}
+					if (rootInv) item._ctmRelMatrix = mulSVGMatrix(rootInv, baseCTM);
 				}
-				if (!baseCTM) continue;
 			}
 			const combined = item.localMatrix ? mulSVGMatrix(baseCTM, item.localMatrix) : baseCTM;
 			mapper = makePhysMapper(combined, dpr);
@@ -2639,12 +2871,12 @@ function computeSVGHairlineWrites(svg, dpr, hint = null) {
 			writes.push({ el: job.el, nextD, nextSW: fmtSnapSW(job.wPx / job.mapper.scale) });
 		}
 	}
-	return { svg, snapKey, prevSnapped, writes, complete: !skippedDisconnectedCTM };
+	return { svg, snapKey, quickKey, prevSnapped, writes, complete: !skippedDisconnectedCTM };
 }
 
 function commitSVGHairlineWrites(plan) {
 	if (!plan) return;
-	const { svg, snapKey, prevSnapped, writes, complete } = plan;
+	const { svg, snapKey, quickKey, prevSnapped, writes, complete } = plan;
 	const nextSnapped = new Set();
 	for (let i = 0; i < writes.length; i++) {
 		const { el, nextD, nextSW } = writes[i];
@@ -2659,6 +2891,7 @@ function commitSVGHairlineWrites(plan) {
 	}
 	svg._snappedPaths = nextSnapped;
 	svg._hairlineSnapKey = complete ? snapKey : "";
+	svg._hairlineQuickKey = complete && quickKey ? quickKey : "";
 }
 
 export function snapSVGHairlines(svg, dpr = window.devicePixelRatio || 1) {
@@ -2722,7 +2955,40 @@ export function createPageView(context) {
 	let scrollbarMeasurement = null;
 	let scrollbarDirty = true;
 	let scrollbarFrame = 0;
-	const markScrollbarDirty = () => { scrollbarDirty = true; };
+	let thumbMetricsCache = null;
+	const invalidateThumbMetrics = () => { thumbMetricsCache = null; };
+	const getThumbStyleMetrics = (view = null, layout = context.state?.pageLayout || 1) => {
+		const viewport = view?.viewport || context.el?.navigationContent;
+		const host = view?.host || context.el?.pageList;
+		if (!thumbMetricsCache && viewport) {
+			const navStyle = getComputedStyle(viewport);
+			thumbMetricsCache = {
+				padTop: Number.parseFloat(navStyle.paddingTop) || 0,
+				padBottom: Number.parseFloat(navStyle.paddingBottom) || 0,
+				padLeft: Number.parseFloat(navStyle.paddingLeft) || 0,
+				padRight: Number.parseFloat(navStyle.paddingRight) || 0,
+				gapSingle: null,
+				gapGrouped: null,
+			};
+		}
+		if (!thumbMetricsCache) return { padTop: 0, padBottom: 0, padLeft: 0, padRight: 0, gap: 0 };
+		const grouped = layout > 1;
+		const key = grouped ? "gapGrouped" : "gapSingle";
+		if (thumbMetricsCache[key] === null && host) {
+			thumbMetricsCache[key] = Number.parseFloat(getComputedStyle(host).columnGap) || 0;
+		}
+		return {
+			padTop: thumbMetricsCache.padTop,
+			padBottom: thumbMetricsCache.padBottom,
+			padLeft: thumbMetricsCache.padLeft,
+			padRight: thumbMetricsCache.padRight,
+			gap: thumbMetricsCache[key] || 0,
+		};
+	};
+	const markScrollbarDirty = () => {
+		scrollbarDirty = true;
+		invalidateThumbMetrics();
+	};
 	window.addEventListener("resize", markScrollbarDirty, { passive: true });
 	window.visualViewport?.addEventListener("resize", markScrollbarDirty, { passive: true });
 	let heightFitWidthLimit = 0;
@@ -2735,6 +3001,18 @@ export function createPageView(context) {
 	let lastHairlineDPR = window.devicePixelRatio || 1;
 	let hairlineSnapTimer = 0;
 	let hairlineSnapFrame = 0;
+	let hairlineSnapIdle = 0;
+	let hairlineSnapIdleRaf = 0;
+	const cancelHairlineIdle = () => {
+		if (hairlineSnapIdle && typeof cancelIdleCallback === "function") {
+			cancelIdleCallback(hairlineSnapIdle);
+			hairlineSnapIdle = 0;
+		}
+		if (hairlineSnapIdleRaf) {
+			cancelAnimationFrame(hairlineSnapIdleRaf);
+			hairlineSnapIdleRaf = 0;
+		}
+	};
 	const cancelHairlineSnap = () => {
 		if (hairlineSnapTimer) {
 			clearTimeout(hairlineSnapTimer);
@@ -2744,6 +3022,7 @@ export function createPageView(context) {
 			cancelAnimationFrame(hairlineSnapFrame);
 			hairlineSnapFrame = 0;
 		}
+		cancelHairlineIdle();
 	};
 	const handleDPRChange = () => {
 		if (pageView.displayMode() === "raster") pageView.scheduleRasterClarityCheck(true);
@@ -2802,6 +3081,143 @@ export function createPageView(context) {
 		if (logical >= contentLogicalMax) return Math.min(maxTop, maxTop - bottomInset + logical - contentLogicalMax);
 		return inset + (contentScrollMax > 0 && contentLogicalMax > 0 ? logical * contentScrollMax / contentLogicalMax : 0);
 	};
+	const applyIncrementalBlockSizeUpdate = (targetState, dirtyIndices) => {
+		const view = targetState.pageWindow;
+		if (!view?.blockLayout || !dirtyIndices?.length) return false;
+		const doc = targetState.doc;
+		if (!doc) return false;
+		const count = doc.pageCount || 0;
+		const layout = targetState.pageLayout || 1;
+		const anchor = pageView.scaleAnchor(0);
+		const spacing = layout > 1 && !targetState.continuous ? PAGE_LAYOUT_GAP : 0;
+		const touchedRows = new Set();
+		for (let i = 0; i < dirtyIndices.length; i++) {
+			const idx = dirtyIndices[i];
+			if (idx >= 0 && idx < count) touchedRows.add(layout > 1 ? (idx >> 1) : idx);
+		}
+		let anyChanged = false;
+		let maxWidthChanged = false;
+		if (layout > 1) {
+			const factor = MM_TO_PX * targetState.scale;
+			for (const rowIdx of touchedRows) {
+				const start = rowIdx * 2;
+				const end = Math.min(count - 1, start + 1);
+				const p0 = pageView.pageViewSize(pageView.pageInfo(start));
+				const w0 = p0.width * factor, h0 = p0.height * factor;
+				view.widths[start] = Math.max(1, w0);
+				view.heights[start] = Math.max(1, h0);
+				let groupWidth = w0, rowHeight = h0;
+				if (end > start) {
+					const p1 = pageView.pageViewSize(pageView.pageInfo(end));
+					const w1 = p1.width * factor, h1 = p1.height * factor;
+					view.widths[end] = Math.max(1, w1);
+					view.heights[end] = Math.max(1, h1);
+					groupWidth = w0 + w1 + spacing;
+					rowHeight = Math.max(h0, h1);
+				}
+				const res = view.blockLayout.updateRow(rowIdx, rowHeight, groupWidth);
+				if (res.heightChanged || res.maxWidthChanged) anyChanged = true;
+				if (res.maxWidthChanged) maxWidthChanged = true;
+			}
+		} else {
+			const inlineSpace = view.pageSpace ?? pageView.pageSpace();
+			const clientW = view.viewportWidth || context.el.viewerPanel.clientWidth;
+			const maxWidth = targetState.fitMode === "width"
+				? (widthFitTarget > 0 ? Math.min(Math.max(1, clientW - inlineSpace * 2), widthFitTarget) : Math.max(1, clientW - inlineSpace * 2))
+				: targetState.fitMode === "height"
+					? (heightFitWidthLimit > 0 ? Math.min(Math.max(1, clientW - inlineSpace * 2), heightFitWidthLimit) : Math.max(1, clientW - inlineSpace * 2))
+					: null;
+			for (const rowIdx of touchedRows) {
+				const page = pageView.pageInfo(rowIdx);
+				const size = pageView.pageViewSize(page);
+				const scale = pageView.pageScale(page, targetState.scale, targetState.fitMode, maxWidth);
+				const h = Math.max(1, size.height * MM_TO_PX) * scale;
+				const w = Math.max(1, size.width * MM_TO_PX) * scale;
+				view.widths[rowIdx] = w;
+				view.heights[rowIdx] = h;
+				const res = view.blockLayout.updateRow(rowIdx, h, w);
+				if (res.heightChanged || res.maxWidthChanged) anyChanged = true;
+				if (res.maxWidthChanged) maxWidthChanged = true;
+			}
+		}
+		if (!anyChanged) return true;
+		view.total = view.blockLayout.total;
+		view.hostWidth = view.blockLayout.maxWidth;
+		const extent = Math.min(SCROLL_SEGMENT_SIZE, view.total);
+		if (maxWidthChanged) view.host.style.width = `${view.hostWidth}px`;
+		if (view.hostHeight !== extent) {
+			view.host.style.height = `${extent}px`;
+			view.hostHeight = extent;
+		}
+		for (let i = 0; i < dirtyIndices.length; i++) {
+			const idx = dirtyIndices[i];
+			const shell = view.nodes.get(idx);
+			if (shell) pageView.layoutPageShell(shell, pageView.pageInfo(idx));
+		}
+		pageView.syncVirtualWheel(view);
+		if (anchor) pageView.applyScaleAnchor(view, anchor);
+		else pageView.syncPageWindow(view);
+		pageView.snapVisiblePageHairlines();
+		return true;
+	};
+	const applyIncrementalThumbBlockUpdate = (targetState, dirtyIndices) => {
+		const view = targetState.thumbnailWindow;
+		if (!view?.blockLayout || !dirtyIndices?.length) return false;
+		const doc = targetState.doc;
+		if (!doc) return false;
+		const count = doc.pageCount || 0;
+		const layout = targetState.pageLayout || 1;
+		const width = view.width || 180;
+		const touchedRows = new Set();
+		for (let i = 0; i < dirtyIndices.length; i++) {
+			const idx = dirtyIndices[i];
+			if (idx >= 0 && idx < count) touchedRows.add(Math.floor(idx / layout));
+		}
+		let anyChanged = false;
+		for (const rowIdx of touchedRows) {
+			const start = rowIdx * layout;
+			const end = Math.min(count - 1, start + layout - 1);
+			let height;
+			if (layout === 1) {
+				const size = pageView.pageViewSize(pageView.pageInfo(start));
+				const ratio = size.width > 0 && size.height > 0 ? size.height / size.width : 1 / 0.707;
+				height = Math.max(1, width - 20) * ratio + 66;
+				view.heights[start] = height;
+			} else {
+				const innerWidth = Math.max(1, view.itemWidth - 20);
+				let rowPaperHeight = 0;
+				for (let index = start; index <= end; index++) {
+					const size = pageView.pageViewSize(pageView.pageInfo(index));
+					const valid = size && size.width > 0 && size.height > 0 && Number.isFinite(size.width) && Number.isFinite(size.height);
+					const pageScale = valid ? innerWidth / size.width : 1;
+					if (view.scales) view.scales[index] = pageScale;
+					rowPaperHeight = Math.max(rowPaperHeight, valid ? Math.max(1, size.height) * pageScale : innerWidth / 0.707);
+				}
+				height = rowPaperHeight + 66;
+				for (let index = start; index <= end; index++) view.heights[index] = height;
+			}
+			const res = view.blockLayout.updateRow(rowIdx, height);
+			if (res.heightChanged) anyChanged = true;
+		}
+		if (!anyChanged) return true;
+		view.total = Math.ceil(view.blockLayout.total);
+		const extent = Math.min(SCROLL_SEGMENT_SIZE, view.total);
+		if (view.hostHeight !== extent) {
+			view.host.style.height = `${extent}px`;
+			view.hostHeight = extent;
+		}
+		for (const rowIdx of touchedRows) {
+			const start = rowIdx * layout;
+			const end = Math.min(count - 1, start + layout - 1);
+			for (let idx = start; idx <= end; idx++) {
+				const button = view.nodes.get(idx);
+				if (button) pageView.layoutThumbnail(button, pageView.pageInfo(idx));
+			}
+		}
+		pageView.syncVirtualWheel(view);
+		if (pageView.thumbnailsVisible()) pageView.syncPageWindow(view);
+		return true;
+	};
 	const scheduleSizeRelayout = (targetState = context.state) => {
 		if (!targetState || targetState !== context.state || !targetState.doc) return;
 		const rt = getRuntimeState(targetState);
@@ -2813,9 +3229,17 @@ export function createPageView(context) {
 			if (context.state !== targetState || targetState.openSeq !== openSeq || !targetState.doc || !rt.sizeRelayoutPending) return;
 			if (rt.scrollbarDrag || targetState.pageWindow?.relativeScroll || targetState.viewerFastScroll || targetState.viewerScrollTimer || targetState.scrollFrame) return;
 			rt.sizeRelayoutPending = false;
-			const anchor = pageView.scaleAnchor(0);
-			pageView.layoutPages({ anchor, preservePosition: true });
-			if (targetState.thumbnailWindow) pageView.layoutThumbnails();
+			const dirty = rt.dirtySizePages.size ? [...rt.dirtySizePages] : [];
+			rt.dirtySizePages.clear();
+			const incPage = dirty.length > 0 && dirty.length <= 32 && applyIncrementalBlockSizeUpdate(targetState, dirty);
+			if (!incPage) {
+				const anchor = pageView.scaleAnchor(0);
+				pageView.layoutPages({ anchor, preservePosition: true });
+			}
+			if (targetState.thumbnailWindow) {
+				const incThumb = dirty.length > 0 && dirty.length <= 32 && applyIncrementalThumbBlockUpdate(targetState, dirty);
+				if (!incThumb) pageView.layoutThumbnails();
+			}
 		});
 	};
 	const finishRelativeScroll = view => {
@@ -2890,6 +3314,8 @@ export function createPageView(context) {
 			view.pageBlockSpace = Number.parseFloat(frameStyle.paddingTop) || view.pageSpace;
 			view.padBottom = Number.parseFloat(frameStyle.paddingBottom) || 0;
 			view.overscan = computeOverscan(viewport);
+		} else if (view.host === context.el.pageList) {
+			view.padBottom = getThumbStyleMetrics(view).padBottom;
 		} else {
 			view.padBottom = Number.parseFloat(getComputedStyle(viewport).paddingBottom) || 0;
 		}
@@ -2981,7 +3407,96 @@ export function createPageView(context) {
 		}
 		rt.trimUrgent = false;
 	};
-	const clearZoomPreview = (targetState = context.state) => {
+	const cancelSearchHighlightSchedule = rt => {
+		if (!rt) return;
+		if (rt.searchHighlightFrame) {
+			cancelAnimationFrame(rt.searchHighlightFrame);
+			rt.searchHighlightFrame = 0;
+		}
+	};
+	const evictOffscreenTextLayers = (state = context.state) => {
+		const rt = state ? stateRuntime.get(state) : null;
+		if (!rt?.hydratedTextPages?.size) return;
+		const maxDist = (state.pageLayout || 1) > 1 ? TEXT_LAYER_OFFSCREEN_RANGE_DOUBLE : TEXT_LAYER_OFFSCREEN_RANGE_SINGLE;
+		const curPage = state.pageIndex || 0;
+		for (const idx of [...rt.hydratedTextPages]) {
+			if (rt.inViewportPages.has(idx) || Math.abs(idx - curPage) <= maxDist) continue;
+			const shell = state.pageWindow?.nodes.get(idx);
+			if (!shell || !shell.classList.contains("rendered")) {
+				rt.hydratedTextPages.delete(idx);
+				continue;
+			}
+			if (state.selectedPages.has(idx) || isPageTextSelected(shell, idx)) continue;
+			const surface = shellSurface(shell);
+			const layer = surface?.querySelector(":scope > .text-layer");
+			if (layer) layer.remove();
+			if (surface) delete surface.dataset.textHash;
+			shell.dataset.textPending = "1";
+			rt.hydratedTextPages.delete(idx);
+		}
+	};
+	const trimSearchHighlights = (state = context.state, limit = SEARCH_HIGHLIGHT_ACTIVE_LIMIT) => {
+		const rt = state ? stateRuntime.get(state) : null;
+		if (!rt?.hydratedSearchPages || rt.hydratedSearchPages.size <= limit) return;
+		const curPage = state.pageIndex || 0;
+		const candidates = [];
+		for (const idx of rt.hydratedSearchPages) {
+			if (idx === curPage || rt.inViewportPages.has(idx)) continue;
+			candidates.push(idx);
+		}
+		candidates.sort((a, b) => Math.abs(b - curPage) - Math.abs(a - curPage));
+		for (let i = 0; i < candidates.length && rt.hydratedSearchPages.size > limit; i++) {
+			const idx = candidates[i];
+			const shell = state.pageWindow?.nodes.get(idx);
+			const surface = shell ? shellSurface(shell) : null;
+			if (surface) {
+				for (const mark of surface.querySelectorAll(":scope > .search-highlight")) mark.remove();
+				surface._searchHighlight = null;
+				delete surface.dataset.hasSearchMark;
+				if (state.searchMatchMap?.get(idx)?.length) surface.dataset.searchMarkPending = "1";
+			}
+			rt.hydratedSearchPages.delete(idx);
+		}
+	};
+	const scheduleSearchHighlights = (targetState = context.state) => {
+		const tab = context.documentTab();
+		const state = targetState || tab?.state;
+		const rt = state ? getRuntimeState(state) : null;
+		if (!rt || rt.searchHighlightFrame || !rt.searchHighlightQueue.size || state.viewerFastScroll) return;
+		const openSeq = state.openSeq;
+		rt.searchHighlightFrame = requestAnimationFrame(() => {
+			rt.searchHighlightFrame = 0;
+			if (context.state !== state || state.openSeq !== openSeq || state.viewerFastScroll) return;
+			const deadline = performance.now() + SEARCH_HIGHLIGHT_FRAME_BUDGET;
+			while (rt.searchHighlightQueue.size && performance.now() < deadline) {
+				let bestIdx = -1, bestDist = Infinity;
+				for (const idx of rt.searchHighlightQueue) {
+					const dist = Math.abs(idx - (state.pageIndex || 0));
+					if (dist < bestDist) { bestDist = dist; bestIdx = idx; }
+				}
+				if (bestIdx < 0) break;
+				rt.searchHighlightQueue.delete(bestIdx);
+				const shell = pageView.pageShell(bestIdx);
+				const surface = shell ? shellSurface(shell) : null;
+				if (!shell || !surface || !shell.classList.contains("rendered")) continue;
+				if (!pageView.isPageInViewport(bestIdx) && bestIdx !== state.pageIndex) continue;
+				delete surface.dataset.searchMarkPending;
+				const hasMatch = Boolean(state.searchMatchMap?.get(bestIdx)?.length);
+				if (hasMatch || surface.dataset.hasSearchMark === "1") {
+					context.renderSearchHighlights(bestIdx);
+					if (hasMatch) {
+						rt.hydratedSearchPages.delete(bestIdx);
+						rt.hydratedSearchPages.add(bestIdx);
+					} else {
+						rt.hydratedSearchPages.delete(bestIdx);
+					}
+				}
+			}
+			trimSearchHighlights(state);
+			if (rt.searchHighlightQueue.size && !state.viewerFastScroll) scheduleSearchHighlights(state);
+		});
+	};
+	const clearZoomPreview = (targetState = context.state, restoreTransforms = true) => {
 		const rt = targetState ? stateRuntime.get(targetState) : null;
 		if (rt) {
 			rt.pendingScale = null;
@@ -2996,12 +3511,12 @@ export function createPageView(context) {
 				const item = session.shells[i];
 				if (!item.shell) continue;
 				item.shell.style.transformOrigin = "";
-				item.shell.style.transform = item.baseTransform;
+				if (restoreTransforms) item.shell.style.transform = item.baseTransform;
 			}
 		}
 		context.el.svgHost.style.transform = "";
 		context.el.svgHost.style.transformOrigin = "";
-		context.canvasEditor?.invalidateRects?.();
+		if (restoreTransforms) context.canvasEditor?.invalidateRects?.();
 	};
 	const clearImageDecodeQueue = rt => {
 		if (!rt) return;
@@ -3261,6 +3776,20 @@ export function createPageView(context) {
 			rt.lastLeftViewportAt.delete(rt.lastLeftViewportAt.keys().next().value);
 		}
 		rt.inViewportPages = next;
+		if (!targetState.viewerFastScroll) {
+			let queuedSearch = false;
+			for (const idx of next) {
+				const shell = targetState.pageWindow?.nodes.get(idx);
+				const surface = shell ? shellSurface(shell) : null;
+				if (surface?.dataset.searchMarkPending === "1" && targetState.searchMatchMap?.get(idx)?.length) {
+					rt.searchHighlightQueue.add(idx);
+					queuedSearch = true;
+				}
+			}
+			if (queuedSearch) scheduleSearchHighlights(targetState);
+		}
+		if (rt.hydratedTextPages.size) evictOffscreenTextLayers(targetState);
+		if (rt.hydratedSearchPages.size > SEARCH_HIGHLIGHT_ACTIVE_LIMIT) trimSearchHighlights(targetState);
 	};
 	const computeLowPriorityLimit = (state, totalSlots) => {
 		for (let i = 0; i < state.pageRenderQueue.length; i++) {
@@ -3333,6 +3862,7 @@ export function createPageView(context) {
 			const width = entries[0]?.contentRect?.width || 0;
 			const rt = context.state ? getRuntimeState(context.state) : null;
 			if (rt && width > 0) rt.cachedThumbHostWidth = width;
+			invalidateThumbMetrics();
 		}).observe(context.el.pageList);
 	}
 	if (context.el?.viewerPanel) {
@@ -3564,6 +4094,9 @@ export function createPageView(context) {
 				}
 				return run.startRow;
 			}
+			if (view.blockLayout) {
+				return view.blockLayout.findRowByTop(top);
+			}
 			const rowOffsets = view.rowOffsets;
 			if (!rowOffsets || rowOffsets.length < 2) return 0;
 			let low = 0, high = rowOffsets.length - 1;
@@ -3586,7 +4119,7 @@ export function createPageView(context) {
 			const view = {
 				host, viewport, overscan, create, release, observe,
 				nodes: new Map(), nodeStyles: new Map(),
-				pageCount: 0, rowCount: 0, uniform: null, runs: null,
+				pageCount: 0, rowCount: 0, uniform: null, runs: null, blockLayout: null,
 				offsets: new Float64Array(1), rows: null, rowOffsets: new Float64Array(1),
 				rowHeights: new Float64Array(0), rowWidths: new Float64Array(0),
 				heights: null, widths: null, lefts: null, scales: null,
@@ -3677,6 +4210,10 @@ export function createPageView(context) {
 		windowPadBottom(view) {
 			if (!view) return 0;
 			if (view.padBottom !== null) return view.padBottom;
+			if (view.host === context.el.pageList) {
+				view.padBottom = getThumbStyleMetrics(view).padBottom;
+				return view.padBottom;
+			}
 			const target = view.host === context.el.svgHost ? context.el.pageFrame : view.viewport;
 			view.padBottom = Number.parseFloat(getComputedStyle(target).paddingBottom) || 0;
 			return view.padBottom;
@@ -4291,6 +4828,10 @@ export function createPageView(context) {
 			cancelHairlineSnap();
 			cancelTextHydration(rt);
 			rt.textHydrateQueue.clear();
+			cancelSearchHighlightSchedule(rt);
+			rt.searchHighlightQueue.clear();
+			rt.hydratedSearchPages.clear();
+			rt.dirtySizePages.clear();
 			for (const entry of rt.textInFlight.values()) entry.controller?.abort();
 			rt.textInFlight.clear();
 			cancelThumbPresentation(rt);
@@ -4422,6 +4963,8 @@ export function createPageView(context) {
 			cancelChunkedSVGMount(state, index);
 			rt.textHydrateQueue.delete(index);
 			rt.hydratedTextPages.delete(index);
+			rt.searchHighlightQueue.delete(index);
+			rt.hydratedSearchPages.delete(index);
 			const textFlight = rt.textInFlight.get(index);
 			if (textFlight) {
 				textFlight.controller.abort();
@@ -4448,10 +4991,7 @@ export function createPageView(context) {
 					const isCanvas = artwork.tagName === "CANVAS";
 					const nodeCount = isCanvas ? 1 : (cachedPage.domNodes || (cachedPage.domNodes = estimateSVGNodes(cachedPage.svg)));
 					if (isCanvas || nodeCount > DETACHED_DOM_MAX_NODES) {
-						if (isCanvas) {
-							artwork.width = 0;
-							artwork.height = 0;
-						}
+						if (isCanvas) recyclePooledCanvas(artwork);
 						surface.replaceChildren();
 					} else {
 						const fragment = document.createDocumentFragment();
@@ -4486,14 +5026,12 @@ export function createPageView(context) {
 				}
 			} else {
 				const existingCanvas = surface.querySelector(":scope > .ofd-canvas");
-				if (existingCanvas) {
-					existingCanvas.width = 0;
-					existingCanvas.height = 0;
-				}
+				if (existingCanvas) recyclePooledCanvas(existingCanvas);
 				surface.replaceChildren();
 			}
 			surface._page = null;
 			delete surface.dataset.hasSearchMark;
+			delete surface.dataset.searchMarkPending;
 			delete surface.dataset.hasMedia;
 			delete surface.dataset.annotationsHash;
 			delete shell.dataset.textPending;
@@ -5937,9 +6475,33 @@ export function createPageView(context) {
 		},
 
 		syncPageSearchHighlights(index, surface) {
-			const hasMatch = Boolean(context.state.searchMatchMap?.get(index)?.length);
-			if (hasMatch || surface.dataset.hasSearchMark === "1") {
-				context.renderSearchHighlights(index);
+			const state = context.state;
+			const rt = getRuntimeState(state);
+			const hasMatch = Boolean(state.searchMatchMap?.get(index)?.length);
+			if (!hasMatch) {
+				delete surface.dataset.searchMarkPending;
+				rt.searchHighlightQueue.delete(index);
+				rt.hydratedSearchPages.delete(index);
+				if (surface.dataset.hasSearchMark === "1") {
+					context.renderSearchHighlights(index);
+				}
+				return;
+			}
+			const inView = index === state.pageIndex || rt.inViewportPages.has(index) || pageView.isPageInViewport(index);
+			if (!inView || state.viewerFastScroll) {
+				surface.dataset.searchMarkPending = "1";
+				return;
+			}
+			delete surface.dataset.searchMarkPending;
+			rt.searchHighlightQueue.delete(index);
+			context.renderSearchHighlights(index);
+			rt.hydratedSearchPages.delete(index);
+			rt.hydratedSearchPages.add(index);
+			if (rt.hydratedSearchPages.size > SEARCH_HIGHLIGHT_ACTIVE_LIMIT) trimSearchHighlights(state);
+			const activeMatch = state.searchMatches?.[state.searchIndex];
+			if (!state.editing && activeMatch?.page === index) {
+				const shell = pageView.pageShell(index);
+				if (shell?.dataset.textPending === "1") pageView.enqueueTextHydrate(index, { priority: 4 });
 			}
 		},
 
@@ -6008,21 +6570,15 @@ export function createPageView(context) {
 					if (!isUpdate) {
 						context.clearSurfaceOverlays(surface, false);
 						for (const oldCanvas of surface.querySelectorAll(".ofd-canvas")) {
-							if (oldCanvas !== canvas) {
-								oldCanvas.width = 0;
-								oldCanvas.height = 0;
-							}
+							if (oldCanvas !== canvas) recyclePooledCanvas(oldCanvas);
 						}
 						surface.replaceChildren(canvas);
-					} else if (!canvas.isConnected || canvas.parentNode !== surface) {
+					} else {
 						const cur = surfaceArtwork(surface);
 						if (cur && cur !== canvas) {
-							if (cur.tagName === "CANVAS") {
-								cur.width = 0;
-								cur.height = 0;
-							}
 							cur.replaceWith(canvas);
-						} else {
+							if (cur.tagName === "CANVAS") recyclePooledCanvas(cur);
+						} else if (!canvas.isConnected || canvas.parentNode !== surface) {
 							surface.prepend(canvas);
 						}
 					}
@@ -6057,6 +6613,7 @@ export function createPageView(context) {
 						else pageView.syncSurfaceOverlayScale(surface);
 					} else if (options.patch || !options.upgrade) {
 						const existingText = surface.querySelector(":scope > .text-layer");
+						const hadTextLayer = Boolean(existingText);
 						if (existingText && (!page.textHash || surface.dataset.textHash !== page.textHash)) {
 							existingText.remove();
 							delete surface.dataset.textHash;
@@ -6067,7 +6624,7 @@ export function createPageView(context) {
 							delete surface.dataset.textHash;
 							getRuntimeState(state).hydratedTextPages.delete(index);
 						}
-						if (!state.editing && shell.dataset.textPending === "1" && pageView.isPageInViewport(index)) {
+						if (hadTextLayer && !state.editing && shell.dataset.textPending === "1" && pageView.isPageInViewport(index)) {
 							pageView.enqueueTextHydrate(index);
 						}
 						if (!page.annotationsDeferred && (!page.annotationsHash || surface.dataset.annotationsHash !== page.annotationsHash)) {
@@ -6082,20 +6639,22 @@ export function createPageView(context) {
 						pageView.syncPageSearchHighlights(index, surface);
 						const info = pageView.pageInfo(index);
 						if (info && shell._layoutKey !== pageView.shellLayoutKey(info)) pageView.layoutPageShell(shell, info);
+						else pageView.syncSurfaceOverlayScale(surface);
 					}
 				};
-				const existingCanvas = shell.classList.contains("rendered") ? surface.querySelector(":scope > .ofd-canvas") : null;
-				const isUpdate = Boolean(existingCanvas);
-				const targetCanvas = existingCanvas || document.createElement("canvas");
-				if (!existingCanvas) targetCanvas.className = "ofd-canvas";
+				const hasRenderedArt = shell.classList.contains("rendered") && Boolean(surfaceArtwork(surface));
 				if (page.bitmap && page.bitmap.width > 0 && page.bitmap.height > 0) {
 					const bmp = page.bitmap;
 					page.bitmap = null;
 					const decoded = { bitmap: bmp };
-					if (isUpdate) {
+					const targetCanvas = acquirePooledCanvas(bmp.width, bmp.height);
+					if (hasRenderedArt) {
 						cancelPendingRasterFrame(surface);
 						const seq = surface._rasterSeq;
-						const dispose = () => disposeDecodedBitmap(decoded);
+						const dispose = () => {
+							disposeDecodedBitmap(decoded);
+							recyclePooledCanvas(targetCanvas);
+						};
 						surface._rasterPendingDispose = dispose;
 						surface._rasterFrame = requestAnimationFrame(() => {
 							surface._rasterFrame = 0;
@@ -6104,7 +6663,7 @@ export function createPageView(context) {
 								dispose();
 								return;
 							}
-							finishBitmapMount(targetCanvas, decoded, true);
+							finishBitmapMount(targetCanvas, decoded, shell.classList.contains("rendered") && Boolean(surfaceArtwork(surface)));
 						});
 					} else {
 						finishBitmapMount(targetCanvas, decoded, false);
@@ -6118,8 +6677,13 @@ export function createPageView(context) {
 						disposeDecodedBitmap(decoded);
 						return;
 					}
+					const src = decoded.bitmap || decoded.image;
+					const w = Math.max(1, src?.width || src?.naturalWidth || page.bitmapWidth || 1);
+					const h = Math.max(1, src?.height || src?.naturalHeight || page.bitmapHeight || 1);
+					const offscreenCanvas = acquirePooledCanvas(w, h);
+					paintCanvasBitmap(offscreenCanvas, decoded, page);
 					cancelPendingRasterFrame(surface);
-					const dispose = () => disposeDecodedBitmap(decoded);
+					const dispose = () => recyclePooledCanvas(offscreenCanvas);
 					surface._rasterPendingDispose = dispose;
 					surface._rasterFrame = requestAnimationFrame(() => {
 						surface._rasterFrame = 0;
@@ -6128,10 +6692,8 @@ export function createPageView(context) {
 							dispose();
 							return;
 						}
-						const curCanvas = shell.classList.contains("rendered") ? surface.querySelector(":scope > .ofd-canvas") : null;
-						const reuse = Boolean(curCanvas);
-						const canvas = curCanvas || targetCanvas;
-						finishBitmapMount(canvas, decoded, reuse);
+						const reuse = shell.classList.contains("rendered") && Boolean(surfaceArtwork(surface));
+						finishBitmapMount(offscreenCanvas, null, reuse);
 					});
 				}).catch(() => {});
 				return;
@@ -6173,11 +6735,8 @@ export function createPageView(context) {
 						if (openSeq !== context.state.openSeq || !shell.isConnected) return;
 						const cur = surfaceArtwork(surface);
 						if (cur) {
-							if (cur.tagName === "CANVAS") {
-								cur.width = 0;
-								cur.height = 0;
-							}
 							cur.replaceWith(svg);
+							if (cur.tagName === "CANVAS") recyclePooledCanvas(cur);
 						} else {
 							surface.prepend(svg);
 						}
@@ -6185,6 +6744,7 @@ export function createPageView(context) {
 						clearFlowPageError(shell, index);
 						if (options.patch || !options.upgrade) {
 							const existingText = surface.querySelector(":scope > .text-layer");
+							const hadTextLayer = Boolean(existingText);
 							if (existingText && (!page.textHash || surface.dataset.textHash !== page.textHash)) {
 								existingText.remove();
 								delete surface.dataset.textHash;
@@ -6195,7 +6755,7 @@ export function createPageView(context) {
 								delete surface.dataset.textHash;
 								getRuntimeState(state).hydratedTextPages.delete(index);
 							}
-							if (!state.editing && shell.dataset.textPending === "1" && pageView.isPageInViewport(index)) {
+							if (hadTextLayer && !state.editing && shell.dataset.textPending === "1" && pageView.isPageInViewport(index)) {
 								pageView.enqueueTextHydrate(index);
 							}
 							if (!page.annotationsDeferred && (!page.annotationsHash || surface.dataset.annotationsHash !== page.annotationsHash)) {
@@ -6271,6 +6831,7 @@ export function createPageView(context) {
 				surface._page = page;
 				clearFlowPageError(shell, index);
 				const existingText = surface.querySelector(":scope > .text-layer");
+				const hadTextLayer = Boolean(existingText);
 				if (existingText && (!page.textHash || surface.dataset.textHash !== page.textHash)) {
 					existingText.remove();
 					delete surface.dataset.textHash;
@@ -6281,7 +6842,7 @@ export function createPageView(context) {
 					delete surface.dataset.textHash;
 					getRuntimeState(state).hydratedTextPages.delete(index);
 				}
-				if (!state.editing && shell.dataset.textPending === "1" && pageView.isPageInViewport(index)) {
+				if (hadTextLayer && !state.editing && shell.dataset.textPending === "1" && pageView.isPageInViewport(index)) {
 					pageView.enqueueTextHydrate(index);
 				}
 				if (state.editing && state.editorInfo && pageView.displayMode() === "svg") {
@@ -6325,70 +6886,162 @@ export function createPageView(context) {
 						rotation: surface._rotation,
 					});
 				}
-				const preservedInk = state.editing && context.canvasEditor.hasPageInk(index)
-					? surface.querySelector(":scope > .edit-ink-preview") : null;
-				context.clearSurfaceOverlays(surface, false);
-				releaseFragmentCanvas(surface);
-				surface.replaceChildren(readySvg);
-				surface._page = page;
-				if (!rt?.zoomSession && pageView.displayMode() === "svg" && !readySvg._hairlineSnapKey) {
-					pageView.snapPageHairlines(surface);
-				}
-				if (preservedInk) surface.append(preservedInk);
-				if (textLayer instanceof Node && !state.editing && !page.textDeferred) {
-					delete shell.dataset.textPending;
-					surface.append(textLayer);
-					if (page.textHash) surface.dataset.textHash = page.textHash;
-					else delete surface.dataset.textHash;
-					markTextLayerHydrated(state, index);
-				} else {
-					shell.dataset.textPending = "1";
-					delete surface.dataset.textHash;
-					getRuntimeState(state).hydratedTextPages.delete(index);
-				}
-				if (state.editing && state.editorInfo && pageView.displayMode() === "svg") {
-					context.mountEditorObjects(index, page, surface);
-				}
-				if (!page.annotationsDeferred && page.annotations?.length) {
-					context.mountAnnotationNotes(index, surface, page.annotations);
-					if (page.annotationsHash) surface.dataset.annotationsHash = page.annotationsHash;
-					else delete surface.dataset.annotationsHash;
-				} else {
-					delete surface.dataset.annotationsHash;
-				}
-				if (page.links?.length) {
-					context.mountPageLinks(page, surface);
-				}
-				if (page.linksHash) surface.dataset.linksHash = page.linksHash;
-				else delete surface.dataset.linksHash;
-				clearFlowPageError(shell, index);
-				pageView.syncPageSearchHighlights(index, surface);
-				const scanTargets = !syncImages && !shell.classList.contains("rendered")
-					? findScanBackgroundImageTargets(readySvg, page, state.svgImages)
-					: null;
-				if (scanTargets) {
-					const rt = getRuntimeState(state);
-					const seq = (surface._rasterSeq = (surface._rasterSeq || 0) + 1);
-					const decodeAll = Promise.allSettled(scanTargets.map(item => {
-						const img = new Image();
-						img.decoding = "async";
-						img.src = item.url;
-						return img.decode().then(() => {
-							if (item.name && item.entry && state.svgImages.get(item.name) === item.entry) {
-								item.entry.decoded = true;
-								touchImageDecodeLRU(rt, item.name, item.entry.url, img);
-								updateSvgImageDecodedBytes(state, item.name, item.entry, img);
+				const curArt = shell.classList.contains("rendered") ? surfaceArtwork(surface) : null;
+				const isAtomicSwap = Boolean(curArt && curArt !== readySvg);
+				const performSwap = () => {
+					if (openSeq !== context.state.openSeq || !shell.isConnected || pageView.pageShell(index) !== shell) return;
+					if (isAtomicSwap) {
+						const liveArt = surfaceArtwork(surface);
+						if (liveArt && liveArt !== readySvg) {
+							liveArt.replaceWith(readySvg);
+							if (liveArt.tagName === "CANVAS") recyclePooledCanvas(liveArt);
+						} else if (!readySvg.isConnected || readySvg.parentNode !== surface) {
+							surface.prepend(readySvg);
+						}
+						surface._page = page;
+						if (!rt?.zoomSession && pageView.displayMode() === "svg" && !readySvg._hairlineSnapKey) {
+							pageView.snapPageHairlines(surface);
+						}
+						const existingText = surface.querySelector(":scope > .text-layer");
+						const hadTextLayer = Boolean(existingText);
+						if (state.editing) {
+							if (existingText) existingText.remove();
+							delete surface.dataset.textHash;
+							shell.dataset.textPending = "1";
+							rt.hydratedTextPages.delete(index);
+						} else if (existingText && (!page.textHash || surface.dataset.textHash !== page.textHash)) {
+							existingText.remove();
+							delete surface.dataset.textHash;
+							shell.dataset.textPending = "1";
+							rt.hydratedTextPages.delete(index);
+						} else if (!existingText) {
+							if (textLayer instanceof Node && !page.textDeferred) {
+								delete shell.dataset.textPending;
+								if (readySvg.nextSibling) surface.insertBefore(textLayer, readySvg.nextSibling);
+								else surface.append(textLayer);
+								if (page.textHash) surface.dataset.textHash = page.textHash;
+								else delete surface.dataset.textHash;
+								markTextLayerHydrated(state, index);
+							} else {
+								shell.dataset.textPending = "1";
+								delete surface.dataset.textHash;
+								rt.hydratedTextPages.delete(index);
 							}
-						}, () => {});
-					}));
-					Promise.race([decodeAll, new Promise(resolve => setTimeout(resolve, SCAN_BG_DECODE_TIMEOUT_MS))]).then(() => {
-						if (surface._rasterSeq !== seq || openSeq !== context.state.openSeq || !shell.isConnected || surface._page !== page) return;
+						}
+						if (hadTextLayer && !state.editing && shell.dataset.textPending === "1" && pageView.isPageInViewport(index)) {
+							pageView.enqueueTextHydrate(index);
+						}
+						if (state.editing && state.editorInfo && pageView.displayMode() === "svg") {
+							context.mountEditorObjects(index, page, surface);
+						}
+						if (!page.annotationsDeferred && (!page.annotationsHash || surface.dataset.annotationsHash !== page.annotationsHash)) {
+							context.mountAnnotationNotes(index, surface, page.annotations);
+							if (page.annotationsHash) surface.dataset.annotationsHash = page.annotationsHash;
+							else delete surface.dataset.annotationsHash;
+						}
+						if (!page.linksHash || surface.dataset.linksHash !== page.linksHash) {
+							for (const link of surface.querySelectorAll(":scope > .page-link")) link.remove();
+							if (page.links?.length) context.mountPageLinks(page, surface);
+							if (page.linksHash) surface.dataset.linksHash = page.linksHash;
+							else delete surface.dataset.linksHash;
+						}
+						clearFlowPageError(shell, index);
+						pageView.syncPageSearchHighlights(index, surface);
+						if (page.imageNames?.length) enqueueImageDecode(state, openSeq, page.imageNames);
+						return;
+					}
+					const preservedInk = state.editing && context.canvasEditor.hasPageInk(index)
+						? surface.querySelector(":scope > .edit-ink-preview") : null;
+					context.clearSurfaceOverlays(surface, false);
+					releaseFragmentCanvas(surface);
+					surface.replaceChildren(readySvg);
+					surface._page = page;
+					if (!rt?.zoomSession && pageView.displayMode() === "svg" && !readySvg._hairlineSnapKey) {
+						pageView.snapPageHairlines(surface);
+					}
+					if (preservedInk) surface.append(preservedInk);
+					if (textLayer instanceof Node && !state.editing && !page.textDeferred) {
+						delete shell.dataset.textPending;
+						surface.append(textLayer);
+						if (page.textHash) surface.dataset.textHash = page.textHash;
+						else delete surface.dataset.textHash;
+						markTextLayerHydrated(state, index);
+					} else {
+						shell.dataset.textPending = "1";
+						delete surface.dataset.textHash;
+						getRuntimeState(state).hydratedTextPages.delete(index);
+					}
+					if (state.editing && state.editorInfo && pageView.displayMode() === "svg") {
+						context.mountEditorObjects(index, page, surface);
+					}
+					if (!page.annotationsDeferred && page.annotations?.length) {
+						context.mountAnnotationNotes(index, surface, page.annotations);
+						if (page.annotationsHash) surface.dataset.annotationsHash = page.annotationsHash;
+						else delete surface.dataset.annotationsHash;
+					} else {
+						delete surface.dataset.annotationsHash;
+					}
+					if (page.links?.length) {
+						context.mountPageLinks(page, surface);
+					}
+					if (page.linksHash) surface.dataset.linksHash = page.linksHash;
+					else delete surface.dataset.linksHash;
+					clearFlowPageError(shell, index);
+					pageView.syncPageSearchHighlights(index, surface);
+					const scanTargets = !syncImages && !shell.classList.contains("rendered")
+						? findScanBackgroundImageTargets(readySvg, page, state.svgImages)
+						: null;
+					if (scanTargets) {
+						const seq = (surface._rasterSeq = (surface._rasterSeq || 0) + 1);
+						const decodeAll = Promise.allSettled(scanTargets.map(item => {
+							const img = new Image();
+							img.decoding = "async";
+							img.src = item.url;
+							return img.decode().then(() => {
+								if (item.name && item.entry && state.svgImages.get(item.name) === item.entry) {
+									item.entry.decoded = true;
+									touchImageDecodeLRU(rt, item.name, item.entry.url, img);
+									updateSvgImageDecodedBytes(state, item.name, item.entry, img);
+								}
+							}, () => {});
+						}));
+						Promise.race([decodeAll, new Promise(resolve => setTimeout(resolve, SCAN_BG_DECODE_TIMEOUT_MS))]).then(() => {
+							if (surface._rasterSeq !== seq || openSeq !== context.state.openSeq || !shell.isConnected || surface._page !== page) return;
+							shell.classList.add("rendered");
+						});
+					} else {
 						shell.classList.add("rendered");
-					});
-				} else {
-					shell.classList.add("rendered");
+					}
+					if (page.imageNames?.length) enqueueImageDecode(state, openSeq, page.imageNames);
+				};
+				if (isAtomicSwap && !syncImages) {
+					const swapTargets = findScanBackgroundImageTargets(readySvg, page, state.svgImages);
+					if (swapTargets) {
+						const seq = (surface._rasterSeq = (surface._rasterSeq || 0) + 1);
+						const decodeAll = Promise.allSettled(swapTargets.map(item => {
+							const img = new Image();
+							img.decoding = "async";
+							img.src = item.url;
+							return img.decode().then(() => {
+								if (item.name && item.entry && state.svgImages.get(item.name) === item.entry) {
+									item.entry.decoded = true;
+									touchImageDecodeLRU(rt, item.name, item.entry.url, img);
+									updateSvgImageDecodedBytes(state, item.name, item.entry, img);
+								}
+							}, () => {});
+						}));
+						Promise.race([decodeAll, new Promise(resolve => setTimeout(resolve, SCAN_BG_DECODE_TIMEOUT_MS))]).then(() => {
+							if (surface._rasterSeq !== seq || openSeq !== context.state.openSeq || !shell.isConnected) return;
+							cancelPendingRasterFrame(surface);
+							surface._rasterFrame = requestAnimationFrame(() => {
+								surface._rasterFrame = 0;
+								if (surface._rasterSeq === seq) performSwap();
+							});
+						});
+						return;
+					}
 				}
-				if (page.imageNames?.length) enqueueImageDecode(state, openSeq, page.imageNames);
+				performSwap();
 			};
 			if (deferredMarkup) {
 				scheduleChunkedSVGMount(state, index, svg, shell, surface, page, deferredMarkup, true, deferredWrapperDepth, commitVectorSVG);
@@ -6637,6 +7290,7 @@ export function createPageView(context) {
 			}
 			svg._hairlineCandidates = null;
 			svg._hairlineSnapKey = "";
+			svg._hairlineQuickKey = "";
 			if (cachedPage) {
 				if (typeof options?.revision === "number") cachedPage.revision = options.revision;
 				cachedPage._dirtyPatched = true;
@@ -7315,8 +7969,21 @@ export function createPageView(context) {
 			pageView.queueNearbyPages(state.pageIndex, openSeq);
 			pageView.prunePageRenderQueue();
 			pageView.scheduleTrimPageCache();
-			if (pageView.displayMode() === "raster") pageView.scheduleRasterClarityCheck();
+			evictOffscreenTextLayers(state);
 			const rt = getRuntimeState(state);
+			if (state.searchMatchMap?.size && state.pageWindow?.nodes.size) {
+				let queuedSearch = false;
+				for (const idx of rt.inViewportPages) {
+					const shell = state.pageWindow.nodes.get(idx);
+					const surface = shell ? shellSurface(shell) : null;
+					if (surface?.dataset.searchMarkPending === "1" && state.searchMatchMap.get(idx)?.length) {
+						rt.searchHighlightQueue.add(idx);
+						queuedSearch = true;
+					}
+				}
+				if (queuedSearch) scheduleSearchHighlights(state);
+			}
+			if (pageView.displayMode() === "raster") pageView.scheduleRasterClarityCheck();
 			if (rt.thumbSettleTimer) {
 				clearTimeout(rt.thumbSettleTimer);
 				rt.thumbSettleTimer = 0;
@@ -7718,6 +8385,7 @@ export function createPageView(context) {
 				if (sizeNode) sizeNode.textContent = sizeText;
 			}
 			const rt = getRuntimeState(targetState);
+			rt.dirtySizePages.add(index);
 			rt.sizeRelayoutPending = true;
 			if (targetState === context.state) scheduleSizeRelayout(targetState);
 			return true;
@@ -7816,6 +8484,7 @@ export function createPageView(context) {
 						left0, left1: left0 + rawW + spacing, lastLeft: (maxWidth - singleWidth) / 2, scale: 1,
 					};
 					view.runs = null;
+					view.blockLayout = null;
 					view.offsets = makeUniformOffsets(view);
 					view.heights = null;
 					view.widths = null;
@@ -7899,6 +8568,7 @@ export function createPageView(context) {
 					}
 					view.uniform = null;
 					view.runs = runs;
+					view.blockLayout = null;
 					view.offsets = makeUniformOffsets(view);
 					view.heights = null;
 					view.widths = null;
@@ -7909,6 +8579,46 @@ export function createPageView(context) {
 					view.gap = gap;
 					view.total = Math.max(0, top - gap);
 					view.hostWidth = maxWidth;
+				} else if (rowCount >= LAYOUT_BLOCK_SIZE) {
+					const heights = reuseFloat64(view.heights, count);
+					const widths = reuseFloat64(view.widths, count);
+					const rowHeights = reuseFloat64(view.rowHeights, rowCount, heights);
+					const rowWidths = reuseFloat64(view.rowWidths, rowCount, widths);
+					for (let rowIdx = 0; rowIdx < rowCount; rowIdx++) {
+						const start = rowIdx * 2;
+						const end = Math.min(count - 1, start + 1);
+						const p0 = pageView.pageViewSize(pageView.pageInfo(start));
+						const w0 = p0.width * factor;
+						const h0 = p0.height * factor;
+						let groupWidth = w0, rowHeight = h0;
+						heights[start] = Math.max(1, h0);
+						widths[start] = Math.max(1, w0);
+						if (end > start) {
+							const p1 = pageView.pageViewSize(pageView.pageInfo(end));
+							const w1 = p1.width * factor;
+							const h1 = p1.height * factor;
+							groupWidth = w0 + w1 + spacing;
+							rowHeight = Math.max(h0, h1);
+							heights[end] = Math.max(1, h1);
+							widths[end] = Math.max(1, w1);
+						}
+						rowHeights[rowIdx] = rowHeight;
+						rowWidths[rowIdx] = groupWidth;
+					}
+					const blockLayout = new BlockPrefixLayout(rowCount, rowHeights, rowWidths, gap);
+					view.uniform = null;
+					view.runs = null;
+					view.blockLayout = blockLayout;
+					view.offsets = makeUniformOffsets(view);
+					view.heights = heights;
+					view.widths = widths;
+					view.lefts = null;
+					view.rowOffsets = null;
+					view.rowHeights = rowHeights;
+					view.rowWidths = rowWidths;
+					view.gap = gap;
+					view.total = blockLayout.total;
+					view.hostWidth = blockLayout.maxWidth;
 				} else {
 					const offsets = reuseFloat64(view.offsets, count + 1);
 					const heights = reuseFloat64(view.heights, count);
@@ -7956,6 +8666,7 @@ export function createPageView(context) {
 					rowOffsets[rowCount] = top;
 					view.uniform = null;
 					view.runs = null;
+					view.blockLayout = null;
 					view.offsets = offsets;
 					view.heights = heights;
 					view.widths = widths;
@@ -7981,6 +8692,7 @@ export function createPageView(context) {
 					const step = h + gap;
 					view.uniform = { step, rowHeight: h, rowWidth: w, singleWidth: w, itemWidth: w, itemHeight: h, left0: 0, left1: 0, lastLeft: 0, scale: 1 };
 					view.runs = null;
+					view.blockLayout = null;
 					view.offsets = makeUniformOffsets(view);
 					view.heights = null;
 					view.widths = null;
@@ -8040,6 +8752,7 @@ export function createPageView(context) {
 					}
 					view.uniform = null;
 					view.runs = runs;
+					view.blockLayout = null;
 					view.offsets = makeUniformOffsets(view);
 					view.heights = null;
 					view.widths = null;
@@ -8049,6 +8762,29 @@ export function createPageView(context) {
 					view.gap = gap;
 					view.total = Math.max(0, top - gap);
 					view.hostWidth = width;
+				} else if (count >= LAYOUT_BLOCK_SIZE) {
+					const heights = reuseFloat64(view.heights, count);
+					const widths = reuseFloat64(view.widths, count);
+					for (let index = 0; index < count; index++) {
+						const page = pageView.pageInfo(index);
+						const size = pageView.pageViewSize(page);
+						const scale = pageView.pageScale(page, context.state.scale, context.state.fitMode, maxWidth);
+						heights[index] = Math.max(1, size.height * MM_TO_PX) * scale;
+						widths[index] = Math.max(1, size.width * MM_TO_PX) * scale;
+					}
+					const blockLayout = new BlockPrefixLayout(count, heights, widths, gap);
+					view.uniform = null;
+					view.runs = null;
+					view.blockLayout = blockLayout;
+					view.offsets = makeUniformOffsets(view);
+					view.heights = heights;
+					view.widths = widths;
+					view.rowOffsets = null;
+					view.rowHeights = heights;
+					view.rowWidths = widths;
+					view.gap = gap;
+					view.total = blockLayout.total;
+					view.hostWidth = blockLayout.maxWidth;
 				} else {
 					const offsets = reuseFloat64(view.offsets, count + 1);
 					const heights = reuseFloat64(view.heights, count);
@@ -8069,6 +8805,7 @@ export function createPageView(context) {
 					offsets[count] = top;
 					view.uniform = null;
 					view.runs = null;
+					view.blockLayout = null;
 					view.offsets = offsets;
 					view.heights = heights;
 					view.widths = widths;
@@ -8177,23 +8914,68 @@ export function createPageView(context) {
 			if (!view?.nodes?.size) return;
 			const rt = stateRuntime.get(state);
 			if (rt?.zoomSession) return;
+			cancelHairlineIdle();
 			const dpr = window.devicePixelRatio || 1;
-			const plans = [];
-			for (const shell of view.nodes.values()) {
+			const curPage = state.pageIndex || 0;
+			const entries = [];
+			for (const [idx, shell] of view.nodes) {
 				const surface = shellSurface(shell);
 				const svg = surface?.querySelector(":scope > .ofd-svg");
 				if (!svg) continue;
-				const plan = computeSVGHairlineWrites(svg, dpr, {
+				const hint = {
 					widthPx: surface._pageWidthPx,
 					heightPx: surface._pageHeightPx,
 					viewWidthPx: surface._viewWidthPx,
 					viewHeightPx: surface._viewHeightPx,
 					scale: surface._scale,
 					rotation: surface._rotation,
-				});
-				if (plan) plans.push(plan);
+				};
+				const quickKey = hint.scale > 0 && hint.widthPx > 0 && hint.heightPx > 0 && typeof hint.rotation === "number"
+					? `${dpr.toFixed(4)}|${hint.scale.toFixed(5)}|${hint.rotation}|${hint.widthPx.toFixed(2)}|${hint.heightPx.toFixed(2)}`
+					: "";
+				if (quickKey && svg._hairlineQuickKey === quickKey) continue;
+				entries.push({ idx, dist: Math.abs(idx - curPage), svg, hint });
 			}
-			for (let i = 0; i < plans.length; i++) commitSVGHairlineWrites(plans[i]);
+			if (!entries.length) return;
+			if (entries.length > 1) entries.sort((a, b) => a.dist - b.dist);
+			const syncPlans = [];
+			let cursor = 0;
+			const started = performance.now();
+			while (cursor < entries.length) {
+				const item = entries[cursor++];
+				const plan = computeSVGHairlineWrites(item.svg, dpr, item.hint);
+				if (plan) syncPlans.push(plan);
+				if (cursor >= HAIRLINE_SYNC_PAGE_BUDGET && performance.now() - started >= HAIRLINE_FRAME_BUDGET_MS) break;
+			}
+			for (let i = 0; i < syncPlans.length; i++) commitSVGHairlineWrites(syncPlans[i]);
+			if (cursor >= entries.length) return;
+			const openSeq = state.openSeq;
+			const runSlice = deadline => {
+				hairlineSnapIdle = 0;
+				hairlineSnapIdleRaf = 0;
+				if (context.state !== state || state.openSeq !== openSeq || pageView.displayMode() !== "svg" || stateRuntime.get(state)?.zoomSession) return;
+				const sliceStart = performance.now();
+				const batch = [];
+				while (cursor < entries.length) {
+					const item = entries[cursor++];
+					if (!item.svg.isConnected) continue;
+					const plan = computeSVGHairlineWrites(item.svg, dpr, item.hint);
+					if (plan) batch.push(plan);
+					const elapsed = performance.now() - sliceStart;
+					const timeLeft = typeof deadline?.timeRemaining === "function" ? deadline.timeRemaining() : (HAIRLINE_FRAME_BUDGET_MS - elapsed);
+					if (elapsed >= HAIRLINE_FRAME_BUDGET_MS || timeLeft < 1) break;
+				}
+				for (let i = 0; i < batch.length; i++) commitSVGHairlineWrites(batch[i]);
+				if (cursor < entries.length) scheduleSlice();
+			};
+			const scheduleSlice = () => {
+				if (typeof requestIdleCallback === "function") {
+					hairlineSnapIdle = requestIdleCallback(runSlice, { timeout: 120 });
+				} else {
+					hairlineSnapIdleRaf = requestAnimationFrame(() => runSlice(null));
+				}
+			};
+			scheduleSlice();
 		},
 
 		scheduleHairlineSnap(delay = 0) {
@@ -8495,11 +9277,10 @@ export function createPageView(context) {
 			const doc = context.state.doc;
 			if (!view || !doc) return;
 			const visible = pageView.thumbnailsVisible();
-			const viewportStyle = getComputedStyle(view.viewport);
-			const hostStyle = getComputedStyle(view.host);
-			const padTop = Number.parseFloat(viewportStyle.paddingTop) || 0;
-			const padBottom = Number.parseFloat(viewportStyle.paddingBottom) || 0;
-			const gap = Number.parseFloat(hostStyle.columnGap) || 0;
+			const styleMetrics = getThumbStyleMetrics(view, context.state.pageLayout);
+			const padTop = styleMetrics.padTop;
+			const padBottom = styleMetrics.padBottom;
+			const gap = styleMetrics.gap;
 			const viewportWidth = visible ? view.viewport.clientWidth : 0;
 			const viewportHeight = visible ? view.viewport.clientHeight : 0;
 			const scrollHeight = visible ? view.viewport.scrollHeight : 0;
@@ -8542,6 +9323,7 @@ export function createPageView(context) {
 						left0: 0, left1: view.itemWidth + gap, lastLeft: 0, scale: pageScale,
 					};
 					view.runs = null;
+					view.blockLayout = null;
 					view.offsets = makeUniformOffsets(view);
 					view.heights = null;
 					view.lefts = null;
@@ -8627,6 +9409,7 @@ export function createPageView(context) {
 					}
 					view.uniform = null;
 					view.runs = runs;
+					view.blockLayout = null;
 					view.offsets = makeUniformOffsets(view);
 					view.heights = null;
 					view.lefts = null;
@@ -8636,6 +9419,52 @@ export function createPageView(context) {
 					view.rowWidths = null;
 					view.gap = gap;
 					view.total = Math.ceil(Math.max(0, top - gap));
+					return;
+				}
+				if (rowCount >= LAYOUT_BLOCK_SIZE) {
+					const heights = reuseFloat64(view.heights, count);
+					const rowHeights = layout > 1 ? reuseFloat64(view.rowHeights, rowCount, heights) : heights;
+					const lefts = layout > 1 ? reuseFloat64(view.lefts, count) : null;
+					const scales = layout > 1 ? reuseFloat64(view.scales, count) : null;
+					for (let rowIdx = 0; rowIdx < rowCount; rowIdx++) {
+						const start = rowIdx * layout;
+						const end = Math.min(count - 1, start + layout - 1);
+						if (layout === 1) {
+							const size = pageView.pageViewSize(pageView.pageInfo(start));
+							const ratio = size.width > 0 && size.height > 0 ? size.height / size.width : 1 / 0.707;
+							heights[start] = Math.max(1, width - 20) * ratio + 66;
+							continue;
+						}
+						const innerWidth = Math.max(1, view.itemWidth - 20);
+						let rowPaperHeight = 0;
+						for (let index = start; index <= end; index++) {
+							const size = pageView.pageViewSize(pageView.pageInfo(index));
+							const valid = size && size.width > 0 && size.height > 0 && Number.isFinite(size.width) && Number.isFinite(size.height);
+							const pageScale = valid ? innerWidth / size.width : 1;
+							scales[index] = pageScale;
+							rowPaperHeight = Math.max(rowPaperHeight, valid ? Math.max(1, size.height) * pageScale : innerWidth / 0.707);
+						}
+						const height = rowPaperHeight + 66;
+						rowHeights[rowIdx] = height;
+						for (let index = start; index <= end; index++) {
+							const column = index - start;
+							heights[index] = height;
+							lefts[index] = column * (view.itemWidth + gap);
+						}
+					}
+					const blockLayout = new BlockPrefixLayout(rowCount, rowHeights, null, gap);
+					view.uniform = null;
+					view.runs = null;
+					view.blockLayout = blockLayout;
+					view.offsets = makeUniformOffsets(view);
+					view.heights = heights;
+					view.lefts = lefts;
+					view.scales = scales;
+					view.rowOffsets = null;
+					view.rowHeights = rowHeights;
+					view.rowWidths = null;
+					view.gap = gap;
+					view.total = Math.ceil(blockLayout.total);
 					return;
 				}
 				const offsets = reuseFloat64(view.offsets, count + 1);
@@ -8681,6 +9510,7 @@ export function createPageView(context) {
 				rowOffsets[rowCount] = top;
 				view.uniform = null;
 				view.runs = null;
+				view.blockLayout = null;
 				view.offsets = offsets;
 				view.heights = heights;
 				view.lefts = lefts;
@@ -8745,8 +9575,8 @@ export function createPageView(context) {
 			if (context.el.pageList.clientWidth) return context.el.pageList.clientWidth;
 			const navWidth = context.el.navigationContent.clientWidth;
 			if (!navWidth) return 0;
-			const navStyle = getComputedStyle(context.el.navigationContent);
-			return Math.max(0, navWidth - (Number.parseFloat(navStyle.paddingLeft) || 0) - (Number.parseFloat(navStyle.paddingRight) || 0));
+			const metrics = getThumbStyleMetrics(context.state.thumbnailWindow, context.state.pageLayout);
+			return Math.max(0, navWidth - metrics.padLeft - metrics.padRight);
 		},
 
 		syncThumbnailWindow(fromScroll = false) {
@@ -9632,7 +10462,6 @@ export function createPageView(context) {
 			const session = rt.zoomSession;
 			if (!session) return false;
 			const { targetScale, anchor } = session;
-			clearZoomPreview(context.state);
 			pageView.setScale(targetScale, true, "free", { anchor, fromZoomPreview: true });
 			return true;
 		},
@@ -9758,8 +10587,12 @@ export function createPageView(context) {
 
 		setScale(nextScale, updateStatus = true, fitMode = "free", options = null) {
 			const hadZoomPreview = Boolean(options?.fromZoomPreview || stateRuntime.get(context.state)?.zoomSession);
-			clearZoomPreview(context.state);
 			if (updateStatus !== false && hasPendingEdit()) {
+				const rt = stateRuntime.get(context.state);
+				if (rt?.zoomSession?.timer) {
+					clearTimeout(rt.zoomSession.timer);
+					rt.zoomSession.timer = 0;
+				}
 				deferAfterPendingEdit(context.documentTab(), () => pageView.setScale(nextScale, true, fitMode, options));
 				return;
 			}
@@ -9849,6 +10682,7 @@ export function createPageView(context) {
 			}
 			const nextGap = fitMetrics.gap;
 			const needRelayout = layoutChanged || Boolean(view && view.gap !== nextGap);
+			clearZoomPreview(context.state, !(needRelayout && state.doc && view));
 			pageView.updateFitSpace(predClientH, inlineSpace);
 			let positioned = false;
 			if (needRelayout) {
@@ -10746,29 +11580,122 @@ export function createPageView(context) {
 					return utf16Pos;
 				};
 				let end = 0;
+				let prevUItemEnd = 0;
+				let grp = null;
+				const flushGroup = () => {
+					if (!grp) return;
+					const span = document.createElement("span");
+					span.textContent = grp.text;
+					const offsetRatio = (grp.h - 100) / (2 * grp.h);
+					const tx = (grp.e + grp.c * offsetRatio) * MM_TO_PX;
+					const ty = (grp.f + grp.d * offsetRatio) * MM_TO_PX;
+					const mc = grp.c * MM_TO_PX / grp.h;
+					const md = grp.d * MM_TO_PX / grp.h;
+					if (grp.count === 1) {
+						span.style.cssText = `transform:matrix(${grp.a * MM_TO_PX / grp.w},${grp.b * MM_TO_PX / grp.w},${mc},${md},${tx},${ty})`;
+					} else if (grp.useLS) {
+						const lsCss = Math.abs(grp.ls) > 0.05 ? `letter-spacing:${grp.ls.toFixed(2)}px;` : "";
+						span.style.cssText = `${lsCss}transform:matrix(${grp.sx * grp.ux * MM_TO_PX},${grp.sx * grp.uy * MM_TO_PX},${mc},${md},${tx},${ty})`;
+					} else {
+						const sxOut = grp.lastEndProj > 1e-6 && grp.cumW > 1e-6 ? grp.lastEndProj / grp.cumW : grp.sx;
+						span.style.cssText = `transform:matrix(${sxOut * grp.ux * MM_TO_PX},${sxOut * grp.uy * MM_TO_PX},${mc},${md},${tx},${ty})`;
+					}
+					lineFrag.append(span);
+					grp = null;
+				};
 				for (const item of run.spans || []) {
 					const uEnd = advanceToRune(end);
 					const uStart = advanceToRune(item.start);
 					const breakCount = uStart > uEnd ? countNewlines(str, uEnd, uStart) : 0;
+					if (breakCount || uStart !== prevUItemEnd) flushGroup();
 					if (breakCount) {
 						lineFrag.append(document.createTextNode("\n".repeat(breakCount)));
 					}
 					const uItemEnd = advanceToRune(item.end);
-					const span = document.createElement("span");
 					const textValue = str.slice(uStart, uItemEnd);
-					span.textContent = textValue;
 					const metrics = measureSpanFast(textValue);
 					const [a, b, c, d, e, f] = item.matrix;
 					const { w, h } = metrics;
-					const offsetRatio = (h - 100) / (2 * h);
-					span.style.cssText = `transform:matrix(${a * MM_TO_PX / w},${b * MM_TO_PX / w},${c * MM_TO_PX / h},${d * MM_TO_PX / h},${(e + c * offsetRatio) * MM_TO_PX},${(f + d * offsetRatio) * MM_TO_PX})`;
-					lineFrag.append(span);
+					const adv = Math.hypot(a, b);
+					const fontH = Math.hypot(c, d);
+					const canParticipate = textValue.length > 0 && adv > 1e-6 && fontH > 1e-6 && w > 1e-6 && h > 1e-6;
+					const isSingle = textValue.length === 1 || (textValue.length === 2 && (textValue.charCodeAt(0) & 0xFC00) === 0xD800);
+					let merged = false;
+					if (grp && canParticipate && breakCount === 0 && uStart === prevUItemEnd) {
+						const ux = a / adv, uy = b / adv;
+						const hTol = Math.max(1e-3, grp.fontH * 0.005);
+						if (Math.abs(c - grp.c) <= hTol && Math.abs(d - grp.d) <= hTol && Math.abs(h - grp.h) <= 0.1 && (ux * grp.ux + uy * grp.uy) >= 0.9999) {
+							const dx = e - grp.e, dy = f - grp.f;
+							const proj = dx * grp.ux + dy * grp.uy;
+							const perp = Math.abs(-dx * grp.uy + dy * grp.ux);
+							const gap = proj - grp.lastEndProj;
+							const tol = Math.min(0.32, Math.max(0.10, grp.fontH * 0.045));
+							if (perp <= Math.max(0.08, grp.fontH * 0.03) && gap >= -Math.min(0.25, grp.fontH * 0.08) && gap <= grp.fontH * 1.15) {
+								if (!grp.useLS) {
+									const predStart = grp.sx * grp.cumW;
+									const predEnd = grp.sx * (grp.cumW + w);
+									if (Math.abs(predStart - proj) <= tol && Math.abs(predEnd - (proj + adv)) <= tol) {
+										grp.text += textValue;
+										grp.cumW += w;
+										if (w < grp.minW) grp.minW = w;
+										grp.lastEndProj = proj + adv;
+										grp.count++;
+										grp.singleOnly = grp.singleOnly && isSingle;
+										merged = true;
+									} else if (grp.singleOnly && isSingle && grp.count === 1) {
+										const candL = gap / grp.sx;
+										const predEndLS = grp.sx * (grp.cumW + candL + w);
+										if (candL >= -Math.min(grp.minW, w) * 0.12 && candL <= 40 && Math.abs(predEndLS - (proj + adv)) <= tol) {
+											grp.useLS = true;
+											grp.ls = candL;
+											grp.text += textValue;
+											grp.cumW += w;
+											if (w < grp.minW) grp.minW = w;
+											grp.lastEndProj = proj + adv;
+											grp.count++;
+											merged = true;
+										}
+									}
+								} else if (isSingle) {
+									const predStart = grp.sx * (grp.cumW + grp.count * grp.ls);
+									const predEnd = grp.sx * (grp.cumW + w + grp.count * grp.ls);
+									if (Math.abs(predStart - proj) <= tol && Math.abs(predEnd - (proj + adv)) <= tol) {
+										grp.text += textValue;
+										grp.cumW += w;
+										if (w < grp.minW) grp.minW = w;
+										grp.lastEndProj = proj + adv;
+										grp.count++;
+										merged = true;
+									}
+								}
+							}
+						}
+					}
+					if (!merged) {
+						flushGroup();
+						if (canParticipate) {
+							grp = {
+								text: textValue, a, b, c, d, e, f, w, h,
+								ux: a / adv, uy: b / adv, sx: adv / w,
+								fontH, cumW: w, minW: w, lastEndProj: adv,
+								count: 1, singleOnly: isSingle, useLS: false, ls: 0,
+							};
+						} else {
+							const span = document.createElement("span");
+							span.textContent = textValue;
+							const offsetRatio = (h - 100) / (2 * h);
+							span.style.cssText = `transform:matrix(${a * MM_TO_PX / w},${b * MM_TO_PX / w},${c * MM_TO_PX / h},${d * MM_TO_PX / h},${(e + c * offsetRatio) * MM_TO_PX},${(f + d * offsetRatio) * MM_TO_PX})`;
+							lineFrag.append(span);
+						}
+					}
+					prevUItemEnd = uItemEnd;
 					end = item.end;
 					if (++count % 16 === 0 && performance.now() - started >= 4) {
 						yield;
 						started = performance.now();
 					}
 				}
+				flushGroup();
 				const tailStart = advanceToRune(end);
 				const tailBreaks = tailStart < str.length ? countNewlines(str, tailStart, str.length) : 0;
 				if (tailBreaks) {

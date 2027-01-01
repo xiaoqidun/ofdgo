@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,7 +27,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/draw"
 	"image/jpeg"
 	"io"
 	"math"
@@ -35,6 +34,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/j2kgo"
@@ -226,6 +226,12 @@ const (
 	// ImageExtractPages 将文档页面、多页图像或专业图像按指定格式与色彩模式批量出图
 	ImageExtractPages ImageExtractMode = "pages"
 )
+
+// errStopToolPDFWalk 用于在PDF页面树遍历命中最大目标页后立即早停
+var errStopToolPDFWalk = errors.New("stop tool pdf page walk")
+
+// errSplitLimitExceeded 在按字节上限拆分探测写出超限时立即哨兵早停
+var errSplitLimitExceeded = errors.New("split max bytes limit exceeded")
 
 // PaperPreset 纸张规格预设
 type PaperPreset string
@@ -423,6 +429,7 @@ type preparedMergeSource struct {
 	ofdInput    *Input
 	ofdReader   *Reader
 	ofdRenderer *Renderer
+	pageRemap   map[int]int
 	outlines    []OutlineNode
 	pageCount   int
 }
@@ -662,6 +669,47 @@ type ImageExtractReport struct {
 type embeddedImageEntry struct {
 	info EmbeddedImageInfo
 	data []byte
+}
+
+// splitLimitWriter 在累计写入超过limit字节时立即返回哨兵错误终止无效编码
+type splitLimitWriter struct {
+	buf      bytes.Buffer
+	limit    int64
+	exceeded bool
+}
+
+// stitchSourceMeta 保存单个拼图输入项的轻量探测元数据，避免全量像素驻留
+type stitchSourceMeta struct {
+	item    StitchItem
+	format  string
+	isImage bool
+	pages   int
+}
+
+// stitchFrameRef 描述拼图队列中单帧素材的来源坐标、旋转角度与像素尺寸
+type stitchFrameRef struct {
+	itemIdx int
+	pageIdx int
+	rotate  int
+	width   int
+	height  int
+}
+
+// stitchFrameLoader 以单源活跃滑窗方式按需解码或渲染拼图单帧，切源立即释放内存
+type stitchFrameLoader struct {
+	sources     []stitchSourceMeta
+	neededPages [][]int
+	dpi         float64
+	options     StitchOptions
+	activeIdx   int
+	imgRaw      []byte
+	tiffLayouts []baseimage.TIFFLayout
+	multiFrames []decodedToolImage
+	ofdCleanup  func()
+	ofdRemap    map[int]int
+	ofdRenderer *Renderer
+	pdfReader   *pdfgo.Reader
+	pdfPages    map[int]*pdfgo.Page
 }
 
 // NormalizeFormat 规范化文档与图像格式名称别名，返回标准小写格式标识
@@ -1067,6 +1115,12 @@ func rotateImagePixelsContext(ctx context.Context, src image.Image, degrees int)
 	if w <= 0 || h <= 0 {
 		return src, nil
 	}
+	if s, ok := src.(*image.NRGBA); ok {
+		return rotateNRGBAPixelsContext(ctx, s, deg)
+	}
+	if s, ok := src.(*image.RGBA); ok {
+		return rotateRGBAPixelsContext(ctx, s, deg)
+	}
 	if deg == 180 {
 		dst := image.NewNRGBA(image.Rect(0, 0, w, h))
 		for y := range h {
@@ -1106,6 +1160,677 @@ func rotateImagePixelsContext(ctx context.Context, src image.Image, degrees int)
 		}
 	}
 	return dst, ctx.Err()
+}
+
+// rotateNRGBAPixelsContext 按90/180/270度直接切片旋转NRGBA图像避免接口反射
+// 入参: ctx 取消上下文, src 源NRGBA图像, deg 已规整角度(90/180/270)
+// 返回: *image.NRGBA 旋转结果, error 取消错误
+func rotateNRGBAPixelsContext(ctx context.Context, src *image.NRGBA, deg int) (*image.NRGBA, error) {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if deg == 180 {
+		dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+			dOff := (h - 1 - y) * dst.Stride
+			sRow := src.Pix[sOff : sOff+w*4]
+			dRow := dst.Pix[dOff : dOff+w*4]
+			for x := range w {
+				si := x * 4
+				di := (w - 1 - x) * 4
+				dRow[di] = sRow[si]
+				dRow[di+1] = sRow[si+1]
+				dRow[di+2] = sRow[si+2]
+				dRow[di+3] = sRow[si+3]
+			}
+		}
+		return dst, ctx.Err()
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, h, w))
+	dPix := dst.Pix
+	dStride := dst.Stride
+	if deg == 90 {
+		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+			sRow := src.Pix[sOff : sOff+w*4]
+			dx := (h - 1 - y) * 4
+			for x := range w {
+				si := x * 4
+				di := x*dStride + dx
+				dPix[di] = sRow[si]
+				dPix[di+1] = sRow[si+1]
+				dPix[di+2] = sRow[si+2]
+				dPix[di+3] = sRow[si+3]
+			}
+		}
+		return dst, ctx.Err()
+	}
+	for y := range h {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+		sRow := src.Pix[sOff : sOff+w*4]
+		dx := y * 4
+		for x := range w {
+			si := x * 4
+			di := (w-1-x)*dStride + dx
+			dPix[di] = sRow[si]
+			dPix[di+1] = sRow[si+1]
+			dPix[di+2] = sRow[si+2]
+			dPix[di+3] = sRow[si+3]
+		}
+	}
+	return dst, ctx.Err()
+}
+
+// rotateRGBAPixelsContext 按90/180/270度直接切片旋转RGBA图像避免接口反射
+// 入参: ctx 取消上下文, src 源RGBA图像, deg 已规整角度(90/180/270)
+// 返回: *image.RGBA 旋转结果, error 取消错误
+func rotateRGBAPixelsContext(ctx context.Context, src *image.RGBA, deg int) (*image.RGBA, error) {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if deg == 180 {
+		dst := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+			dOff := (h - 1 - y) * dst.Stride
+			sRow := src.Pix[sOff : sOff+w*4]
+			dRow := dst.Pix[dOff : dOff+w*4]
+			for x := range w {
+				si := x * 4
+				di := (w - 1 - x) * 4
+				dRow[di] = sRow[si]
+				dRow[di+1] = sRow[si+1]
+				dRow[di+2] = sRow[si+2]
+				dRow[di+3] = sRow[si+3]
+			}
+		}
+		return dst, ctx.Err()
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, h, w))
+	dPix := dst.Pix
+	dStride := dst.Stride
+	if deg == 90 {
+		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+			sRow := src.Pix[sOff : sOff+w*4]
+			dx := (h - 1 - y) * 4
+			for x := range w {
+				si := x * 4
+				di := x*dStride + dx
+				dPix[di] = sRow[si]
+				dPix[di+1] = sRow[si+1]
+				dPix[di+2] = sRow[si+2]
+				dPix[di+3] = sRow[si+3]
+			}
+		}
+		return dst, ctx.Err()
+	}
+	for y := range h {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+		sRow := src.Pix[sOff : sOff+w*4]
+		dx := y * 4
+		for x := range w {
+			si := x * 4
+			di := (w-1-x)*dStride + dx
+			dPix[di] = sRow[si]
+			dPix[di+1] = sRow[si+1]
+			dPix[di+2] = sRow[si+2]
+			dPix[di+3] = sRow[si+3]
+		}
+	}
+	return dst, ctx.Err()
+}
+
+// fillNRGBAColor 按行倍增切片复制填充NRGBA画布背景色，消除draw.Draw反射慢路径
+// 入参: dst 目标画布, bg 填充色
+func fillNRGBAColor(dst *image.NRGBA, bg color.RGBA) {
+	if dst == nil {
+		return
+	}
+	w, h := dst.Rect.Dx(), dst.Rect.Dy()
+	if w <= 0 || h <= 0 {
+		return
+	}
+	rowBytes := w * 4
+	firstRow := dst.Pix[:rowBytes]
+	firstRow[0], firstRow[1], firstRow[2], firstRow[3] = bg.R, bg.G, bg.B, bg.A
+	for filled := 4; filled < rowBytes; filled *= 2 {
+		copy(firstRow[filled:], firstRow[:filled])
+	}
+	for y := 1; y < h; y++ {
+		off := y * dst.Stride
+		copy(dst.Pix[off:off+rowBytes], firstRow)
+	}
+}
+
+// fillRGBAColor 按行倍增切片复制填充RGBA画布背景色
+// 入参: dst 目标画布, bg 填充色
+func fillRGBAColor(dst *image.RGBA, bg color.RGBA) {
+	if dst == nil {
+		return
+	}
+	w, h := dst.Rect.Dx(), dst.Rect.Dy()
+	if w <= 0 || h <= 0 {
+		return
+	}
+	rowBytes := w * 4
+	firstRow := dst.Pix[:rowBytes]
+	firstRow[0], firstRow[1], firstRow[2], firstRow[3] = bg.R, bg.G, bg.B, bg.A
+	for filled := 4; filled < rowBytes; filled *= 2 {
+		copy(firstRow[filled:], firstRow[:filled])
+	}
+	for y := 1; y < h; y++ {
+		off := y * dst.Stride
+		copy(dst.Pix[off:off+rowBytes], firstRow)
+	}
+}
+
+// clipToolBlitRect 裁剪目标绘制矩形到画布与源图像合法范围并同步偏移源起点
+// 入参: dstRect 目标画布边界, dr 期望绘制矩形, srcRect 源图像边界, sp 期望源起点
+// 返回: image.Rectangle 裁剪后绘制矩形, image.Point 对应源起点
+func clipToolBlitRect(dstRect, dr, srcRect image.Rectangle, sp image.Point) (image.Rectangle, image.Point) {
+	origMin := dr.Min
+	dr = dr.Intersect(dstRect)
+	if dr.Empty() {
+		return image.Rectangle{}, sp
+	}
+	sp = sp.Add(dr.Min.Sub(origMin))
+	if sp.X < srcRect.Min.X {
+		delta := srcRect.Min.X - sp.X
+		sp.X += delta
+		dr.Min.X += delta
+	}
+	if sp.Y < srcRect.Min.Y {
+		delta := srcRect.Min.Y - sp.Y
+		sp.Y += delta
+		dr.Min.Y += delta
+	}
+	maxW := srcRect.Max.X - sp.X
+	maxH := srcRect.Max.Y - sp.Y
+	if dr.Dx() > maxW {
+		dr.Max.X = dr.Min.X + maxW
+	}
+	if dr.Dy() > maxH {
+		dr.Max.Y = dr.Min.Y + maxH
+	}
+	if dr.Empty() {
+		return image.Rectangle{}, sp
+	}
+	return dr, sp
+}
+
+// subImageZeroOrigin 零拷贝切取子区域并将原点归零，不支持切片共享的图像回退快速行复制
+// 入参: src 源图像, r 源坐标系裁切矩形
+// 返回: image.Image 原点归零的子图像视图
+func subImageZeroOrigin(src image.Image, r image.Rectangle) image.Image {
+	if src == nil {
+		return nil
+	}
+	r = r.Intersect(src.Bounds())
+	w, h := max(1, r.Dx()), max(1, r.Dy())
+	if r.Empty() {
+		return image.NewNRGBA(image.Rect(0, 0, w, h))
+	}
+	switch img := src.(type) {
+	case *image.RGBA:
+		off := img.PixOffset(r.Min.X, r.Min.Y)
+		end := off + (h-1)*img.Stride + w*4
+		return &image.RGBA{Pix: img.Pix[off:end], Stride: img.Stride, Rect: image.Rect(0, 0, w, h)}
+	case *image.NRGBA:
+		off := img.PixOffset(r.Min.X, r.Min.Y)
+		end := off + (h-1)*img.Stride + w*4
+		return &image.NRGBA{Pix: img.Pix[off:end], Stride: img.Stride, Rect: image.Rect(0, 0, w, h)}
+	case *image.Gray:
+		off := img.PixOffset(r.Min.X, r.Min.Y)
+		end := off + (h-1)*img.Stride + w
+		return &image.Gray{Pix: img.Pix[off:end], Stride: img.Stride, Rect: image.Rect(0, 0, w, h)}
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	blitToNRGBASrc(dst, dst.Bounds(), src, r.Min)
+	return dst
+}
+
+// blitToNRGBASrc 按覆盖模式高速复制源图像像素到NRGBA画布，彻底消除draw.Draw反射慢路径
+// 入参: dst 目标NRGBA画布, dr 目标矩形, src 源图像, sp 源起点
+func blitToNRGBASrc(dst *image.NRGBA, dr image.Rectangle, src image.Image, sp image.Point) {
+	if dst == nil || src == nil {
+		return
+	}
+	dr, sp = clipToolBlitRect(dst.Bounds(), dr, src.Bounds(), sp)
+	if dr.Empty() {
+		return
+	}
+	w, h := dr.Dx(), dr.Dy()
+	rowBytes := w * 4
+	switch s := src.(type) {
+	case *image.NRGBA:
+		for y := range h {
+			dOff := dst.PixOffset(dr.Min.X, dr.Min.Y+y)
+			sOff := s.PixOffset(sp.X, sp.Y+y)
+			copy(dst.Pix[dOff:dOff+rowBytes], s.Pix[sOff:sOff+rowBytes])
+		}
+	case *image.RGBA:
+		for y := range h {
+			dOff := dst.PixOffset(dr.Min.X, dr.Min.Y+y)
+			sOff := s.PixOffset(sp.X, sp.Y+y)
+			dRow := dst.Pix[dOff : dOff+rowBytes]
+			sRow := s.Pix[sOff : sOff+rowBytes]
+			_ = dRow[rowBytes-1]
+			_ = sRow[rowBytes-1]
+			i := 0
+			for i < rowBytes {
+				if sRow[i+3] == 255 {
+					runStart := i
+					i += 4
+					for i < rowBytes && sRow[i+3] == 255 {
+						i += 4
+					}
+					copy(dRow[runStart:i], sRow[runStart:i])
+					continue
+				}
+				sa := uint32(sRow[i+3])
+				if sa == 0 {
+					dRow[i], dRow[i+1], dRow[i+2], dRow[i+3] = 0, 0, 0, 0
+				} else {
+					r := min(uint32(255), (uint32(sRow[i])*255+sa/2)/sa)
+					g := min(uint32(255), (uint32(sRow[i+1])*255+sa/2)/sa)
+					b := min(uint32(255), (uint32(sRow[i+2])*255+sa/2)/sa)
+					dRow[i], dRow[i+1], dRow[i+2], dRow[i+3] = uint8(r), uint8(g), uint8(b), uint8(sa)
+				}
+				i += 4
+			}
+		}
+	case *image.Gray:
+		for y := range h {
+			dOff := dst.PixOffset(dr.Min.X, dr.Min.Y+y)
+			sOff := s.PixOffset(sp.X, sp.Y+y)
+			dRow := dst.Pix[dOff : dOff+rowBytes]
+			sRow := s.Pix[sOff : sOff+w]
+			_ = dRow[rowBytes-1]
+			for x, v := range sRow {
+				di := x * 4
+				dRow[di], dRow[di+1], dRow[di+2], dRow[di+3] = v, v, v, 255
+			}
+		}
+	case *image.YCbCr:
+		for y := range h {
+			dOff := dst.PixOffset(dr.Min.X, dr.Min.Y+y)
+			dRow := dst.Pix[dOff : dOff+rowBytes]
+			_ = dRow[rowBytes-1]
+			sy := sp.Y + y
+			yi := s.YOffset(sp.X, sy)
+			for x := range w {
+				ci := s.COffset(sp.X+x, sy)
+				r, g, b := color.YCbCrToRGB(s.Y[yi+x], s.Cb[ci], s.Cr[ci])
+				di := x * 4
+				dRow[di], dRow[di+1], dRow[di+2], dRow[di+3] = r, g, b, 255
+			}
+		}
+	default:
+		for y := range h {
+			dOff := dst.PixOffset(dr.Min.X, dr.Min.Y+y)
+			dRow := dst.Pix[dOff : dOff+rowBytes]
+			_ = dRow[rowBytes-1]
+			sy := sp.Y + y
+			for x := range w {
+				c := color.NRGBAModel.Convert(src.At(sp.X+x, sy)).(color.NRGBA)
+				di := x * 4
+				dRow[di], dRow[di+1], dRow[di+2], dRow[di+3] = c.R, c.G, c.B, c.A
+			}
+		}
+	}
+}
+
+// blitToNRGBAOver 按SrcOver模式将源图像高速合成到NRGBA画布，不透明游程按行切片copy直覆
+// 入参: dst 目标NRGBA画布, dr 目标矩形, src 源图像, sp 源起点, dstOpaque 目标画布是否全不透明
+func blitToNRGBAOver(dst *image.NRGBA, dr image.Rectangle, src image.Image, sp image.Point, dstOpaque bool) {
+	if dst == nil || src == nil {
+		return
+	}
+	dr, sp = clipToolBlitRect(dst.Bounds(), dr, src.Bounds(), sp)
+	if dr.Empty() {
+		return
+	}
+	switch src.(type) {
+	case *image.Gray, *image.Gray16, *image.YCbCr, *image.CMYK:
+		blitToNRGBASrc(dst, dr, src, sp)
+		return
+	}
+	w, h := dr.Dx(), dr.Dy()
+	rowBytes := w * 4
+	switch s := src.(type) {
+	case *image.NRGBA:
+		for y := range h {
+			dOff := dst.PixOffset(dr.Min.X, dr.Min.Y+y)
+			sOff := s.PixOffset(sp.X, sp.Y+y)
+			dRow := dst.Pix[dOff : dOff+rowBytes]
+			sRow := s.Pix[sOff : sOff+rowBytes]
+			_ = dRow[rowBytes-1]
+			_ = sRow[rowBytes-1]
+			i := 0
+			for i < rowBytes {
+				sa := uint32(sRow[i+3])
+				if sa == 255 {
+					runStart := i
+					i += 4
+					for i < rowBytes && sRow[i+3] == 255 {
+						i += 4
+					}
+					copy(dRow[runStart:i], sRow[runStart:i])
+					continue
+				}
+				if sa == 0 {
+					i += 4
+					continue
+				}
+				invA := 255 - sa
+				if dstOpaque || dRow[i+3] == 255 {
+					dRow[i] = uint8((uint32(sRow[i])*sa + uint32(dRow[i])*invA + 127) / 255)
+					dRow[i+1] = uint8((uint32(sRow[i+1])*sa + uint32(dRow[i+1])*invA + 127) / 255)
+					dRow[i+2] = uint8((uint32(sRow[i+2])*sa + uint32(dRow[i+2])*invA + 127) / 255)
+					dRow[i+3] = 255
+				} else {
+					da := uint32(dRow[i+3])
+					if da == 0 {
+						dRow[i], dRow[i+1], dRow[i+2], dRow[i+3] = sRow[i], sRow[i+1], sRow[i+2], uint8(sa)
+					} else {
+						outA255 := sa*255 + da*invA
+						outA := (outA255 + 127) / 255
+						if outA > 0 {
+							daInv := da * invA
+							dRow[i] = uint8((uint32(sRow[i])*sa*255 + uint32(dRow[i])*daInv + outA255/2) / outA255)
+							dRow[i+1] = uint8((uint32(sRow[i+1])*sa*255 + uint32(dRow[i+1])*daInv + outA255/2) / outA255)
+							dRow[i+2] = uint8((uint32(sRow[i+2])*sa*255 + uint32(dRow[i+2])*daInv + outA255/2) / outA255)
+							dRow[i+3] = uint8(outA)
+						}
+					}
+				}
+				i += 4
+			}
+		}
+	case *image.RGBA:
+		for y := range h {
+			dOff := dst.PixOffset(dr.Min.X, dr.Min.Y+y)
+			sOff := s.PixOffset(sp.X, sp.Y+y)
+			dRow := dst.Pix[dOff : dOff+rowBytes]
+			sRow := s.Pix[sOff : sOff+rowBytes]
+			_ = dRow[rowBytes-1]
+			_ = sRow[rowBytes-1]
+			i := 0
+			for i < rowBytes {
+				sa := uint32(sRow[i+3])
+				if sa == 255 {
+					runStart := i
+					i += 4
+					for i < rowBytes && sRow[i+3] == 255 {
+						i += 4
+					}
+					copy(dRow[runStart:i], sRow[runStart:i])
+					continue
+				}
+				if sa == 0 {
+					i += 4
+					continue
+				}
+				invA := 255 - sa
+				if dstOpaque || dRow[i+3] == 255 {
+					dRow[i] = uint8(min(uint32(255), uint32(sRow[i])+(uint32(dRow[i])*invA+127)/255))
+					dRow[i+1] = uint8(min(uint32(255), uint32(sRow[i+1])+(uint32(dRow[i+1])*invA+127)/255))
+					dRow[i+2] = uint8(min(uint32(255), uint32(sRow[i+2])+(uint32(dRow[i+2])*invA+127)/255))
+					dRow[i+3] = 255
+				} else {
+					da := uint32(dRow[i+3])
+					outA255 := sa*255 + da*invA
+					outA := (outA255 + 127) / 255
+					if outA > 0 {
+						daInv := da * invA
+						dRow[i] = uint8(min(uint32(255), (uint32(sRow[i])*255*255+uint32(dRow[i])*daInv+outA255/2)/outA255))
+						dRow[i+1] = uint8(min(uint32(255), (uint32(sRow[i+1])*255*255+uint32(dRow[i+1])*daInv+outA255/2)/outA255))
+						dRow[i+2] = uint8(min(uint32(255), (uint32(sRow[i+2])*255*255+uint32(dRow[i+2])*daInv+outA255/2)/outA255))
+						dRow[i+3] = uint8(outA)
+					}
+				}
+				i += 4
+			}
+		}
+	default:
+		for y := range h {
+			dOff := dst.PixOffset(dr.Min.X, dr.Min.Y+y)
+			dRow := dst.Pix[dOff : dOff+rowBytes]
+			_ = dRow[rowBytes-1]
+			sy := sp.Y + y
+			for x := range w {
+				c := color.NRGBAModel.Convert(src.At(sp.X+x, sy)).(color.NRGBA)
+				sa := uint32(c.A)
+				if sa == 0 {
+					continue
+				}
+				di := x * 4
+				if sa == 255 {
+					dRow[di], dRow[di+1], dRow[di+2], dRow[di+3] = c.R, c.G, c.B, 255
+					continue
+				}
+				invA := 255 - sa
+				if dstOpaque || dRow[di+3] == 255 {
+					dRow[di] = uint8((uint32(c.R)*sa + uint32(dRow[di])*invA + 127) / 255)
+					dRow[di+1] = uint8((uint32(c.G)*sa + uint32(dRow[di+1])*invA + 127) / 255)
+					dRow[di+2] = uint8((uint32(c.B)*sa + uint32(dRow[di+2])*invA + 127) / 255)
+					dRow[di+3] = 255
+				} else {
+					da := uint32(dRow[di+3])
+					outA255 := sa*255 + da*invA
+					outA := (outA255 + 127) / 255
+					if outA > 0 {
+						daInv := da * invA
+						dRow[di] = uint8((uint32(c.R)*sa*255 + uint32(dRow[di])*daInv + outA255/2) / outA255)
+						dRow[di+1] = uint8((uint32(c.G)*sa*255 + uint32(dRow[di+1])*daInv + outA255/2) / outA255)
+						dRow[di+2] = uint8((uint32(c.B)*sa*255 + uint32(dRow[di+2])*daInv + outA255/2) / outA255)
+						dRow[di+3] = uint8(outA)
+					}
+				}
+			}
+		}
+	}
+}
+
+// blitToRGBAOver 按SrcOver模式将源图像高速合成到全不透明RGBA画布
+// 入参: dst 目标不透明RGBA画布, dr 目标矩形, src 源图像, sp 源起点
+func blitToRGBAOver(dst *image.RGBA, dr image.Rectangle, src image.Image, sp image.Point) {
+	if dst == nil || src == nil {
+		return
+	}
+	dr, sp = clipToolBlitRect(dst.Bounds(), dr, src.Bounds(), sp)
+	if dr.Empty() {
+		return
+	}
+	w, h := dr.Dx(), dr.Dy()
+	rowBytes := w * 4
+	switch s := src.(type) {
+	case *image.RGBA:
+		for y := range h {
+			dOff := dst.PixOffset(dr.Min.X, dr.Min.Y+y)
+			sOff := s.PixOffset(sp.X, sp.Y+y)
+			dRow := dst.Pix[dOff : dOff+rowBytes]
+			sRow := s.Pix[sOff : sOff+rowBytes]
+			_ = dRow[rowBytes-1]
+			_ = sRow[rowBytes-1]
+			i := 0
+			for i < rowBytes {
+				sa := uint32(sRow[i+3])
+				if sa == 255 {
+					runStart := i
+					i += 4
+					for i < rowBytes && sRow[i+3] == 255 {
+						i += 4
+					}
+					copy(dRow[runStart:i], sRow[runStart:i])
+					continue
+				}
+				if sa > 0 {
+					invA := 255 - sa
+					dRow[i] = uint8(min(uint32(255), uint32(sRow[i])+(uint32(dRow[i])*invA+127)/255))
+					dRow[i+1] = uint8(min(uint32(255), uint32(sRow[i+1])+(uint32(dRow[i+1])*invA+127)/255))
+					dRow[i+2] = uint8(min(uint32(255), uint32(sRow[i+2])+(uint32(dRow[i+2])*invA+127)/255))
+					dRow[i+3] = 255
+				}
+				i += 4
+			}
+		}
+	case *image.NRGBA:
+		for y := range h {
+			dOff := dst.PixOffset(dr.Min.X, dr.Min.Y+y)
+			sOff := s.PixOffset(sp.X, sp.Y+y)
+			dRow := dst.Pix[dOff : dOff+rowBytes]
+			sRow := s.Pix[sOff : sOff+rowBytes]
+			_ = dRow[rowBytes-1]
+			_ = sRow[rowBytes-1]
+			i := 0
+			for i < rowBytes {
+				sa := uint32(sRow[i+3])
+				if sa == 255 {
+					runStart := i
+					i += 4
+					for i < rowBytes && sRow[i+3] == 255 {
+						i += 4
+					}
+					copy(dRow[runStart:i], sRow[runStart:i])
+					continue
+				}
+				if sa > 0 {
+					invA := 255 - sa
+					dRow[i] = uint8((uint32(sRow[i])*sa + uint32(dRow[i])*invA + 127) / 255)
+					dRow[i+1] = uint8((uint32(sRow[i+1])*sa + uint32(dRow[i+1])*invA + 127) / 255)
+					dRow[i+2] = uint8((uint32(sRow[i+2])*sa + uint32(dRow[i+2])*invA + 127) / 255)
+					dRow[i+3] = 255
+				}
+				i += 4
+			}
+		}
+	case *image.Gray:
+		for y := range h {
+			dOff := dst.PixOffset(dr.Min.X, dr.Min.Y+y)
+			sOff := s.PixOffset(sp.X, sp.Y+y)
+			dRow := dst.Pix[dOff : dOff+rowBytes]
+			sRow := s.Pix[sOff : sOff+w]
+			_ = dRow[rowBytes-1]
+			for x, v := range sRow {
+				di := x * 4
+				dRow[di], dRow[di+1], dRow[di+2], dRow[di+3] = v, v, v, 255
+			}
+		}
+	case *image.YCbCr:
+		for y := range h {
+			dOff := dst.PixOffset(dr.Min.X, dr.Min.Y+y)
+			dRow := dst.Pix[dOff : dOff+rowBytes]
+			_ = dRow[rowBytes-1]
+			sy := sp.Y + y
+			yi := s.YOffset(sp.X, sy)
+			for x := range w {
+				ci := s.COffset(sp.X+x, sy)
+				r, g, b := color.YCbCrToRGB(s.Y[yi+x], s.Cb[ci], s.Cr[ci])
+				di := x * 4
+				dRow[di], dRow[di+1], dRow[di+2], dRow[di+3] = r, g, b, 255
+			}
+		}
+	default:
+		for y := range h {
+			dOff := dst.PixOffset(dr.Min.X, dr.Min.Y+y)
+			dRow := dst.Pix[dOff : dOff+rowBytes]
+			_ = dRow[rowBytes-1]
+			sy := sp.Y + y
+			for x := range w {
+				c := color.NRGBAModel.Convert(src.At(sp.X+x, sy)).(color.NRGBA)
+				sa := uint32(c.A)
+				if sa == 0 {
+					continue
+				}
+				di := x * 4
+				if sa == 255 {
+					dRow[di], dRow[di+1], dRow[di+2], dRow[di+3] = c.R, c.G, c.B, 255
+					continue
+				}
+				invA := 255 - sa
+				dRow[di] = uint8((uint32(c.R)*sa + uint32(dRow[di])*invA + 127) / 255)
+				dRow[di+1] = uint8((uint32(c.G)*sa + uint32(dRow[di+1])*invA + 127) / 255)
+				dRow[di+2] = uint8((uint32(c.B)*sa + uint32(dRow[di+2])*invA + 127) / 255)
+				dRow[di+3] = 255
+			}
+		}
+	}
+}
+
+// isPrecompressedToolZipName 判断工具打包ZIP中的条目是否已属高压缩容器或图像格式
+// 入参: name ZIP条目文件名
+// 返回: bool 是否应采用zip.Store避免二次压缩
+func isPrecompressedToolZipName(name string) bool {
+	if isPrecompressedOutputExt(name) {
+		return true
+	}
+	switch strings.ToLower(path.Ext(name)) {
+	case ".docx", ".xlsx", ".pptx", ".xps", ".oxps":
+		return true
+	}
+	return false
+}
+
+// createToolZipEntry 按条目格式选择zip.Store或默认压缩方法创建ZIP条目写入器
+// 入参: zw ZIP写入器, name 条目路径名
+// 返回: io.Writer 条目写入器, error 创建错误
+func createToolZipEntry(zw *zip.Writer, name string) (io.Writer, error) {
+	if isPrecompressedToolZipName(name) {
+		return zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+	}
+	return zw.Create(name)
+}
+
+// writeEditorStoreOFD 以zip.Store无压缩模式快速导出编辑器内存OFD中转字节，消除中间Deflate开销
+// 入参: ctx 取消上下文, ed 源编辑器, allowDecrypted 是否允许明文写出
+// 返回: []byte 无压缩OFD字节, error 写出或取消错误
+func writeEditorStoreOFD(ctx context.Context, ed *Editor, allowDecrypted bool) ([]byte, error) {
+	if err := ed.EnsureComplete(ctx); err != nil {
+		return nil, err
+	}
+	snapshot, err := ed.outputSnapshot(ctx, WriteOptions{Format: FormatOFD, AllowDecrypted: allowDecrypted})
+	if err != nil {
+		return nil, err
+	}
+	snapshot.output.storeOnly = true
+	defer snapshot.output.release()
+	var buf bytes.Buffer
+	var count int64
+	if _, err := snapshot.WriteTo(convertWriter{ctx: ctx, writer: &buf, count: &count}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // applyImageOrientationContext 对JPEG等带EXIF方向的像素执行显示方向纠偏并响应上下文取消
@@ -1257,8 +1982,8 @@ func applyImageColorMode(ctx context.Context, src image.Image, mode ImageColorMo
 func flattenImageOpaque(src image.Image, bg color.RGBA) *image.RGBA {
 	b := src.Bounds()
 	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-	draw.Draw(dst, dst.Bounds(), image.NewUniform(bg), image.Point{}, draw.Src)
-	draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Over)
+	fillRGBAColor(dst, bg)
+	blitToRGBAOver(dst, dst.Bounds(), src, b.Min)
 	return dst
 }
 
@@ -1599,11 +2324,11 @@ func rasterizeSVGToImageContext(ctx context.Context, svgData []byte, dpi float64
 	if _, err := ed.AddSVGContext(ctx, pageIdx, Box{X: 0, Y: 0, W: wMM, H: hMM}, svgData, SVGOptions{}); err != nil {
 		return nil, 0, 0, err
 	}
-	var ofdBuf bytes.Buffer
-	if _, err := ed.WriteToWithOptions(ctx, &ofdBuf, WriteOptions{Format: FormatOFD}); err != nil {
+	ofdData, err := writeEditorStoreOFD(ctx, ed, true)
+	if err != nil {
 		return nil, 0, 0, err
 	}
-	in, err := toolBytesInput(ofdBuf.Bytes())
+	in, err := toolBytesInput(ofdData)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -1781,6 +2506,269 @@ func readTIFFLayoutDPI(data []byte, layout baseimage.TIFFLayout, fallback float6
 		return x, y
 	}
 	return fallback, fallback
+}
+
+// probeJBIG2PagesInfo 零像素扫描JBIG2段头与页面信息段提取全部页尺寸与物理分辨率，无法确定高度时返回false供回退
+// 入参: ctx 取消上下文, data 完整JBIG2字节
+// 返回: []jbig2.PageInfo 页面信息列表, bool 是否零像素完成解析, error 取消错误
+func probeJBIG2PagesInfo(ctx context.Context, data []byte) ([]jbig2.PageInfo, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	jbig2Sig := []byte{0x97, 0x4A, 0x42, 0x32, 0x0D, 0x0A, 0x1A, 0x0A}
+	if len(data) < 9 || !bytes.HasPrefix(data, jbig2Sig) {
+		return nil, false, nil
+	}
+	fileFlags := data[8]
+	offset := 9
+	if (fileFlags & 0x02) == 0 {
+		offset = 13
+	}
+	if len(data) <= offset {
+		return nil, false, nil
+	}
+	segData := data[offset:]
+	grouped := (fileFlags & 0x01) == 0
+	parseHeader := func(pos uint64) (segType uint8, dataLen uint32, nextPos uint64, ok bool) {
+		total := uint64(len(segData))
+		if pos+6 > total {
+			return 0, 0, 0, false
+		}
+		segNum := binary.BigEndian.Uint32(segData[pos : pos+4])
+		flags := segData[pos+4]
+		segType = flags & 0x3F
+		pageAssocSize := uint64(1)
+		if (flags & 0x40) != 0 {
+			pageAssocSize = 4
+		}
+		refNumSize := uint64(1)
+		if segNum > 65536 {
+			refNumSize = 4
+		} else if segNum > 256 {
+			refNumSize = 2
+		}
+		cur := pos + 5
+		b := segData[cur]
+		var refCount uint64
+		if (b >> 5) == 7 {
+			if cur+4 > total {
+				return 0, 0, 0, false
+			}
+			refCount = uint64(binary.BigEndian.Uint32(segData[cur:cur+4]) & 0x1FFFFFFF)
+			cur += 4
+			skipRetain := (refCount + 1 + 7) / 8
+			if skipRetain > total-cur {
+				return 0, 0, 0, false
+			}
+			cur += skipRetain
+		} else {
+			refCount = uint64(b >> 5)
+			cur++
+		}
+		refBytes := refCount * refNumSize
+		if refBytes > total-cur {
+			return 0, 0, 0, false
+		}
+		cur += refBytes
+		if pageAssocSize+4 > total-cur {
+			return 0, 0, 0, false
+		}
+		cur += pageAssocSize
+		dataLen = binary.BigEndian.Uint32(segData[cur : cur+4])
+		cur += 4
+		return segType, dataLen, cur, true
+	}
+	parsePageInfo := func(at uint64, dataLen uint32) (jbig2.PageInfo, bool) {
+		if dataLen < 19 || at+uint64(dataLen) > uint64(len(segData)) {
+			return jbig2.PageInfo{}, false
+		}
+		w := binary.BigEndian.Uint32(segData[at : at+4])
+		h := binary.BigEndian.Uint32(segData[at+4 : at+8])
+		if w == 0 || w > 0x7FFFFFFF || h == 0 || h == 0xFFFFFFFF || h > 0x7FFFFFFF {
+			return jbig2.PageInfo{}, false
+		}
+		resX := binary.BigEndian.Uint32(segData[at+8 : at+12])
+		resY := binary.BigEndian.Uint32(segData[at+12 : at+16])
+		pFlags := segData[at+16]
+		striping := binary.BigEndian.Uint16(segData[at+17 : at+19])
+		return jbig2.PageInfo{
+			Width:             w,
+			Height:            h,
+			ResolutionX:       resX,
+			ResolutionY:       resY,
+			DefaultPixelValue: (pFlags & 0x04) != 0,
+			IsStriped:         (striping & 0x8000) != 0,
+			MaxStripeSize:     striping & 0x7FFF,
+		}, true
+	}
+	var pages []jbig2.PageInfo
+	total := uint64(len(segData))
+	if grouped {
+		type jb2Hdr struct {
+			segType uint8
+			dataLen uint32
+		}
+		var headers []jb2Hdr
+		var pos uint64
+		for pos < total {
+			if len(headers)&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, false, err
+				}
+			}
+			segType, dataLen, nextPos, ok := parseHeader(pos)
+			if !ok {
+				return nil, false, nil
+			}
+			headers = append(headers, jb2Hdr{segType: segType, dataLen: dataLen})
+			pos = nextPos
+			if segType == 51 {
+				break
+			}
+		}
+		dataOffset := pos
+		for i, hdr := range headers {
+			if i&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, false, err
+				}
+			}
+			if hdr.segType == 51 {
+				break
+			}
+			if hdr.dataLen == 0xFFFFFFFF || uint64(hdr.dataLen) > total-dataOffset {
+				return nil, false, nil
+			}
+			if hdr.segType == 48 {
+				pi, ok := parsePageInfo(dataOffset, hdr.dataLen)
+				if !ok {
+					return nil, false, nil
+				}
+				pages = append(pages, pi)
+			}
+			dataOffset += uint64(hdr.dataLen)
+		}
+	} else {
+		var pos uint64
+		for steps := 0; pos < total; steps++ {
+			if steps&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, false, err
+				}
+			}
+			segType, dataLen, nextPos, ok := parseHeader(pos)
+			if !ok {
+				return nil, false, nil
+			}
+			if segType == 51 {
+				break
+			}
+			if dataLen == 0xFFFFFFFF || uint64(dataLen) > total-nextPos {
+				return nil, false, nil
+			}
+			if segType == 48 {
+				pi, ok := parsePageInfo(nextPos, dataLen)
+				if !ok {
+					return nil, false, nil
+				}
+				pages = append(pages, pi)
+			}
+			pos = nextPos + uint64(dataLen)
+		}
+	}
+	if len(pages) == 0 {
+		return nil, false, nil
+	}
+	return pages, true, nil
+}
+
+// decodeToolImageFirstFrameContext 仅解码单页或多页图像的第0帧，避免为缩略图整本解码多页TIFF/JB2/JXR/JXL
+// 入参: ctx 取消上下文, data 图像完整字节, format 规范化图像格式, dpi 默认DPI, runtime 可选运行时
+// 返回: decodedToolImage 首帧图像, error 解码或取消错误
+func decodeToolImageFirstFrameContext(ctx context.Context, data []byte, format string, dpi float64, runtime *Runtime) (decodedToolImage, error) {
+	if err := ctx.Err(); err != nil {
+		return decodedToolImage{}, err
+	}
+	if dpi <= 0 || !finite(dpi) {
+		dpi = 96
+	}
+	format = NormalizeFormat(format)
+	switch format {
+	case FormatTIFF:
+		layouts, err := baseimage.ReadTIFFLayoutsContext(ctx, bytes.NewReader(data))
+		if err != nil {
+			return decodedToolImage{}, err
+		}
+		if len(layouts) == 0 {
+			return decodedToolImage{}, fmt.Errorf("empty TIFF image")
+		}
+		img, err := baseimage.DecodeTIFF(ctx, data, layouts[0])
+		if err != nil {
+			return decodedToolImage{}, err
+		}
+		pixels, err := baseimage.PixelDataContext(ctx, img)
+		if err != nil {
+			return decodedToolImage{}, err
+		}
+		xdpi, ydpi := readTIFFLayoutDPI(data, layouts[0], dpi)
+		return decodedToolImage{image: pixels, format: FormatTIFF, xdpi: xdpi, ydpi: ydpi, singlePage: len(layouts) == 1}, nil
+	case FormatJB2:
+		dec, err := jbig2.NewDecoderBytesWithOptions(data, baseimage.JBIG2DecodeOptions(ctx))
+		if err != nil {
+			return decodedToolImage{}, err
+		}
+		img, err := dec.Decode()
+		if err != nil {
+			return decodedToolImage{}, err
+		}
+		xdpi, ydpi := dpi, dpi
+		if doc := dec.GetDocument(); doc != nil {
+			if pi, ok := doc.GetPageInfo(0); ok {
+				if pi.ResolutionX > 0 {
+					xdpi = float64(pi.ResolutionX) * 0.0254
+				}
+				if pi.ResolutionY > 0 {
+					ydpi = float64(pi.ResolutionY) * 0.0254
+				} else if pi.ResolutionX > 0 {
+					ydpi = xdpi
+				}
+				if pi.ResolutionX == 0 && pi.ResolutionY > 0 {
+					xdpi = ydpi
+				}
+			}
+		}
+		return decodedToolImage{image: img, format: FormatJB2, rawData: data, xdpi: xdpi, ydpi: ydpi}, nil
+	case FormatJXR:
+		img, info, err := baseimage.DecodeJXRWithInfoContext(ctx, data, 0, nil)
+		if err != nil {
+			return decodedToolImage{}, err
+		}
+		xdpi, ydpi := dpi, dpi
+		if info.Resolution.X > 0 && info.Resolution.Y > 0 && finite(info.Resolution.X) && finite(info.Resolution.Y) {
+			xdpi, ydpi = info.Resolution.X, info.Resolution.Y
+		}
+		return decodedToolImage{image: img, format: FormatJXR, rawData: data, xdpi: xdpi, ydpi: ydpi}, nil
+	case FormatJXL:
+		img, jxlInfo, err := baseimage.DecodeJXLWithInfoContext(ctx, data, 0, nil)
+		if err != nil {
+			return decodedToolImage{}, err
+		}
+		xdpi, ydpi := dpi, dpi
+		if dx, dy, ok := baseimage.JXLPageDensity(jxlInfo, dpi); ok && dx > 0 && dy > 0 && finite(dx) && finite(dy) {
+			xdpi, ydpi = dx, dy
+		}
+		oriented := jxlInfo.Orientation > jxlgo.OrientationIdentity
+		return decodedToolImage{image: img, format: FormatJXL, rawData: data, xdpi: xdpi, ydpi: ydpi, oriented: oriented, singlePage: !jxlInfo.HaveAnimation}, nil
+	default:
+		frames, err := decodeToolImagePagesContext(ctx, data, format, dpi, runtime)
+		if err != nil {
+			return decodedToolImage{}, err
+		}
+		if len(frames) == 0 {
+			return decodedToolImage{}, fmt.Errorf("empty image")
+		}
+		return frames[0], nil
+	}
 }
 
 // decodeToolImagePagesContext 解码单页或多页图像输入为有序图像帧切片，支持多页TIFF/JBIG2/JXR、多帧JXL与SVG
@@ -2051,6 +3039,60 @@ func ProbeSource(ctx context.Context, input *Input, options ProbeOptions) (Sourc
 		Bytes:         input.Size(),
 	}
 	if info.IsImage {
+		if format != FormatSVG && format != FormatTIFF && format != FormatJB2 && format != FormatJXR && format != FormatJXL {
+			head, hErr := readInputHeadContext(ctx, input, 256<<10)
+			if hErr != nil {
+				return SourceInfo{}, hErr
+			}
+			probeSingle := func(buf []byte) (SourceInfo, bool, error) {
+				cfg, actualFmt, err := baseimage.DecodeConfigDataContext(ctx, buf)
+				if err != nil {
+					if ctx.Err() != nil {
+						return SourceInfo{}, false, ctx.Err()
+					}
+					return SourceInfo{}, false, err
+				}
+				wPx, hPx := cfg.Width, cfg.Height
+				xdpi, ydpi := 96.0, 96.0
+				pInfo, mErr := baseimage.PageMetadataContext(ctx, buf, actualFmt, 96)
+				if mErr != nil && ctx.Err() != nil {
+					return SourceInfo{}, false, ctx.Err()
+				}
+				if mErr == nil {
+					if pInfo.Orientation >= 5 && pInfo.Orientation <= 8 {
+						wPx, hPx = hPx, wPx
+					}
+					if pInfo.XDPI > 0 && pInfo.YDPI > 0 && finite(pInfo.XDPI) && finite(pInfo.YDPI) {
+						xdpi, ydpi = pInfo.XDPI, pInfo.YDPI
+					}
+				}
+				out := info
+				out.Pages = 1
+				out.PageSizes = []PageSizeInfo{{
+					WidthMM:     float64(wPx) * 25.4 / xdpi,
+					HeightMM:    float64(hPx) * 25.4 / ydpi,
+					PixelWidth:  wPx,
+					PixelHeight: hPx,
+				}}
+				return out, true, nil
+			}
+			if res, ok, pErr := probeSingle(head); ok {
+				return res, nil
+			} else if ctx.Err() != nil {
+				return SourceInfo{}, ctx.Err()
+			} else if int64(len(head)) >= input.Size() {
+				return SourceInfo{}, pErr
+			}
+			data, err := readInputBytesContext(ctx, input)
+			if err != nil {
+				return SourceInfo{}, err
+			}
+			res, ok, pErr := probeSingle(data)
+			if !ok {
+				return SourceInfo{}, pErr
+			}
+			return res, nil
+		}
 		data, err := readInputBytesContext(ctx, input)
 		if err != nil {
 			return SourceInfo{}, err
@@ -2084,6 +3126,34 @@ func ProbeSource(ctx context.Context, input *Input, options ProbeOptions) (Sourc
 			return info, nil
 		}
 		if format == FormatJB2 {
+			if pagesInfo, ok, pErr := probeJBIG2PagesInfo(ctx, data); pErr != nil {
+				return SourceInfo{}, pErr
+			} else if ok {
+				info.Pages = len(pagesInfo)
+				info.PageSizes = make([]PageSizeInfo, 0, len(pagesInfo))
+				for _, pi := range pagesInfo {
+					xdpi, ydpi := 96.0, 96.0
+					if pi.ResolutionX > 0 {
+						xdpi = float64(pi.ResolutionX) * 0.0254
+					}
+					if pi.ResolutionY > 0 {
+						ydpi = float64(pi.ResolutionY) * 0.0254
+					} else if pi.ResolutionX > 0 {
+						ydpi = xdpi
+					}
+					if pi.ResolutionX == 0 && pi.ResolutionY > 0 {
+						xdpi = ydpi
+					}
+					wPx, hPx := int(pi.Width), int(pi.Height)
+					info.PageSizes = append(info.PageSizes, PageSizeInfo{
+						WidthMM:     float64(wPx) * 25.4 / xdpi,
+						HeightMM:    float64(hPx) * 25.4 / ydpi,
+						PixelWidth:  wPx,
+						PixelHeight: hPx,
+					})
+				}
+				return info, nil
+			}
 			frames, err := decodeToolImagePagesContext(ctx, data, format, 96, options.Runtime)
 			if err != nil {
 				return SourceInfo{}, err
@@ -2163,32 +3233,7 @@ func ProbeSource(ctx context.Context, input *Input, options ProbeOptions) (Sourc
 			}}
 			return info, nil
 		}
-		cfg, actualFmt, err := baseimage.DecodeConfigDataContext(ctx, data)
-		if err != nil {
-			return SourceInfo{}, err
-		}
-		wPx, hPx := cfg.Width, cfg.Height
-		xdpi, ydpi := 96.0, 96.0
-		pInfo, mErr := baseimage.PageMetadataContext(ctx, data, actualFmt, 96)
-		if mErr != nil && ctx.Err() != nil {
-			return SourceInfo{}, ctx.Err()
-		}
-		if mErr == nil {
-			if pInfo.Orientation >= 5 && pInfo.Orientation <= 8 {
-				wPx, hPx = hPx, wPx
-			}
-			if pInfo.XDPI > 0 && pInfo.YDPI > 0 && finite(pInfo.XDPI) && finite(pInfo.YDPI) {
-				xdpi, ydpi = pInfo.XDPI, pInfo.YDPI
-			}
-		}
-		info.Pages = 1
-		info.PageSizes = []PageSizeInfo{{
-			WidthMM:     float64(wPx) * 25.4 / xdpi,
-			HeightMM:    float64(hPx) * 25.4 / ydpi,
-			PixelWidth:  wPx,
-			PixelHeight: hPx,
-		}}
-		return info, nil
+		return SourceInfo{}, fmt.Errorf("unsupported image format %q", format)
 	}
 	switch format {
 	case FormatOFD:
@@ -2564,6 +3609,12 @@ func RenderThumbnail(ctx context.Context, input *Input, pageIndex int, options T
 			if err != nil {
 				return nil, "", err
 			}
+		} else if pageIndex == 0 {
+			frame, dErr := decodeToolImageFirstFrameContext(ctx, data, format, 96, options.Runtime)
+			if dErr != nil {
+				return nil, "", dErr
+			}
+			rendered = frame.image
 		} else {
 			frames, dErr := decodeToolImagePagesContext(ctx, data, format, 96, options.Runtime)
 			if dErr != nil {
@@ -2591,6 +3642,126 @@ func RenderThumbnail(ctx context.Context, input *Input, pageIndex int, options T
 	return buf.Bytes(), "image/png", nil
 }
 
+// renderOFDReaderPagesOrdered 复用OFD渲染器按原序渲染指定页，多页时自动使用Renderer.Fork有界滑窗并发
+// 入参: ctx 取消上下文, rd OFD阅读器, indices 待渲染零基页码切片, dpi 渲染DPI, backends 可选渲染后端, rendererOpts 附加渲染选项, onPage 顺序消费回调
+// 返回: error 渲染、回调或取消错误
+func renderOFDReaderPagesOrdered(ctx context.Context, rd *Reader, indices []int, dpi float64, backends *RenderBackends, rendererOpts []RendererOption, onPage func(pos, pageIndex int, img image.Image) error) error {
+	if len(indices) == 0 {
+		return ctx.Err()
+	}
+	renOpts := make([]RendererOption, 0, len(rendererOpts)+2)
+	renOpts = append(renOpts, rendererOpts...)
+	if backends != nil {
+		renOpts = append(renOpts, WithRenderBackends(*backends))
+	}
+	renOpts = append(renOpts, WithDPI(dpi))
+	ren := NewRenderer(rd, renOpts...)
+	defer ren.Close()
+	workers := min(conversionWorkers(ctx), 8, len(indices))
+	if workers <= 1 {
+		for pos, pi := range indices {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			img, rErr := ren.RenderPageToImageContext(ctx, pi)
+			if rErr != nil {
+				return rErr
+			}
+			if err := onPage(pos, pi, img); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	type renderSlot struct {
+		img image.Image
+		err error
+	}
+	window := min(len(indices), workers*2)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	forks := make([]*Renderer, 0, workers)
+	for range workers {
+		f, fErr := ren.Fork(runCtx)
+		if fErr != nil {
+			for _, opened := range forks {
+				_ = opened.Close()
+			}
+			for pos, pi := range indices {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				img, rErr := ren.RenderPageToImageContext(ctx, pi)
+				if rErr != nil {
+					return rErr
+				}
+				if err := onPage(pos, pi, img); err != nil {
+					return err
+				}
+			}
+			return ctx.Err()
+		}
+		forks = append(forks, f)
+	}
+	defer func() {
+		for _, opened := range forks {
+			_ = opened.Close()
+		}
+	}()
+	jobs := make(chan int, window)
+	slots := make([]chan renderSlot, window)
+	for i := range slots {
+		slots[i] = make(chan renderSlot, 1)
+	}
+	var wg sync.WaitGroup
+	for _, workerRen := range forks {
+		wg.Add(1)
+		go func(wRen *Renderer) {
+			defer wg.Done()
+			for pos := range jobs {
+				if err := runCtx.Err(); err != nil {
+					slots[pos%window] <- renderSlot{err: err}
+					continue
+				}
+				img, err := wRen.RenderPageToImageContext(runCtx, indices[pos])
+				slots[pos%window] <- renderSlot{img: img, err: err}
+			}
+		}(workerRen)
+	}
+	submitted := 0
+	for submitted < window {
+		jobs <- submitted
+		submitted++
+	}
+	var firstErr error
+	for pos := range indices {
+		res := <-slots[pos%window]
+		if firstErr == nil && res.err != nil {
+			firstErr = res.err
+			cancel()
+		}
+		if firstErr == nil {
+			if cbErr := onPage(pos, indices[pos], res.img); cbErr != nil {
+				firstErr = cbErr
+				cancel()
+			}
+		}
+		if submitted < len(indices) {
+			if firstErr != nil {
+				break
+			}
+			jobs <- submitted
+			submitted++
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
+}
+
 // renderToolDocumentPagesContext 单次打开或转换源文档并复用渲染器按序渲染所选页面，消除多页重复转换开销
 // 入参: ctx 取消上下文, input 源输入, format 规范化文档格式, indices 零基页码列表, dpi 目标DPI, docIdx 文档索引, cred 凭据, pwdUTF8 PDF UTF-8口令, compat 兼容配置, runtime 运行时, backends 可选渲染后端, readerOpts 附加阅读器选项, rendererOpts 附加渲染器选项, ooxImport Office导入选项, onPage 每页渲染回调
 // 返回: error 渲染、回调或取消错误
@@ -2613,6 +3784,17 @@ func renderToolDocumentPagesContext(ctx context.Context, input *Input, format st
 	}
 	defer cleanupOpts()
 	if format == FormatPDF {
+		maxPage := -1
+		needed := make(map[int]struct{}, len(indices))
+		for _, pi := range indices {
+			if pi < 0 {
+				return fmt.Errorf("page index %d out of range", pi)
+			}
+			needed[pi] = struct{}{}
+			if pi > maxPage {
+				maxPage = pi
+			}
+		}
 		pdfOpts := pdfgo.ReaderOptions{MaxStreamBytes: effRuntime.pdfMaxStreamBytes()}
 		if len(password) > 0 {
 			pdfOpts.Password = slices.Clone(password)
@@ -2624,21 +3806,27 @@ func renderToolDocumentPagesContext(ctx context.Context, input *Input, format st
 			return wrapPDFOpenError(err, len(password) > 0)
 		}
 		defer rd.Close()
-		var pages []*pdfgo.Page
-		if err := rd.WalkPages(ctx, func(_ int, pg *pdfgo.Page) error {
-			pages = append(pages, pg)
+		selectedPages := make(map[int]*pdfgo.Page, len(needed))
+		if err := rd.WalkPages(ctx, func(i int, pg *pdfgo.Page) error {
+			if _, ok := needed[i]; ok {
+				selectedPages[i] = pg
+			}
+			if i >= maxPage {
+				return errStopToolPDFWalk
+			}
 			return nil
-		}); err != nil {
+		}); err != nil && !errors.Is(err, errStopToolPDFWalk) {
 			return err
 		}
 		for pos, pi := range indices {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if pi < 0 || pi >= len(pages) || pages[pi] == nil {
+			pg := selectedPages[pi]
+			if pg == nil {
 				return fmt.Errorf("page index %d out of range", pi)
 			}
-			img, rErr := rd.RenderPageImage(ctx, pages[pi], pdfgo.RenderOptions{DPI: dpi})
+			img, rErr := rd.RenderPageImage(ctx, pg, pdfgo.RenderOptions{DPI: dpi})
 			if rErr != nil {
 				return rErr
 			}
@@ -2661,27 +3849,7 @@ func renderToolDocumentPagesContext(ctx context.Context, input *Input, format st
 			return err
 		}
 		defer rd.Close()
-		renOpts := make([]RendererOption, 0, len(rendererOpts)+2)
-		renOpts = append(renOpts, rendererOpts...)
-		if backends != nil {
-			renOpts = append(renOpts, WithRenderBackends(*backends))
-		}
-		renOpts = append(renOpts, WithDPI(dpi))
-		ren := NewRenderer(rd, renOpts...)
-		defer ren.Close()
-		for pos, pi := range indices {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			img, rErr := ren.RenderPageToImageContext(ctx, pi)
-			if rErr != nil {
-				return rErr
-			}
-			if err := onPage(pos, pi, img); err != nil {
-				return err
-			}
-		}
-		return ctx.Err()
+		return renderOFDReaderPagesOrdered(ctx, rd, indices, dpi, backends, rendererOpts, onPage)
 	}
 	seenPages := make(map[int]struct{}, len(indices))
 	uniquePages := make([]int, 0, len(indices))
@@ -2692,60 +3860,22 @@ func renderToolDocumentPagesContext(ctx context.Context, input *Input, format st
 		}
 	}
 	slices.Sort(uniquePages)
-	localIndexByOrig := make(map[int]int, len(uniquePages))
-	for i, pi := range uniquePages {
-		localIndexByOrig[pi] = i
-	}
-	var ofdBuf bytes.Buffer
-	convOpts := ConvertOptions{
-		Runtime:         effRuntime,
-		InputFormat:     format,
-		OutputFormat:    FormatOFD,
-		DocumentIndex:   docIdx,
-		ExtractDocument: true,
-		Pages:           uniquePages,
-		Credentials:     cred,
-		PasswordUTF8:    pwdUTF8,
-		Compatibility:   effCompat,
-		OOXImport:       ooxImport,
-		Backends:        backends,
-		ReaderOptions:   readerOpts,
-		RendererOptions: rendererOpts,
-	}
-	if _, err := Convert(ctx, input, &ofdBuf, convOpts); err != nil {
-		return err
-	}
-	in, err := toolBytesInput(ofdBuf.Bytes())
+	rd, remap, cleanup, err := openToolOFDReader(ctx, input, format, docIdx, cred, pwdUTF8, effCompat, effRuntime, readerOpts, ooxImport, backends, rendererOpts, uniquePages, false, false, true)
 	if err != nil {
 		return err
 	}
-	defer in.Close()
-	rd, err := NewReaderContext(ctx, in, WithRuntime(effRuntime), WithCompatibility(effCompat))
-	if err != nil {
-		return err
-	}
-	defer rd.Close()
-	renOpts := make([]RendererOption, 0, len(rendererOpts)+2)
-	renOpts = append(renOpts, rendererOpts...)
-	if backends != nil {
-		renOpts = append(renOpts, WithRenderBackends(*backends))
-	}
-	renOpts = append(renOpts, WithDPI(dpi))
-	ren := NewRenderer(rd, renOpts...)
-	defer ren.Close()
-	for pos, pi := range indices {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		img, rErr := ren.RenderPageToImageContext(ctx, localIndexByOrig[pi])
-		if rErr != nil {
-			return rErr
-		}
-		if err := onPage(pos, pi, img); err != nil {
-			return err
+	defer cleanup()
+	mappedIndices := make([]int, len(indices))
+	for i, pi := range indices {
+		if remap != nil {
+			mappedIndices[i] = remap[pi]
+		} else {
+			mappedIndices[i] = pi
 		}
 	}
-	return ctx.Err()
+	return renderOFDReaderPagesOrdered(ctx, rd, mappedIndices, dpi, backends, rendererOpts, func(pos, _ int, img image.Image) error {
+		return onPage(pos, indices[pos], img)
+	})
 }
 
 // renderToolDocumentPageImage 将文档源指定页按目标DPI渲染为像素图像，支持OFD/PDF/XPS/Office全格式
@@ -2944,11 +4074,20 @@ func Merge(ctx context.Context, items []MergeItem, output io.Writer, options Mer
 			src.close()
 		}
 	}()
+	var neededByItem [][]int
+	if len(options.PagePlan) > 0 {
+		neededByItem = collectMergePagePlanNeeded(options.PagePlan, len(items))
+	}
 	for i, item := range items {
 		if err := ctx.Err(); err != nil {
 			return MergeReport{}, err
 		}
-		src, err := prepareMergeSource(ctx, item, options)
+		var needed []int
+		useNeeded := len(options.PagePlan) > 0
+		if useNeeded {
+			needed = neededByItem[i]
+		}
+		src, err := prepareMergeSource(ctx, item, options, needed, useNeeded)
 		if err != nil {
 			return MergeReport{}, fmt.Errorf("merge item %d: %w", i+1, err)
 		}
@@ -3039,10 +4178,13 @@ func newMergeToolEditor(options MergeOptions) *Editor {
 	return ed
 }
 
-// buildMergeDocEditor 按逐页计划构造单文档编辑器，支持标题与目录重映射
+// buildMergeDocEditor 按逐页计划构造单文档编辑器，对同源连续页合批导入并支持标题与目录重映射
 // 入参: ctx 取消上下文, sources 来源列表, plan 逐页计划, sourceFirstPage 来源首输出页映射, sourcePageMap 来源页码映射, docTitle 可选文档标题, options 合并选项, onPageStep 逐页进度回调
 // 返回: *Editor 构建完成的编辑器, error 构建或取消错误
 func buildMergeDocEditor(ctx context.Context, sources []*preparedMergeSource, plan []MergePageSpec, sourceFirstPage map[int]int, sourcePageMap map[int]map[int]int, docTitle string, options MergeOptions, onPageStep func(int) error) (*Editor, error) {
+	if err := validateToolPaperOptions(options.Paper); err != nil {
+		return nil, err
+	}
 	ed := newMergeToolEditor(options)
 	ok := false
 	defer func() {
@@ -3051,10 +4193,11 @@ func buildMergeDocEditor(ctx context.Context, sources []*preparedMergeSource, pl
 		}
 	}()
 	lastW, lastH := 210.0, 297.0
-	for stepIdx, spec := range plan {
+	for stepIdx := 0; stepIdx < len(plan); {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		spec := plan[stepIdx]
 		if spec.Blank {
 			bw, bh := spec.WidthMM, spec.HeightMM
 			if bw <= 0 || bh <= 0 {
@@ -3065,8 +4208,9 @@ func buildMergeDocEditor(ctx context.Context, sources []*preparedMergeSource, pl
 				return nil, err
 			}
 			lastW, lastH = bw, bh
+			stepIdx++
 			if onPageStep != nil {
-				if err := onPageStep(stepIdx + 1); err != nil {
+				if err := onPageStep(stepIdx); err != nil {
 					return nil, err
 				}
 			}
@@ -3082,15 +4226,31 @@ func buildMergeDocEditor(ctx context.Context, sources []*preparedMergeSource, pl
 				return nil, err
 			}
 			lastW, lastH = pw, ph
-		} else {
-			pw, ph, err := appendMergeDocumentPage(ctx, ed, src, spec.PageIndex, spec.Rotate, options.Paper, options.Runtime, options.Compatibility)
-			if err != nil {
-				return nil, err
+			stepIdx++
+			if onPageStep != nil {
+				if err := onPageStep(stepIdx); err != nil {
+					return nil, err
+				}
 			}
-			lastW, lastH = pw, ph
+			continue
 		}
+		batchSeen := map[int]struct{}{spec.PageIndex: {}}
+		batchEnd := stepIdx + 1
+		for batchEnd < len(plan) && !plan[batchEnd].Blank && plan[batchEnd].ItemIndex == spec.ItemIndex {
+			if _, dup := batchSeen[plan[batchEnd].PageIndex]; dup {
+				break
+			}
+			batchSeen[plan[batchEnd].PageIndex] = struct{}{}
+			batchEnd++
+		}
+		pw, ph, err := appendMergeDocumentPagesBatch(ctx, ed, src, plan[stepIdx:batchEnd], options.Paper, options.Runtime, options.Compatibility)
+		if err != nil {
+			return nil, err
+		}
+		lastW, lastH = pw, ph
+		stepIdx = batchEnd
 		if onPageStep != nil {
-			if err := onPageStep(stepIdx + 1); err != nil {
+			if err := onPageStep(stepIdx); err != nil {
 				return nil, err
 			}
 		}
@@ -3165,11 +4325,12 @@ func mergeMultiDocOFD(ctx context.Context, items []MergeItem, output io.Writer, 
 				src.close()
 			}
 		}()
+		neededByItem := collectMergePagePlanNeeded(options.PagePlan, len(items))
 		for i, item := range items {
 			if err := ctx.Err(); err != nil {
 				return MergeReport{}, err
 			}
-			src, err := prepareMergeSource(ctx, item, options)
+			src, err := prepareMergeSource(ctx, item, options, neededByItem[i], true)
 			if err != nil {
 				return MergeReport{}, fmt.Errorf("merge item %d: %w", i+1, err)
 			}
@@ -3317,7 +4478,7 @@ func mergeMultiDocOFD(ctx context.Context, items []MergeItem, output io.Writer, 
 				}
 				continue
 			}
-			src, err := prepareMergeSource(ctx, item, options)
+			src, err := prepareMergeSource(ctx, item, options, nil, false)
 			if err != nil {
 				return MergeReport{}, fmt.Errorf("merge item %d: %w", i+1, err)
 			}
@@ -3420,10 +4581,61 @@ func mergeMultiDocOFD(ctx context.Context, items []MergeItem, output io.Writer, 
 	}, nil
 }
 
-// prepareMergeSource 探测并载入单个合并输入来源（图像帧切片或独立OFD中间字节快照）
-// 入参: ctx 取消上下文, item 合并输入项, options 全局合并选项
+// collectMergePagePlanNeeded 预先按源项汇总显式PagePlan实际引用的去重升序零基页码列表
+// 入参: plan 逐页计划, itemCount 来源项数量
+// 返回: [][]int 每个来源项对应的去重升序页码切片
+func collectMergePagePlanNeeded(plan []MergePageSpec, itemCount int) [][]int {
+	sets := make([]map[int]struct{}, itemCount)
+	for _, sp := range plan {
+		if sp.Blank || sp.ItemIndex < 0 || sp.ItemIndex >= itemCount || sp.PageIndex < 0 {
+			continue
+		}
+		if sets[sp.ItemIndex] == nil {
+			sets[sp.ItemIndex] = make(map[int]struct{})
+		}
+		sets[sp.ItemIndex][sp.PageIndex] = struct{}{}
+	}
+	out := make([][]int, itemCount)
+	for i, s := range sets {
+		if len(s) == 0 {
+			continue
+		}
+		arr := make([]int, 0, len(s))
+		for p := range s {
+			arr = append(arr, p)
+		}
+		slices.Sort(arr)
+		out[i] = arr
+	}
+	return out
+}
+
+// dedupSortedPages 去重并升序排列零基页码切片，保留有效非负页码
+// 入参: pages 原始零基页码列表
+// 返回: []int 去重升序页码列表
+func dedupSortedPages(pages []int) []int {
+	if len(pages) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(pages))
+	out := make([]int, 0, len(pages))
+	for _, p := range pages {
+		if p < 0 {
+			continue
+		}
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// prepareMergeSource 探测并载入单个合并输入来源，OFD直连只读Reader消除整包重压，非OFD按需仅转选页并用zip.Store中转
+// 入参: ctx 取消上下文, item 合并输入项, options 全局合并选项, neededPages 显式计划涉及的去重升序页码, useNeeded 是否由显式PagePlan限定选页
 // 返回: *preparedMergeSource 已就绪来源, error 载入或取消错误
-func prepareMergeSource(ctx context.Context, item MergeItem, options MergeOptions) (*preparedMergeSource, error) {
+func prepareMergeSource(ctx context.Context, item MergeItem, options MergeOptions, neededPages []int, useNeeded bool) (*preparedMergeSource, error) {
 	readerOpts := buildToolReaderOptions(options.Compatibility, options.Runtime, item.Credentials, options.ReaderOptions)
 	format, err := detectToolFormatContext(ctx, item.Input, item.InputFormat, readerOpts...)
 	if err != nil {
@@ -3452,7 +4664,48 @@ func prepareMergeSource(ctx context.Context, item MergeItem, options MergeOption
 		return src, nil
 	}
 	allowDecrypted := options.AllowDecrypted || len(options.OutputPassword) > 0
-	if !allowDecrypted && format != FormatOFD {
+	wantKeepOutline := MergeOutlineMode(strings.ToLower(strings.TrimSpace(string(options.OutlineMode)))) == MergeOutlineKeep
+	if format == FormatOFD {
+		if item.DocumentIndex < 0 {
+			return nil, fmt.Errorf("document index %d out of range", item.DocumentIndex)
+		}
+		opts := slices.Clone(readerOpts)
+		if item.DocumentIndex > 0 {
+			opts = append(opts, WithDocumentIndex(item.DocumentIndex))
+		}
+		rd, err := NewReaderContext(ctx, item.Input, opts...)
+		if err != nil {
+			return nil, err
+		}
+		if rd.encryption != nil && !allowDecrypted {
+			_ = rd.Close()
+			return nil, ErrEncryptionPolicyRequired
+		}
+		doc, err := rd.docStructureContext(ctx)
+		if err != nil {
+			_ = rd.Close()
+			return nil, err
+		}
+		src.pageCount = len(doc.Pages.Page)
+		if wantKeepOutline {
+			outlines, oErr := rd.OutlinesContext(ctx)
+			if oErr != nil {
+				if ctx.Err() != nil {
+					_ = rd.Close()
+					return nil, ctx.Err()
+				}
+			} else if len(outlines) > 0 {
+				pageIndexByID := make(map[string]int, len(doc.Pages.Page))
+				for i, p := range doc.Pages.Page {
+					pageIndexByID[editorResourceID(p.ID)] = i + 1
+				}
+				src.outlines = convertOFDOutlinesToTool(outlines, 1, pageIndexByID)
+			}
+		}
+		src.ofdReader = rd
+		return src, nil
+	}
+	if !allowDecrypted {
 		effRuntime, _, password, decrypter, cleanupCred, credErr := resolveToolExecutionOptions(options.Runtime, options.Compatibility, item.Credentials, options.ReaderOptions)
 		if credErr != nil {
 			return nil, credErr
@@ -3476,7 +4729,12 @@ func prepareMergeSource(ctx context.Context, item MergeItem, options MergeOption
 			}
 		}
 	}
-	if MergeOutlineMode(strings.ToLower(strings.TrimSpace(string(options.OutlineMode)))) == MergeOutlineKeep {
+	trimmedRange := strings.TrimSpace(item.PageRange)
+	hasItemSelect := !useNeeded && (item.Pages != nil || (trimmedRange != "" && trimmedRange != "全部"))
+	var probedTotal int
+	var selectedUnique []int
+	skipConvert := false
+	if wantKeepOutline || useNeeded || hasItemSelect {
 		probeInfo, pErr := ProbeSource(ctx, item.Input, ProbeOptions{
 			InputFormat:   format,
 			Credentials:   item.Credentials,
@@ -3487,68 +4745,60 @@ func prepareMergeSource(ctx context.Context, item MergeItem, options MergeOption
 			ReaderOptions: options.ReaderOptions,
 			OOXImport:     options.OOXImport,
 		})
-		if pErr != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if pErr == nil {
-			src.outlines = probeInfo.Outlines
+		if pErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		} else {
+			probedTotal = probeInfo.Pages
+			if wantKeepOutline {
+				src.outlines = probeInfo.Outlines
+			}
+			if useNeeded {
+				validNeeded := make([]int, 0, len(neededPages))
+				for _, p := range neededPages {
+					if p >= 0 && p < probedTotal {
+						validNeeded = append(validNeeded, p)
+					}
+				}
+				if len(validNeeded) == 0 {
+					src.pageCount = probedTotal
+					skipConvert = true
+				} else if len(validNeeded) < probedTotal {
+					selectedUnique = validNeeded
+				}
+			} else if hasItemSelect {
+				if indices, idxErr := resolveItemPageIndices(item.Pages, item.PageRange, probedTotal); idxErr == nil {
+					uniq := dedupSortedPages(indices)
+					if len(uniq) == 0 {
+						src.pageCount = probedTotal
+						skipConvert = true
+					} else if len(uniq) < probedTotal {
+						selectedUnique = uniq
+					}
+				}
+			}
 		}
 	}
-	if format == FormatOFD {
-		if item.DocumentIndex < 0 {
-			return nil, fmt.Errorf("document index %d out of range", item.DocumentIndex)
-		}
-		opts := slices.Clone(readerOpts)
-		if item.DocumentIndex > 0 {
-			opts = append(opts, WithDocumentIndex(item.DocumentIndex))
-		}
-		rd, err := NewReaderContext(ctx, item.Input, opts...)
-		if err != nil {
-			return nil, err
-		}
-		defer rd.Close()
-		if rd.encryption != nil && !allowDecrypted {
-			return nil, ErrEncryptionPolicyRequired
-		}
-		ed, err := rd.EditorContext(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer ed.Close()
-		var buf bytes.Buffer
-		if _, err := ed.WriteToWithOptions(ctx, &buf, WriteOptions{Format: FormatOFD, AllowDecrypted: allowDecrypted}); err != nil {
-			return nil, err
-		}
-		src.ofdBytes = buf.Bytes()
-		src.pageCount = ed.PageCount()
+	if skipConvert {
 		return src, nil
 	}
-	ed := newMergeToolEditor(options)
+	ed, remap, err := convertToolExternalToEditor(ctx, item.Input, format, item.DocumentIndex, item.Credentials, item.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.OOXImport, options.Backends, options.RendererOptions, selectedUnique, options.Strict, options.SkipHiddenSlides)
+	if err != nil {
+		return nil, err
+	}
 	defer ed.Close()
-	extOpts := ExternalImportOptions{
-		InputFormat:      format,
-		DocumentIndex:    item.DocumentIndex,
-		Strict:           options.Strict,
-		SkipHiddenSlides: options.SkipHiddenSlides,
-		Credentials:      item.Credentials,
-		PasswordUTF8:     item.PasswordUTF8,
-		Compatibility:    options.Compatibility,
-		OOXImport:        options.OOXImport,
-		Runtime:          options.Runtime,
-		Backends:         options.Backends,
-		ReaderOptions:    options.ReaderOptions,
-		RendererOptions:  options.RendererOptions,
-		PageOptions:      PageImportOptions{AllowDecrypted: allowDecrypted},
-	}
-	if _, err := ed.ImportPagesFromInput(ctx, item.Input, nil, 0, extOpts); err != nil {
+	ofdData, err := writeEditorStoreOFD(ctx, ed, allowDecrypted)
+	if err != nil {
 		return nil, err
 	}
-	var ofdBuf bytes.Buffer
-	if _, err := ed.WriteToWithOptions(ctx, &ofdBuf, WriteOptions{Format: FormatOFD, AllowDecrypted: allowDecrypted}); err != nil {
-		return nil, err
+	src.ofdBytes = ofdData
+	src.pageRemap = remap
+	if probedTotal > 0 && remap != nil {
+		src.pageCount = probedTotal
+	} else {
+		src.pageCount = ed.PageCount()
 	}
-	src.ofdBytes = ofdBuf.Bytes()
-	src.pageCount = ed.PageCount()
 	return src, nil
 }
 
@@ -3739,55 +4989,80 @@ func appendMergeImagePage(ctx context.Context, ed *Editor, frame decodedToolImag
 	return pw, ph, err
 }
 
-// appendMergeDocumentPage 从已就绪的OFD中间来源复用阅读器导入单页到目标编辑器，并应用旋转、纸张归一化与页边距缩放
-// 入参: ctx 取消上下文, ed 目标编辑器, src 已就绪OFD来源, pageIdx 零基源页码, rotate 旋转角度, paper 纸张选项, runtime 运行时, compat 兼容配置
-// 返回: float64 写入页宽(mm), float64 写入页高(mm), error 导入或变换错误
-func appendMergeDocumentPage(ctx context.Context, ed *Editor, src *preparedMergeSource, pageIdx, rotate int, paper PaperOptions, runtime *Runtime, compat CompatibilityOptions) (float64, float64, error) {
-	if err := validateToolPaperOptions(paper); err != nil {
-		return 0, 0, err
+// appendMergeDocumentPagesBatch 将同源连续页合批导入目标编辑器，并批量应用旋转与固定纸张归一化
+// 入参: ctx 取消上下文, ed 目标编辑器, src 已就绪OFD来源, specs 同源连续页计划切片, paper 纸张选项, runtime 运行时, compat 兼容配置
+// 返回: float64 末页宽(mm), float64 末页高(mm), error 导入或变换错误
+func appendMergeDocumentPagesBatch(ctx context.Context, ed *Editor, src *preparedMergeSource, specs []MergePageSpec, paper PaperOptions, runtime *Runtime, compat CompatibilityOptions) (float64, float64, error) {
+	if len(specs) == 0 {
+		return 210, 297, nil
 	}
 	rd, err := src.ensureOFDReader(ctx, runtime, compat)
 	if err != nil {
 		return 0, 0, err
 	}
-	targetIdx := ed.PageCount()
-	if _, err := ed.ImportPagesContext(ctx, rd, []int{pageIdx}, targetIdx, PageImportOptions{AllowDecrypted: true}); err != nil {
+	srcPages := make([]int, len(specs))
+	for i, sp := range specs {
+		srcPages[i] = src.mapPageIndex(sp.PageIndex)
+	}
+	startIdx := ed.PageCount()
+	if _, err := ed.ImportPagesContext(ctx, rd, srcPages, startIdx, PageImportOptions{AllowDecrypted: true}); err != nil {
 		return 0, 0, err
 	}
-	deg := normalizeRotationDegrees(rotate)
-	if deg != 0 {
-		if err := ed.RotatePagesContext(ctx, []int{targetIdx}, deg); err != nil {
-			return 0, 0, err
+	rotGroups := make(map[int][]int)
+	for i, sp := range specs {
+		if deg := normalizeRotationDegrees(sp.Rotate); deg != 0 {
+			rotGroups[deg] = append(rotGroups[deg], startIdx+i)
 		}
 	}
-	origBox := editorPageBoxRect(ed, targetIdx)
-	origW, origH := origBox.W, origBox.H
-	pw, ph := origW, origH
-	if targetW, targetH, fixed := resolveToolPaperMM(paper, origW, origH); fixed {
-		if math.Abs(targetW-origW) > 0.2 || math.Abs(targetH-origH) > 0.2 || math.Abs(origBox.X) > 1e-4 || math.Abs(origBox.Y) > 1e-4 {
-			if err := ed.ResizePagesContext(ctx, []int{targetIdx}, targetW, targetH); err != nil {
+	for _, deg := range []int{90, 180, 270} {
+		if targets := rotGroups[deg]; len(targets) > 0 {
+			if err := ed.RotatePagesContext(ctx, targets, deg); err != nil {
 				return 0, 0, err
 			}
 		}
-		newBox := editorPageBoxRect(ed, targetIdx)
-		pw, ph = newBox.W, newBox.H
-		margin := max(0, paper.Margin)
-		availW := max(1.0, pw-2*margin)
-		availH := max(1.0, ph-2*margin)
-		scale := min(availW/max(origW, 1), availH/max(origH, 1))
-		tx := newBox.X + (pw-origW*scale)/2 - origBox.X*scale
-		ty := newBox.Y + (ph-origH*scale)/2 - origBox.Y*scale
-		if math.Abs(scale-1) > 1e-4 || math.Abs(tx) > 1e-4 || math.Abs(ty) > 1e-4 {
-			mat := Matrix{a: scale, d: scale, e: tx, f: ty}
-			destTargets := make(map[string]Matrix)
-			if err := ed.transformPageContentExcluding(targetIdx, mat, nil, make(map[pageTemplateTransformKey]string), destTargets, false); err != nil {
-				return 0, 0, err
-			}
-			if len(destTargets) > 0 {
-				if err := ed.transformPageDestinationsBatch(destTargets); err != nil {
+	}
+	preset := PaperPreset(strings.ToLower(strings.TrimSpace(string(paper.Preset))))
+	needPaper := preset != "" && preset != PaperKeep && preset != PaperImage
+	if !needPaper {
+		lastBox := editorPageBoxRect(ed, startIdx+len(specs)-1)
+		return lastBox.W, lastBox.H, nil
+	}
+	destTargets := make(map[string]Matrix)
+	templateMap := make(map[pageTemplateTransformKey]string)
+	pw, ph := 210.0, 297.0
+	for i := range specs {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
+		}
+		targetIdx := startIdx + i
+		origBox := editorPageBoxRect(ed, targetIdx)
+		origW, origH := origBox.W, origBox.H
+		pw, ph = origW, origH
+		if targetW, targetH, fixed := resolveToolPaperMM(paper, origW, origH); fixed {
+			if math.Abs(targetW-origW) > 0.2 || math.Abs(targetH-origH) > 0.2 || math.Abs(origBox.X) > 1e-4 || math.Abs(origBox.Y) > 1e-4 {
+				if err := ed.ResizePagesContext(ctx, []int{targetIdx}, targetW, targetH); err != nil {
 					return 0, 0, err
 				}
 			}
+			newBox := editorPageBoxRect(ed, targetIdx)
+			pw, ph = newBox.W, newBox.H
+			margin := max(0, paper.Margin)
+			availW := max(1.0, pw-2*margin)
+			availH := max(1.0, ph-2*margin)
+			scale := min(availW/max(origW, 1), availH/max(origH, 1))
+			tx := newBox.X + (pw-origW*scale)/2 - origBox.X*scale
+			ty := newBox.Y + (ph-origH*scale)/2 - origBox.Y*scale
+			if math.Abs(scale-1) > 1e-4 || math.Abs(tx) > 1e-4 || math.Abs(ty) > 1e-4 {
+				mat := Matrix{a: scale, d: scale, e: tx, f: ty}
+				if err := ed.transformPageContentExcluding(targetIdx, mat, nil, templateMap, destTargets, false); err != nil {
+					return 0, 0, err
+				}
+			}
+		}
+	}
+	if len(destTargets) > 0 {
+		if err := ed.transformPageDestinationsBatch(destTargets); err != nil {
+			return 0, 0, err
 		}
 	}
 	return pw, ph, nil
@@ -4041,11 +5316,11 @@ func mergeToMultiPageImage(ctx context.Context, outFmt string, sources []*prepar
 		if err := applyMergeContinuousPageNumbers(ctx, ed, 1, 0); err != nil {
 			return MergeReport{}, err
 		}
-		var ofdBuf bytes.Buffer
-		if _, err := ed.WriteToWithOptions(ctx, &ofdBuf, WriteOptions{Format: FormatOFD, AllowDecrypted: true}); err != nil {
+		ofdData, err := writeEditorStoreOFD(ctx, ed, true)
+		if err != nil {
 			return MergeReport{}, err
 		}
-		in, err := toolBytesInput(ofdBuf.Bytes())
+		in, err := toolBytesInput(ofdData)
 		if err != nil {
 			return MergeReport{}, err
 		}
@@ -4055,26 +5330,15 @@ func mergeToMultiPageImage(ctx context.Context, outFmt string, sources []*prepar
 			return MergeReport{}, err
 		}
 		defer rd.Close()
-		renOpts := make([]RendererOption, 0, len(options.RendererOptions)+2)
-		renOpts = append(renOpts, options.RendererOptions...)
-		if options.Backends != nil {
-			renOpts = append(renOpts, WithRenderBackends(*options.Backends))
+		pageIndices := make([]int, ed.PageCount())
+		for i := range pageIndices {
+			pageIndices[i] = i
 		}
-		renOpts = append(renOpts, WithDPI(dpi))
-		ren := NewRenderer(rd, renOpts...)
-		defer ren.Close()
-		for i := range ed.PageCount() {
-			if err := ctx.Err(); err != nil {
-				return MergeReport{}, err
-			}
-			img, rErr := ren.RenderPageToImageContext(ctx, i)
-			if rErr != nil {
-				return MergeReport{}, rErr
-			}
+		if err := renderOFDReaderPagesOrdered(ctx, rd, pageIndices, dpi, options.Backends, options.RendererOptions, func(pos, _ int, img image.Image) error {
 			pages = append(pages, img)
-			if err := emitProgress("pages", i+1, len(plan)); err != nil {
-				return MergeReport{}, err
-			}
+			return emitProgress("pages", pos+1, len(plan))
+		}); err != nil {
+			return MergeReport{}, err
 		}
 	} else {
 		lastW, lastH := 210.0, 297.0
@@ -4115,7 +5379,7 @@ func mergeToMultiPageImage(ctx context.Context, outFmt string, sources []*prepar
 					if rErr != nil {
 						return MergeReport{}, rErr
 					}
-					rendered, rErr := ren.RenderPageToImageContext(ctx, sp.PageIndex)
+					rendered, rErr := ren.RenderPageToImageContext(ctx, src.mapPageIndex(sp.PageIndex))
 					if rErr != nil {
 						return MergeReport{}, rErr
 					}
@@ -4141,11 +5405,9 @@ func mergeToMultiPageImage(ctx context.Context, outFmt string, sources []*prepar
 						return MergeReport{}, sErr
 					}
 					canvas := image.NewRGBA(image.Rect(0, 0, wPx, hPx))
-					for p := 0; p < len(canvas.Pix); p++ {
-						canvas.Pix[p] = 255
-					}
+					fillRGBAColor(canvas, color.RGBA{R: 255, G: 255, B: 255, A: 255})
 					ox, oy := (wPx-dstW)/2, (hPx-dstH)/2
-					draw.Draw(canvas, image.Rect(ox, oy, ox+dstW, oy+dstH), scaledImg, scaledImg.Bounds().Min, draw.Over)
+					blitToRGBAOver(canvas, image.Rect(ox, oy, ox+dstW, oy+dstH), scaledImg, scaledImg.Bounds().Min)
 					img = canvas
 					lastW, lastH = pw, ph
 				}
@@ -4710,7 +5972,7 @@ func Split(ctx context.Context, input *Input, output io.Writer, options SplitOpt
 		cw := &convertWriter{ctx: ctx, writer: output, count: &zipCount}
 		zw = zip.NewWriter(cw)
 		emitPart = func(part SplitPartInfo, export func(io.Writer) error) error {
-			entry, zErr := zw.Create(part.Name + "." + part.Extension)
+			entry, zErr := createToolZipEntry(zw, part.Name+"."+part.Extension)
 			if zErr != nil {
 				return zErr
 			}
@@ -4941,25 +6203,11 @@ func executeSplitPlans(ctx context.Context, input *Input, info SourceInfo, outFm
 	if info.Format == FormatPDF && outFmt == FormatPDF && isToolCompressionUnchanged(options.Compression) && (!info.Encrypted || len(options.OutputPassword) > 0) {
 		return executeSplitPDFDirect(ctx, input, plans, options, password, emitPart, emitProgress, report)
 	}
-	ed, cleanup, err := openToolDocumentAsEditor(ctx, input, info.Format, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.OOXImport, options.Backends, options.RendererOptions)
+	baseRd, _, cleanup, err := openToolOFDReader(ctx, input, info.Format, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.OOXImport, options.Backends, options.RendererOptions, nil, false, false, true)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	var ofdBuf bytes.Buffer
-	if _, err := ed.WriteToWithOptions(ctx, &ofdBuf, WriteOptions{Format: FormatOFD, AllowDecrypted: true}); err != nil {
-		return err
-	}
-	baseIn, err := toolBytesInput(ofdBuf.Bytes())
-	if err != nil {
-		return err
-	}
-	defer baseIn.Close()
-	baseRd, err := NewReaderContext(ctx, baseIn, WithRuntime(options.Runtime), WithCompatibility(options.Compatibility))
-	if err != nil {
-		return err
-	}
-	defer baseRd.Close()
 	usedNames := make(map[string]bool, len(plans))
 	for i, pl := range plans {
 		if err := emitProgress("pages", i, len(plans)); err != nil {
@@ -5229,6 +6477,75 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 		if err != nil {
 			return err
 		}
+		if isToolImageFormat(outFmt) {
+			totalTiles := 0
+			pageGrids := make([][2]int, len(frames))
+			for p := range frames {
+				cols, rows := resolveSplitTileGridForPage(info, p, options)
+				pageGrids[p] = [2]int{cols, rows}
+				totalTiles += cols * rows
+			}
+			tileIdx := 0
+			for p, frame := range frames {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				cols, rows := pageGrids[p][0], pageGrids[p][1]
+				b := frame.image.Bounds()
+				w, h := b.Dx(), b.Dy()
+				tileDPI := options.DPI
+				if tileDPI <= 0 && frame.xdpi > 0 && finite(frame.xdpi) {
+					tileDPI = frame.xdpi
+				}
+				encOpts := resolveToolImageEncodeOptions(outFmt, options.Compression, options.Quality, "", tileDPI)
+				for r := range rows {
+					y0 := b.Min.Y + r*h/rows
+					y1 := b.Min.Y + (r+1)*h/rows
+					for c := range cols {
+						if err := emitProgress("pages", tileIdx, totalTiles); err != nil {
+							return err
+						}
+						x0 := b.Min.X + c*w/cols
+						x1 := b.Min.X + (c+1)*w/cols
+						sub := subImageZeroOrigin(frame.image, image.Rect(x0, y0, x1, y1))
+						partName := formatSplitPartName(pattern, stem, tileIdx+1, fmt.Sprintf("%02d", tileIdx+1), fmt.Sprintf("切块%02d", tileIdx+1))
+						partTitle := fmt.Sprintf("切块%02d", tileIdx+1)
+						rangeText := fmt.Sprintf("%d", tileIdx+1)
+						if tileIdx < len(plans) {
+							partName = plans[tileIdx].Name
+							partTitle = plans[tileIdx].Title
+							rangeText = plans[tileIdx].RangeText
+						}
+						partInfo := SplitPartInfo{
+							Index:     tileIdx,
+							Name:      dedupToolFileName(usedNames, partName),
+							Title:     partTitle,
+							Extension: ext,
+							MIME:      mime,
+							Pages:     []int{p},
+							RangeText: rangeText,
+						}
+						var written int64
+						if err := emitPart(partInfo, func(w io.Writer) error {
+							var count int64
+							cw := &convertWriter{ctx: ctx, writer: w, count: &count}
+							if eErr := encodeToolImageContext(ctx, cw, sub, encOpts); eErr != nil {
+								return eErr
+							}
+							written = count
+							return nil
+						}); err != nil {
+							return err
+						}
+						partInfo.Bytes = written
+						report.Parts = append(report.Parts, partInfo)
+						report.TotalBytes += written
+						tileIdx++
+					}
+				}
+			}
+			return emitProgress("pages", totalTiles, totalTiles)
+		}
 		type splitTileFrame struct {
 			img     image.Image
 			xdpi    float64
@@ -5252,131 +6569,150 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 					}
 					x0 := b.Min.X + c*w/cols
 					x1 := b.Min.X + (c+1)*w/cols
-					sub := image.NewNRGBA(image.Rect(0, 0, max(1, x1-x0), max(1, y1-y0)))
-					draw.Draw(sub, sub.Bounds(), frame.image, image.Pt(x0, y0), draw.Src)
+					sub := subImageZeroOrigin(frame.image, image.Rect(x0, y0, x1, y1))
 					tiles = append(tiles, splitTileFrame{img: sub, xdpi: frame.xdpi, ydpi: frame.ydpi, pageIdx: p})
 				}
 			}
 		}
-		if !isToolImageFormat(outFmt) {
-			rangeText := "1"
-			if len(tiles) > 1 {
-				rangeText = fmt.Sprintf("1-%d", len(tiles))
-			}
-			partName := formatSplitPartName(pattern, stem, 1, rangeText, "切页")
-			partPages := make([]int, len(frames))
-			for p := range frames {
-				partPages[p] = p
-			}
-			if len(plans) == 1 {
-				partName = plans[0].Name
-				partPages = slices.Clone(plans[0].Pages)
-				rangeText = plans[0].RangeText
-			}
-			partInfo := SplitPartInfo{Index: 0, Name: dedupToolFileName(usedNames, partName), Title: "切页", Extension: ext, MIME: mime, Pages: partPages, RangeText: rangeText}
-			var written int64
-			err := emitPart(partInfo, func(w io.Writer) error {
-				ed := NewEditor()
-				defer ed.Close()
-				if options.Runtime != nil {
-					ed.SetRuntime(options.Runtime)
-				}
-				if options.Compatibility != (CompatibilityOptions{}) {
-					ed.SetCompatibility(options.Compatibility)
-				}
-				if options.Backends != nil {
-					ed.SetRenderBackends(*options.Backends)
-				}
-				applyToolEditorRendererOptions(ed, options.Runtime, options.RendererOptions)
-				for idx, tile := range tiles {
-					if err := emitProgress("pages", idx, len(tiles)); err != nil {
-						return err
-					}
-					tileDPI := max(96, options.DPI)
-					xdpi, ydpi := tile.xdpi, tile.ydpi
-					if xdpi <= 0 || ydpi <= 0 || !finite(xdpi) || !finite(ydpi) {
-						xdpi, ydpi = tileDPI, tileDPI
-					}
-					if _, _, aErr := appendMergeImagePage(ctx, ed, decodedToolImage{image: tile.img, format: FormatPNG, xdpi: xdpi, ydpi: ydpi}, 0, PaperOptions{Preset: PaperKeep}, tileDPI); aErr != nil {
-						return aErr
-					}
-				}
-				n, wErr := ed.WriteToWithOptions(ctx, w, WriteOptions{Format: outFmt, Compression: options.Compression, OutputPassword: options.OutputPassword, AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0})
-				written = n
-				return wErr
-			})
-			if err != nil {
-				return err
-			}
-			partInfo.Bytes = written
-			report.Parts = append(report.Parts, partInfo)
-			report.TotalBytes += written
-			return emitProgress("pages", len(tiles), len(tiles))
+		rangeText := "1"
+		if len(tiles) > 1 {
+			rangeText = fmt.Sprintf("1-%d", len(tiles))
 		}
-		for i, tile := range tiles {
-			if err := emitProgress("pages", i, len(tiles)); err != nil {
-				return err
-			}
-			partName := formatSplitPartName(pattern, stem, i+1, fmt.Sprintf("%02d", i+1), fmt.Sprintf("切块%02d", i+1))
-			partTitle := fmt.Sprintf("切块%02d", i+1)
-			rangeText := fmt.Sprintf("%d", i+1)
-			if i < len(plans) {
-				partName = plans[i].Name
-				partTitle = plans[i].Title
-				rangeText = plans[i].RangeText
-			}
-			partInfo := SplitPartInfo{
-				Index:     i,
-				Name:      dedupToolFileName(usedNames, partName),
-				Title:     partTitle,
-				Extension: ext,
-				MIME:      mime,
-				Pages:     []int{tile.pageIdx},
-				RangeText: rangeText,
-			}
-			var written int64
-			err := emitPart(partInfo, func(w io.Writer) error {
-				var count int64
-				cw := &convertWriter{ctx: ctx, writer: w, count: &count}
-				tileDPI := options.DPI
-				if tileDPI <= 0 && tile.xdpi > 0 && finite(tile.xdpi) {
-					tileDPI = tile.xdpi
-				}
-				encOpts := resolveToolImageEncodeOptions(outFmt, options.Compression, options.Quality, "", tileDPI)
-				if eErr := encodeToolImageContext(ctx, cw, tile.img, encOpts); eErr != nil {
-					return eErr
-				}
-				written = count
-				return nil
-			})
-			if err != nil {
-				return err
-			}
-			partInfo.Bytes = written
-			report.Parts = append(report.Parts, partInfo)
-			report.TotalBytes += written
+		partName := formatSplitPartName(pattern, stem, 1, rangeText, "切页")
+		partPages := make([]int, len(frames))
+		for p := range frames {
+			partPages[p] = p
 		}
+		if len(plans) == 1 {
+			partName = plans[0].Name
+			partPages = slices.Clone(plans[0].Pages)
+			rangeText = plans[0].RangeText
+		}
+		partInfo := SplitPartInfo{Index: 0, Name: dedupToolFileName(usedNames, partName), Title: "切页", Extension: ext, MIME: mime, Pages: partPages, RangeText: rangeText}
+		var written int64
+		err = emitPart(partInfo, func(w io.Writer) error {
+			ed := NewEditor()
+			defer ed.Close()
+			if options.Runtime != nil {
+				ed.SetRuntime(options.Runtime)
+			}
+			if options.Compatibility != (CompatibilityOptions{}) {
+				ed.SetCompatibility(options.Compatibility)
+			}
+			if options.Backends != nil {
+				ed.SetRenderBackends(*options.Backends)
+			}
+			applyToolEditorRendererOptions(ed, options.Runtime, options.RendererOptions)
+			for idx, tile := range tiles {
+				if err := emitProgress("pages", idx, len(tiles)); err != nil {
+					return err
+				}
+				tileDPI := max(96, options.DPI)
+				xdpi, ydpi := tile.xdpi, tile.ydpi
+				if xdpi <= 0 || ydpi <= 0 || !finite(xdpi) || !finite(ydpi) {
+					xdpi, ydpi = tileDPI, tileDPI
+				}
+				if _, _, aErr := appendMergeImagePage(ctx, ed, decodedToolImage{image: tile.img, format: FormatPNG, xdpi: xdpi, ydpi: ydpi}, 0, PaperOptions{Preset: PaperKeep}, tileDPI); aErr != nil {
+					return aErr
+				}
+			}
+			n, wErr := ed.WriteToWithOptions(ctx, w, WriteOptions{Format: outFmt, Compression: options.Compression, OutputPassword: options.OutputPassword, AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0})
+			written = n
+			return wErr
+		})
+		if err != nil {
+			return err
+		}
+		partInfo.Bytes = written
+		report.Parts = append(report.Parts, partInfo)
+		report.TotalBytes += written
 		return emitProgress("pages", len(tiles), len(tiles))
 	}
-	ed, cleanup, err := openToolDocumentAsEditor(ctx, input, info.Format, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.OOXImport, options.Backends, options.RendererOptions)
+	if isToolImageFormat(outFmt) {
+		srcPages := info.Pages
+		totalTiles := 0
+		pageGrids := make([][2]int, srcPages)
+		allPages := make([]int, srcPages)
+		for p := range srcPages {
+			cols, rows := resolveSplitTileGridForPage(info, p, options)
+			pageGrids[p] = [2]int{cols, rows}
+			allPages[p] = p
+			totalTiles += cols * rows
+		}
+		renderDPI := max(96, options.DPI)
+		encOpts := resolveToolImageEncodeOptions(outFmt, options.Compression, options.Quality, "", options.DPI)
+		tileIdx := 0
+		err := renderToolDocumentPagesContext(ctx, input, info.Format, allPages, renderDPI, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.Backends, options.ReaderOptions, options.RendererOptions, options.OOXImport, func(_, p int, pageImg image.Image) error {
+			cols, rows := pageGrids[p][0], pageGrids[p][1]
+			b := pageImg.Bounds()
+			w, h := b.Dx(), b.Dy()
+			for r := range rows {
+				y0 := b.Min.Y + r*h/rows
+				y1 := b.Min.Y + (r+1)*h/rows
+				for c := range cols {
+					if err := emitProgress("pages", tileIdx, totalTiles); err != nil {
+						return err
+					}
+					x0 := b.Min.X + c*w/cols
+					x1 := b.Min.X + (c+1)*w/cols
+					sub := subImageZeroOrigin(pageImg, image.Rect(x0, y0, x1, y1))
+					partName := formatSplitPartName(pattern, stem, tileIdx+1, strconv.Itoa(tileIdx+1), fmt.Sprintf("切块%02d", tileIdx+1))
+					partTitle := fmt.Sprintf("切块%02d", tileIdx+1)
+					rangeText := strconv.Itoa(tileIdx + 1)
+					if tileIdx < len(plans) {
+						partName = plans[tileIdx].Name
+						partTitle = plans[tileIdx].Title
+						rangeText = plans[tileIdx].RangeText
+					}
+					partInfo := SplitPartInfo{Index: tileIdx, Name: dedupToolFileName(usedNames, partName), Title: partTitle, Extension: ext, MIME: mime, Pages: []int{p}, RangeText: rangeText}
+					var written int64
+					if err := emitPart(partInfo, func(w io.Writer) error {
+						var count int64
+						cw := &convertWriter{ctx: ctx, writer: w, count: &count}
+						if eErr := encodeToolImageContext(ctx, cw, sub, encOpts); eErr != nil {
+							return eErr
+						}
+						written = count
+						return nil
+					}); err != nil {
+						return err
+					}
+					partInfo.Bytes = written
+					report.Parts = append(report.Parts, partInfo)
+					report.TotalBytes += written
+					tileIdx++
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		return emitProgress("pages", totalTiles, totalTiles)
+	}
+	baseRd, _, cleanup, err := openToolOFDReader(ctx, input, info.Format, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.OOXImport, options.Backends, options.RendererOptions, nil, false, false, true)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	var ofdBuf bytes.Buffer
-	if _, err := ed.WriteToWithOptions(ctx, &ofdBuf, WriteOptions{Format: FormatOFD, AllowDecrypted: true}); err != nil {
-		return err
-	}
-	baseIn, err := toolBytesInput(ofdBuf.Bytes())
+	doc, err := baseRd.docStructureContext(ctx)
 	if err != nil {
 		return err
 	}
-	defer baseIn.Close()
-	baseRd, err := NewReaderContext(ctx, baseIn, WithRuntime(options.Runtime), WithCompatibility(options.Compatibility))
-	if err != nil {
-		return err
+	srcPages := len(doc.Pages.Page)
+	pageBoxes := make([]Box, srcPages)
+	areas, areaErr := baseRd.PageAreasContext(ctx, doc.Pages.Page)
+	for p := range srcPages {
+		boxStr := doc.CommonData.PageArea.PhysicalBox
+		if areaErr == nil && p < len(areas) && areas[p].PhysicalBox != "" {
+			boxStr = areas[p].PhysicalBox
+		}
+		if parsed, pErr := ParseBox(boxStr); pErr == nil && parsed.W > 0 && parsed.H > 0 {
+			pageBoxes[p] = parsed
+		} else {
+			pageBoxes[p] = Box{W: 210, H: 297}
+		}
 	}
-	defer baseRd.Close()
 	outEd := NewEditor()
 	defer outEd.Close()
 	if options.Runtime != nil {
@@ -5392,7 +6728,6 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 	if docInfo, infoErr := baseRd.DocInfoContext(ctx); infoErr == nil && docInfo != nil {
 		outEd.SetInfo(*docInfo)
 	}
-	srcPages := ed.PageCount()
 	totalTiles := 0
 	pageGrids := make([][2]int, srcPages)
 	for p := range srcPages {
@@ -5400,10 +6735,9 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 		pageGrids[p] = [2]int{cols, rows}
 		totalTiles += cols * rows
 	}
-	tileSrcPages := make([]int, 0, totalTiles)
 	done := 0
 	for p := range srcPages {
-		pBox := editorPageBoxRect(ed, p)
+		pBox := pageBoxes[p]
 		cols, rows := pageGrids[p][0], pageGrids[p][1]
 		cw, ch := pBox.W/float64(cols), pBox.H/float64(rows)
 		for r := range rows {
@@ -5419,74 +6753,9 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 				if cErr := outEd.CropPagesContext(ctx, []int{newIdx}, cropBox); cErr != nil {
 					return cErr
 				}
-				tileSrcPages = append(tileSrcPages, p)
 				done++
 			}
 		}
-	}
-	if isToolImageFormat(outFmt) {
-		var tiledBuf bytes.Buffer
-		if _, err := outEd.WriteToWithOptions(ctx, &tiledBuf, WriteOptions{Format: FormatOFD, AllowDecrypted: true}); err != nil {
-			return err
-		}
-		in, inErr := toolBytesInput(tiledBuf.Bytes())
-		if inErr != nil {
-			return inErr
-		}
-		defer in.Close()
-		rd, err := NewReaderContext(ctx, in, WithRuntime(options.Runtime), WithCompatibility(options.Compatibility))
-		if err != nil {
-			return err
-		}
-		defer rd.Close()
-		renOpts := make([]RendererOption, 0, len(options.RendererOptions)+2)
-		renOpts = append(renOpts, options.RendererOptions...)
-		if options.Backends != nil {
-			renOpts = append(renOpts, WithRenderBackends(*options.Backends))
-		}
-		renOpts = append(renOpts, WithDPI(max(96, options.DPI)))
-		ren := NewRenderer(rd, renOpts...)
-		defer ren.Close()
-		for i := range outEd.PageCount() {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			img, rErr := ren.RenderPageToImageContext(ctx, i)
-			if rErr != nil {
-				return rErr
-			}
-			partName := formatSplitPartName(pattern, stem, i+1, strconv.Itoa(i+1), fmt.Sprintf("切块%02d", i+1))
-			partTitle := fmt.Sprintf("切块%02d", i+1)
-			rangeText := strconv.Itoa(i + 1)
-			var pagesRef []int
-			if i < len(tileSrcPages) {
-				pagesRef = []int{tileSrcPages[i]}
-			}
-			if i < len(plans) {
-				partName = plans[i].Name
-				partTitle = plans[i].Title
-				rangeText = plans[i].RangeText
-			}
-			partInfo := SplitPartInfo{Index: i, Name: dedupToolFileName(usedNames, partName), Title: partTitle, Extension: ext, MIME: mime, Pages: pagesRef, RangeText: rangeText}
-			var written int64
-			err := emitPart(partInfo, func(w io.Writer) error {
-				var count int64
-				cw := &convertWriter{ctx: ctx, writer: w, count: &count}
-				encOpts := resolveToolImageEncodeOptions(outFmt, options.Compression, options.Quality, "", options.DPI)
-				if eErr := encodeToolImageContext(ctx, cw, img, encOpts); eErr != nil {
-					return eErr
-				}
-				written = count
-				return nil
-			})
-			if err != nil {
-				return err
-			}
-			partInfo.Bytes = written
-			report.Parts = append(report.Parts, partInfo)
-			report.TotalBytes += written
-		}
-		return emitProgress("pages", totalTiles, totalTiles)
 	}
 	rangeText := "1"
 	if outEd.PageCount() > 1 {
@@ -5518,7 +6787,7 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 	return emitProgress("pages", totalTiles, totalTiles)
 }
 
-// executeSplitByMaxBytes 按单份体积上限自适应二分切分文档或多页图像，单页自身超标时不阻塞并写入诊断提示
+// executeSplitByMaxBytes 按单份体积上限采用倍增探测上界与限流早停二分切分文档或多页图像，单页自身超标时不阻塞并写入诊断提示
 // 入参: ctx 取消上下文, input 源输入, info 元信息, outFmt 目标格式, options 配置, password 汇总解密口令, emitPart 写出回调, emitProgress 进度回调, report 报告指针
 // 返回: error 执行错误
 func executeSplitByMaxBytes(ctx context.Context, input *Input, info SourceInfo, outFmt string, options SplitOptions, password []byte, emitPart func(SplitPartInfo, func(io.Writer) error) error, emitProgress func(string, int, int) error, report *SplitReport) error {
@@ -5563,29 +6832,16 @@ func executeSplitByMaxBytes(ctx context.Context, input *Input, info SourceInfo, 
 		defer rd.Close()
 		pdfRd = rd
 	} else {
-		ed, cleanup, err := openToolDocumentAsEditor(ctx, input, info.Format, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.OOXImport, options.Backends, options.RendererOptions)
+		rd, _, cleanup, err := openToolOFDReader(ctx, input, info.Format, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.OOXImport, options.Backends, options.RendererOptions, nil, false, false, true)
 		if err != nil {
 			return err
 		}
 		defer cleanup()
-		var buf bytes.Buffer
-		if _, err := ed.WriteToWithOptions(ctx, &buf, WriteOptions{Format: FormatOFD, AllowDecrypted: true}); err != nil {
-			return err
-		}
-		baseIn, inErr := toolBytesInput(buf.Bytes())
-		if inErr != nil {
-			return inErr
-		}
-		defer baseIn.Close()
-		rd, rErr := NewReaderContext(ctx, baseIn, WithRuntime(options.Runtime), WithCompatibility(options.Compatibility))
-		if rErr != nil {
-			return rErr
-		}
-		defer rd.Close()
 		baseRd = rd
 	}
-	renderSlice := func(pages []int) ([]byte, error) {
-		var buf bytes.Buffer
+	renderSlice := func(pages []int, maxBytes int64) ([]byte, bool, error) {
+		lw := &splitLimitWriter{limit: maxBytes}
+		var err error
 		if info.IsImage {
 			if isToolImageFormat(outFmt) {
 				if isMultiPageToolImageFormat(outFmt) && len(pages) > 1 {
@@ -5593,60 +6849,58 @@ func executeSplitByMaxBytes(ctx context.Context, input *Input, info SourceInfo, 
 					for i, pi := range pages {
 						imgs[i] = imageFrames[pi].image
 					}
-					if err := encodeToolMultiPageImageContext(ctx, &buf, imgs, encOpts); err != nil {
-						return nil, err
+					err = encodeToolMultiPageImageContext(ctx, lw, imgs, encOpts)
+				} else {
+					frame := imageFrames[pages[0]]
+					handled := false
+					if frame.singlePage {
+						_, handled, err = tryToolLosslessTranscode(ctx, lw, frame.rawData, frame.format, outFmt, encOpts)
 					}
-					return buf.Bytes(), nil
-				}
-				frame := imageFrames[pages[0]]
-				if frame.singlePage {
-					if _, handled, tErr := tryToolLosslessTranscode(ctx, &buf, frame.rawData, frame.format, outFmt, encOpts); tErr != nil {
-						return nil, tErr
-					} else if handled {
-						return buf.Bytes(), nil
+					if err == nil && !handled {
+						err = encodeToolImageContext(ctx, lw, frame.image, encOpts)
 					}
 				}
-				if err := encodeToolImageContext(ctx, &buf, frame.image, encOpts); err != nil {
-					return nil, err
+			} else {
+				ed := NewEditor()
+				defer ed.Close()
+				if options.Runtime != nil {
+					ed.SetRuntime(options.Runtime)
 				}
-				return buf.Bytes(), nil
-			}
-			ed := NewEditor()
-			defer ed.Close()
-			if options.Runtime != nil {
-				ed.SetRuntime(options.Runtime)
-			}
-			if options.Compatibility != (CompatibilityOptions{}) {
-				ed.SetCompatibility(options.Compatibility)
-			}
-			if options.Backends != nil {
-				ed.SetRenderBackends(*options.Backends)
-			}
-			applyToolEditorRendererOptions(ed, options.Runtime, options.RendererOptions)
-			for _, pi := range pages {
-				if _, _, aErr := appendMergeImagePage(ctx, ed, imageFrames[pi], 0, PaperOptions{Preset: PaperKeep}, options.DPI); aErr != nil {
-					return nil, aErr
+				if options.Compatibility != (CompatibilityOptions{}) {
+					ed.SetCompatibility(options.Compatibility)
+				}
+				if options.Backends != nil {
+					ed.SetRenderBackends(*options.Backends)
+				}
+				applyToolEditorRendererOptions(ed, options.Runtime, options.RendererOptions)
+				for _, pi := range pages {
+					if _, _, err = appendMergeImagePage(ctx, ed, imageFrames[pi], 0, PaperOptions{Preset: PaperKeep}, options.DPI); err != nil {
+						break
+					}
+				}
+				if err == nil {
+					_, err = ed.WriteToWithOptions(ctx, lw, WriteOptions{Format: outFmt, Compression: options.Compression, OutputPassword: options.OutputPassword, AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0})
 				}
 			}
-			if _, err := ed.WriteToWithOptions(ctx, &buf, WriteOptions{Format: outFmt, Compression: options.Compression, OutputPassword: options.OutputPassword, AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0}); err != nil {
-				return nil, err
-			}
-			return buf.Bytes(), nil
-		}
-		if usePDFDirect {
+		} else if usePDFDirect {
 			rwOpts := pdfgo.RewriteOptions{Pages: pages}
 			if len(options.OutputPassword) > 0 {
 				rwOpts.Encryption = &pdfgo.EncryptionOptions{UserPassword: options.OutputPassword, OwnerPassword: options.OutputPassword}
 			}
-			if _, err := pdfRd.RewriteTo(ctx, &buf, rwOpts); err != nil {
-				return nil, err
+			_, err = pdfRd.RewriteTo(ctx, lw, rwOpts)
+		} else {
+			_, err = writeOFDSubsetFromReaderToFormat(ctx, baseRd, pages, outFmt, options, lw)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
 			}
-			return buf.Bytes(), nil
+			if maxBytes > 0 && (lw.exceeded || errors.Is(err, errSplitLimitExceeded)) {
+				return nil, true, nil
+			}
+			return nil, false, err
 		}
-		if _, err := writeOFDSubsetFromReaderToFormat(ctx, baseRd, pages, outFmt, options, &buf); err != nil {
-			return nil, err
-		}
-		return buf.Bytes(), nil
+		return lw.buf.Bytes(), false, nil
 	}
 	totalPages := info.Pages
 	if info.IsImage {
@@ -5671,7 +6925,7 @@ func executeSplitByMaxBytes(ctx context.Context, input *Input, info SourceInfo, 
 		var bestCnt int
 		var bestData []byte
 		if singleFrameOut {
-			data, sErr := renderSlice(makePages(1))
+			data, _, sErr := renderSlice(makePages(1), 0)
 			if sErr != nil {
 				return sErr
 			}
@@ -5682,22 +6936,38 @@ func executeSplitByMaxBytes(ctx context.Context, input *Input, info SourceInfo, 
 		} else {
 			guess := min(rem, max(1, int(limit/avgBytes)))
 			bestCnt = 1
-			var err error
-			bestData, err = renderSlice(makePages(guess))
+			cand, over, err := renderSlice(makePages(guess), limit)
 			if err != nil {
 				return err
 			}
-			if int64(len(bestData)) <= limit {
-				bestCnt = guess
-				low, high := guess, rem
-				for low < high {
-					mid := (low + high + 1) / 2
-					cand, cErr := renderSlice(makePages(mid))
+			if !over {
+				bestCnt, bestData = guess, cand
+				low := guess
+				high := rem
+				step := max(1, guess)
+				for low < rem {
+					probe := min(rem, low+step)
+					cData, cOver, cErr := renderSlice(makePages(probe), limit)
 					if cErr != nil {
 						return cErr
 					}
-					if int64(len(cand)) <= limit {
-						bestCnt, bestData = mid, cand
+					if !cOver {
+						bestCnt, bestData = probe, cData
+						low = probe
+						step *= 2
+						continue
+					}
+					high = probe - 1
+					break
+				}
+				for low < high {
+					mid := (low + high + 1) / 2
+					cData, cOver, cErr := renderSlice(makePages(mid), limit)
+					if cErr != nil {
+						return cErr
+					}
+					if !cOver {
+						bestCnt, bestData = mid, cData
 						low = mid
 					} else {
 						high = mid - 1
@@ -5706,36 +6976,33 @@ func executeSplitByMaxBytes(ctx context.Context, input *Input, info SourceInfo, 
 			} else if guess > 1 {
 				low, high := 1, guess-1
 				found := false
-				var oneData []byte
 				for low <= high {
 					mid := (low + high) / 2
-					cand, cErr := renderSlice(makePages(mid))
+					cData, cOver, cErr := renderSlice(makePages(mid), limit)
 					if cErr != nil {
 						return cErr
 					}
-					if mid == 1 {
-						oneData = cand
-					}
-					if int64(len(cand)) <= limit {
-						bestCnt, bestData, found = mid, cand, true
+					if !cOver {
+						bestCnt, bestData, found = mid, cData, true
 						low = mid + 1
 					} else {
 						high = mid - 1
 					}
 				}
 				if !found {
-					if oneData != nil {
-						bestCnt, bestData = 1, oneData
-					} else {
-						single, sErr := renderSlice(makePages(1))
-						if sErr != nil {
-							return sErr
-						}
-						bestCnt, bestData = 1, single
+					single, _, sErr := renderSlice(makePages(1), 0)
+					if sErr != nil {
+						return sErr
 					}
+					bestCnt, bestData = 1, single
 					report.Warnings = append(report.Warnings, Diagnostic{Page: cursor + 1, Message: fmt.Sprintf("第%d页单独体积超出设定上限，已独立成卷输出", cursor+1)})
 				}
 			} else {
+				single, _, sErr := renderSlice(makePages(1), 0)
+				if sErr != nil {
+					return sErr
+				}
+				bestCnt, bestData = 1, single
 				report.Warnings = append(report.Warnings, Diagnostic{Page: cursor + 1, Message: fmt.Sprintf("第%d页单独体积超出设定上限，已独立成卷输出", cursor+1)})
 			}
 		}
@@ -5905,59 +7172,125 @@ func resolveSplitEncryptionPolicy(ctx context.Context, input *Input, info Source
 	}
 }
 
-// openToolDocumentAsEditor 将任意受支持文档源打开或归一化为内存Editor以便矢量裁剪或按页子集写出
-// 入参: ctx 取消上下文, input 源输入, format 源格式, docIdx 文档索引, cred 凭据, pwdUTF8 UTF-8口令, compat 兼容项, runtime 运行时, readerOpts 阅读选项, ooxImport Office导入选项, backends 后端, rendererOpts 渲染选项
-// 返回: *Editor 编辑器, func() 释放回调, error 错误
-func openToolDocumentAsEditor(ctx context.Context, input *Input, format string, docIdx int, cred *Credentials, pwdUTF8 bool, compat CompatibilityOptions, runtime *Runtime, readerOpts []ReaderOption, ooxImport OOXImportOptions, backends *RenderBackends, rendererOpts []RendererOption) (*Editor, func(), error) {
+// convertToolExternalToEditor 将非OFD文档源按需仅转目标选页为内存Editor，并返回源页码到局部页码映射
+// 入参: ctx 取消上下文, input 源输入, format 规范化源格式, docIdx 文档索引, cred 凭据, pwdUTF8 UTF-8口令, compat 兼容配置, runtime 运行时, readerOpts 阅读选项, ooxImport Office导入选项, backends 后端, rendererOpts 渲染选项, selectedPages 去重升序目标页码（为空表示全本）, strict 是否严格模式, skipHiddenSlides 是否跳过隐藏幻灯片
+// 返回: *Editor 转换后的编辑器, map[int]int 源零基页码到局部零基页码映射（全本转换时为nil）, error 转换错误
+func convertToolExternalToEditor(ctx context.Context, input *Input, format string, docIdx int, cred *Credentials, pwdUTF8 bool, compat CompatibilityOptions, runtime *Runtime, readerOpts []ReaderOption, ooxImport OOXImportOptions, backends *RenderBackends, rendererOpts []RendererOption, selectedPages []int, strict, skipHiddenSlides bool) (*Editor, map[int]int, error) {
+	effRuntime, effCompat, password, decrypter, cleanupOpts, err := resolveToolExecutionOptions(runtime, compat, cred, readerOpts)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer cleanupOpts()
+	var mergedCred *Credentials
+	if cred != nil || len(password) > 0 || decrypter != nil {
+		c := Credentials{}
+		if cred != nil {
+			c = *cred
+		}
+		if len(c.Password) == 0 && len(password) > 0 {
+			c.Password = slices.Clone(password)
+			defer clear(c.Password)
+		}
+		if c.Decrypter == nil && decrypter != nil {
+			c.Decrypter = decrypter
+		}
+		mergedCred = &c
+	}
+	renOpts := make([]RendererOption, 0, len(rendererOpts)+2)
+	if effCompat != (CompatibilityOptions{}) {
+		renOpts = append(renOpts, WithRenderCompatibility(effCompat))
+	}
+	renOpts = append(renOpts, rendererOpts...)
+	if backends != nil {
+		renOpts = append(renOpts, WithRenderBackends(*backends))
+	}
+	importOpts := ImportOptions{
+		Runtime:          effRuntime,
+		InputFormat:      format,
+		DocumentIndex:    docIdx,
+		ExtractDocument:  true,
+		Password:         password,
+		PasswordUTF8:     pwdUTF8,
+		Credentials:      mergedCred,
+		RendererOptions:  renOpts,
+		Strict:           strict,
+		SkipHiddenSlides: skipHiddenSlides,
+		OOXImport:        cloneOOXImportOptions(ooxImport),
+	}
+	var ed *Editor
+	var pushed bool
+	switch format {
+	case FormatPDF:
+		ed, _, pushed, err = importPDFForConvert(ctx, input, importOpts, selectedPages, "")
+	case FormatDOCX, FormatXLSX, FormatPPTX:
+		ed, _, pushed, err = importOOXForConvert(ctx, input, importOpts, selectedPages, "")
+	case FormatXPS, FormatOXPS:
+		ed, _, pushed, err = importXPSForConvert(ctx, input, importOpts, selectedPages, "")
+	default:
+		return nil, nil, fmt.Errorf("unsupported external document format %q", format)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if effRuntime != nil {
+		ed.SetRuntime(effRuntime)
+	}
+	if effCompat != (CompatibilityOptions{}) {
+		ed.SetCompatibility(effCompat)
+	}
+	if backends != nil {
+		ed.SetRenderBackends(*backends)
+	}
+	applyToolEditorRendererOptions(ed, effRuntime, rendererOpts)
+	var remap map[int]int
+	if pushed && len(selectedPages) > 0 && ed.PageCount() == len(selectedPages) {
+		remap = make(map[int]int, len(selectedPages))
+		for localIdx, origIdx := range selectedPages {
+			remap[origIdx] = localIdx
+		}
+	}
+	return ed, remap, nil
+}
+
+// openToolOFDReader 打开任意文档源的只读OFD阅读器，OFD源直连原始ZIP消除全包重压，非OFD源按需仅转目标页并以zip.Store中转
+// 入参: ctx 取消上下文, input 源输入, format 源格式, docIdx 文档索引, cred 凭据, pwdUTF8 UTF-8口令, compat 兼容项, runtime 运行时, readerOpts 阅读选项, ooxImport Office导入选项, backends 后端, rendererOpts 渲染选项, selectedPages 可选去重升序目标页码, strict 是否严格模式, skipHiddenSlides 是否跳过隐藏幻灯片, allowDecrypted 是否允许明文
+// 返回: *Reader 只读OFD阅读器, map[int]int 源页码到局部页码映射（恒等时为nil）, func() 释放回调, error 错误
+func openToolOFDReader(ctx context.Context, input *Input, format string, docIdx int, cred *Credentials, pwdUTF8 bool, compat CompatibilityOptions, runtime *Runtime, readerOpts []ReaderOption, ooxImport OOXImportOptions, backends *RenderBackends, rendererOpts []RendererOption, selectedPages []int, strict, skipHiddenSlides, allowDecrypted bool) (*Reader, map[int]int, func(), error) {
 	if format == FormatOFD {
+		if docIdx < 0 {
+			return nil, nil, nil, fmt.Errorf("document index %d out of range", docIdx)
+		}
 		opts := buildToolReaderOptions(compat, runtime, cred, readerOpts)
 		if docIdx > 0 {
 			opts = append(opts, WithDocumentIndex(docIdx))
 		}
 		rd, err := NewReaderContext(ctx, input, opts...)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		ed, err := rd.EditorContext(ctx)
-		if err != nil {
-			_ = rd.Close()
-			return nil, nil, err
-		}
-		return ed, func() {
-			_ = ed.Close()
-			_ = rd.Close()
-		}, nil
+		return rd, nil, func() { _ = rd.Close() }, nil
 	}
-	ed := NewEditor()
-	if runtime != nil {
-		ed.SetRuntime(runtime)
+	ed, remap, err := convertToolExternalToEditor(ctx, input, format, docIdx, cred, pwdUTF8, compat, runtime, readerOpts, ooxImport, backends, rendererOpts, selectedPages, strict, skipHiddenSlides)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	if compat != (CompatibilityOptions{}) {
-		ed.SetCompatibility(compat)
+	ofdData, wErr := writeEditorStoreOFD(ctx, ed, allowDecrypted)
+	_ = ed.Close()
+	if wErr != nil {
+		return nil, nil, nil, wErr
 	}
-	if backends != nil {
-		ed.SetRenderBackends(*backends)
+	in, inErr := toolBytesInput(ofdData)
+	if inErr != nil {
+		return nil, nil, nil, inErr
 	}
-	applyToolEditorRendererOptions(ed, runtime, rendererOpts)
-	extOpts := ExternalImportOptions{
-		InputFormat:     format,
-		DocumentIndex:   docIdx,
-		Credentials:     cred,
-		PasswordUTF8:    pwdUTF8,
-		Compatibility:   compat,
-		OOXImport:       ooxImport,
-		Runtime:         runtime,
-		Backends:        backends,
-		ReaderOptions:   readerOpts,
-		RendererOptions: rendererOpts,
-		PageOptions:     PageImportOptions{AllowDecrypted: true, Outlines: true},
+	rd, rErr := NewReaderContext(ctx, in, WithRuntime(runtime), WithCompatibility(compat))
+	if rErr != nil {
+		_ = in.Close()
+		return nil, nil, nil, rErr
 	}
-	if _, err := ed.ImportPagesFromInput(ctx, input, nil, 0, extOpts); err != nil {
-		_ = ed.Close()
-		return nil, nil, err
-	}
-	return ed, func() {
-		_ = ed.Close()
+	return rd, remap, func() {
+		_ = rd.Close()
+		_ = in.Close()
 	}, nil
 }
 
@@ -6187,124 +7520,110 @@ func Stitch(ctx context.Context, items []StitchItem, output io.Writer, options S
 	if err := emitProgress("open", 0, len(items)); err != nil {
 		return StitchReport{}, err
 	}
-	var images []image.Image
+	sources := make([]stitchSourceMeta, len(items))
+	var frames []stitchFrameRef
 	for idx, item := range items {
 		if err := ctx.Err(); err != nil {
 			return StitchReport{}, err
 		}
-		itemImgs, err := loadStitchItemImages(ctx, item, dpi, options)
-		if err != nil {
-			return StitchReport{}, fmt.Errorf("stitch item %d: %w", idx+1, err)
+		meta, itemFrames, pErr := probeStitchItemMeta(ctx, idx, item, dpi, options)
+		if pErr != nil {
+			return StitchReport{}, fmt.Errorf("stitch item %d: %w", idx+1, pErr)
 		}
-		rot := normalizeRotationDegrees(item.Rotate)
-		for _, img := range itemImgs {
-			rotated, rErr := rotateImagePixelsContext(ctx, img, rot)
-			if rErr != nil {
-				return StitchReport{}, rErr
-			}
-			images = append(images, rotated)
-		}
+		sources[idx] = meta
+		frames = append(frames, itemFrames...)
 		if err := emitProgress("open", idx+1, len(items)); err != nil {
 			return StitchReport{}, err
 		}
 	}
-	if len(images) == 0 {
+	if len(frames) == 0 {
 		return StitchReport{}, fmt.Errorf("no images resolved for stitch")
 	}
 	bgColor, transparentBg := parseToolBackground(options.Background)
 	if outFmt == FormatJPG || outFmt == FormatBMP || outFmt == FormatJB2 {
 		transparentBg = false
 	}
+	loader := newStitchFrameLoader(sources, frames, dpi, options)
+	defer loader.close()
 	if outFmt == FormatOFD || outFmt == FormatPDF {
-		return stitchToDocument(ctx, images, layout, outFmt, dpi, bgColor, transparentBg, output, options, emitProgress)
+		return stitchToDocument(ctx, loader, frames, layout, outFmt, dpi, bgColor, transparentBg, output, options, emitProgress)
 	}
 	if !isToolImageFormat(outFmt) || outFmt == FormatGIF || outFmt == FormatWebP || outFmt == FormatSVG {
 		return StitchReport{}, fmt.Errorf("unsupported stitch output format %q", options.OutputFormat)
 	}
-	var canvases []image.Image
-	switch layout {
-	case StitchLayoutVertical:
-		canvases, err = renderLinearStitchCanvases(ctx, images, true, bgColor, transparentBg, options, emitProgress)
-	case StitchLayoutHorizontal:
-		canvases, err = renderLinearStitchCanvases(ctx, images, false, bgColor, transparentBg, options, emitProgress)
-	case StitchLayoutGrid:
-		canvases, err = renderGridStitchCanvases(ctx, images, dpi, bgColor, transparentBg, options, emitProgress)
-	default:
-		return StitchReport{}, fmt.Errorf("unsupported stitch layout %q", options.Layout)
-	}
-	if err != nil {
-		return StitchReport{}, err
-	}
-	if len(canvases) == 0 {
-		return StitchReport{}, fmt.Errorf("empty stitch result")
-	}
 	ext := FormatExtension(outFmt)
 	mime := FormatMIME(outFmt)
 	stem := sanitizeToolFileStem(options.Name, "stitch")
-	if err := emitProgress("write", 0, len(canvases)); err != nil {
-		return StitchReport{}, err
-	}
 	encOpts := resolveToolImageEncodeOptions(outFmt, options.Compression, options.Quality, "", dpi)
-	if isMultiPageToolImageFormat(outFmt) && options.PartOutput == nil {
-		var count int64
-		cw := &convertWriter{ctx: ctx, writer: output, count: &count}
-		if len(canvases) == 1 {
-			if err := encodeToolImageContext(ctx, cw, canvases[0], encOpts); err != nil {
-				return StitchReport{}, err
-			}
-		} else {
-			if err := encodeToolMultiPageImageContext(ctx, cw, canvases, encOpts); err != nil {
-				return StitchReport{}, err
-			}
-		}
-		if err := emitProgress("write", len(canvases), len(canvases)); err != nil {
-			return StitchReport{}, err
-		}
-		sz := canvases[0].Bounds().Size()
-		return StitchReport{OutputFormat: outFmt, Pages: len(canvases), Width: sz.X, Height: sz.Y, Bytes: count}, nil
-	}
-	if len(canvases) == 1 && options.PartOutput == nil {
-		var count int64
-		cw := &convertWriter{ctx: ctx, writer: output, count: &count}
-		if err := encodeToolImageContext(ctx, cw, canvases[0], encOpts); err != nil {
-			return StitchReport{}, err
-		}
-		if err := emitProgress("write", 1, 1); err != nil {
-			return StitchReport{}, err
-		}
-		sz := canvases[0].Bounds().Size()
-		return StitchReport{OutputFormat: outFmt, Pages: 1, Width: sz.X, Height: sz.Y, Bytes: count}, nil
-	}
+	multiPageDirect := isMultiPageToolImageFormat(outFmt) && options.PartOutput == nil
+	var multiCanvases []image.Image
 	var zw *zip.Writer
 	var zipCount int64
-	emitPart := options.PartOutput
-	if emitPart == nil {
-		cw := &convertWriter{ctx: ctx, writer: output, count: &zipCount}
-		zw = zip.NewWriter(cw)
-		emitPart = func(part StitchPartInfo, export func(io.Writer) error) error {
-			entry, zErr := zw.Create(part.Name + "." + part.Extension)
-			if zErr != nil {
-				return zErr
-			}
-			return export(entry)
-		}
-	}
-	report := StitchReport{OutputFormat: outFmt, Pages: len(canvases)}
-	for i, canvas := range canvases {
+	var emitPart func(StitchPartInfo, func(io.Writer) error) error
+	report := StitchReport{OutputFormat: outFmt}
+	writeStarted := false
+	onCanvas := func(canvasIdx, totalCanvases int, canvas *image.NRGBA) error {
 		sz := canvas.Bounds().Size()
-		if i == 0 {
+		if canvasIdx == 0 {
+			report.Pages = totalCanvases
 			report.Width, report.Height = sz.X, sz.Y
 		}
+		if multiPageDirect {
+			if totalCanvases == 1 {
+				if err := emitProgress("write", 0, 1); err != nil {
+					return err
+				}
+				var count int64
+				cw := &convertWriter{ctx: ctx, writer: output, count: &count}
+				if err := encodeToolImageContext(ctx, cw, canvas, encOpts); err != nil {
+					return err
+				}
+				report.Bytes = count
+				return emitProgress("write", 1, 1)
+			}
+			multiCanvases = append(multiCanvases, canvas)
+			return nil
+		}
+		if totalCanvases == 1 && options.PartOutput == nil {
+			if err := emitProgress("write", 0, 1); err != nil {
+				return err
+			}
+			var count int64
+			cw := &convertWriter{ctx: ctx, writer: output, count: &count}
+			if err := encodeToolImageContext(ctx, cw, canvas, encOpts); err != nil {
+				return err
+			}
+			report.Bytes = count
+			return emitProgress("write", 1, 1)
+		}
+		if !writeStarted {
+			writeStarted = true
+			if err := emitProgress("write", 0, totalCanvases); err != nil {
+				return err
+			}
+			emitPart = options.PartOutput
+			if emitPart == nil {
+				cw := &convertWriter{ctx: ctx, writer: output, count: &zipCount}
+				zw = zip.NewWriter(cw)
+				emitPart = func(part StitchPartInfo, export func(io.Writer) error) error {
+					entry, zErr := createToolZipEntry(zw, part.Name+"."+part.Extension)
+					if zErr != nil {
+						return zErr
+					}
+					return export(entry)
+				}
+			}
+		}
 		part := StitchPartInfo{
-			Index:     i,
-			Name:      fmt.Sprintf("%s_%02d", stem, i+1),
+			Index:     canvasIdx,
+			Name:      fmt.Sprintf("%s_%02d", stem, canvasIdx+1),
 			Extension: ext,
 			MIME:      mime,
 			Width:     sz.X,
 			Height:    sz.Y,
 		}
 		var written int64
-		err := emitPart(part, func(w io.Writer) error {
+		if err := emitPart(part, func(w io.Writer) error {
 			var c int64
 			cw := &convertWriter{ctx: ctx, writer: w, count: &c}
 			if eErr := encodeToolImageContext(ctx, cw, canvas, encOpts); eErr != nil {
@@ -6312,22 +7631,29 @@ func Stitch(ctx context.Context, items []StitchItem, output io.Writer, options S
 			}
 			written = c
 			return nil
-		})
-		if err != nil {
-			if zw != nil {
-				_ = zw.Close()
-			}
-			return StitchReport{}, err
+		}); err != nil {
+			return err
 		}
 		part.Bytes = written
 		report.Parts = append(report.Parts, part)
 		report.Bytes += written
-		if err := emitProgress("write", i+1, len(canvases)); err != nil {
-			if zw != nil {
-				_ = zw.Close()
-			}
-			return StitchReport{}, err
+		return emitProgress("write", canvasIdx+1, totalCanvases)
+	}
+	switch layout {
+	case StitchLayoutVertical:
+		err = renderLinearStitchCanvases(ctx, loader, frames, true, bgColor, transparentBg, options, emitProgress, onCanvas)
+	case StitchLayoutHorizontal:
+		err = renderLinearStitchCanvases(ctx, loader, frames, false, bgColor, transparentBg, options, emitProgress, onCanvas)
+	case StitchLayoutGrid:
+		err = renderGridStitchCanvases(ctx, loader, frames, dpi, bgColor, transparentBg, options, emitProgress, onCanvas)
+	default:
+		return StitchReport{}, fmt.Errorf("unsupported stitch layout %q", options.Layout)
+	}
+	if err != nil {
+		if zw != nil {
+			_ = zw.Close()
 		}
+		return StitchReport{}, err
 	}
 	if zw != nil {
 		if err := zw.Close(); err != nil {
@@ -6335,36 +7661,69 @@ func Stitch(ctx context.Context, items []StitchItem, output io.Writer, options S
 		}
 		report.Bytes = zipCount
 	}
+	if multiPageDirect && len(multiCanvases) > 1 {
+		if err := emitProgress("write", 0, len(multiCanvases)); err != nil {
+			return StitchReport{}, err
+		}
+		var count int64
+		cw := &convertWriter{ctx: ctx, writer: output, count: &count}
+		if err := encodeToolMultiPageImageContext(ctx, cw, multiCanvases, encOpts); err != nil {
+			return StitchReport{}, err
+		}
+		if err := emitProgress("write", len(multiCanvases), len(multiCanvases)); err != nil {
+			return StitchReport{}, err
+		}
+		report.Bytes = count
+	}
+	if report.Pages == 0 {
+		return StitchReport{}, fmt.Errorf("empty stitch result")
+	}
 	return report, nil
 }
 
-// loadStitchItemImages 解码拼图单项对应的全部图像帧或复用渲染器将文档指定页按DPI渲染为像素帧
-// 入参: ctx 取消上下文, item 拼图输入项, dpi 渲染DPI, options 拼图全局选项
-// 返回: []image.Image 展开的图像帧切片, error 读取或渲染错误
-func loadStitchItemImages(ctx context.Context, item StitchItem, dpi float64, options StitchOptions) ([]image.Image, error) {
+// newStitchFrameLoader 创建按单活跃源滑窗管理的拼图帧加载器
+// 入参: sources 探测源元数据列表, frames 帧引用列表, dpi 目标DPI, options 拼图全局选项
+// 返回: *stitchFrameLoader 帧加载器
+func newStitchFrameLoader(sources []stitchSourceMeta, frames []stitchFrameRef, dpi float64, options StitchOptions) *stitchFrameLoader {
+	neededSets := make([]map[int]struct{}, len(sources))
+	for _, f := range frames {
+		if f.itemIdx < 0 || f.itemIdx >= len(sources) {
+			continue
+		}
+		if neededSets[f.itemIdx] == nil {
+			neededSets[f.itemIdx] = make(map[int]struct{})
+		}
+		neededSets[f.itemIdx][f.pageIdx] = struct{}{}
+	}
+	needed := make([][]int, len(sources))
+	for i, s := range neededSets {
+		if len(s) == 0 {
+			continue
+		}
+		arr := make([]int, 0, len(s))
+		for p := range s {
+			arr = append(arr, p)
+		}
+		slices.Sort(arr)
+		needed[i] = arr
+	}
+	return &stitchFrameLoader{
+		sources:     sources,
+		neededPages: needed,
+		dpi:         dpi,
+		options:     options,
+		activeIdx:   -1,
+	}
+}
+
+// probeStitchItemMeta 轻量探测拼图单项格式、页数与各入选页像素尺寸而不预解码像素
+// 入参: ctx 取消上下文, itemIdx 源项下标, item 拼图输入项, dpi 渲染DPI, options 拼图全局选项
+// 返回: stitchSourceMeta 源元数据, []stitchFrameRef 入选帧引用切片, error 探测、加密策略或选页错误
+func probeStitchItemMeta(ctx context.Context, itemIdx int, item StitchItem, dpi float64, options StitchOptions) (stitchSourceMeta, []stitchFrameRef, error) {
 	readerOpts := buildToolReaderOptions(options.Compatibility, options.Runtime, item.Credentials, options.ReaderOptions)
 	format, err := detectToolFormatContext(ctx, item.Input, item.InputFormat, readerOpts...)
 	if err != nil {
-		return nil, err
-	}
-	if isToolImageFormat(format) {
-		data, err := readInputBytesContext(ctx, item.Input)
-		if err != nil {
-			return nil, err
-		}
-		frames, err := decodeToolImagePagesContext(ctx, data, format, dpi, options.Runtime)
-		if err != nil {
-			return nil, err
-		}
-		indices, err := resolveItemPageIndices(item.Pages, item.PageRange, len(frames))
-		if err != nil {
-			return nil, err
-		}
-		out := make([]image.Image, 0, len(indices))
-		for _, pi := range indices {
-			out = append(out, frames[pi].image)
-		}
-		return out, nil
+		return stitchSourceMeta{}, nil, err
 	}
 	info, err := ProbeSource(ctx, item.Input, ProbeOptions{
 		InputFormat:   format,
@@ -6377,24 +7736,48 @@ func loadStitchItemImages(ctx context.Context, item StitchItem, dpi float64, opt
 		OOXImport:     options.OOXImport,
 	})
 	if err != nil {
-		return nil, err
+		return stitchSourceMeta{}, nil, err
 	}
-	if info.Encrypted && !options.AllowDecrypted && len(options.OutputPassword) == 0 {
-		return nil, ErrEncryptionPolicyRequired
+	if !info.IsImage && info.Encrypted && !options.AllowDecrypted && len(options.OutputPassword) == 0 {
+		return stitchSourceMeta{}, nil, ErrEncryptionPolicyRequired
 	}
 	indices, err := resolveItemPageIndices(item.Pages, item.PageRange, info.Pages)
 	if err != nil {
-		return nil, err
+		return stitchSourceMeta{}, nil, err
 	}
-	out := make([]image.Image, 0, len(indices))
-	err = renderToolDocumentPagesContext(ctx, item.Input, format, indices, dpi, item.DocumentIndex, item.Credentials, item.PasswordUTF8, options.Compatibility, options.Runtime, options.Backends, options.ReaderOptions, options.RendererOptions, options.OOXImport, func(_, _ int, img image.Image) error {
-		out = append(out, img)
-		return nil
-	})
-	if err != nil {
-		return nil, err
+	rot := normalizeRotationDegrees(item.Rotate)
+	frames := make([]stitchFrameRef, 0, len(indices))
+	svgDPI := max(dpi, 150)
+	for _, pi := range indices {
+		wPx, hPx := 0, 0
+		if pi >= 0 && pi < len(info.PageSizes) {
+			ps := info.PageSizes[pi]
+			if info.IsImage && ps.PixelWidth > 0 && ps.PixelHeight > 0 {
+				wPx, hPx = ps.PixelWidth, ps.PixelHeight
+			} else {
+				useDPI := dpi
+				if format == FormatSVG {
+					useDPI = svgDPI
+				}
+				wPx = max(1, int(math.Round(ps.WidthMM*useDPI/25.4)))
+				hPx = max(1, int(math.Round(ps.HeightMM*useDPI/25.4)))
+			}
+		}
+		if wPx <= 0 || hPx <= 0 {
+			wPx, hPx = max(1, int(math.Round(210*dpi/25.4))), max(1, int(math.Round(297*dpi/25.4)))
+		}
+		if rot == 90 || rot == 270 {
+			wPx, hPx = hPx, wPx
+		}
+		frames = append(frames, stitchFrameRef{
+			itemIdx: itemIdx,
+			pageIdx: pi,
+			rotate:  rot,
+			width:   wPx,
+			height:  hPx,
+		})
 	}
-	return out, nil
+	return stitchSourceMeta{item: item, format: format, isImage: info.IsImage, pages: info.Pages}, frames, nil
 }
 
 // resolveItemPageIndices 解析显式页码数组或一基范围字符串为有效的零基页码列表，冲突报错且显式非nil空切片返回空
@@ -6453,10 +7836,10 @@ func parseToolBackground(raw string) (color.RGBA, bool) {
 	return color.RGBA{R: 255, G: 255, B: 255, A: 255}, false
 }
 
-// renderLinearStitchCanvases 将图像列表按竖向或横向长图规则缩放、对齐并按需自动分段合成
-// 入参: ctx 取消上下文, images 源图像切片, vertical 是否竖向拼接, bgColor 背景色, transparentBg 是否透明背景, options 拼图选项, emitProgress 进度回调
-// 返回: []image.Image 合成画布列表, error 合成错误
-func renderLinearStitchCanvases(ctx context.Context, images []image.Image, vertical bool, bgColor color.RGBA, transparentBg bool, options StitchOptions, emitProgress func(string, int, int) error) ([]image.Image, error) {
+// renderLinearStitchCanvases 以单输出画布和单源帧滑窗按需加载缩放并按行切片合成长图，消除三份全量像素驻留与draw.Draw慢路径
+// 入参: ctx 取消上下文, loader 帧加载器, frames 轻量源帧描述符列表, vertical 是否竖向拼接, bgColor 背景色, transparentBg 是否透明背景, options 拼图选项, emitProgress 进度回调, onCanvas 单画布写出回调
+// 返回: error 合成、写出或取消错误
+func renderLinearStitchCanvases(ctx context.Context, loader *stitchFrameLoader, frames []stitchFrameRef, vertical bool, bgColor color.RGBA, transparentBg bool, options StitchOptions, emitProgress func(string, int, int) error, onCanvas func(canvasIdx, totalCanvases int, canvas *image.NRGBA) error) error {
 	sizeMode := StitchLongSizeMode(strings.ToLower(strings.TrimSpace(string(options.LongSizeMode))))
 	align := StitchAlign(strings.ToLower(strings.TrimSpace(string(options.Align))))
 	hasExplicitScale := sizeMode != "" || options.LongTargetPx > 0
@@ -6465,43 +7848,33 @@ func renderLinearStitchCanvases(ctx context.Context, images []image.Image, verti
 		if sizeMode == "" && options.LongTargetPx > 0 {
 			sizeMode = StitchSizeCustom
 		}
-		targetCross = resolveLinearCrossSize(images, vertical, sizeMode, options.LongTargetPx)
+		targetCross = resolveLinearCrossSizeRefs(frames, vertical, sizeMode, options.LongTargetPx)
 	}
-	scaled := make([]image.Image, len(images))
-	for i, img := range images {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		b := img.Bounds().Size()
-		dw, dh := b.X, b.Y
+	type linearPlanItem struct {
+		frameIdx int
+		dw       int
+		dh       int
+	}
+	planned := make([]linearPlanItem, len(frames))
+	for i, f := range frames {
+		dw, dh := max(1, f.width), max(1, f.height)
 		if hasExplicitScale {
-			curCross := b.X
+			curCross := dw
 			if !vertical {
-				curCross = b.Y
+				curCross = dh
 			}
 			needScale := align == "" || curCross > targetCross
 			if needScale {
 				if vertical {
 					dw = targetCross
-					dh = max(1, int(math.Round(float64(b.Y)*float64(targetCross)/float64(max(1, b.X)))))
+					dh = max(1, int(math.Round(float64(f.height)*float64(targetCross)/float64(max(1, f.width)))))
 				} else {
 					dh = targetCross
-					dw = max(1, int(math.Round(float64(b.X)*float64(targetCross)/float64(max(1, b.Y)))))
+					dw = max(1, int(math.Round(float64(f.width)*float64(targetCross)/float64(max(1, f.height)))))
 				}
 			}
 		}
-		if dw == b.X && dh == b.Y {
-			scaled[i] = img
-		} else {
-			rs, err := gfxgo.ResizeImageContext(ctx, img, dw, dh, gfxgo.FilterBilinear)
-			if err != nil {
-				return nil, err
-			}
-			scaled[i] = rs
-		}
-		if err := emitProgress("pages", i+1, len(images)); err != nil {
-			return nil, err
-		}
+		planned[i] = linearPlanItem{frameIdx: i, dw: dw, dh: dh}
 	}
 	gap := max(0, options.Gap)
 	margin := max(0, options.Margin)
@@ -6509,15 +7882,14 @@ func renderLinearStitchCanvases(ctx context.Context, images []image.Image, verti
 	if StitchPaging(strings.ToLower(strings.TrimSpace(string(options.Paging)))) == StitchPagingSingle {
 		maxSeg = 0
 	}
-	var groups [][]image.Image
+	var groups [][]linearPlanItem
 	if maxSeg > 0 {
-		var cur []image.Image
+		var cur []linearPlanItem
 		curLen := margin * 2
-		for _, img := range scaled {
-			sz := img.Bounds().Size()
-			step := sz.Y
+		for _, item := range planned {
+			step := item.dh
 			if !vertical {
-				step = sz.X
+				step = item.dw
 			}
 			add := step
 			if len(cur) > 0 {
@@ -6525,10 +7897,10 @@ func renderLinearStitchCanvases(ctx context.Context, images []image.Image, verti
 			}
 			if len(cur) > 0 && curLen+add > maxSeg {
 				groups = append(groups, cur)
-				cur = []image.Image{img}
+				cur = []linearPlanItem{item}
 				curLen = margin*2 + step
 			} else {
-				cur = append(cur, img)
+				cur = append(cur, item)
 				curLen += add
 			}
 		}
@@ -6536,26 +7908,25 @@ func renderLinearStitchCanvases(ctx context.Context, images []image.Image, verti
 			groups = append(groups, cur)
 		}
 	} else {
-		groups = [][]image.Image{scaled}
+		groups = [][]linearPlanItem{planned}
 	}
-	canvases := make([]image.Image, 0, len(groups))
-	for _, grp := range groups {
+	doneFrames := 0
+	for grpIdx, grp := range groups {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		totalMain := margin * 2
 		maxCross := 0
-		for i, img := range grp {
-			sz := img.Bounds().Size()
+		for i, item := range grp {
 			if i > 0 {
 				totalMain += gap
 			}
 			if vertical {
-				totalMain += sz.Y
-				maxCross = max(maxCross, sz.X)
+				totalMain += item.dh
+				maxCross = max(maxCross, item.dw)
 			} else {
-				totalMain += sz.X
-				maxCross = max(maxCross, sz.Y)
+				totalMain += item.dw
+				maxCross = max(maxCross, item.dh)
 			}
 		}
 		var cw, ch int
@@ -6566,98 +7937,113 @@ func renderLinearStitchCanvases(ctx context.Context, images []image.Image, verti
 		}
 		dst := image.NewNRGBA(image.Rect(0, 0, max(1, cw), max(1, ch)))
 		if !transparentBg {
-			draw.Draw(dst, dst.Bounds(), image.NewUniform(bgColor), image.Point{}, draw.Src)
+			fillNRGBAColor(dst, bgColor)
 		}
 		cursor := margin
-		for _, img := range grp {
+		for _, item := range grp {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return err
+			}
+			img, err := loader.loadFrame(ctx, frames[item.frameIdx])
+			if err != nil {
+				return err
 			}
 			sz := img.Bounds().Size()
+			if sz.X != item.dw || sz.Y != item.dh {
+				rs, rErr := gfxgo.ResizeImageContext(ctx, img, item.dw, item.dh, gfxgo.FilterBilinear)
+				if rErr != nil {
+					return rErr
+				}
+				img = rs
+			}
 			var x, y int
 			if vertical {
 				switch align {
 				case StitchAlignStart:
 					x = margin
 				case StitchAlignEnd:
-					x = cw - margin - sz.X
+					x = cw - margin - item.dw
 				default:
-					x = (cw - sz.X) / 2
+					x = (cw - item.dw) / 2
 				}
 				y = cursor
-				cursor += sz.Y + gap
+				cursor += item.dh + gap
 			} else {
 				switch align {
 				case StitchAlignStart:
 					y = margin
 				case StitchAlignEnd:
-					y = ch - margin - sz.Y
+					y = ch - margin - item.dh
 				default:
-					y = (ch - sz.Y) / 2
+					y = (ch - item.dh) / 2
 				}
 				x = cursor
-				cursor += sz.X + gap
+				cursor += item.dw + gap
 			}
-			draw.Draw(dst, image.Rect(x, y, x+sz.X, y+sz.Y), img, img.Bounds().Min, draw.Over)
+			blitToNRGBAOver(dst, image.Rect(x, y, x+item.dw, y+item.dh), img, img.Bounds().Min, !transparentBg)
+			doneFrames++
+			if err := emitProgress("pages", doneFrames, len(frames)); err != nil {
+				return err
+			}
 		}
-		canvases = append(canvases, dst)
+		if err := onCanvas(grpIdx, len(groups), dst); err != nil {
+			return err
+		}
 	}
-	return canvases, nil
+	return nil
 }
 
-// resolveLinearCrossSize 根据首图、最大、最小或指定模式计算长图拼接的统一横截面像素
-// 入参: images 图像列表, vertical 是否竖向, mode 基准模式, customPx 自定义像素
+// resolveLinearCrossSizeRefs 根据首图、最大、最小或指定模式计算长图拼接的统一横截面像素
+// 入参: frames 帧引用列表, vertical 是否竖向, mode 基准模式, customPx 自定义像素
 // 返回: int 目标横截面像素
-func resolveLinearCrossSize(images []image.Image, vertical bool, mode StitchLongSizeMode, customPx int) int {
-	crossOf := func(img image.Image) int {
-		sz := img.Bounds().Size()
+func resolveLinearCrossSizeRefs(frames []stitchFrameRef, vertical bool, mode StitchLongSizeMode, customPx int) int {
+	crossOf := func(f stitchFrameRef) int {
 		if vertical {
-			return max(1, sz.X)
+			return max(1, f.width)
 		}
-		return max(1, sz.Y)
+		return max(1, f.height)
 	}
 	switch StitchLongSizeMode(strings.ToLower(strings.TrimSpace(string(mode)))) {
 	case StitchSizeCustom:
 		if customPx > 0 {
 			return customPx
 		}
-		return crossOf(images[0])
+		return crossOf(frames[0])
 	case StitchSizeMax:
-		best := crossOf(images[0])
-		for _, img := range images[1:] {
-			best = max(best, crossOf(img))
+		best := crossOf(frames[0])
+		for _, f := range frames[1:] {
+			best = max(best, crossOf(f))
 		}
 		return best
 	case StitchSizeMin:
-		best := crossOf(images[0])
-		for _, img := range images[1:] {
-			best = min(best, crossOf(img))
+		best := crossOf(frames[0])
+		for _, f := range frames[1:] {
+			best = min(best, crossOf(f))
 		}
 		return best
 	default:
-		return crossOf(images[0])
+		return crossOf(frames[0])
 	}
 }
 
-// renderGridStitchCanvases 将图像按M×N宫格与纸张规格合成一张或多张光栅画布，并按需绘制裁切线或边框
-// 入参: ctx 取消上下文, images 源图像列表, dpi 输出DPI, bgColor 底色, transparentBg 是否透明, options 拼图选项, emitProgress 进度回调
-// 返回: []image.Image 宫格画布列表, error 合成错误
-func renderGridStitchCanvases(ctx context.Context, images []image.Image, dpi float64, bgColor color.RGBA, transparentBg bool, options StitchOptions, emitProgress func(string, int, int) error) ([]image.Image, error) {
+// renderGridStitchCanvases 以单页单源帧滑窗按M×N宫格合成光栅画布并流式写出，彻底替换draw.Draw慢路径
+// 入参: ctx 取消上下文, loader 帧加载器, frames 轻量源帧描述符列表, dpi 输出DPI, bgColor 底色, transparentBg 是否透明, options 拼图选项, emitProgress 进度回调, onCanvas 单画布写出回调
+// 返回: error 合成、写出或取消错误
+func renderGridStitchCanvases(ctx context.Context, loader *stitchFrameLoader, frames []stitchFrameRef, dpi float64, bgColor color.RGBA, transparentBg bool, options StitchOptions, emitProgress func(string, int, int) error, onCanvas func(canvasIdx, totalCanvases int, canvas *image.NRGBA) error) error {
 	cols := max(1, options.Columns)
 	rows := max(1, options.Rows)
 	gap := max(0, options.Gap)
 	margin := max(0, options.Margin)
 	perPage := cols * rows
 	singlePage := StitchPaging(strings.ToLower(strings.TrimSpace(string(options.Paging)))) == StitchPagingSingle
-	if singlePage && len(images) > perPage {
-		rows = (len(images) + cols - 1) / cols
+	if singlePage && len(frames) > perPage {
+		rows = (len(frames) + cols - 1) / cols
 		perPage = cols * rows
 	}
 	maxCellW, maxCellH := 0, 0
-	for _, img := range images {
-		sz := img.Bounds().Size()
-		maxCellW = max(maxCellW, sz.X)
-		maxCellH = max(maxCellH, sz.Y)
+	for _, f := range frames {
+		maxCellW = max(maxCellW, f.width)
+		maxCellH = max(maxCellH, f.height)
 	}
 	gridWMM, gridHMM := 210.0, 297.0
 	if maxCellW > 0 && maxCellH > 0 {
@@ -6678,30 +8064,33 @@ func renderGridStitchCanvases(ctx context.Context, images []image.Image, dpi flo
 	}
 	cellW := max(1, (canvasW-margin*2-(cols-1)*gap)/cols)
 	cellH := max(1, (canvasH-margin*2-(rows-1)*gap)/rows)
-	pageCount := (len(images) + perPage - 1) / perPage
-	canvases := make([]image.Image, 0, pageCount)
+	pageCount := (len(frames) + perPage - 1) / perPage
 	coverMode := StitchScaleMode(strings.ToLower(strings.TrimSpace(string(options.ScaleMode)))) == StitchScaleCover
 	cutMode := StitchCutLine(strings.ToLower(strings.TrimSpace(string(options.CutLine))))
 	for p := range pageCount {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		dst := image.NewNRGBA(image.Rect(0, 0, canvasW, canvasH))
 		if !transparentBg {
-			draw.Draw(dst, dst.Bounds(), image.NewUniform(bgColor), image.Point{}, draw.Src)
+			fillNRGBAColor(dst, bgColor)
 		}
 		start := p * perPage
-		end := min(len(images), start+perPage)
+		end := min(len(frames), start+perPage)
 		for idx := start; idx < end; idx++ {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return err
+			}
+			img, err := loader.loadFrame(ctx, frames[idx])
+			if err != nil {
+				return err
 			}
 			local := idx - start
 			r, c := local/cols, local%cols
 			cx := margin + c*(cellW+gap)
 			cy := margin + r*(cellH+gap)
-			if err := drawImageInCell(ctx, dst, images[idx], image.Rect(cx, cy, cx+cellW, cy+cellH), coverMode); err != nil {
-				return nil, err
+			if err := drawImageInCell(ctx, dst, img, image.Rect(cx, cy, cx+cellW, cy+cellH), coverMode, !transparentBg); err != nil {
+				return err
 			}
 			if cutMode == StitchCutBorder {
 				drawRectBorderPixels(dst, image.Rect(cx, cy, cx+cellW, cy+cellH), color.NRGBA{R: 150, G: 160, B: 168, A: 255})
@@ -6718,18 +8107,20 @@ func renderGridStitchCanvases(ctx context.Context, images []image.Image, dpi flo
 				drawDashedLinePixels(dst, margin/2, ly, canvasW-margin/2, ly, lineCol, 10, 6)
 			}
 		}
-		canvases = append(canvases, dst)
 		if err := emitProgress("pages", p+1, pageCount); err != nil {
-			return nil, err
+			return err
+		}
+		if err := onCanvas(p, pageCount, dst); err != nil {
+			return err
 		}
 	}
-	return canvases, nil
+	return nil
 }
 
-// drawImageInCell 按适应(contain)或铺满(cover)策略将图像高质量绘制到目标像素单元格
-// 入参: ctx 取消上下文, dst 目标画布, src 源图像, cell 目标矩形, cover 是否铺满裁边
+// drawImageInCell 按适应(contain)或铺满(cover)策略将图像高质量快速绘制到目标像素单元格
+// 入参: ctx 取消上下文, dst 目标画布, src 源图像, cell 目标矩形, cover 是否铺满裁边, dstOpaque 目标画布是否全不透明
 // 返回: error 缩放或取消错误
-func drawImageInCell(ctx context.Context, dst *image.NRGBA, src image.Image, cell image.Rectangle, cover bool) error {
+func drawImageInCell(ctx context.Context, dst *image.NRGBA, src image.Image, cell image.Rectangle, cover, dstOpaque bool) error {
 	sb := src.Bounds().Size()
 	cw, ch := cell.Dx(), cell.Dy()
 	if sb.X <= 0 || sb.Y <= 0 || cw <= 0 || ch <= 0 {
@@ -6743,19 +8134,23 @@ func drawImageInCell(ctx context.Context, dst *image.NRGBA, src image.Image, cel
 	}
 	rw := max(1, int(math.Round(float64(sb.X)*scale)))
 	rh := max(1, int(math.Round(float64(sb.Y)*scale)))
-	resized, err := gfxgo.ResizeImageContext(ctx, src, rw, rh, gfxgo.FilterBilinear)
-	if err != nil {
-		return err
+	resized := src
+	if rw != sb.X || rh != sb.Y {
+		var err error
+		resized, err = gfxgo.ResizeImageContext(ctx, src, rw, rh, gfxgo.FilterBilinear)
+		if err != nil {
+			return err
+		}
 	}
 	if !cover {
 		ox := cell.Min.X + (cw-rw)/2
 		oy := cell.Min.Y + (ch-rh)/2
-		draw.Draw(dst, image.Rect(ox, oy, ox+rw, oy+rh), resized, resized.Bounds().Min, draw.Over)
+		blitToNRGBAOver(dst, image.Rect(ox, oy, ox+rw, oy+rh), resized, resized.Bounds().Min, dstOpaque)
 		return nil
 	}
 	srcX := max(0, (rw-cw)/2)
 	srcY := max(0, (rh-ch)/2)
-	draw.Draw(dst, cell, resized, image.Pt(resized.Bounds().Min.X+srcX, resized.Bounds().Min.Y+srcY), draw.Over)
+	blitToNRGBAOver(dst, cell, resized, image.Pt(resized.Bounds().Min.X+srcX, resized.Bounds().Min.Y+srcY), dstOpaque)
 	return nil
 }
 
@@ -6825,15 +8220,13 @@ func cropImageCoverContext(ctx context.Context, src image.Image, cellW, cellH fl
 	}
 	sx := b.Min.X + (w-cropW)/2
 	sy := b.Min.Y + (h-cropH)/2
-	dst := image.NewNRGBA(image.Rect(0, 0, cropW, cropH))
-	draw.Draw(dst, dst.Bounds(), src, image.Pt(sx, sy), draw.Src)
-	return dst, ctx.Err()
+	return subImageZeroOrigin(src, image.Rect(sx, sy, sx+cropW, sy+cropH)), ctx.Err()
 }
 
-// stitchToDocument 将长图拼接或宫格拼版构建为OFD或PDF文档，支持ScaleContain/ScaleCover、矢量裁切线与PartOutput交付
-// 入参: ctx 取消上下文, images 素材列表, layout 布局模式, outFmt 目标文档格式(ofd/pdf), dpi 精度, bgColor 底色, transparentBg 是否透明, output 输出流, options 拼图选项, emitProgress 进度回调
+// stitchToDocument 将长图拼接或宫格拼版构建为OFD或PDF文档，未裁剪未旋转原图直接复用原编码
+// 入参: ctx 取消上下文, loader 帧加载器, frames 轻量源帧列表, layout 布局模式, outFmt 目标文档格式(ofd/pdf), dpi 精度, bgColor 底色, transparentBg 是否透明, output 输出流, options 拼图选项, emitProgress 进度回调
 // 返回: StitchReport 输出报告, error 构建或写出错误
-func stitchToDocument(ctx context.Context, images []image.Image, layout StitchLayout, outFmt string, dpi float64, bgColor color.RGBA, transparentBg bool, output io.Writer, options StitchOptions, emitProgress func(string, int, int) error) (StitchReport, error) {
+func stitchToDocument(ctx context.Context, loader *stitchFrameLoader, frames []stitchFrameRef, layout StitchLayout, outFmt string, dpi float64, bgColor color.RGBA, transparentBg bool, output io.Writer, options StitchOptions, emitProgress func(string, int, int) error) (StitchReport, error) {
 	ed := NewEditor()
 	defer ed.Close()
 	if options.Runtime != nil {
@@ -6905,30 +8298,30 @@ func stitchToDocument(ctx context.Context, images []image.Image, layout StitchLa
 		}, nil
 	}
 	if layout != StitchLayoutGrid {
-		canvases, err := renderLinearStitchCanvases(ctx, images, layout == StitchLayoutVertical, bgColor, transparentBg, options, emitProgress)
-		if err != nil {
+		firstW, firstH := 0, 0
+		if err := renderLinearStitchCanvases(ctx, loader, frames, layout == StitchLayoutVertical, bgColor, transparentBg, options, emitProgress, func(canvasIdx, _ int, canvas *image.NRGBA) error {
+			if canvasIdx == 0 {
+				sz := canvas.Bounds().Size()
+				firstW, firstH = sz.X, sz.Y
+			}
+			_, _, err := appendMergeImagePage(ctx, ed, decodedToolImage{image: canvas, format: FormatPNG, xdpi: dpi, ydpi: dpi}, 0, PaperOptions{Preset: PaperKeep}, dpi)
+			return err
+		}); err != nil {
 			return StitchReport{}, err
 		}
-		for _, canvas := range canvases {
-			if _, _, err := appendMergeImagePage(ctx, ed, decodedToolImage{image: canvas, format: FormatPNG, xdpi: dpi, ydpi: dpi}, 0, PaperOptions{Preset: PaperKeep}, dpi); err != nil {
-				return StitchReport{}, err
-			}
-		}
-		sz := canvases[0].Bounds().Size()
-		return deliverDoc(sz.X, sz.Y)
+		return deliverDoc(firstW, firstH)
 	}
 	cols := max(1, options.Columns)
 	rows := max(1, options.Rows)
 	perPage := cols * rows
-	if StitchPaging(strings.ToLower(strings.TrimSpace(string(options.Paging)))) == StitchPagingSingle && len(images) > perPage {
-		rows = (len(images) + cols - 1) / cols
+	if StitchPaging(strings.ToLower(strings.TrimSpace(string(options.Paging)))) == StitchPagingSingle && len(frames) > perPage {
+		rows = (len(frames) + cols - 1) / cols
 		perPage = cols * rows
 	}
 	maxCellW, maxCellH := 0, 0
-	for _, img := range images {
-		sz := img.Bounds().Size()
-		maxCellW = max(maxCellW, sz.X)
-		maxCellH = max(maxCellH, sz.Y)
+	for _, f := range frames {
+		maxCellW = max(maxCellW, f.width)
+		maxCellH = max(maxCellH, f.height)
 	}
 	marginPx := max(0, options.Margin)
 	gapPx := max(0, options.Gap)
@@ -6946,7 +8339,7 @@ func stitchToDocument(ctx context.Context, images []image.Image, layout StitchLa
 	}
 	cellW := max(1.0, (pwMM-marginMM*2-float64(cols-1)*gapMM)/float64(cols))
 	cellH := max(1.0, (phMM-marginMM*2-float64(rows-1)*gapMM)/float64(rows))
-	pageCount := (len(images) + perPage - 1) / perPage
+	pageCount := (len(frames) + perPage - 1) / perPage
 	coverMode := StitchScaleMode(strings.ToLower(strings.TrimSpace(string(options.ScaleMode)))) == StitchScaleCover
 	cutMode := StitchCutLine(strings.ToLower(strings.TrimSpace(string(options.CutLine))))
 	for p := range pageCount {
@@ -6973,7 +8366,7 @@ func stitchToDocument(ctx context.Context, images []image.Image, layout StitchLa
 			}
 		}
 		start := p * perPage
-		end := min(len(images), start+perPage)
+		end := min(len(frames), start+perPage)
 		for idx := start; idx < end; idx++ {
 			if err := ctx.Err(); err != nil {
 				return StitchReport{}, err
@@ -6982,18 +8375,11 @@ func stitchToDocument(ctx context.Context, images []image.Image, layout StitchLa
 			r, c := local/cols, local%cols
 			cx := marginMM + float64(c)*(cellW+gapMM)
 			cy := marginMM + float64(r)*(cellH+gapMM)
-			cellImg := images[idx]
+			ref := frames[idx]
 			var ox, oy, dw, dh float64
-			if coverMode {
-				cropped, cErr := cropImageCoverContext(ctx, cellImg, cellW, cellH)
-				if cErr != nil {
-					return StitchReport{}, cErr
-				}
-				cellImg = cropped
-				ox, oy, dw, dh = cx, cy, cellW, cellH
-			} else {
-				sb := cellImg.Bounds().Size()
-				ratio := float64(max(1, sb.X)) / float64(max(1, sb.Y))
+			var imgBytes []byte
+			if !coverMode {
+				ratio := float64(max(1, ref.width)) / float64(max(1, ref.height))
 				dw, dh = cellW, cellW/ratio
 				if dh > cellH {
 					dh = cellH
@@ -7001,12 +8387,42 @@ func stitchToDocument(ctx context.Context, images []image.Image, layout StitchLa
 				}
 				ox = cx + (cellW-dw)/2
 				oy = cy + (cellH-dh)/2
+				if rawBytes, reusable, rErr := loader.tryLoadReusableRawBytes(ctx, ref); rErr != nil {
+					return StitchReport{}, rErr
+				} else if reusable {
+					imgBytes = rawBytes
+				}
 			}
-			var imgBuf bytes.Buffer
-			if err := pdfgo.EncodePNG(ctx, &imgBuf, cellImg); err != nil {
-				return StitchReport{}, err
+			if len(imgBytes) == 0 {
+				cellImg, lErr := loader.loadFrame(ctx, ref)
+				if lErr != nil {
+					return StitchReport{}, lErr
+				}
+				if coverMode {
+					cropped, cErr := cropImageCoverContext(ctx, cellImg, cellW, cellH)
+					if cErr != nil {
+						return StitchReport{}, cErr
+					}
+					cellImg = cropped
+					ox, oy, dw, dh = cx, cy, cellW, cellH
+				} else {
+					sb := cellImg.Bounds().Size()
+					ratio := float64(max(1, sb.X)) / float64(max(1, sb.Y))
+					dw, dh = cellW, cellW/ratio
+					if dh > cellH {
+						dh = cellH
+						dw = cellH * ratio
+					}
+					ox = cx + (cellW-dw)/2
+					oy = cy + (cellH-dh)/2
+				}
+				var imgBuf bytes.Buffer
+				if err := pdfgo.EncodePNG(ctx, &imgBuf, cellImg); err != nil {
+					return StitchReport{}, err
+				}
+				imgBytes = imgBuf.Bytes()
 			}
-			resID, err := ed.AddImageContext(ctx, imgBuf.Bytes())
+			resID, err := ed.AddImageContext(ctx, imgBytes)
 			if err != nil {
 				return StitchReport{}, err
 			}
@@ -7107,7 +8523,7 @@ func InspectImages(ctx context.Context, input *Input, options ImageInspectOption
 	if input == nil {
 		return nil, fmt.Errorf("missing input")
 	}
-	entries, _, err := collectEmbeddedImageEntries(ctx, input, options, true)
+	entries, _, err := collectEmbeddedImageEntries(ctx, input, options, true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -7161,7 +8577,7 @@ func ExtractImages(ctx context.Context, input *Input, output io.Writer, options 
 		cw := &convertWriter{ctx: ctx, writer: output, count: &zipCount}
 		zw = zip.NewWriter(cw)
 		emitImage = func(info ExtractedImageInfo, export func(io.Writer) error) error {
-			entry, zErr := zw.Create(info.Name + "." + info.Extension)
+			entry, zErr := createToolZipEntry(zw, info.Name+"."+info.Extension)
 			if zErr != nil {
 				return zErr
 			}
@@ -7241,7 +8657,7 @@ func runExtractEmbeddedImages(ctx context.Context, input *Input, options ImageEx
 		Runtime:       options.Runtime,
 		ReaderOptions: options.ReaderOptions,
 	}
-	entries, inFmt, err := collectEmbeddedImageEntries(ctx, input, inspectOpts, options.AllowDecrypted)
+	entries, inFmt, err := collectEmbeddedImageEntries(ctx, input, inspectOpts, options.AllowDecrypted, true)
 	if err != nil {
 		return ImageExtractReport{}, err
 	}
@@ -7474,25 +8890,12 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 		if err != nil {
 			return ImageExtractReport{}, err
 		}
-		ed, cleanup, err := openToolDocumentAsEditor(ctx, input, inFmt, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.OOXImport, options.Backends, options.RendererOptions)
+		uniquePages := dedupSortedPages(indices)
+		rd, remap, cleanup, err := openToolOFDReader(ctx, input, inFmt, options.DocumentIndex, options.Credentials, options.PasswordUTF8, options.Compatibility, options.Runtime, options.ReaderOptions, options.OOXImport, options.Backends, options.RendererOptions, uniquePages, false, false, options.AllowDecrypted || !info.Encrypted)
 		if err != nil {
 			return ImageExtractReport{}, err
 		}
 		defer cleanup()
-		var ofdBuf bytes.Buffer
-		if _, err := ed.WriteToWithOptions(ctx, &ofdBuf, WriteOptions{Format: FormatOFD, AllowDecrypted: options.AllowDecrypted || !info.Encrypted}); err != nil {
-			return ImageExtractReport{}, err
-		}
-		in, inErr := toolBytesInput(ofdBuf.Bytes())
-		if inErr != nil {
-			return ImageExtractReport{}, inErr
-		}
-		defer in.Close()
-		rd, err := NewReaderContext(ctx, in, WithRuntime(options.Runtime), WithCompatibility(options.Compatibility))
-		if err != nil {
-			return ImageExtractReport{}, err
-		}
-		defer rd.Close()
 		renOpts := make([]RendererOption, 0, len(options.RendererOptions)+2)
 		renOpts = append(renOpts, options.RendererOptions...)
 		if options.Backends != nil {
@@ -7501,39 +8904,156 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 		renOpts = append(renOpts, WithDPI(dpi))
 		ren := NewRenderer(rd, renOpts...)
 		defer ren.Close()
-		for i, pi := range indices {
-			if err := emitProgress("pages", i, len(indices)); err != nil {
-				return ImageExtractReport{}, err
+		mapPage := func(pi int) int {
+			if remap != nil {
+				if local, ok := remap[pi]; ok {
+					return local
+				}
 			}
-			page, pErr := rd.PageContentByIndexContext(ctx, pi)
+			return pi
+		}
+		renderSVGPage := func(rCtx context.Context, r *Renderer, origIdx int) ([]byte, int, int, error) {
+			localIdx := mapPage(origIdx)
+			page, pErr := r.reader.PageContentByIndexContext(rCtx, localIdx)
 			if pErr != nil {
-				return ImageExtractReport{}, pErr
+				return nil, 0, 0, pErr
 			}
 			wPx, hPx := 0, 0
-			if box, bErr := ren.PageBoxContext(ctx, page); bErr == nil && box.W > 0 && box.H > 0 {
+			if box, bErr := r.PageBoxContext(rCtx, page); bErr == nil && box.W > 0 && box.H > 0 {
 				wPx = max(1, int(math.Round(box.W*dpi/25.4)))
 				hPx = max(1, int(math.Round(box.H*dpi/25.4)))
-			} else if pi >= 0 && pi < len(info.PageSizes) && info.PageSizes[pi].WidthMM > 0 && info.PageSizes[pi].HeightMM > 0 {
-				wPx = max(1, int(math.Round(info.PageSizes[pi].WidthMM*dpi/25.4)))
-				hPx = max(1, int(math.Round(info.PageSizes[pi].HeightMM*dpi/25.4)))
+			} else if origIdx >= 0 && origIdx < len(info.PageSizes) && info.PageSizes[origIdx].WidthMM > 0 && info.PageSizes[origIdx].HeightMM > 0 {
+				wPx = max(1, int(math.Round(info.PageSizes[origIdx].WidthMM*dpi/25.4)))
+				hPx = max(1, int(math.Round(info.PageSizes[origIdx].HeightMM*dpi/25.4)))
 			}
-			imgInfo := ExtractedImageInfo{Index: i, Name: dedupToolFileName(usedNames, formatExtractImageName(pattern, stem, i+1, pi+1)), Format: FormatSVG, Extension: "svg", MIME: "image/svg+xml", Width: wPx, Height: hPx}
-			var written int64
-			err := emitImage(imgInfo, func(w io.Writer) error {
-				var c int64
-				cw := &convertWriter{ctx: ctx, writer: w, count: &c}
-				if sErr := ren.RenderToSVGContext(ctx, page, cw); sErr != nil {
-					return sErr
+			var buf bytes.Buffer
+			if sErr := r.RenderToSVGContext(rCtx, page, &buf); sErr != nil {
+				return nil, 0, 0, sErr
+			}
+			return buf.Bytes(), wPx, hPx, nil
+		}
+		workers := min(conversionWorkers(ctx), 8, len(indices))
+		var forks []*Renderer
+		if workers > 1 {
+			for range workers {
+				f, fErr := ren.Fork(ctx)
+				if fErr != nil {
+					for _, opened := range forks {
+						_ = opened.Close()
+					}
+					forks = nil
+					break
 				}
-				written = c
-				return nil
-			})
-			if err != nil {
-				return ImageExtractReport{}, err
+				forks = append(forks, f)
 			}
-			imgInfo.Bytes = written
-			report.Images = append(report.Images, imgInfo)
-			report.TotalBytes += written
+		}
+		if len(forks) <= 1 {
+			for _, opened := range forks {
+				_ = opened.Close()
+			}
+			for i, pi := range indices {
+				if err := emitProgress("pages", i, len(indices)); err != nil {
+					return ImageExtractReport{}, err
+				}
+				svgBytes, wPx, hPx, sErr := renderSVGPage(ctx, ren, pi)
+				if sErr != nil {
+					return ImageExtractReport{}, sErr
+				}
+				imgInfo := ExtractedImageInfo{Index: i, Name: dedupToolFileName(usedNames, formatExtractImageName(pattern, stem, i+1, pi+1)), Format: FormatSVG, Extension: "svg", MIME: "image/svg+xml", Width: wPx, Height: hPx}
+				var written int64
+				if err := emitImage(imgInfo, func(w io.Writer) error {
+					n, wErr := w.Write(svgBytes)
+					written = int64(n)
+					return wErr
+				}); err != nil {
+					return ImageExtractReport{}, err
+				}
+				imgInfo.Bytes = written
+				report.Images = append(report.Images, imgInfo)
+				report.TotalBytes += written
+			}
+		} else {
+			defer func() {
+				for _, opened := range forks {
+					_ = opened.Close()
+				}
+			}()
+			type svgSlot struct {
+				data []byte
+				wPx  int
+				hPx  int
+				err  error
+			}
+			window := min(len(indices), len(forks)*2)
+			runCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			jobs := make(chan int, window)
+			slots := make([]chan svgSlot, window)
+			for i := range slots {
+				slots[i] = make(chan svgSlot, 1)
+			}
+			var wg sync.WaitGroup
+			for _, workerRen := range forks {
+				wg.Add(1)
+				go func(wRen *Renderer) {
+					defer wg.Done()
+					for pos := range jobs {
+						if err := runCtx.Err(); err != nil {
+							slots[pos%window] <- svgSlot{err: err}
+							continue
+						}
+						data, wPx, hPx, sErr := renderSVGPage(runCtx, wRen, indices[pos])
+						slots[pos%window] <- svgSlot{data: data, wPx: wPx, hPx: hPx, err: sErr}
+					}
+				}(workerRen)
+			}
+			submitted := 0
+			for submitted < window {
+				jobs <- submitted
+				submitted++
+			}
+			var firstErr error
+			for pos, pi := range indices {
+				res := <-slots[pos%window]
+				if firstErr == nil && res.err != nil {
+					firstErr = res.err
+					cancel()
+				}
+				if firstErr == nil {
+					if err := emitProgress("pages", pos, len(indices)); err != nil {
+						firstErr = err
+						cancel()
+					}
+				}
+				if firstErr == nil {
+					imgInfo := ExtractedImageInfo{Index: pos, Name: dedupToolFileName(usedNames, formatExtractImageName(pattern, stem, pos+1, pi+1)), Format: FormatSVG, Extension: "svg", MIME: "image/svg+xml", Width: res.wPx, Height: res.hPx}
+					var written int64
+					if err := emitImage(imgInfo, func(w io.Writer) error {
+						n, wErr := w.Write(res.data)
+						written = int64(n)
+						return wErr
+					}); err != nil {
+						firstErr = err
+						cancel()
+					} else {
+						imgInfo.Bytes = written
+						report.Images = append(report.Images, imgInfo)
+						report.TotalBytes += written
+					}
+				}
+				if submitted < len(indices) {
+					if firstErr != nil {
+						break
+					}
+					jobs <- submitted
+					submitted++
+				}
+			}
+			close(jobs)
+			wg.Wait()
+			if firstErr != nil {
+				return ImageExtractReport{}, firstErr
+			}
 		}
 		if err := emitProgress("pages", len(indices), len(indices)); err != nil {
 			return ImageExtractReport{}, err
@@ -7592,10 +9112,10 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 	return report, nil
 }
 
-// collectEmbeddedImageEntries 跨格式收集源文档内嵌的全部原始图片字节、格式、像素尺寸与页码引用
-// 入参: ctx 取消上下文, input 源输入, options 扫描选项, allowDecrypted 是否允许从加密源明文提取
+// collectEmbeddedImageEntries 跨格式收集源文档内嵌的全部原始图片元信息与可选字节
+// 入参: ctx 取消上下文, input 源输入, options 扫描选项, allowDecrypted 是否允许从加密源明文提取, needBytes 是否保留原始图像字节
 // 返回: []embeddedImageEntry 原始图像条目列表, string 源格式, error 错误
-func collectEmbeddedImageEntries(ctx context.Context, input *Input, options ImageInspectOptions, allowDecrypted bool) ([]embeddedImageEntry, string, error) {
+func collectEmbeddedImageEntries(ctx context.Context, input *Input, options ImageInspectOptions, allowDecrypted, needBytes bool) ([]embeddedImageEntry, string, error) {
 	effRuntime, effCompat, password, decrypter, cleanupOpts, err := resolveToolExecutionOptions(options.Runtime, options.Compatibility, options.Credentials, options.ReaderOptions)
 	if err != nil {
 		return nil, "", err
@@ -7608,6 +9128,7 @@ func collectEmbeddedImageEntries(ctx context.Context, input *Input, options Imag
 	if err != nil {
 		return nil, "", err
 	}
+	keepBytes := needBytes || options.IncludeThumb
 	if isToolImageFormat(format) {
 		data, err := readInputBytesContext(ctx, input)
 		if err != nil {
@@ -7617,6 +9138,10 @@ func collectEmbeddedImageEntries(ctx context.Context, input *Input, options Imag
 		w, h := probeImagePixelSize(ctx, data, format)
 		if err := ctx.Err(); err != nil {
 			return nil, format, err
+		}
+		var retained []byte
+		if keepBytes {
+			retained = data
 		}
 		entry := embeddedImageEntry{
 			info: EmbeddedImageInfo{
@@ -7632,26 +9157,26 @@ func collectEmbeddedImageEntries(ctx context.Context, input *Input, options Imag
 				Pages:       []int{1},
 				Occurrences: 1,
 			},
-			data: data,
+			data: retained,
 		}
-		finalized, fErr := finalizeEmbeddedImageEntries(ctx, []embeddedImageEntry{entry}, options)
+		finalized, fErr := finalizeEmbeddedImageEntries(ctx, []embeddedImageEntry{entry}, options, needBytes)
 		return finalized, format, fErr
 	}
 	var raw []embeddedImageEntry
 	switch format {
 	case FormatOFD:
-		raw, err = collectOFDEmbeddedImages(ctx, input, options, allowDecrypted)
+		raw, err = collectOFDEmbeddedImages(ctx, input, options, allowDecrypted, keepBytes)
 	case FormatPDF:
-		raw, err = collectPDFEmbeddedImages(ctx, input, options, password, allowDecrypted)
+		raw, err = collectPDFEmbeddedImages(ctx, input, options, password, allowDecrypted, keepBytes)
 	case FormatDOCX, FormatXLSX, FormatPPTX, FormatXPS, FormatOXPS:
-		raw, err = collectZipPackageEmbeddedImages(ctx, input, format, options, password, decrypter, allowDecrypted)
+		raw, err = collectZipPackageEmbeddedImages(ctx, input, format, options, password, decrypter, allowDecrypted, keepBytes)
 	default:
 		return nil, format, fmt.Errorf("unsupported embedded image extraction format %q", format)
 	}
 	if err != nil {
 		return nil, format, err
 	}
-	finalized, fErr := finalizeEmbeddedImageEntries(ctx, raw, options)
+	finalized, fErr := finalizeEmbeddedImageEntries(ctx, raw, options, needBytes)
 	return finalized, format, fErr
 }
 
@@ -7956,10 +9481,10 @@ func collectOFDPageImageRefs(ctx context.Context, rd *Reader, doc *Document, pag
 	return ctx.Err()
 }
 
-// collectOFDEmbeddedImages 收集OFD文档内声明的图片资源原始字节、尺寸与按页级作用域解析的引用映射，支持按DocumentIndex与页码筛选
-// 入参: ctx 取消上下文, input OFD输入, options 扫描选项, allowDecrypted 是否允许从加密源明文提取
+// collectOFDEmbeddedImages 收集OFD文档内声明的图片资源尺寸与引用映射，按需决定是否保留原图字节
+// 入参: ctx 取消上下文, input OFD输入, options 扫描选项, allowDecrypted 是否允许从加密源明文提取, keepBytes 是否保留原图字节
 // 返回: []embeddedImageEntry 原始条目列表, error 读取错误
-func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageInspectOptions, allowDecrypted bool) ([]embeddedImageEntry, error) {
+func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageInspectOptions, allowDecrypted, keepBytes bool) ([]embeddedImageEntry, error) {
 	if options.DocumentIndex < 0 {
 		return nil, fmt.Errorf("document index %d out of range", options.DocumentIndex)
 	}
@@ -8072,20 +9597,23 @@ func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 		if len(data) == 0 {
 			continue
 		}
-		copied := bytes.Clone(data)
-		fmtName, ok := detectImageHeaderFormat(copied)
+		fmtName, ok := detectImageHeaderFormat(data)
 		if !ok {
 			fmtName = NormalizeFormat(imgInfo.Format)
 			if fmtName == "" {
 				fmtName = FormatPNG
 			}
 		}
-		w, h := probeImagePixelSize(ctx, copied, fmtName)
+		w, h := probeImagePixelSize(ctx, data, fmtName)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		sum := sha256.Sum256(copied)
+		sum := sha256.Sum256(data)
 		name := sanitizeToolFileStem(path.Base(imgInfo.Location), fmt.Sprintf("图_%02d", i+1))
+		var retained []byte
+		if keepBytes {
+			retained = bytes.Clone(data)
+		}
 		out = append(out, embeddedImageEntry{
 			info: EmbeddedImageInfo{
 				ID:          fmt.Sprintf("ofd-%s-%d", imgInfo.ID, i+1),
@@ -8095,21 +9623,21 @@ func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 				Extension:   FormatExtension(fmtName),
 				Width:       w,
 				Height:      h,
-				Bytes:       int64(len(copied)),
+				Bytes:       int64(len(data)),
 				SHA256:      hex.EncodeToString(sum[:]),
 				Pages:       slices.Clone(refPages),
 				Occurrences: occ,
 			},
-			data: copied,
+			data: retained,
 		})
 	}
 	return out, ctx.Err()
 }
 
-// collectPDFEmbeddedImages 遍历PDF各页面捕获全部绘制图像对象并优先以原编码(JPEG/JP2/JBIG2/JXL)无损抽出
-// 入参: ctx 取消上下文, input PDF输入, options 扫描选项, password 汇总解密口令, allowDecrypted 是否允许从加密源明文提取
+// collectPDFEmbeddedImages 遍历PDF各页面捕获全部绘制图像对象并优先以原编码抽出，按需决定是否保留原字节
+// 入参: ctx 取消上下文, input PDF输入, options 扫描选项, password 汇总解密口令, allowDecrypted 是否允许从加密源明文提取, keepBytes 是否保留原图字节
 // 返回: []embeddedImageEntry 原始条目列表, error 读取错误
-func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageInspectOptions, password []byte, allowDecrypted bool) ([]embeddedImageEntry, error) {
+func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageInspectOptions, password []byte, allowDecrypted, keepBytes bool) ([]embeddedImageEntry, error) {
 	pdfOpts := pdfgo.ReaderOptions{MaxStreamBytes: options.Runtime.pdfMaxStreamBytes()}
 	if len(password) > 0 {
 		pdfOpts.Password = slices.Clone(password)
@@ -8182,6 +9710,10 @@ func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 					}
 				}
 				seq := len(out) + 1
+				var retained []byte
+				if keepBytes {
+					retained = rawData
+				}
 				entry := embeddedImageEntry{
 					info: EmbeddedImageInfo{
 						ID:          fmt.Sprintf("pdf-p%d-%d-%s", pi+1, pageSeq, hashHex[:8]),
@@ -8196,7 +9728,7 @@ func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 						Pages:       []int{pi + 1},
 						Occurrences: 1,
 					},
-					data: rawData,
+					data: retained,
 				}
 				if key != "" {
 					byKey[key] = len(out)
@@ -8309,10 +9841,10 @@ func isIgnoredZipEmbeddedImagePath(rawName string) bool {
 	return false
 }
 
-// collectZipPackageEmbeddedImages 从Office(DOCX/XLSX/PPTX，含加密OLE2/CFBF)或XPS/OXPS包提取原始正文媒体图片
-// 入参: ctx 取消上下文, input 包输入源, format 包格式, options 扫描选项, password 汇总解密口令, decrypter 汇总证书解密器, allowDecrypted 是否允许从加密源明文提取
+// collectZipPackageEmbeddedImages 从Office或XPS/OXPS包提取原始正文媒体图片，按需决定是否保留原字节
+// 入参: ctx 取消上下文, input 包输入源, format 包格式, options 扫描选项, password 汇总解密口令, decrypter 汇总证书解密器, allowDecrypted 是否允许从加密源明文提取, keepBytes 是否保留原图字节
 // 返回: []embeddedImageEntry 原始条目列表, error 读取错误
-func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format string, options ImageInspectOptions, password []byte, decrypter crypto.Decrypter, allowDecrypted bool) ([]embeddedImageEntry, error) {
+func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format string, options ImageInspectOptions, password []byte, decrypter crypto.Decrypter, allowDecrypted, keepBytes bool) ([]embeddedImageEntry, error) {
 	limit := toolEntryByteLimit(options.Runtime)
 	var out []embeddedImageEntry
 	appendMedia := func(partName, fallbackExt string, data []byte) error {
@@ -8329,6 +9861,10 @@ func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format s
 		}
 		sum := sha256.Sum256(data)
 		seq := len(out) + 1
+		var retained []byte
+		if keepBytes {
+			retained = data
+		}
 		out = append(out, embeddedImageEntry{
 			info: EmbeddedImageInfo{
 				ID:          fmt.Sprintf("%s-%d", format, seq),
@@ -8342,7 +9878,7 @@ func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format s
 				SHA256:      hex.EncodeToString(sum[:]),
 				Occurrences: 1,
 			},
-			data: data,
+			data: retained,
 		})
 		return nil
 	}
@@ -8471,6 +10007,11 @@ func probeImagePixelSize(ctx context.Context, data []byte, format string) (int, 
 			return sz.X, sz.Y
 		}
 	}
+	if format == FormatJB2 {
+		if pagesInfo, ok, err := probeJBIG2PagesInfo(ctx, data); err == nil && ok && len(pagesInfo) > 0 {
+			return int(pagesInfo[0].Width), int(pagesInfo[0].Height)
+		}
+	}
 	if cfg, actualFmt, err := baseimage.DecodeConfigDataContext(ctx, data); err == nil && cfg.Width > 0 && cfg.Height > 0 {
 		w, h := cfg.Width, cfg.Height
 		if pInfo, mErr := baseimage.PageMetadataContext(ctx, data, actualFmt, 96); mErr == nil {
@@ -8483,17 +10024,17 @@ func probeImagePixelSize(ctx context.Context, data []byte, format string) (int, 
 	if ctx.Err() != nil {
 		return 0, 0
 	}
-	if frames, err := decodeToolImagePagesContext(ctx, data, format, 96, nil); err == nil && len(frames) > 0 {
-		sz := frames[0].image.Bounds().Size()
+	if first, err := decodeToolImageFirstFrameContext(ctx, data, format, 96, nil); err == nil {
+		sz := first.image.Bounds().Size()
 		return sz.X, sz.Y
 	}
 	return 0, 0
 }
 
-// finalizeEmbeddedImageEntries 对扫描到的原图条目应用去重、最小像素过滤与可选缩略图生成并响应取消
-// 入参: ctx 取消上下文, raw 原始条目列表, options 扫描选项
+// finalizeEmbeddedImageEntries 对扫描到的原图条目应用去重、最小像素过滤与有界并发缩略图生成
+// 入参: ctx 取消上下文, raw 原始条目列表, options 扫描选项, needBytes 生成缩略图后是否继续保留原图字节
 // 返回: []embeddedImageEntry 过滤整理后的条目列表, error 取消错误
-func finalizeEmbeddedImageEntries(ctx context.Context, raw []embeddedImageEntry, options ImageInspectOptions) ([]embeddedImageEntry, error) {
+func finalizeEmbeddedImageEntries(ctx context.Context, raw []embeddedImageEntry, options ImageInspectOptions, needBytes bool) ([]embeddedImageEntry, error) {
 	var list []embeddedImageEntry
 	seen := make(map[string]int, len(raw))
 	for _, entry := range raw {
@@ -8518,35 +10059,98 @@ func finalizeEmbeddedImageEntries(ctx context.Context, raw []embeddedImageEntry,
 			}
 			seen[entry.info.SHA256] = len(list)
 		}
-		if options.IncludeThumb {
-			maxSide := options.ThumbMaxSide
-			if maxSide <= 0 {
-				maxSide = 180
-			}
-			frames, dErr := decodeToolImagePagesContext(ctx, entry.data, entry.info.Format, 96, options.Runtime)
-			if dErr != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-			} else if len(frames) > 0 {
-				scaled, sErr := resizeImageFitContext(ctx, frames[0].image, maxSide)
-				if sErr != nil {
-					if ctx.Err() != nil {
-						return nil, ctx.Err()
-					}
-				} else {
-					var buf bytes.Buffer
-					if eErr := pdfgo.EncodePNG(ctx, &buf, scaled); eErr != nil {
-						if ctx.Err() != nil {
-							return nil, ctx.Err()
-						}
-					} else {
-						entry.info.ThumbnailPNG = buf.Bytes()
-					}
-				}
+		list = append(list, entry)
+	}
+	if !options.IncludeThumb || len(list) == 0 {
+		if !needBytes {
+			for i := range list {
+				list[i].data = nil
 			}
 		}
-		list = append(list, entry)
+		return list, ctx.Err()
+	}
+	maxSide := options.ThumbMaxSide
+	if maxSide <= 0 {
+		maxSide = 180
+	}
+	buildThumb := func(rCtx context.Context, idx int) error {
+		entry := &list[idx]
+		data := entry.data
+		if !needBytes {
+			entry.data = nil
+		}
+		if len(data) == 0 {
+			return rCtx.Err()
+		}
+		first, dErr := decodeToolImageFirstFrameContext(rCtx, data, entry.info.Format, 96, options.Runtime)
+		if dErr != nil {
+			if rCtx.Err() != nil {
+				return rCtx.Err()
+			}
+			return nil
+		}
+		scaled, sErr := resizeImageFitContext(rCtx, first.image, maxSide)
+		if sErr != nil {
+			if rCtx.Err() != nil {
+				return rCtx.Err()
+			}
+			return nil
+		}
+		var buf bytes.Buffer
+		if eErr := pdfgo.EncodePNG(rCtx, &buf, scaled); eErr != nil {
+			if rCtx.Err() != nil {
+				return rCtx.Err()
+			}
+			return nil
+		}
+		entry.info.ThumbnailPNG = buf.Bytes()
+		return nil
+	}
+	workers := min(conversionWorkers(ctx), 8, len(list))
+	if workers <= 1 {
+		for i := range list {
+			if err := buildThumb(ctx, i); err != nil {
+				return nil, err
+			}
+		}
+		return list, ctx.Err()
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan int, min(len(list), workers*2))
+	var errMu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if err := runCtx.Err(); err != nil {
+					return
+				}
+				if err := buildThumb(runCtx, idx); err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					errMu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	for i := range list {
+		if runCtx.Err() != nil {
+			break
+		}
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return list, ctx.Err()
 }
@@ -8561,6 +10165,300 @@ func formatExtractImageName(pattern, stem string, seq, pageNo int) string {
 		"{页码}", fmt.Sprintf("%02d", pageNo),
 	)
 	return sanitizeToolFileStem(replacer.Replace(pattern), fmt.Sprintf("%s_%02d", stem, seq))
+}
+
+// Write 校验字节上限并写入缓冲，超限时立刻返回errSplitLimitExceeded
+// 入参: p 待写入切片
+// 返回: int 已写字节数, error 超限或写入错误
+func (w *splitLimitWriter) Write(p []byte) (int, error) {
+	if w.limit > 0 && int64(w.buf.Len())+int64(len(p)) > w.limit {
+		w.exceeded = true
+		return 0, errSplitLimitExceeded
+	}
+	return w.buf.Write(p)
+}
+
+// releaseActive 释放当前活跃源持有的渲染器、阅读器与原始字节缓冲
+func (l *stitchFrameLoader) releaseActive() {
+	if l == nil {
+		return
+	}
+	if l.ofdRenderer != nil {
+		_ = l.ofdRenderer.Close()
+		l.ofdRenderer = nil
+	}
+	if l.ofdCleanup != nil {
+		l.ofdCleanup()
+		l.ofdCleanup = nil
+	}
+	if l.pdfReader != nil {
+		_ = l.pdfReader.Close()
+		l.pdfReader = nil
+	}
+	l.pdfPages = nil
+	l.ofdRemap = nil
+	l.imgRaw = nil
+	l.tiffLayouts = nil
+	l.multiFrames = nil
+	l.activeIdx = -1
+}
+
+// close 关闭帧加载器并释放全部底层资源
+func (l *stitchFrameLoader) close() {
+	l.releaseActive()
+}
+
+// ensureActive 切换并按需初始化目标源项的轻量上下文
+// 入参: ctx 取消上下文, itemIdx 源项下标
+// 返回: error 打开或取消错误
+func (l *stitchFrameLoader) ensureActive(ctx context.Context, itemIdx int) error {
+	if l.activeIdx == itemIdx {
+		return nil
+	}
+	l.releaseActive()
+	meta := l.sources[itemIdx]
+	l.activeIdx = itemIdx
+	if meta.isImage {
+		data, err := readInputBytesContext(ctx, meta.item.Input)
+		if err != nil {
+			l.releaseActive()
+			return err
+		}
+		l.imgRaw = data
+		if meta.format == FormatTIFF {
+			layouts, lErr := baseimage.ReadTIFFLayoutsContext(ctx, bytes.NewReader(data))
+			if lErr != nil {
+				l.releaseActive()
+				return lErr
+			}
+			l.tiffLayouts = layouts
+		}
+		return nil
+	}
+	if meta.format == FormatPDF {
+		effRuntime, _, password, _, cleanupOpts, err := resolveToolExecutionOptions(l.options.Runtime, l.options.Compatibility, meta.item.Credentials, l.options.ReaderOptions)
+		if err != nil {
+			l.releaseActive()
+			return err
+		}
+		defer cleanupOpts()
+		pdfOpts := pdfgo.ReaderOptions{MaxStreamBytes: effRuntime.pdfMaxStreamBytes()}
+		if len(password) > 0 {
+			pdfOpts.Password = slices.Clone(password)
+			defer clear(pdfOpts.Password)
+			pdfOpts.PasswordUTF8 = meta.item.PasswordUTF8
+		}
+		rd, err := pdfgo.NewReaderWithOptions(meta.item.Input, meta.item.Input.Size(), pdfOpts)
+		if err != nil {
+			l.releaseActive()
+			return wrapPDFOpenError(err, len(password) > 0)
+		}
+		needed := l.neededPages[itemIdx]
+		needSet := make(map[int]struct{}, len(needed))
+		maxPage := -1
+		for _, pi := range needed {
+			needSet[pi] = struct{}{}
+			if pi > maxPage {
+				maxPage = pi
+			}
+		}
+		pages := make(map[int]*pdfgo.Page, len(needed))
+		if maxPage >= 0 {
+			if err := rd.WalkPages(ctx, func(i int, pg *pdfgo.Page) error {
+				if _, ok := needSet[i]; ok {
+					pages[i] = pg
+				}
+				if i >= maxPage {
+					return errStopToolPDFWalk
+				}
+				return nil
+			}); err != nil && !errors.Is(err, errStopToolPDFWalk) {
+				_ = rd.Close()
+				l.releaseActive()
+				return err
+			}
+		}
+		l.pdfReader = rd
+		l.pdfPages = pages
+		return nil
+	}
+	rd, remap, cleanup, err := openToolOFDReader(ctx, meta.item.Input, meta.format, meta.item.DocumentIndex, meta.item.Credentials, meta.item.PasswordUTF8, l.options.Compatibility, l.options.Runtime, l.options.ReaderOptions, l.options.OOXImport, l.options.Backends, l.options.RendererOptions, l.neededPages[itemIdx], false, false, true)
+	if err != nil {
+		l.releaseActive()
+		return err
+	}
+	renOpts := make([]RendererOption, 0, len(l.options.RendererOptions)+2)
+	renOpts = append(renOpts, l.options.RendererOptions...)
+	if l.options.Backends != nil {
+		renOpts = append(renOpts, WithRenderBackends(*l.options.Backends))
+	}
+	renOpts = append(renOpts, WithDPI(l.dpi))
+	l.ofdCleanup = cleanup
+	l.ofdRemap = remap
+	l.ofdRenderer = NewRenderer(rd, renOpts...)
+	return nil
+}
+
+// loadFrame 按需加载并旋转拼图单帧图像，用毕由调用方即时丢弃避免多份像素驻留
+// 入参: ctx 取消上下文, ref 帧引用
+// 返回: image.Image 已按角度旋转的像素图像, error 解码、渲染或取消错误
+func (l *stitchFrameLoader) loadFrame(ctx context.Context, ref stitchFrameRef) (image.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := l.ensureActive(ctx, ref.itemIdx); err != nil {
+		return nil, err
+	}
+	meta := l.sources[ref.itemIdx]
+	var img image.Image
+	if meta.isImage {
+		switch meta.format {
+		case FormatTIFF:
+			if ref.pageIdx < 0 || ref.pageIdx >= len(l.tiffLayouts) {
+				return nil, fmt.Errorf("TIFF page %d out of range", ref.pageIdx+1)
+			}
+			decoded, err := baseimage.DecodeTIFF(ctx, l.imgRaw, l.tiffLayouts[ref.pageIdx])
+			if err != nil {
+				return nil, err
+			}
+			pixels, err := baseimage.PixelDataContext(ctx, decoded)
+			if err != nil {
+				return nil, err
+			}
+			img = pixels
+		case FormatJB2, FormatJXR, FormatJXL:
+			if ref.pageIdx == 0 && len(l.neededPages[ref.itemIdx]) == 1 && l.multiFrames == nil {
+				first, err := decodeToolImageFirstFrameContext(ctx, l.imgRaw, meta.format, l.dpi, l.options.Runtime)
+				if err != nil {
+					return nil, err
+				}
+				img = first.image
+			} else {
+				if l.multiFrames == nil {
+					frames, err := decodeToolImagePagesContext(ctx, l.imgRaw, meta.format, l.dpi, l.options.Runtime)
+					if err != nil {
+						return nil, err
+					}
+					l.multiFrames = frames
+				}
+				if ref.pageIdx < 0 || ref.pageIdx >= len(l.multiFrames) {
+					return nil, fmt.Errorf("image page %d out of range", ref.pageIdx+1)
+				}
+				img = l.multiFrames[ref.pageIdx].image
+			}
+		default:
+			frames, err := decodeToolImagePagesContext(ctx, l.imgRaw, meta.format, l.dpi, l.options.Runtime)
+			if err != nil {
+				return nil, err
+			}
+			if ref.pageIdx < 0 || ref.pageIdx >= len(frames) {
+				return nil, fmt.Errorf("image page %d out of range", ref.pageIdx+1)
+			}
+			img = frames[ref.pageIdx].image
+		}
+	} else if meta.format == FormatPDF {
+		pg := l.pdfPages[ref.pageIdx]
+		if pg == nil {
+			return nil, fmt.Errorf("page index %d out of range", ref.pageIdx)
+		}
+		rendered, err := l.pdfReader.RenderPageImage(ctx, pg, pdfgo.RenderOptions{DPI: l.dpi})
+		if err != nil {
+			return nil, err
+		}
+		img = rendered
+	} else {
+		targetPage := ref.pageIdx
+		if l.ofdRemap != nil {
+			if local, ok := l.ofdRemap[ref.pageIdx]; ok {
+				targetPage = local
+			}
+		}
+		rendered, err := l.ofdRenderer.RenderPageToImageContext(ctx, targetPage)
+		if err != nil {
+			return nil, err
+		}
+		img = rendered
+	}
+	return rotateImagePixelsContext(ctx, img, ref.rotate)
+}
+
+// tryLoadReusableRawBytes 对未旋转未裁剪的单页原图尝试直接复用原编码字节以跳过解码与PNG重编码
+// 入参: ctx 取消上下文, ref 帧引用
+// 返回: []byte 可直接写入OFD的原编码字节, bool 是否可复用, error 取消错误
+func (l *stitchFrameLoader) tryLoadReusableRawBytes(ctx context.Context, ref stitchFrameRef) ([]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	meta := l.sources[ref.itemIdx]
+	if !meta.isImage || ref.rotate != 0 || meta.pages != 1 {
+		return nil, false, nil
+	}
+	switch meta.format {
+	case FormatJPG, FormatPNG, FormatJB2, FormatJXL:
+	default:
+		return nil, false, nil
+	}
+	if err := l.ensureActive(ctx, ref.itemIdx); err != nil {
+		return nil, false, err
+	}
+	raw := l.imgRaw
+	if len(raw) == 0 {
+		return nil, false, nil
+	}
+	switch meta.format {
+	case FormatJPG:
+		pInfo, mErr := baseimage.PageMetadataContext(ctx, raw, "jpeg", l.dpi)
+		if mErr != nil && ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		if mErr != nil || pInfo.Orientation > 1 {
+			return nil, false, nil
+		}
+		if needNorm, _ := ooxJPEGNormalizeInfo(ctx, raw); !needNorm && validateImageStructure(ctx, raw, "jpeg") == nil {
+			return raw, true, nil
+		}
+	case FormatPNG:
+		if !pngHasCICP(raw) && validateImageStructure(ctx, raw, "png") == nil {
+			return raw, true, nil
+		}
+	case FormatJB2:
+		if validateImageStructure(ctx, raw, "jbig2") == nil {
+			return raw, true, nil
+		}
+	case FormatJXL:
+		jxlInfo, jErr := baseimage.DecodeJXLInfoContext(ctx, raw)
+		if jErr != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			return nil, false, nil
+		}
+		if jxlInfo.HaveAnimation || jxlInfo.Orientation > jxlgo.OrientationIdentity {
+			return nil, false, nil
+		}
+		var jpgBuf bytes.Buffer
+		if rErr := baseimage.ReconstructJPEGFromJXLContext(ctx, &jpgBuf, raw); rErr == nil {
+			cand := jpgBuf.Bytes()
+			if needNorm, _ := ooxJPEGNormalizeInfo(ctx, cand); !needNorm && validateImageStructure(ctx, cand, "jpeg") == nil {
+				return cand, true, nil
+			}
+		} else if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+	}
+	return nil, false, ctx.Err()
+}
+
+// mapPageIndex 将源文档原始零基页码转换为中转OFD的局部零基页码
+// 入参: orig 源文档原始零基页码
+// 返回: int 中转OFD内的零基页码
+func (s *preparedMergeSource) mapPageIndex(orig int) int {
+	if s != nil && s.pageRemap != nil {
+		if local, ok := s.pageRemap[orig]; ok {
+			return local
+		}
+	}
+	return orig
 }
 
 // close 释放合并来源持有的中间OFD渲染器、阅读器与只读输入句柄

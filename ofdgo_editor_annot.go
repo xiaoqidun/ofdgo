@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -233,8 +233,18 @@ func (e *Editor) UpdateAnnotation(index int, id, remark, creator string) error {
 		if annotation.Remark == remark && annotation.Creator == creator {
 			return data[node.start:node.end], nil
 		}
-		data = standalone
-		root, err := parseEditorXML(data)
+		root, err := parseEditorXML(standalone)
+		if err != nil {
+			return nil, err
+		}
+		today := time.Now().Format("2006-01-02")
+		attrChanges := make([]editorXMLAttrChange, 0, 2)
+		if annotation.Creator != creator {
+			c := creator
+			attrChanges = append(attrChanges, editorXMLAttrChange{name: "Creator", value: &c})
+		}
+		attrChanges = append(attrChanges, editorXMLAttrChange{name: "LastModDate", value: &today})
+		attrPatch, err := editorXMLAttributesChange(standalone, root, attrChanges)
 		if err != nil {
 			return nil, err
 		}
@@ -244,24 +254,24 @@ func (e *Editor) UpdateAnnotation(index int, id, remark, creator string) error {
 				return nil, err
 			}
 			if child := root.child("Remark"); child != nil {
-				data = editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, child, escaped.Bytes())})
-			} else if root.open == root.end {
-				data = editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, root, root.textXML("Remark", remark))})
-			} else {
-				data = editorPatchXML(data, []editorXMLPatch{{root.open, root.open, root.textXML("Remark", remark)}})
+				return editorPatchXML(standalone, []editorXMLPatch{attrPatch, editorXMLContent(standalone, child, escaped.Bytes())}), nil
 			}
-		}
-		root, err = parseEditorXML(data)
-		if err != nil {
-			return nil, err
-		}
-		if annotation.Creator != creator {
-			data, err = editorXMLAttribute(data, root, "Creator", creator)
-			if err != nil {
-				return nil, err
+			if root.open == root.end {
+				header := attrPatch.data
+				lt := bytes.IndexByte(header, '<')
+				if lt >= 0 && len(header) >= 2 {
+					tag := header[lt:]
+					end := bytes.IndexAny(tag[1:], " \t\r\n/>") + 1
+					name := tag[1:end]
+					expanded := append(bytes.Clone(header[:len(header)-2]), '>')
+					expanded = append(expanded, root.textXML("Remark", remark)...)
+					expanded = append(expanded, []byte("</"+string(name)+">")...)
+					return editorPatchXML(standalone, []editorXMLPatch{{root.start, root.end, expanded}}), nil
+				}
 			}
+			return editorPatchXML(standalone, []editorXMLPatch{attrPatch, {root.open, root.open, root.textXML("Remark", remark)}}), nil
 		}
-		return editorAnnotationDate(data)
+		return editorPatchXML(standalone, []editorXMLPatch{attrPatch}), nil
 	})
 }
 
@@ -294,11 +304,16 @@ func (e *Editor) MoveAnnotations(index int, ids []string, dx, dy float64) error 
 		}
 		appearance = root.child("Appearance")
 		boundary := fmt.Sprintf("%s %s %s %s", ofdNumber(box.X+dx), ofdNumber(box.Y+dy), ofdNumber(box.W), ofdNumber(box.H))
-		updated, err := editorXMLAttribute(data, appearance, "Boundary", boundary)
+		today := time.Now().Format("2006-01-02")
+		datePatch, err := editorXMLAttributePatch(data, root, "LastModDate", today)
 		if err != nil {
 			return nil, err
 		}
-		return editorAnnotationDate(editorPatchXML(data, []editorXMLPatch{{appearance.start, appearance.end, updated}}))
+		boundaryPatch, err := editorXMLAttributePatch(data, appearance, "Boundary", boundary)
+		if err != nil {
+			return nil, err
+		}
+		return editorPatchXML(data, []editorXMLPatch{datePatch, boundaryPatch}), nil
 	})
 }
 
@@ -330,11 +345,16 @@ func (e *Editor) setAnnotationsVisible(index int, ids []string, visible bool) er
 		if err != nil {
 			return nil, err
 		}
-		updated, err := editorXMLAttribute(standalone, root, "Visible", strconv.FormatBool(visible))
+		visVal := strconv.FormatBool(visible)
+		today := time.Now().Format("2006-01-02")
+		patch, err := editorXMLAttributesChange(standalone, root, []editorXMLAttrChange{
+			{name: "Visible", value: &visVal},
+			{name: "LastModDate", value: &today},
+		})
 		if err != nil {
 			return nil, err
 		}
-		return editorAnnotationDate(updated)
+		return editorPatchXML(standalone, []editorXMLPatch{patch}), nil
 	})
 }
 
@@ -422,13 +442,16 @@ func (e *Editor) PasteAnnotations(page int, selection *AnnotationSelection, dx, 
 			}
 			id := ids[editorResourceID(root.attr("ID"))]
 			states[edit.pages[page].ID+"/"+id] = remapCompositeStates(selection.states[editorResourceID(root.attr("ID"))], ids)
-			data, err = editorXMLRemapOnlyIDs(data, root, ids)
+			remappedIDs, err := editorXMLRemapOnlyIDs(data, root, ids)
 			if err != nil {
 				return err
 			}
-			root, err = parseEditorXML(data)
-			if err != nil {
-				return err
+			if !bytes.Equal(remappedIDs, data) {
+				data = remappedIDs
+				root, err = parseEditorXML(data)
+				if err != nil {
+					return err
+				}
 			}
 			data, changed, err := edit.remapXMLResources(data, root, selection.pageScope, dstScope, false, make(map[string]bool))
 			if err != nil {
@@ -449,14 +472,16 @@ func (e *Editor) PasteAnnotations(page int, selection *AnnotationSelection, dx, 
 				return fmt.Errorf("invalid annotation boundary")
 			}
 			box.X, box.Y = box.X+dx, box.Y+dy
-			fragment, err := editorXMLAttribute(data, appearance, "Boundary", editorBoxString(box))
+			today := time.Now().Format("2006-01-02")
+			datePatch, err := editorXMLAttributePatch(data, root, "LastModDate", today)
 			if err != nil {
 				return err
 			}
-			data, err = editorAnnotationDate(editorPatchXML(data, []editorXMLPatch{{appearance.start, appearance.end, fragment}}))
+			boundaryPatch, err := editorXMLAttributePatch(data, appearance, "Boundary", editorBoxString(box))
 			if err != nil {
 				return err
 			}
+			data = editorPatchXML(data, []editorXMLPatch{datePatch, boundaryPatch})
 			content = append(content, bytes.TrimPrefix(data, []byte(xml.Header))...)
 			result = append(result, id)
 		}
@@ -584,11 +609,16 @@ func (e *Editor) TransformAnnotations(page int, ids []string, matrix Matrix) err
 					return nil, err
 				}
 				appearance := root.child("Appearance")
-				updated, err := editorXMLAttribute(fragment, appearance, "Boundary", editorBoxString(bounds))
+				today := time.Now().Format("2006-01-02")
+				datePatch, err := editorXMLAttributePatch(fragment, root, "LastModDate", today)
 				if err != nil {
 					return nil, err
 				}
-				return editorAnnotationDate(editorPatchXML(fragment, []editorXMLPatch{{appearance.start, appearance.end, updated}}))
+				boundaryPatch, err := editorXMLAttributePatch(fragment, appearance, "Boundary", editorBoxString(bounds))
+				if err != nil {
+					return nil, err
+				}
+				return editorPatchXML(fragment, []editorXMLPatch{datePatch, boundaryPatch}), nil
 			}); err != nil {
 				return err
 			}

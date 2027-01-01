@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -70,6 +70,13 @@ var qrFormatECBits = [4]int{1, 0, 3, 2}
 
 // qrAlnumChars 为QR字母数字模式45字符集
 var qrAlnumChars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+
+// qrGFExp与qrGFLog为GF(256)本原多项式0x11D查表，qrRSGenTable缓存全部标准纠错字节数生成多项式
+var (
+	qrGFExp      [512]byte
+	qrGFLog      [256]byte
+	qrRSGenTable [31][]byte
+)
 
 // code128Patterns 为ISO/IEC15417全部107个条空宽度模式
 var code128Patterns = [107]string{
@@ -1091,24 +1098,41 @@ func qrEncodeDataCodewords(content string, mode, version, ecLevel int) []byte {
 	return buf.bits
 }
 
-// qrGFMul 在GF(256)本原多项式0x11D下计算乘法
+func init() {
+	x := 1
+	for i := 0; i < 255; i++ {
+		qrGFExp[i] = byte(x)
+		qrGFExp[i+255] = byte(x)
+		qrGFLog[x] = byte(i)
+		x <<= 1
+		if x >= 256 {
+			x ^= 0x11D
+		}
+	}
+	for ecLevel := range qrECPerBlock {
+		for ver := range qrECPerBlock[ecLevel] {
+			ecCount := qrECPerBlock[ecLevel][ver]
+			if ecCount > 0 && ecCount < len(qrRSGenTable) && qrRSGenTable[ecCount] == nil {
+				qrRSGenTable[ecCount] = qrBuildRSGenerator(ecCount)
+			}
+		}
+	}
+}
+
+// qrGFMul 在GF(256)本原多项式0x11D下通过查表计算乘法
 // 入参: x 乘数, y 被乘数
 // 返回: byte 乘积
 func qrGFMul(x, y byte) byte {
-	var z byte
-	for i := 7; i >= 0; i-- {
-		z = (z << 1) ^ ((z >> 7) * 0x1D)
-		if (y>>i)&1 != 0 {
-			z ^= x
-		}
+	if x == 0 || y == 0 {
+		return 0
 	}
-	return z
+	return qrGFExp[int(qrGFLog[x])+int(qrGFLog[y])]
 }
 
-// qrRSCompute 计算单块数据的Reed-Solomon纠错码字
-// 入参: data 数据字节切片, ecCount 纠错码字数
-// 返回: []byte 纠错码字切片
-func qrRSCompute(data []byte, ecCount int) []byte {
+// qrBuildRSGenerator 构造指定纠错码字数的Reed-Solomon生成多项式系数
+// 入参: ecCount 纠错码字数
+// 返回: []byte 生成多项式系数切片
+func qrBuildRSGenerator(ecCount int) []byte {
 	gen := make([]byte, ecCount)
 	gen[ecCount-1] = 1
 	root := byte(1)
@@ -1121,13 +1145,32 @@ func qrRSCompute(data []byte, ecCount int) []byte {
 		}
 		root = qrGFMul(root, 2)
 	}
+	return gen
+}
+
+// qrRSCompute 计算单块数据的Reed-Solomon纠错码字
+// 入参: data 数据字节切片, ecCount 纠错码字数
+// 返回: []byte 纠错码字切片
+func qrRSCompute(data []byte, ecCount int) []byte {
+	var gen []byte
+	if ecCount > 0 && ecCount < len(qrRSGenTable) && qrRSGenTable[ecCount] != nil {
+		gen = qrRSGenTable[ecCount]
+	} else {
+		gen = qrBuildRSGenerator(ecCount)
+	}
 	rem := make([]byte, ecCount)
 	for _, b := range data {
 		factor := b ^ rem[0]
 		copy(rem, rem[1:])
 		rem[ecCount-1] = 0
+		if factor == 0 {
+			continue
+		}
+		logFactor := int(qrGFLog[factor])
 		for j := 0; j < ecCount; j++ {
-			rem[j] ^= qrGFMul(gen[j], factor)
+			if g := gen[j]; g != 0 {
+				rem[j] ^= qrGFExp[logFactor+int(qrGFLog[g])]
+			}
 		}
 	}
 	return rem
@@ -1463,35 +1506,48 @@ func encodeQR(content, errorLevel string) ([][]bool, int, error) {
 	dataCW := qrEncodeDataCodewords(content, mode, version, ecLevel)
 	allCW := qrInterleaveBlocks(dataCW, version, ecLevel)
 	size := 4*version + 17
+	baseBuf := make([]bool, size*size)
+	isFuncBuf := make([]bool, size*size)
+	candBuf := make([]bool, size*size)
 	base := make([][]bool, size)
 	isFunc := make([][]bool, size)
+	cand := make([][]bool, size)
 	for r := 0; r < size; r++ {
-		base[r] = make([]bool, size)
-		isFunc[r] = make([]bool, size)
+		off := r * size
+		base[r] = baseBuf[off : off+size : off+size]
+		isFunc[r] = isFuncBuf[off : off+size : off+size]
+		cand[r] = candBuf[off : off+size : off+size]
 	}
 	qrDrawFunctionPatterns(version, base, isFunc)
 	qrPlaceData(base, isFunc, allCW)
-	var best [][]bool
-	bestPenalty := math.MaxInt
-	for mask := 0; mask < 8; mask++ {
-		cand := make([][]bool, size)
+	applyMask := func(mask int) {
 		for r := 0; r < size; r++ {
-			cand[r] = make([]bool, size)
+			baseRow := base[r]
+			funcRow := isFunc[r]
+			candRow := cand[r]
 			for c := 0; c < size; c++ {
-				v := base[r][c]
-				if !isFunc[r][c] && qrMaskCondition(mask, r, c) {
+				v := baseRow[c]
+				if !funcRow[c] && qrMaskCondition(mask, r, c) {
 					v = !v
 				}
-				cand[r][c] = v
+				candRow[c] = v
 			}
 		}
 		qrWriteFormatBits(cand, isFunc, qrFormatInfo(ecLevel, mask))
+	}
+	bestMask := 0
+	bestPenalty := math.MaxInt
+	for mask := 0; mask < 8; mask++ {
+		applyMask(mask)
 		if p := qrPenaltyScore(cand); p < bestPenalty {
 			bestPenalty = p
-			best = cand
+			bestMask = mask
 		}
 	}
-	return best, version, nil
+	if bestMask != 7 {
+		applyMask(bestMask)
+	}
+	return cand, version, nil
 }
 
 // code128CharValue 返回指定字节在Code A或Code B下的符号值

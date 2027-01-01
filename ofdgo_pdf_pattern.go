@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,7 +15,6 @@
 package ofdgo
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"image"
@@ -899,13 +898,16 @@ func (p *pdfImporter) foldDensePattern(source *pdfgo.TilingPattern, cell pdfImpo
 	}
 	stats := pdfInspectImage(folded)
 	encoded := acquirePDFEncodeBuf()
-	defer releasePDFEncodeBuf(encoded)
 	if err := encodePDFPNGInspectContext(p.ctx, encoded, folded, stats, max(1, p.imageWorkers), p.pngCompressionLevel(), p.fastPreview); err != nil {
+		releasePDFEncodeBuf(encoded)
 		return false, err
 	}
-	raw := bytes.Clone(encoded.Bytes())
+	raw := detachPDFEncodeBuf(encoded)
 	var id string
-	if !stats.binary {
+	if p.sharedHub != nil && !stats.binary {
+		checksum := sha256.Sum256(raw)
+		id, err = p.registerHubPreparedImage(raw, folded.Bounds().Size(), "png", checksum, false)
+	} else if !stats.binary {
 		checksum := sha256.Sum256(raw)
 		id, err = p.editor.addOwnedPreparedImageContext(p.ctx, raw, folded.Bounds().Size(), "png", checksum)
 		if err == nil && p.workerImageChecksums != nil {

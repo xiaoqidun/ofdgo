@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1557,7 +1557,7 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 	editor.SetFontFS(p.editor.fontFS...)
 	editor.fontSourcesCache = p.renderer.fontSourcesCache
 	editor.validatedPaths = p.editor.pathValidationCache()
-	shareEditorIDs := p.editor.source == nil && p.editor.maxID < maxUnitID-100000
+	shareEditorIDs := p.editor.source == nil && p.sharedHub == nil && p.editor.tempIDPrefix == "" && p.editor.maxID < maxUnitID-100000
 	if shareEditorIDs {
 		editor.maxID = p.editor.maxID
 	}
@@ -1821,7 +1821,13 @@ func (p *pdfImporter) appendRasterGroup(img image.Image, box Box, opacity float6
 	var err error
 	var checksum [32]byte
 	prevResLen := len(p.editor.resources)
-	if prepared {
+	if p.sharedHub != nil && prepared {
+		checksum = sha256.Sum256(encoded)
+		id, err = p.registerHubPreparedImage(encoded, img.Bounds().Size(), "png", checksum, optimized)
+		if err == nil && optimized {
+			prevResLen = len(p.editor.resources)
+		}
+	} else if prepared {
 		checksum = sha256.Sum256(encoded)
 		id, err = p.editor.addOwnedPreparedImageContext(p.ctx, encoded, img.Bounds().Size(), "png", checksum)
 		if err == nil && p.workerImageChecksums != nil {

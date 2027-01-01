@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -223,6 +224,22 @@ type htmlFlowCSSFlags struct {
 	hasAttach  bool
 	hasList    bool
 	embed      bool
+}
+
+// htmlPageWorkResult 保存并发单遍渲染单页SVG、资源、文本层、链接与批注的中间结果
+type htmlPageWorkResult struct {
+	box        Box
+	wMM        float64
+	hMM        float64
+	svgRaw     string
+	res        SVGResources
+	rasterUsed bool
+	rasterRes  SVGResources
+	rasterRaw  string
+	pageText   *PageText
+	links      []PageLink
+	notes      []ooxExtractedComment
+	err        error
 }
 
 // cloneHTMLOptions 深拷贝HTML导出选项以隔离指针引用
@@ -1108,6 +1125,446 @@ func htmlParseTagAttrs(raw string) [][2]string {
 	return out
 }
 
+// htmlWriteSVGOpenTagMerged 将去重合并属性后的SVG根开标签直接写入目标Builder，返回开标签结束后的字节偏移
+// 入参: out 目标Builder, svgRaw 原始SVG字符串, setAttrs 需合并或覆写的属性列表
+// 返回: int 开标签之后的正文起始偏移，未找到<svg时返回-1
+func htmlWriteSVGOpenTagMerged(out *strings.Builder, svgRaw string, setAttrs [][2]string) int {
+	idx := strings.Index(svgRaw, "<svg")
+	if idx < 0 {
+		return -1
+	}
+	inQuote := byte(0)
+	tagEnd := -1
+	for i := idx + 4; i < len(svgRaw); i++ {
+		ch := svgRaw[i]
+		if inQuote != 0 {
+			if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			inQuote = ch
+			continue
+		}
+		if ch == '>' {
+			tagEnd = i
+			break
+		}
+	}
+	if tagEnd < idx+4 {
+		return -1
+	}
+	selfClose := tagEnd > idx+4 && svgRaw[tagEnd-1] == '/'
+	attrEnd := tagEnd
+	if selfClose {
+		attrEnd--
+	}
+	parsed := htmlParseTagAttrs(svgRaw[idx+4 : attrEnd])
+	merged := make([][2]string, 0, len(parsed)+len(setAttrs))
+	posByKey := make(map[string]int, len(parsed)+len(setAttrs))
+	mergeOne := func(name, val string, overwrite bool) {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" {
+			return
+		}
+		if pos, exists := posByKey[key]; exists {
+			if !overwrite {
+				return
+			}
+			switch key {
+			case "class":
+				prev := strings.Fields(merged[pos][1])
+				seenCls := make(map[string]bool, len(prev)+2)
+				for _, c := range prev {
+					seenCls[c] = true
+				}
+				for _, c := range strings.Fields(val) {
+					if !seenCls[c] {
+						seenCls[c] = true
+						prev = append(prev, c)
+					}
+				}
+				merged[pos][1] = strings.Join(prev, " ")
+			case "style":
+				prev := strings.TrimSpace(strings.TrimRight(merged[pos][1], ";"))
+				next := strings.TrimSpace(val)
+				if prev != "" && next != "" {
+					merged[pos][1] = prev + ";" + next
+				} else if next != "" {
+					merged[pos][1] = next
+				}
+			default:
+				merged[pos][1] = val
+			}
+			return
+		}
+		posByKey[key] = len(merged)
+		merged = append(merged, [2]string{name, val})
+	}
+	for _, attr := range parsed {
+		mergeOne(attr[0], attr[1], false)
+	}
+	for _, attr := range setAttrs {
+		mergeOne(attr[0], attr[1], true)
+	}
+	out.WriteString(svgRaw[:idx])
+	out.WriteString("<svg")
+	for _, attr := range merged {
+		out.WriteByte(' ')
+		out.WriteString(attr[0])
+		out.WriteString(`="`)
+		out.WriteString(html.EscapeString(attr[1]))
+		out.WriteByte('"')
+	}
+	if selfClose {
+		out.WriteString("/>")
+	} else {
+		out.WriteByte('>')
+	}
+	return tagEnd + 1
+}
+
+// htmlWriteRewrittenSVGImages 将svg片段中的<image>标签按共享资产表流式改写写入目标Builder，避免中间串拷贝
+// 入参: out 目标Builder, chunk 待扫描SVG片段, assets 图像资产表, allowSymbol 是否允许复用跨页symbol
+func htmlWriteRewrittenSVGImages(out *strings.Builder, chunk string, assets map[string]*htmlSharedImageAsset, allowSymbol bool) {
+	if len(assets) == 0 || !strings.Contains(chunk, "<image") {
+		out.WriteString(chunk)
+		return
+	}
+	pos := 0
+	for pos < len(chunk) {
+		idx := strings.IndexByte(chunk[pos:], '<')
+		if idx < 0 {
+			out.WriteString(chunk[pos:])
+			break
+		}
+		start := pos + idx
+		if strings.HasPrefix(chunk[start:], "<!--") {
+			end := strings.Index(chunk[start+4:], "-->")
+			if end < 0 {
+				out.WriteString(chunk[pos:])
+				break
+			}
+			nextPos := start + 4 + end + 3
+			out.WriteString(chunk[pos:nextPos])
+			pos = nextPos
+			continue
+		}
+		if strings.HasPrefix(chunk[start:], "<![CDATA[") {
+			end := strings.Index(chunk[start+9:], "]]>")
+			if end < 0 {
+				out.WriteString(chunk[pos:])
+				break
+			}
+			nextPos := start + 9 + end + 3
+			out.WriteString(chunk[pos:nextPos])
+			pos = nextPos
+			continue
+		}
+		if !strings.HasPrefix(chunk[start:], "<image") {
+			out.WriteString(chunk[pos : start+1])
+			pos = start + 1
+			continue
+		}
+		nextIdx := start + len("<image")
+		if nextIdx < len(chunk) && chunk[nextIdx] != ' ' && chunk[nextIdx] != '\t' && chunk[nextIdx] != '\n' && chunk[nextIdx] != '\r' && chunk[nextIdx] != '/' && chunk[nextIdx] != '>' {
+			out.WriteString(chunk[pos:nextIdx])
+			pos = nextIdx
+			continue
+		}
+		out.WriteString(chunk[pos:start])
+		inQuote := byte(0)
+		tagClose := -1
+		for i := nextIdx; i < len(chunk); i++ {
+			ch := chunk[i]
+			if inQuote != 0 {
+				if ch == inQuote {
+					inQuote = 0
+				}
+				continue
+			}
+			if ch == '"' || ch == '\'' {
+				inQuote = ch
+				continue
+			}
+			if ch == '>' {
+				tagClose = i
+				break
+			}
+		}
+		if tagClose < 0 {
+			out.WriteString(chunk[start:])
+			break
+		}
+		tagEnd := tagClose + 1
+		tag := chunk[start:tagEnd]
+		selfClose := len(tag) >= 2 && tag[len(tag)-2] == '/'
+		bodyEnd := len(tag) - 1
+		if selfClose {
+			bodyEnd--
+		}
+		attrs := htmlParseTagAttrs(tag[len("<image"):bodyEnd])
+		name := ""
+		hasHref := false
+		hasXLinkHref := false
+		hasPreserve := false
+		preserveNone := false
+		attrW := 0.0
+		attrH := 0.0
+		hasW := false
+		hasH := false
+		for _, attr := range attrs {
+			low := strings.ToLower(attr[0])
+			if low == "xlink:href" {
+				if !hasXLinkHref {
+					name = attr[1]
+					hasHref = true
+					hasXLinkHref = true
+				}
+			} else if low == "href" && !hasHref {
+				name = attr[1]
+				hasHref = true
+			} else if low == "preserveaspectratio" {
+				hasPreserve = true
+				preserveNone = strings.EqualFold(strings.TrimSpace(attr[1]), "none")
+			} else if low == "width" {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(attr[1]), 64); err == nil && v > 0 {
+					attrW, hasW = v, true
+				}
+			} else if low == "height" {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(attr[1]), 64); err == nil && v > 0 {
+					attrH, hasH = v, true
+				}
+			}
+		}
+		if !hasHref {
+			out.WriteString(tag)
+			pos = tagEnd
+			continue
+		}
+		asset, ok := assets[name]
+		if !ok {
+			out.WriteString(tag)
+			pos = tagEnd
+			continue
+		}
+		canUseSymbol := preserveNone
+		if !hasPreserve {
+			if !hasW && !hasH {
+				canUseSymbol = true
+			} else if hasW && hasH && asset.width > 0 && asset.height > 0 {
+				lhs := attrW * float64(asset.height)
+				rhs := attrH * float64(asset.width)
+				canUseSymbol = math.Abs(lhs-rhs) <= 1e-6*max(lhs, rhs)
+			}
+		}
+		if allowSymbol && selfClose && asset.useSym && canUseSymbol {
+			out.WriteString(htmlRewriteSVGTagHref(tag, "use", "#"+asset.id))
+		} else {
+			out.WriteString(htmlRewriteSVGTagHref(tag, "image", asset.dataURI))
+		}
+		pos = tagEnd
+	}
+}
+
+// htmlWriteSVGOverlaysToBuilder 将页面选字层与链接热区直接写入目标Builder，避免额外字符串拷贝
+// 入参: out 目标Builder, pageBox 页面物理毫米框, pageText 页面提取文本层, links 页面链接列表, pageIndexByID 页ID索引表, attachByID 附件映射, destAnchors 目标锚点表, anchorSeen 锚点去重集, attachLabel 附件提示前缀
+func htmlWriteSVGOverlaysToBuilder(out *strings.Builder, pageBox Box, pageText *PageText, links []PageLink, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem, destAnchors map[int][]htmlDestAnchor, anchorSeen map[string]bool, attachLabel string) {
+	if pageText != nil && len(pageText.Runs) > 0 {
+		var textLayer strings.Builder
+		for _, run := range pageText.Runs {
+			if strings.TrimSpace(run.Text) == "" {
+				continue
+			}
+			runes := []rune(run.Text)
+			emittedSpan := false
+			if len(run.Spans) > 0 {
+				for _, sp := range run.Spans {
+					start := max(sp.Start, 0)
+					end := min(sp.End, len(runes))
+					if end <= start {
+						continue
+					}
+					sub := string(runes[start:end])
+					if strings.TrimSpace(sub) == "" {
+						continue
+					}
+					beforeLen := textLayer.Len()
+					htmlWriteOverlaySpanText(&textLayer, sub, pageBox, sp.Matrix)
+					if textLayer.Len() > beforeLen {
+						emittedSpan = true
+					}
+				}
+			}
+			if emittedSpan {
+				continue
+			}
+			var box Box
+			hasBox := false
+			for _, b := range run.Boxes {
+				if b.W <= 0 && b.H <= 0 {
+					continue
+				}
+				if !hasBox {
+					box = b
+					hasBox = true
+				} else {
+					x1 := min(box.X, b.X)
+					y1 := min(box.Y, b.Y)
+					x2 := max(box.X+box.W, b.X+b.W)
+					y2 := max(box.Y+box.H, b.Y+b.H)
+					box = Box{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
+				}
+			}
+			if !hasBox || box.W <= 0 || box.H <= 0 {
+				continue
+			}
+			if htmlBoxesAreVertical(run.Boxes) {
+				fs := max(box.W*0.85, 0.5)
+				textLayer.WriteString(`<text x="`)
+				textLayer.WriteString(htmlFormatMM(box.X - pageBox.X + box.W*0.5))
+				textLayer.WriteString(`" y="`)
+				textLayer.WriteString(htmlFormatMM(box.Y - pageBox.Y))
+				textLayer.WriteString(`" font-size="`)
+				textLayer.WriteString(htmlFormatNonNegMM(fs))
+				textLayer.WriteString(`" textLength="`)
+				textLayer.WriteString(htmlFormatNonNegMM(box.H))
+				textLayer.WriteString(`" lengthAdjust="spacingAndGlyphs" style="writing-mode:vertical-rl">`)
+				textLayer.WriteString(html.EscapeString(run.Text))
+				textLayer.WriteString(`</text>`)
+				continue
+			}
+			fs := max(box.H*0.85, 0.5)
+			textLayer.WriteString(`<text x="`)
+			textLayer.WriteString(htmlFormatMM(box.X - pageBox.X))
+			textLayer.WriteString(`" y="`)
+			textLayer.WriteString(htmlFormatMM(box.Y - pageBox.Y + box.H*0.82))
+			textLayer.WriteString(`" font-size="`)
+			textLayer.WriteString(htmlFormatNonNegMM(fs))
+			textLayer.WriteString(`" textLength="`)
+			textLayer.WriteString(htmlFormatNonNegMM(box.W))
+			textLayer.WriteString(`" lengthAdjust="spacingAndGlyphs">`)
+			textLayer.WriteString(html.EscapeString(run.Text))
+			textLayer.WriteString(`</text>`)
+		}
+		if textLayer.Len() > 0 {
+			out.WriteString(`<g class="ofd-text-layer" fill="transparent" stroke="none">`)
+			out.WriteString(textLayer.String())
+			out.WriteString(`</g>`)
+		}
+	}
+	if len(links) > 0 {
+		for _, lk := range links {
+			if lk.Box.W <= 0 || lk.Box.H <= 0 {
+				continue
+			}
+			href := ""
+			targetAttr := ""
+			dataPage := ""
+			destAttr := ""
+			titleText := ""
+			if lk.Dest != nil && lk.Dest.PageID != "" {
+				if targetIdx, ok := pageIndexByID[editorResourceID(lk.Dest.PageID)]; ok {
+					aid := htmlRegisterDestAnchor(targetIdx, lk.Dest, destAnchors, anchorSeen)
+					href = "#" + aid
+					dataPage = ` data-target-page="` + strconv.Itoa(targetIdx) + `"`
+					if lk.Dest.Top != nil && finite(*lk.Dest.Top) {
+						destAttr += ` data-dest-top="` + htmlFormatMM(*lk.Dest.Top) + `"`
+					}
+					if lk.Dest.Left != nil && finite(*lk.Dest.Left) {
+						destAttr += ` data-dest-left="` + htmlFormatMM(*lk.Dest.Left) + `"`
+					}
+				}
+			}
+			if href == "" && len(attachByID) > 0 && strings.TrimSpace(lk.Attachment) != "" {
+				prefix := strings.TrimSpace(attachLabel)
+				if prefix == "" {
+					prefix = "附件"
+				}
+				if att, ok := attachByID[lk.Attachment]; ok {
+					href = "#" + att.safeID
+					titleText = prefix + ": " + att.name
+				} else if att, ok := attachByID[editorResourceID(lk.Attachment)]; ok {
+					href = "#" + att.safeID
+					titleText = prefix + ": " + att.name
+				}
+			}
+			if href == "" && lk.URI != "" {
+				href = sanitizeLinkURI(lk.URI, true)
+				if htmlIsExternalHTTPURI(href) {
+					targetAttr = ` target="_blank" rel="noopener noreferrer"`
+				}
+			}
+			if href == "" {
+				continue
+			}
+			out.WriteString(`<a class="ofd-link" href="`)
+			out.WriteString(html.EscapeString(href))
+			out.WriteByte('"')
+			out.WriteString(targetAttr)
+			out.WriteString(dataPage)
+			out.WriteString(destAttr)
+			out.WriteByte('>')
+			if titleText != "" {
+				out.WriteString(`<title>`)
+				out.WriteString(html.EscapeString(titleText))
+				out.WriteString(`</title>`)
+			}
+			out.WriteString(`<rect x="`)
+			out.WriteString(htmlFormatMM(lk.Box.X - pageBox.X))
+			out.WriteString(`" y="`)
+			out.WriteString(htmlFormatMM(lk.Box.Y - pageBox.Y))
+			out.WriteString(`" width="`)
+			out.WriteString(htmlFormatNonNegMM(lk.Box.W))
+			out.WriteString(`" height="`)
+			out.WriteString(htmlFormatNonNegMM(lk.Box.H))
+			out.WriteString(`" fill="none" pointer-events="all"/></a>`)
+		}
+	}
+}
+
+// htmlFinalizePageSVG 单遍融合SVG根属性合并、外部图片引用重写与交互叠层注入，彻底消除三遍全串扫描与多次整串分配
+// 入参: svgRaw 单页原始SVG字符串, rewriteImages 是否重写外部图片, assets 共享图像资产表, pageBox 页框, pageText 提取文本, links 页链接, pageIndexByID 页索引映射, attachByID 附件映射, destAnchors 目标锚点表, anchorSeen 锚点去重集, attachLabel 附件提示前缀
+// 返回: string 最终内嵌SVG HTML片段
+func htmlFinalizePageSVG(svgRaw string, rewriteImages bool, assets map[string]*htmlSharedImageAsset, pageBox Box, pageText *PageText, links []PageLink, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem, destAnchors map[int][]htmlDestAnchor, anchorSeen map[string]bool, attachLabel string) string {
+	var out strings.Builder
+	out.Grow(len(svgRaw) + 256)
+	bodyStart := htmlWriteSVGOpenTagMerged(&out, svgRaw, nil)
+	if bodyStart < 0 {
+		bodyStart = 0
+	}
+	closePos := strings.LastIndex(svgRaw, "</svg>")
+	if closePos < bodyStart {
+		if rewriteImages {
+			htmlWriteRewrittenSVGImages(&out, svgRaw[bodyStart:], assets, true)
+		} else {
+			out.WriteString(svgRaw[bodyStart:])
+		}
+		return out.String()
+	}
+	body := svgRaw[bodyStart:closePos]
+	if rewriteImages {
+		htmlWriteRewrittenSVGImages(&out, body, assets, true)
+	} else {
+		out.WriteString(body)
+	}
+	htmlWriteSVGOverlaysToBuilder(&out, pageBox, pageText, links, pageIndexByID, attachByID, destAnchors, anchorSeen, attachLabel)
+	out.WriteString(svgRaw[closePos:])
+	return out.String()
+}
+
+// htmlWriteBase64Chunked 使用base64.NewEncoder分块直写二进制数据至目标流，避免大图像整块临时字符串分配
+// 入参: w 目标写入器, data 原始二进制字节
+func htmlWriteBase64Chunked(w io.Writer, data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	enc := base64.NewEncoder(base64.StdEncoding, w)
+	_, _ = enc.Write(data)
+	_ = enc.Close()
+}
+
 // htmlMergeSVGOpenTagAttrs 解析并去重SVG根开标签属性，安全合并class、style与覆写属性以彻底消除重复属性风险
 // 入参: svgRaw 原始SVG字符串, setAttrs 需合并或覆写的(属性名,属性值)切片
 // 返回: string 属性去重合并后的SVG字符串
@@ -1209,13 +1666,6 @@ func htmlMergeSVGOpenTagAttrs(svgRaw string, setAttrs [][2]string) string {
 	}
 	out.WriteString(svgRaw[tagEnd+1:])
 	return out.String()
-}
-
-// htmlRewriteSVGExternalImages 将页面SVG中的外部图像引用替换为跨页共享symbol的<use>或内联Data URI
-// 入参: svgRaw 页面原始SVG字符串, assets 跨页图像资产表
-// 返回: string 自包含且跨页去重后的SVG字符串
-func htmlRewriteSVGExternalImages(svgRaw string, assets map[string]*htmlSharedImageAsset) string {
-	return htmlRewriteSVGImages(svgRaw, assets, true)
 }
 
 // htmlInlineSVGExternalImages 将SVG中的外部图像引用全部内联为独立Data URI以供沙箱img自包含渲染
@@ -1476,179 +1926,6 @@ func htmlWriteOverlaySpanText(dst *strings.Builder, text string, pageBox Box, m 
 	dst.WriteString(`</text>`)
 }
 
-// htmlInjectSVGOverlaysWithContext 在SVG关闭标签前注入支持旋转与竖排的透明选字层、坐标链接、GotoA附件链接与安全外链热区
-// 入参: svgRaw 单页SVG字符串, pageBox 页面物理毫米框, pageText 页面提取文本层, links 页面链接列表, pageIndexByID 页面ID到导出页索引映射, attachByID 附件映射, destAnchors 按页收集的坐标锚点表, anchorSeen 锚点去重集
-// 返回: string 注入交互层后的SVG字符串
-func htmlInjectSVGOverlaysWithContext(svgRaw string, pageBox Box, pageText *PageText, links []PageLink, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem, destAnchors map[int][]htmlDestAnchor, anchorSeen map[string]bool) string {
-	return htmlInjectSVGOverlaysWithLabel(svgRaw, pageBox, pageText, links, pageIndexByID, attachByID, destAnchors, anchorSeen, "")
-}
-
-// htmlInjectSVGOverlaysWithLabel 在SVG关闭标签前注入透明选字层与本地化附件提示热区
-// 入参: svgRaw 单页SVG字符串, pageBox 页面物理毫米框, pageText 页面提取文本层, links 页面链接列表, pageIndexByID 页面ID到导出页索引映射, attachByID 附件映射, destAnchors 按页收集的坐标锚点表, anchorSeen 锚点去重集, attachLabel 附件提示前缀
-// 返回: string 注入交互层后的SVG字符串
-func htmlInjectSVGOverlaysWithLabel(svgRaw string, pageBox Box, pageText *PageText, links []PageLink, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem, destAnchors map[int][]htmlDestAnchor, anchorSeen map[string]bool, attachLabel string) string {
-	closePos := strings.LastIndex(svgRaw, "</svg>")
-	if closePos < 0 {
-		return svgRaw
-	}
-	var overlay strings.Builder
-	if pageText != nil && len(pageText.Runs) > 0 {
-		var textLayer strings.Builder
-		for _, run := range pageText.Runs {
-			if strings.TrimSpace(run.Text) == "" {
-				continue
-			}
-			runes := []rune(run.Text)
-			emittedSpan := false
-			if len(run.Spans) > 0 {
-				for _, sp := range run.Spans {
-					start := max(sp.Start, 0)
-					end := min(sp.End, len(runes))
-					if end <= start {
-						continue
-					}
-					sub := string(runes[start:end])
-					if strings.TrimSpace(sub) == "" {
-						continue
-					}
-					beforeLen := textLayer.Len()
-					htmlWriteOverlaySpanText(&textLayer, sub, pageBox, sp.Matrix)
-					if textLayer.Len() > beforeLen {
-						emittedSpan = true
-					}
-				}
-			}
-			if emittedSpan {
-				continue
-			}
-			var box Box
-			hasBox := false
-			for _, b := range run.Boxes {
-				if b.W <= 0 && b.H <= 0 {
-					continue
-				}
-				if !hasBox {
-					box = b
-					hasBox = true
-				} else {
-					x1 := min(box.X, b.X)
-					y1 := min(box.Y, b.Y)
-					x2 := max(box.X+box.W, b.X+b.W)
-					y2 := max(box.Y+box.H, b.Y+b.H)
-					box = Box{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
-				}
-			}
-			if !hasBox || box.W <= 0 || box.H <= 0 {
-				continue
-			}
-			if htmlBoxesAreVertical(run.Boxes) {
-				fs := max(box.W*0.85, 0.5)
-				textLayer.WriteString(`<text x="`)
-				textLayer.WriteString(htmlFormatMM(box.X - pageBox.X + box.W*0.5))
-				textLayer.WriteString(`" y="`)
-				textLayer.WriteString(htmlFormatMM(box.Y - pageBox.Y))
-				textLayer.WriteString(`" font-size="`)
-				textLayer.WriteString(htmlFormatNonNegMM(fs))
-				textLayer.WriteString(`" textLength="`)
-				textLayer.WriteString(htmlFormatNonNegMM(box.H))
-				textLayer.WriteString(`" lengthAdjust="spacingAndGlyphs" style="writing-mode:vertical-rl">`)
-				textLayer.WriteString(html.EscapeString(run.Text))
-				textLayer.WriteString(`</text>`)
-				continue
-			}
-			fs := max(box.H*0.85, 0.5)
-			textLayer.WriteString(`<text x="`)
-			textLayer.WriteString(htmlFormatMM(box.X - pageBox.X))
-			textLayer.WriteString(`" y="`)
-			textLayer.WriteString(htmlFormatMM(box.Y - pageBox.Y + box.H*0.82))
-			textLayer.WriteString(`" font-size="`)
-			textLayer.WriteString(htmlFormatNonNegMM(fs))
-			textLayer.WriteString(`" textLength="`)
-			textLayer.WriteString(htmlFormatNonNegMM(box.W))
-			textLayer.WriteString(`" lengthAdjust="spacingAndGlyphs">`)
-			textLayer.WriteString(html.EscapeString(run.Text))
-			textLayer.WriteString(`</text>`)
-		}
-		if textLayer.Len() > 0 {
-			overlay.WriteString(`<g class="ofd-text-layer" fill="transparent" stroke="none">`)
-			overlay.WriteString(textLayer.String())
-			overlay.WriteString(`</g>`)
-		}
-	}
-	if len(links) > 0 {
-		for _, lk := range links {
-			if lk.Box.W <= 0 || lk.Box.H <= 0 {
-				continue
-			}
-			href := ""
-			targetAttr := ""
-			dataPage := ""
-			destAttr := ""
-			titleText := ""
-			if lk.Dest != nil && lk.Dest.PageID != "" {
-				if targetIdx, ok := pageIndexByID[editorResourceID(lk.Dest.PageID)]; ok {
-					aid := htmlRegisterDestAnchor(targetIdx, lk.Dest, destAnchors, anchorSeen)
-					href = "#" + aid
-					dataPage = ` data-target-page="` + strconv.Itoa(targetIdx) + `"`
-					if lk.Dest.Top != nil && finite(*lk.Dest.Top) {
-						destAttr += ` data-dest-top="` + htmlFormatMM(*lk.Dest.Top) + `"`
-					}
-					if lk.Dest.Left != nil && finite(*lk.Dest.Left) {
-						destAttr += ` data-dest-left="` + htmlFormatMM(*lk.Dest.Left) + `"`
-					}
-				}
-			}
-			if href == "" && len(attachByID) > 0 && strings.TrimSpace(lk.Attachment) != "" {
-				prefix := strings.TrimSpace(attachLabel)
-				if prefix == "" {
-					prefix = "附件"
-				}
-				if att, ok := attachByID[lk.Attachment]; ok {
-					href = "#" + att.safeID
-					titleText = prefix + ": " + att.name
-				} else if att, ok := attachByID[editorResourceID(lk.Attachment)]; ok {
-					href = "#" + att.safeID
-					titleText = prefix + ": " + att.name
-				}
-			}
-			if href == "" && lk.URI != "" {
-				href = sanitizeLinkURI(lk.URI, true)
-				if htmlIsExternalHTTPURI(href) {
-					targetAttr = ` target="_blank" rel="noopener noreferrer"`
-				}
-			}
-			if href == "" {
-				continue
-			}
-			overlay.WriteString(`<a class="ofd-link" href="`)
-			overlay.WriteString(html.EscapeString(href))
-			overlay.WriteByte('"')
-			overlay.WriteString(targetAttr)
-			overlay.WriteString(dataPage)
-			overlay.WriteString(destAttr)
-			overlay.WriteByte('>')
-			if titleText != "" {
-				overlay.WriteString(`<title>`)
-				overlay.WriteString(html.EscapeString(titleText))
-				overlay.WriteString(`</title>`)
-			}
-			overlay.WriteString(`<rect x="`)
-			overlay.WriteString(htmlFormatMM(lk.Box.X - pageBox.X))
-			overlay.WriteString(`" y="`)
-			overlay.WriteString(htmlFormatMM(lk.Box.Y - pageBox.Y))
-			overlay.WriteString(`" width="`)
-			overlay.WriteString(htmlFormatNonNegMM(lk.Box.W))
-			overlay.WriteString(`" height="`)
-			overlay.WriteString(htmlFormatNonNegMM(lk.Box.H))
-			overlay.WriteString(`" fill="none" pointer-events="all"/></a>`)
-		}
-	}
-	if overlay.Len() == 0 {
-		return svgRaw
-	}
-	return svgRaw[:closePos] + overlay.String() + svgRaw[closePos:]
-}
-
 // htmlEscapeCSSString 安全转义CSS双引号字符串中的反斜杠、引号、换行及尖括号以防止样式块注入
 // 入参: s 原始字符串
 // 返回: string 安全转义后的CSS字符串内容
@@ -1745,7 +2022,7 @@ func htmlWriteFontFaceCSS(bw *bufio.Writer, fonts []SVGFont) {
 		_, _ = bw.WriteString(`src:url(data:`)
 		_, _ = bw.WriteString(htmlDetectFontMIME(f.Data))
 		_, _ = bw.WriteString(`;base64,`)
-		_, _ = bw.WriteString(base64.StdEncoding.EncodeToString(f.Data))
+		htmlWriteBase64Chunked(bw, f.Data)
 		_, _ = bw.WriteString(`)}`)
 	}
 }
@@ -2915,7 +3192,7 @@ func htmlWriteFlowTable(bw *bufio.Writer, et ooxExportTable, pageBox Box, pageLi
 					_, _ = bw.WriteString(`<img class="ofd-cell-img" src="data:`)
 					_, _ = bw.WriteString(mime)
 					_, _ = bw.WriteString(`;base64,`)
-					_, _ = bw.WriteString(base64.StdEncoding.EncodeToString(im.data))
+					htmlWriteBase64Chunked(bw, im.data)
 					_, _ = bw.WriteString(`" alt="">`)
 					if href != "" {
 						_, _ = bw.WriteString(`</a>`)
@@ -3458,7 +3735,7 @@ func (r *Renderer) renderHTMLPagesContext(ctx context.Context, pages []RenderDoc
 	return r.renderFixedOrSlidesHTMLPagesContext(ctx, pages, writer, mode == HTMLModeSlides)
 }
 
-// renderFixedOrSlidesHTMLPagesContext 基于高精度SVG预览渲染与跨页资源去重生成固定版式或幻灯片交互单文件HTML5
+// renderFixedOrSlidesHTMLPagesContext 基于单遍高精度SVG渲染与有界多核流水线生成固定版式或幻灯片交互单文件HTML5
 // 入参: ctx 取消上下文, pages 待导出页面列表, writer 输出流, slidesMode 是否启用幻灯片翻页交互外壳
 // 返回: error 渲染或写入错误
 func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, slidesMode bool) error {
@@ -3484,57 +3761,135 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 	if len(pages) > 1 {
 		renderCtx = withBatchVectorExport(ctx)
 	}
-	var svgBuf bytes.Buffer
-	for i, pg := range pages {
-		if err := ctx.Err(); err != nil {
-			return err
+	isDefaultSVG := rendererUsesDefaultBackends(r.backends)
+	renderOnePage := func(runCtx context.Context, worker *Renderer, i int, pg RenderDocumentPage, known map[string]bool, svgBuf *bytes.Buffer) htmlPageWorkResult {
+		if err := runCtx.Err(); err != nil {
+			return htmlPageWorkResult{err: err}
 		}
-		content, err := pg.ReadContent(ctx, r.reader)
+		content, err := pg.ReadContent(runCtx, worker.reader)
 		if err != nil {
-			return fmt.Errorf("failed to read page %d: %w", i+1, err)
+			return htmlPageWorkResult{err: fmt.Errorf("failed to read page %d: %w", i+1, err)}
 		}
 		box := pg.Box
 		if box.W <= 0 || box.H <= 0 {
-			if b, bErr := r.PageBoxContext(ctx, content); bErr == nil {
+			if b, bErr := worker.PageBoxContext(runCtx, content); bErr == nil {
 				box = b
 			}
 		}
 		wMM := max(box.W, 1.0)
 		hMM := max(box.H, 1.0)
 		svgBuf.Reset()
-		res, err := r.RenderPreviewContext(renderCtx, content, &svgBuf, PreviewOptions{
-			KnownResources:    knownRes,
+		var pageText *PageText
+		var links []PageLink
+		hasSinglePassText := false
+		hasSinglePassLinks := false
+		pageCtx := runCtx
+		prevOnText := worker.OnPageText
+		if isDefaultSVG {
+			worker.OnPageText = func(_ *PageContent, pt *PageText) {
+				pageText = pt
+				hasSinglePassText = true
+			}
+			pageCtx = context.WithValue(runCtx, svgPreviewConfigKey{}, svgPreviewConfig{
+				knownResource: func(name string) bool {
+					return known != nil && known[name]
+				},
+				readOnlyResources: true,
+				omitMetadata:      true,
+				onPageLinks: func(lks []PageLink) {
+					links = lks
+					hasSinglePassLinks = true
+				},
+			})
+		}
+		res, err := worker.RenderPreviewContext(pageCtx, content, svgBuf, PreviewOptions{
+			KnownResources:    known,
 			ReadOnlyResources: true,
 			IDPrefix:          "p" + strconv.Itoa(i) + "_",
 			OmitMetadata:      true,
 		})
+		if isDefaultSVG {
+			worker.OnPageText = prevOnText
+		}
 		if err != nil {
-			return fmt.Errorf("failed to render page %d to SVG: %w", i+1, err)
+			return htmlPageWorkResult{err: fmt.Errorf("failed to render page %d to SVG: %w", i+1, err)}
+		}
+		out := htmlPageWorkResult{
+			box:    box,
+			wMM:    wMM,
+			hMM:    hMM,
+			svgRaw: svgBuf.String(),
+			res:    res,
+		}
+		if !res.TrustedSVG {
+			svgBuf.Reset()
+			rasterRes, rErr := worker.RenderPreviewContext(runCtx, content, svgBuf, PreviewOptions{
+				Raster:            true,
+				KnownResources:    known,
+				ReadOnlyResources: true,
+				IDPrefix:          "p" + strconv.Itoa(i) + "_",
+				OmitMetadata:      true,
+			})
+			if rErr != nil {
+				if runCtx.Err() != nil {
+					return htmlPageWorkResult{err: runCtx.Err()}
+				}
+			} else {
+				out.rasterUsed = true
+				out.rasterRes = rasterRes
+				out.rasterRaw = svgBuf.String()
+			}
+		}
+		if !hasSinglePassText {
+			if pt, tErr := worker.PageTextContext(runCtx, content); tErr == nil {
+				pageText = pt
+			}
+		}
+		if !hasSinglePassLinks {
+			if lks, lErr := worker.PageLinksContext(runCtx, content); lErr == nil {
+				links = lks
+			}
+		}
+		out.pageText = pageText
+		out.links = links
+		if worker.htmlOptions.IncludeNotes && worker.reader != nil {
+			pageID := editorResourceID(pg.Source.ID)
+			if pageID == "" && content != nil {
+				pageID = editorResourceID(content.ID)
+			}
+			if pageID != "" {
+				out.notes = ooxCollectOFDPageComments(runCtx, worker.reader, pageID, box)
+			}
+		}
+		return out
+	}
+	consumePage := func(i int, item htmlPageWorkResult) error {
+		if item.err != nil {
+			return item.err
 		}
 		var svgHTML string
-		if res.TrustedSVG {
-			for _, f := range res.Fonts {
+		if item.res.TrustedSVG {
+			for _, f := range item.res.Fonts {
 				fk := htmlFontKey(f)
 				if f.Name != "" && len(f.Data) > 0 && !fontSeen[fk] {
 					fontSeen[fk] = true
 					fontList = append(fontList, SVGFont{Name: f.Name, Weight: f.Weight, Style: f.Style, Data: bytes.Clone(f.Data)})
 				}
 			}
-			for _, im := range res.Images {
+			for _, im := range item.res.Images {
 				if im.Name != "" && len(im.Data) > 0 {
 					knownRes[im.Name] = true
 					htmlRegisterSharedImage(im, imageAssets, &imageList)
 				}
 			}
-			svgHTML = htmlRewriteSVGExternalImages(svgBuf.String(), imageAssets)
+			svgHTML = htmlFinalizePageSVG(item.svgRaw, true, imageAssets, item.box, item.pageText, item.links, pageIndexByID, attachByID, destAnchors, anchorSeen, l10n.attachLabel)
 		} else {
-			untrustedRaw := bytes.Clone(svgBuf.Bytes())
 			inlineUntrusted := func() []byte {
-				untrustedAssets := make(map[string]*htmlSharedImageAsset, len(imageAssets)+len(res.Images))
+				untrustedAssets := make(map[string]*htmlSharedImageAsset, len(imageAssets)+len(item.res.Images))
 				for k, v := range imageAssets {
 					untrustedAssets[k] = v
 				}
-				for _, im := range res.Images {
+				for _, im := range item.res.Images {
 					if im.Name != "" && len(im.Data) > 0 {
 						mime := htmlSanitizeImageMIME(im.MIME)
 						untrustedAssets[im.Name] = &htmlSharedImageAsset{
@@ -3543,70 +3898,137 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 					}
 				}
 				if len(untrustedAssets) == 0 {
-					return untrustedRaw
+					return []byte(item.svgRaw)
 				}
-				return []byte(htmlInlineSVGExternalImages(string(untrustedRaw), untrustedAssets))
+				return []byte(htmlInlineSVGExternalImages(item.svgRaw, untrustedAssets))
 			}
-			svgBuf.Reset()
-			rasterRes, rErr := r.RenderPreviewContext(renderCtx, content, &svgBuf, PreviewOptions{
-				Raster:            true,
-				KnownResources:    knownRes,
-				ReadOnlyResources: true,
-				IDPrefix:          "p" + strconv.Itoa(i) + "_",
-				OmitMetadata:      true,
-			})
-			if rErr != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				svgHTML = htmlWrapUntrustedSVGAsImage(inlineUntrusted(), wMM, hMM)
-			} else if rasterRes.TrustedSVG {
-				for _, im := range rasterRes.Images {
+			if item.rasterUsed && item.rasterRes.TrustedSVG {
+				for _, im := range item.rasterRes.Images {
 					if im.Name != "" && len(im.Data) > 0 {
 						knownRes[im.Name] = true
 						htmlRegisterSharedImage(im, imageAssets, &imageList)
 					}
 				}
-				svgHTML = htmlRewriteSVGExternalImages(svgBuf.String(), imageAssets)
+				svgHTML = htmlFinalizePageSVG(item.rasterRaw, true, imageAssets, item.box, item.pageText, item.links, pageIndexByID, attachByID, destAnchors, anchorSeen, l10n.attachLabel)
 			} else {
-				svgHTML = htmlWrapUntrustedSVGAsImage(inlineUntrusted(), wMM, hMM)
+				wrapped := htmlWrapUntrustedSVGAsImage(inlineUntrusted(), item.wMM, item.hMM)
+				svgHTML = htmlFinalizePageSVG(wrapped, false, nil, item.box, item.pageText, item.links, pageIndexByID, attachByID, destAnchors, anchorSeen, l10n.attachLabel)
 			}
 		}
-		var pageText *PageText
-		if pt, tErr := r.PageTextContext(ctx, content); tErr == nil {
-			pageText = pt
+		if len(item.notes) > 0 {
+			hasAnyNotes = true
 		}
-		var links []PageLink
-		if lks, lErr := r.PageLinksContext(ctx, content); lErr == nil {
-			links = lks
-		}
-		svgHTML = htmlMergeSVGOpenTagAttrs(htmlInjectSVGOverlaysWithLabel(svgHTML, box, pageText, links, pageIndexByID, attachByID, destAnchors, anchorSeen, l10n.attachLabel), nil)
-		var notes []ooxExtractedComment
-		if r.htmlOptions.IncludeNotes && r.reader != nil {
-			pageID := editorResourceID(pg.Source.ID)
-			if pageID == "" && content != nil {
-				pageID = editorResourceID(content.ID)
-			}
-			if pageID != "" {
-				notes = ooxCollectOFDPageComments(ctx, r.reader, pageID, box)
-				if len(notes) > 0 {
-					hasAnyNotes = true
-				}
-			}
-		}
-		sizeClass := htmlAllocPageSizeMM(wMM, hMM, sizeReg, &pageSizes)
+		sizeClass := htmlAllocPageSizeMM(item.wMM, item.hMM, sizeReg, &pageSizes)
 		rendered = append(rendered, htmlRenderedSVGPage{
-			originXMM: box.X,
-			originYMM: box.Y,
-			widthMM:   wMM,
-			heightMM:  hMM,
+			originXMM: item.box.X,
+			originYMM: item.box.Y,
+			widthMM:   item.wMM,
+			heightMM:  item.hMM,
 			sizeClass: sizeClass,
 			svgHTML:   svgHTML,
 			title:     fmt.Sprintf("第%d页", i+1),
-			notes:     notes,
+			notes:     item.notes,
 		})
-		if err := r.exportProgress(i+1, len(pages)); err != nil {
-			return err
+		return r.exportProgress(i+1, len(pages))
+	}
+	totalWorkers := max(1, conversionWorkers(ctx))
+	canParallel := len(pages) > 1 && totalWorkers > 1 && r.OnPageText == nil && r.reader != nil && isDefaultSVG
+	var forked []*Renderer
+	if canParallel {
+		pageWorkers := min(len(pages), totalWorkers)
+		forked = make([]*Renderer, 0, pageWorkers)
+		defer func() {
+			for _, w := range forked {
+				_ = w.Close()
+			}
+		}()
+		for range pageWorkers {
+			w, fErr := r.Fork(ctx)
+			if fErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				break
+			}
+			forked = append(forked, w)
+		}
+	}
+	if len(forked) <= 1 {
+		var svgBuf bytes.Buffer
+		for i, pg := range pages {
+			if err := consumePage(i, renderOnePage(renderCtx, r, i, pg, knownRes, &svgBuf)); err != nil {
+				return err
+			}
+		}
+	} else {
+		window := min(len(pages), min(len(forked)*2, 8))
+		runCtx, cancelRun := context.WithCancel(renderCtx)
+		defer cancelRun()
+		jobs := make(chan int, window)
+		slots := make([]chan htmlPageWorkResult, window)
+		for k := range window {
+			slots[k] = make(chan htmlPageWorkResult, 1)
+		}
+		var wg sync.WaitGroup
+		activeWorkers := min(len(forked), window)
+		for wi := range activeWorkers {
+			worker := forked[wi]
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var svgBuf bytes.Buffer
+				svgBuf.Grow(64 << 10)
+				for idx := range jobs {
+					if runCtx.Err() != nil {
+						slots[idx%window] <- htmlPageWorkResult{err: runCtx.Err()}
+						continue
+					}
+					slots[idx%window] <- renderOnePage(runCtx, worker, idx, pages[idx], nil, &svgBuf)
+					if svgBuf.Cap() > 2<<20 {
+						svgBuf = bytes.Buffer{}
+					}
+				}
+			}()
+		}
+		nextSend := 0
+		for nextSend < window {
+			jobs <- nextSend
+			nextSend++
+		}
+		var closeJobsOnce sync.Once
+		closeJobs := func() {
+			closeJobsOnce.Do(func() { close(jobs) })
+		}
+		var loopErr error
+		for i := range len(pages) {
+			item := <-slots[i%window]
+			if item.err != nil {
+				loopErr = item.err
+				cancelRun()
+				closeJobs()
+				for k := i + 1; k < nextSend; k++ {
+					<-slots[k%window]
+				}
+				break
+			}
+			if nextSend < len(pages) {
+				jobs <- nextSend
+				nextSend++
+			}
+			if err := consumePage(i, item); err != nil {
+				loopErr = err
+				cancelRun()
+				closeJobs()
+				for k := i + 1; k < nextSend; k++ {
+					<-slots[k%window]
+				}
+				break
+			}
+		}
+		closeJobs()
+		wg.Wait()
+		if loopErr != nil {
+			return loopErr
 		}
 	}
 	fallbackTitle := l10n.docTitle
@@ -4106,7 +4528,7 @@ func (r *Renderer) renderFlowHTMLPagesContext(ctx context.Context, pages []Rende
 				_, _ = bodyW.WriteString(`<img src="data:`)
 				_, _ = bodyW.WriteString(mime)
 				_, _ = bodyW.WriteString(`;base64,`)
-				_, _ = bodyW.WriteString(base64.StdEncoding.EncodeToString(blk.image.data))
+				htmlWriteBase64Chunked(bodyW, blk.image.data)
 				_, _ = bodyW.WriteString(`" alt="">`)
 				if href != "" {
 					_, _ = bodyW.WriteString(`</a>`)

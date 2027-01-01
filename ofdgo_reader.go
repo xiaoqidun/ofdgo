@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -174,7 +174,7 @@ type Reader struct {
 	encrypted                 *encryptedPackageSource
 	encHold                   *encryptionHold
 	maxIDCache                *archiveMaxIDCache
-	docPageIDs                map[string]string
+	docPageIDs                map[uint32]uint32
 	docPageIDsDoc             *Document
 	docPageIDsLen             int
 	pageAnnotCanon            map[string]string
@@ -2478,6 +2478,41 @@ func appendXMLAttrToBuilder(b *strings.Builder, raw []byte) (uint32, uint32, boo
 	return start, uint32(b.Len()) - start, true
 }
 
+// parseDocPageIDUint32 将OFD十进制正整数页面标识解析为无分配uint32键
+// 入参: value 原始或规范页面标识
+// 返回: uint32 正整数标识, bool 是否合法
+func parseDocPageIDUint32(value string) (uint32, bool) {
+	n := len(value)
+	if n == 0 {
+		return 0, false
+	}
+	start, end := 0, n
+	for start < end && (value[start] == ' ' || value[start] == '\t' || value[start] == '\r' || value[start] == '\n') {
+		start++
+	}
+	for end > start && (value[end-1] == ' ' || value[end-1] == '\t' || value[end-1] == '\r' || value[end-1] == '\n') {
+		end--
+	}
+	if start >= end {
+		return 0, false
+	}
+	var id uint64
+	for i := start; i < end; i++ {
+		c := value[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		id = id*10 + uint64(c-'0')
+		if id > 0xFFFFFFFF {
+			return 0, false
+		}
+	}
+	if id == 0 {
+		return 0, false
+	}
+	return uint32(id), true
+}
+
 // OFD 返回包入口OFD.xml的只读深拷贝副本，避免篡改内部状态
 // 返回: OFD 入口结构副本
 func (r *Reader) OFD() OFD {
@@ -2551,9 +2586,6 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 	}
 	if r.pageHeaders == nil {
 		r.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
-	}
-	if r.hasArchive() && r.pageRawCache == nil {
-		r.pageRawCache = &pageRawStore{limit: defaultPageRawCacheBytes}
 	}
 	files := r.currentFiles()
 	if len(r.pageHeaderCache) > 0 {
@@ -3757,7 +3789,27 @@ func (r *Reader) docStructureContext(ctx context.Context) (*Document, error) {
 	}
 	view.doc = &doc
 	doc.Signatures = view.versionSignaturesContext(ctx, docAttr.Signatures)
-	r.cloneMutableState(&view)
+	if len(r.resFileCache) == 0 && len(r.resourcesRead) == 0 && len(r.resMap) == 0 && len(r.mediaCache) == 0 && len(r.fontCache) == 0 && len(r.colorSpaceCache) == 0 && len(r.colorProfiles) == 0 && len(r.drawParamCache) == 0 && len(r.compositeGraphicUnitCache) == 0 && len(r.resourceFilesByKind) == 0 && len(r.fontFaces) == 0 && len(r.pageHeaderCache) == 0 && len(r.annots) == 0 && len(r.stamps) == 0 && len(r.pendingStamps) == 0 {
+		view.resFileCache = nil
+		view.resourcesRead = nil
+		view.resourceFilesByKind = nil
+		view.resMap = nil
+		view.mediaCache = nil
+		view.fontCache = nil
+		view.fontFaces = nil
+		view.colorSpaceCache = nil
+		view.colorProfiles = nil
+		view.drawParamCache = nil
+		view.compositeGraphicUnitCache = nil
+		view.docColorSpaces = &resourceIndex[*ColorSpace]{}
+		view.docMedias = &resourceIndex[MultiMedia]{}
+		view.docResPaths = &resourceIndex[string]{}
+		view.docFonts = &resourceIndex[*Font]{}
+		view.docDrawParams = &resourceIndex[*DrawParam]{}
+		view.docComposites = &resourceIndex[*CompositeGraphicUnit]{}
+	} else {
+		r.cloneMutableState(&view)
+	}
 	loadState := &resLoadState{}
 	allRes := make([]string, 0, len(doc.CommonData.PublicRes)+len(doc.CommonData.DocumentRes))
 	allRes = append(allRes, doc.CommonData.PublicRes...)
@@ -3778,54 +3830,68 @@ func (r *Reader) docStructureContext(ctx context.Context) (*Document, error) {
 	return r.doc, nil
 }
 
-// commitDocumentStructure 提交已完成的文档读取，保留渲染器共享的资源索引
+// commitDocumentStructure 提交已完成的文档读取，空目标直接move接管并保留既有共享资源索引
 // 入参: view 已验证的独立读取状态
 func (r *Reader) commitDocumentStructure(view *Reader) {
-	if r.resFileCache == nil {
-		r.resFileCache = make(map[string]*parsedRes)
+	if len(r.resFileCache) == 0 {
+		r.resFileCache = view.resFileCache
+	} else {
+		maps.Copy(r.resFileCache, view.resFileCache)
 	}
-	maps.Copy(r.resFileCache, view.resFileCache)
-	if r.resourcesRead == nil {
-		r.resourcesRead = make(map[string]bool)
+	if len(r.resourcesRead) == 0 {
+		r.resourcesRead = view.resourcesRead
+	} else {
+		maps.Copy(r.resourcesRead, view.resourcesRead)
 	}
-	maps.Copy(r.resourcesRead, view.resourcesRead)
-	if r.resourceFilesByKind == nil {
-		r.resourceFilesByKind = make(map[string]map[string]string)
-	}
-	for k, v := range view.resourceFilesByKind {
-		if r.resourceFilesByKind[k] == nil {
-			r.resourceFilesByKind[k] = make(map[string]string, len(v))
+	if len(r.resourceFilesByKind) == 0 {
+		r.resourceFilesByKind = view.resourceFilesByKind
+	} else {
+		for k, v := range view.resourceFilesByKind {
+			if r.resourceFilesByKind[k] == nil {
+				r.resourceFilesByKind[k] = v
+				continue
+			}
+			maps.Copy(r.resourceFilesByKind[k], v)
 		}
-		maps.Copy(r.resourceFilesByKind[k], v)
 	}
-	if r.resMap == nil {
-		r.resMap = make(map[string]string)
+	if len(r.resMap) == 0 {
+		r.resMap = view.resMap
+	} else {
+		maps.Copy(r.resMap, view.resMap)
 	}
-	maps.Copy(r.resMap, view.resMap)
-	if r.mediaCache == nil {
-		r.mediaCache = make(map[string]MultiMedia)
+	if len(r.mediaCache) == 0 {
+		r.mediaCache = view.mediaCache
+	} else {
+		maps.Copy(r.mediaCache, view.mediaCache)
 	}
-	maps.Copy(r.mediaCache, view.mediaCache)
+	if len(r.fontCache) == 0 {
+		r.fontCache = view.fontCache
+	} else {
+		maps.Copy(r.fontCache, view.fontCache)
+	}
 	if r.fontCache == nil {
 		r.fontCache = make(map[string]*Font)
 	}
-	maps.Copy(r.fontCache, view.fontCache)
-	if r.colorSpaceCache == nil {
-		r.colorSpaceCache = make(map[string]*ColorSpace)
+	if len(r.colorSpaceCache) == 0 {
+		r.colorSpaceCache = view.colorSpaceCache
+	} else {
+		maps.Copy(r.colorSpaceCache, view.colorSpaceCache)
 	}
-	maps.Copy(r.colorSpaceCache, view.colorSpaceCache)
-	if r.colorProfiles == nil {
-		r.colorProfiles = make(map[colorProfileKey]*colorProfile)
+	if len(r.colorProfiles) == 0 {
+		r.colorProfiles = view.colorProfiles
+	} else {
+		maps.Copy(r.colorProfiles, view.colorProfiles)
 	}
-	maps.Copy(r.colorProfiles, view.colorProfiles)
-	if r.drawParamCache == nil {
-		r.drawParamCache = make(map[string]*DrawParam)
+	if len(r.drawParamCache) == 0 {
+		r.drawParamCache = view.drawParamCache
+	} else {
+		maps.Copy(r.drawParamCache, view.drawParamCache)
 	}
-	maps.Copy(r.drawParamCache, view.drawParamCache)
-	if r.compositeGraphicUnitCache == nil {
-		r.compositeGraphicUnitCache = make(map[string]*CompositeGraphicUnit)
+	if len(r.compositeGraphicUnitCache) == 0 {
+		r.compositeGraphicUnitCache = view.compositeGraphicUnitCache
+	} else {
+		maps.Copy(r.compositeGraphicUnitCache, view.compositeGraphicUnitCache)
 	}
-	maps.Copy(r.compositeGraphicUnitCache, view.compositeGraphicUnitCache)
 	r.docColorSpaces = view.docColorSpaces
 	r.docMedias = view.docMedias
 	r.docResPaths = view.docResPaths
@@ -3837,7 +3903,7 @@ func (r *Reader) commitDocumentStructure(view *Reader) {
 	r.docPageIDs, r.docPageIDsDoc, r.docPageIDsLen = nil, nil, 0
 }
 
-// ensureDocPageIDs 构建当前文档页面规范标识到原文标识的常数时间索引
+// ensureDocPageIDs 构建无指针紧凑的文档页面规范标识到页索引映射，消除万页级GC指针扫描
 func (r *Reader) ensureDocPageIDs() {
 	if r == nil || r.doc == nil {
 		return
@@ -3846,11 +3912,11 @@ func (r *Reader) ensureDocPageIDs() {
 	if r.docPageIDs != nil && r.docPageIDsDoc == r.doc && r.docPageIDsLen == len(pages) {
 		return
 	}
-	index := make(map[string]string, len(pages))
-	for _, page := range pages {
-		if canon := editorResourceID(page.ID); canon != "" {
-			if _, exists := index[canon]; !exists {
-				index[canon] = page.ID
+	index := make(map[uint32]uint32, len(pages))
+	for i, page := range pages {
+		if id, ok := parseDocPageIDUint32(page.ID); ok {
+			if _, exists := index[id]; !exists {
+				index[id] = uint32(i)
 			}
 		}
 	}
@@ -3866,9 +3932,15 @@ func (r *Reader) resolveDocPageIDByCanon(key string) (string, bool) {
 	if r == nil || r.doc == nil || key == "" {
 		return "", false
 	}
+	id, ok := parseDocPageIDUint32(key)
+	if !ok {
+		return "", false
+	}
 	r.ensureDocPageIDs()
-	id, ok := r.docPageIDs[key]
-	return id, ok
+	if idx, exists := r.docPageIDs[id]; exists && int(idx) < len(r.doc.Pages.Page) {
+		return r.doc.Pages.Page[idx].ID, true
+	}
+	return "", false
 }
 
 // parseDocumentOnlyContext 仅解码当前文档根XML结构，不重新加载文档级资源索引
@@ -4060,37 +4132,36 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 	r.sharedResourceList = &resourceListStore{}
 	r.stamps, r.pendingStamps, r.annots, r.annotationFiles = nil, nil, nil, nil
 	r.pageAnnotFiles, r.pageAnnotsLoaded, r.pageStampsLoaded = nil, nil, nil
-	r.resFileCache = make(map[string]*parsedRes)
+	r.resFileCache = nil
 	r.resFiles = newRenderCache[string, *parsedRes](r.runtime, defaultResFileCacheBytes)
 	r.declaredFonts = &declaredFontsStore{}
 	r.sharedFontFaces = &fontFaceStore{ignoreCase: r.compatibility.IgnorePathCase}
 	r.sigIndex = &signatureIndexStore{}
 	r.versionScopeCache = &versionScopeStore{ignoreCase: r.compatibility.IgnorePathCase}
-	r.resMap = make(map[string]string)
-	r.resourcesRead = make(map[string]bool)
-	r.mediaCache = make(map[string]MultiMedia)
-	r.resourceFilesByKind = make(map[string]map[string]string)
-	r.fontCache = make(map[string]*Font)
-	r.fontFaces = make(map[string][]*FontFace)
-	r.colorSpaceCache = make(map[string]*ColorSpace)
-	r.colorProfiles = make(map[colorProfileKey]*colorProfile)
-	r.drawParamCache = make(map[string]*DrawParam)
-	r.compositeGraphicUnitCache = make(map[string]*CompositeGraphicUnit)
+	r.resMap = nil
+	r.resourcesRead = nil
+	r.mediaCache = nil
+	r.resourceFilesByKind = nil
+	r.fontCache = nil
+	r.fontFaces = nil
+	r.colorSpaceCache = nil
+	r.colorProfiles = nil
+	r.drawParamCache = nil
+	r.compositeGraphicUnitCache = nil
 	r.docColorSpaces = &resourceIndex[*ColorSpace]{}
 	r.docMedias = &resourceIndex[MultiMedia]{}
 	r.docResPaths = &resourceIndex[string]{}
 	r.docFonts = &resourceIndex[*Font]{}
 	r.docDrawParams = &resourceIndex[*DrawParam]{}
 	r.docComposites = &resourceIndex[*CompositeGraphicUnit]{}
-	r.pageHeaderCache = make(map[string]PageContent)
-	r.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
+	r.pageHeaderCache = nil
+	r.pageHeaders = nil
 	if r.pageRawCache != nil {
 		r.pageRawCache.clear()
-	} else if r.hasArchive() {
-		r.pageRawCache = &pageRawStore{limit: defaultPageRawCacheBytes}
+		r.pageRawCache = nil
 	}
 	r.exportTemplates = nil
-	r.stampSealCache = newStampSealCache(r.runtime)
+	r.stampSealCache = nil
 	if r.maxIDCache == nil {
 		r.maxIDCache = &archiveMaxIDCache{}
 	}
@@ -6076,11 +6147,11 @@ func (r *Reader) preloadPageHeadersContext(ctx context.Context, pages []Page) er
 	return r.preloadPageHeadersModeContext(ctx, pages, false)
 }
 
-// preloadExportPageHeadersContext 为多页导出并行预读页面头部，并在有界滑动预算内缓存单次解压页流
+// preloadExportPageHeadersContext 为多页导出并行预读页面头部，超大批量导出跳过16MiB原始页流滞留
 // 入参: ctx 取消Context, pages 待导出页面列表
 // 返回: error 取消错误
 func (r *Reader) preloadExportPageHeadersContext(ctx context.Context, pages []Page) error {
-	return r.preloadPageHeadersModeContext(ctx, pages, true)
+	return r.preloadPageHeadersModeContext(ctx, pages, len(pages) <= 256)
 }
 
 // preloadPageHeadersModeContext 按是否缓存原始页流并行预读页面头部
@@ -6145,6 +6216,9 @@ func (r *Reader) preloadPageHeaderNamesModeContext(ctx context.Context, pageName
 	}
 	if len(names) == 0 {
 		return nil
+	}
+	if cacheRaw && len(names) > 256 {
+		cacheRaw = false
 	}
 	if r.pageHeaders == nil {
 		r.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)

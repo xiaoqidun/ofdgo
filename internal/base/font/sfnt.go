@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -136,6 +136,10 @@ type SFNT struct {
 	serializedOnce                     sync.Once
 	serializedData                     []byte
 	serializedErr                      error
+	outlinerOnce                       sync.Once
+	outliner                           *Outliner
+	auxOnce                            sync.Once
+	aux                                any
 	lazy                               *sfntLazyState
 }
 
@@ -1133,6 +1137,107 @@ func (f *SFNT) Write() []byte {
 	}
 	data, _ := SerializeOTF(f.Tables)
 	return data
+}
+
+// SharedOutliner 返回随SFNT实例生命周期托管的并发安全共享轮廓提取器
+// 返回: *Outliner 共享轮廓提取器
+func (f *SFNT) SharedOutliner() *Outliner {
+	f.outlinerOnce.Do(func() {
+		f.outliner = &Outliner{Font: f}
+	})
+	return f.outliner
+}
+
+// SharedAux 返回随SFNT实例生命周期托管的并发安全扩展缓存对象，仅首次调用init初始化
+// 入参: init 懒初始化工厂函数
+// 返回: any 共享扩展对象
+func (f *SFNT) SharedAux(init func() any) any {
+	f.auxOnce.Do(func() {
+		f.aux = init()
+	})
+	return f.aux
+}
+
+// openLazyDiskReader 对磁盘懒加载字体打开单次批量复用的只读文件句柄
+// 返回: io.ReaderAt 只读随机流, func() 关闭回调, error 打开错误
+func (f *SFNT) openLazyDiskReader() (io.ReaderAt, func(), error) {
+	if f == nil || f.lazy == nil || f.lazy.diskPath == "" {
+		return nil, func() {}, nil
+	}
+	file, err := os.Open(f.lazy.diskPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	return file, func() { _ = file.Close() }, nil
+}
+
+// ReadTable 按表标签返回已加载或按需单表随机读取的表字节，不触发整字体物化
+// 入参: tag 四字节OpenType表标签
+// 返回: []byte 表字节，不存在时返回nil, error 读取错误
+func (f *SFNT) ReadTable(tag string) ([]byte, error) {
+	return f.readTableWithReader(tag, nil)
+}
+
+// readTableWithReader 按表标签返回已加载或按需单表随机读取的表字节，不触发整字体物化
+// 入参: tag 四字节表标签, override 可选外部只读随机流
+// 返回: []byte 表字节，不存在时返回nil, error 读取错误
+func (f *SFNT) readTableWithReader(tag string, override io.ReaderAt) ([]byte, error) {
+	if f == nil {
+		return nil, nil
+	}
+	if data := f.Tables[tag]; data != nil {
+		return data, nil
+	}
+	if !f.IsLazy() {
+		return nil, nil
+	}
+	for _, rec := range f.lazy.dirRecords {
+		if rec.tag != tag {
+			continue
+		}
+		if rec.length == 0 {
+			return []byte{}, nil
+		}
+		reader := override
+		if reader == nil {
+			reader = f.lazy.reader
+		}
+		if reader == nil {
+			return nil, fmt.Errorf("missing lazy font reader")
+		}
+		if rec.length > math.MaxUint32 || rec.length > uint64(math.MaxInt) {
+			return nil, fmt.Errorf("font table %s too large", tag)
+		}
+		buf := make([]byte, int(rec.length))
+		if err := readAtFull(reader, buf, int64(rec.start)); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+	return nil, nil
+}
+
+// serializedSizeEstimate 估算当前字体按完整表目录序列化为OTF的字节长度，懒加载字体不触盘
+// 返回: int 序列化字节数, error 超限错误
+func (f *SFNT) serializedSizeEstimate() (int, error) {
+	if f == nil {
+		return 0, fmt.Errorf("nil SFNT font")
+	}
+	if !f.IsLazy() {
+		return serializedOTFSize(f.Tables)
+	}
+	total := uint64(12 + 16*len(f.lazy.dirRecords))
+	for _, rec := range f.lazy.dirRecords {
+		rawLen := rec.length
+		if loaded := f.Tables[rec.tag]; loaded != nil {
+			rawLen = uint64(len(loaded))
+		}
+		total += (rawLen + 3) &^ 3
+		if total > math.MaxUint32 || total > uint64(math.MaxInt) {
+			return 0, fmt.Errorf("font table data too large")
+		}
+	}
+	return int(total), nil
 }
 
 // IsLazy 判断当前字体实例是否处于跳过部分表或延迟读取glyf的模式

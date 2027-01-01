@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1844,7 +1844,13 @@ func (e *businessEngine) editorSummary() editorInfo {
 // 入参: focusPages 需精确计算页面能力的可视页码列表
 // 返回: editorInfo 文档与编辑状态
 func (e *businessEngine) editorSummaryWithFocus(focusPages []int) editorInfo {
-	e.currentSession.revision = e.currentEditor.Revision()
+	if e.currentEditor != nil && e.currentSession != nil {
+		rev := e.currentEditor.Revision()
+		if rev != e.currentSession.revision {
+			e.currentSession.revision = rev
+			e.currentSession.bumpEditRevision()
+		}
+	}
 	return e.editorSummaryPagesWithFocus(nil, focusPages)
 }
 
@@ -1869,6 +1875,13 @@ func (e *businessEngine) editorSummaryPages(indexes []int) editorInfo {
 // 入参: indexes 增量页码，nil表示完整状态, focusPages 当前可视页码列表
 // 返回: editorInfo 文档与编辑状态
 func (e *businessEngine) editorSummaryPagesWithFocus(indexes []int, focusPages []int) editorInfo {
+	if e.currentEditor != nil && e.currentSession != nil {
+		rev := e.currentEditor.Revision()
+		if rev != e.currentSession.revision {
+			e.currentSession.revision = rev
+			e.currentSession.bumpEditRevision()
+		}
+	}
 	info := editorInfo{
 		documentInfo:     e.currentSession.summary(indexes),
 		Revision:         e.currentEditor.Revision(),
@@ -4180,7 +4193,7 @@ func (e *businessEngine) pageObjects(args []platformValue) (any, error) {
 	}
 	ctx := e.operationContext()
 	formatResult := func(objects []any, total int, isLite bool) map[string]any {
-		res := map[string]any{"index": index, "lite": isLite, "objects": objects}
+		res := map[string]any{"index": index, "lite": isLite, "objects": objects, "editVersion": e.currentSession.currentEditRevision()}
 		if filter.parentID != "" {
 			res["parentID"] = filter.parentID
 		}
@@ -4324,7 +4337,7 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"index": index, "objects": details}, nil
+	return map[string]any{"index": index, "objects": details, "editVersion": e.currentSession.currentEditRevision()}, nil
 }
 
 // objectDetailList 对给定页面和对象ID列表按需执行单对象精算并返回完整详情切片
@@ -10944,6 +10957,7 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 		e.currentEditor = editor
 		e.currentSession.editor = editor
 		e.currentSession.editing = true
+		e.currentSession.bumpEditRevision()
 		e.copiedObjects = nil
 		e.copiedStyle = nil
 		return e.editorSummaryWithFocus(filteredReady), nil
@@ -10973,7 +10987,10 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 				return nil, err
 			}
 		}
-		e.currentSession.editing = true
+		if !e.currentSession.editing {
+			e.currentSession.editing = true
+			e.currentSession.bumpEditRevision()
+		}
 		return e.editorSummaryWithFocus(readyPages), nil
 	}
 	editor, err := e.currentSession.Reader.EditorContext(ctx)
@@ -11007,6 +11024,7 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 	e.currentEditor = editor
 	e.currentSession.editor = editor
 	e.currentSession.editing = true
+	e.currentSession.bumpEditRevision()
 	e.copiedObjects = nil
 	e.copiedStyle = nil
 	return e.editorSummaryWithFocus(readyPages), nil
@@ -11025,13 +11043,14 @@ func (e *businessEngine) setEditing(args []platformValue) (any, error) {
 	}
 	if e.currentSession.editing != editing {
 		e.currentSession.editing = editing
+		e.currentSession.bumpEditRevision()
 		e.currentSession.textCache.Clear()
 	}
 	attachments, attachErr, err := e.currentSession.attachmentInfos(e.operationContext())
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"editing": editing, "attachments": attachments, "attachmentError": attachErr}, nil
+	return map[string]any{"editing": editing, "attachments": attachments, "attachmentError": attachErr, "editVersion": e.currentSession.currentEditRevision()}, nil
 }
 
 // syncEditorPageIDs 写时拷贝同步编辑副本的对象编号，绝不原地修改共享页面缓存
@@ -11204,6 +11223,7 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 				}
 				sess.baseRevision = sess.revision
 				sess.revision = editor.Revision()
+				sess.bumpEditRevision()
 				sess.summaryChanges = &changes
 				sess.detailsUnchanged = !changes.FontsChanged
 				for _, pageIdx := range changes.Pages {
@@ -11467,6 +11487,7 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 	e.syncEditorFontFS(editor, targetFontFS, targetSourceFS)
 	e.syncEditorBackends(editor, nextSession.Renderer.Backends())
 	e.currentSession = nextSession
+	e.attachSessionEditRevision(nextSession)
 	nextSession.editor = editor
 	nextSession.editing = true
 	nextSession.revision = editor.Revision()

@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -618,13 +618,9 @@ func (e *Editor) compositeUngroupable(node *editorXML) bool {
 // 返回: *editorCompositeNode 定义节点, error 错误信息
 func (e *Editor) compositeDefinition(id string) (*editorCompositeNode, error) {
 	var data []byte
-	for _, resource := range e.resources {
-		if sameResourceID(resource.composite, id) {
-			data = resource.data
-			break
-		}
-	}
-	if data == nil && e.source != nil {
+	if res, found := e.lookupCompositeResourceEntry(id); found {
+		data = res.data
+	} else if e.source != nil {
 		name, ok := e.sourceResourceFile(id, "CompositeGraphicUnit")
 		if !ok {
 			return nil, fmt.Errorf("composite resource %q not found", id)

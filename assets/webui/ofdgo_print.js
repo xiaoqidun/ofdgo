@@ -3,7 +3,6 @@ import { sanitizeFileName, stripDocumentExtensions } from "./ofdgo_util.js";
 const BROWSER_PRINT_DESTROYED_TIMEOUT_MS = 60000;
 const BROWSER_PRINT_FALLBACK_DELAY_MS = 800;
 const PRINT_PREVIEW_LRU_LIMIT = 8;
-const PRINT_MOUNT_BATCH_SIZE = 12;
 let printQueue = Promise.resolve();
 let printInstanceSequence = 0;
 
@@ -624,14 +623,16 @@ export class PrintDialog {
 			this.putPreviewLRU(layout, index, { url, owned, blob, bytes, external });
 			const frame = document.createElement("div");
 			frame.style.position = "relative";
-			frame.append(img);
+			const frag = document.createDocumentFragment();
+			frag.append(img);
 			const side = this.layout.sides[index];
 			const area = this.profile?.printableArea;
 			if (area && side.width > 0 && side.height > 0) {
 				const box = document.createElement("div");
 				box.style.cssText = `position:absolute;left:${area.x / side.width * 100}%;top:${area.y / side.height * 100}%;width:${area.width / side.width * 100}%;height:${area.height / side.height * 100}%;border:1px dashed #88949e;pointer-events:none;box-sizing:border-box;`;
-				frame.append(box);
+				frag.append(box);
 			}
+			frame.append(frag);
 			this.el.Preview.replaceChildren(frame);
 			if (previousURL && previousURL !== url && !this.isPreviewURLCached(previousURL)) {
 				this.releaseSideURL(previousURL, previousOwned);
@@ -767,39 +768,31 @@ export class PrintDialog {
 			for (const img of this.root.querySelectorAll("img")) img.src = "";
 			this.root.replaceChildren();
 			this.root.dataset.printOwner = this.instanceId;
-			const style = document.createElement("style");
-			style.textContent = this.layout.sides.map((side, i) => `@page ofdgoPrint${i}{size:${side.width}mm ${side.height}mm;margin:0}`).join("");
-			this.root.append(style);
 			const raster = this.el.Raster.checked || this.el.Grayscale.checked;
 			const sides = this.layout.sides;
 			const layout = this.layout;
+			const pageSizeNames = new Map();
+			const pageRules = [];
+			const sidePageNames = new Array(sides.length);
+			for (let i = 0; i < sides.length; i++) {
+				const side = sides[i];
+				const sizeKey = `${side.width}mm ${side.height}mm`;
+				let pageName = pageSizeNames.get(sizeKey);
+				if (!pageName) {
+					pageName = `ofdgoPrintSize${pageSizeNames.size}`;
+					pageSizeNames.set(sizeKey, pageName);
+					pageRules.push(`@page ${pageName}{size:${sizeKey};margin:0}`);
+				}
+				sidePageNames[i] = pageName;
+			}
+			const style = document.createElement("style");
+			style.textContent = pageRules.join("");
 			const concurrency = Math.min(sides.length, raster ? 4 : 6);
 			const sections = new Array(sides.length);
 			let nextIndex = 0;
-			let nextMount = 0;
 			let completed = 0;
 			let totalBytes = 0;
 			let firstError = null;
-			let pendingFrag = document.createDocumentFragment();
-			let pendingBatch = 0;
-			const flushBatch = (force = false) => {
-				while (nextMount < sides.length && sections[nextMount]) {
-					pendingFrag.append(sections[nextMount]);
-					sections[nextMount] = null;
-					nextMount++;
-					pendingBatch++;
-					if (pendingBatch >= PRINT_MOUNT_BATCH_SIZE) {
-						this.root.append(pendingFrag);
-						pendingFrag = document.createDocumentFragment();
-						pendingBatch = 0;
-					}
-				}
-				if (force && pendingBatch > 0) {
-					this.root.append(pendingFrag);
-					pendingFrag = document.createDocumentFragment();
-					pendingBatch = 0;
-				}
-			};
 			this.status("正在准备纸面", true, 0, sides.length);
 			const runWorker = async () => {
 				while (!firstError) {
@@ -856,7 +849,7 @@ export class PrintDialog {
 					}) : null;
 					img.src = url;
 					section.append(img);
-					section.style.cssText = `page:ofdgoPrint${i};width:${side.width}mm;height:${side.height}mm`;
+					section.style.cssText = `page:${sidePageNames[i]};width:${side.width}mm;height:${side.height}mm`;
 					if (deferDecode) {
 						if (!img.complete) await loaded;
 					} else {
@@ -865,7 +858,6 @@ export class PrintDialog {
 					if (firstError || !this.current(sequence)) throw new DOMException("打印已取消", "AbortError");
 					sections[i] = section;
 					completed++;
-					flushBatch(false);
 					if (this.current(sequence)) this.status("正在准备纸面", true, completed, sides.length);
 				}
 			};
@@ -879,7 +871,12 @@ export class PrintDialog {
 				if (this.workersPromise === workers) this.workersPromise = null;
 			}
 			if (firstError) throw firstError;
-			flushBatch(true);
+			const printFrag = document.createDocumentFragment();
+			printFrag.append(style);
+			for (let i = 0; i < sections.length; i++) {
+				if (sections[i]) printFrag.append(sections[i]);
+			}
+			this.root.replaceChildren(printFrag);
 			await document.fonts.ready;
 			if (!this.current(sequence)) throw new DOMException("打印已取消", "AbortError");
 			if (this.el.Panel.open) {

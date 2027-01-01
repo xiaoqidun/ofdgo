@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	"github.com/go-text/typesetting/font/cff"
 	"github.com/go-text/typesetting/font/opentype"
@@ -47,15 +48,16 @@ var ttEmptyGlyphData [12]byte
 
 // Outliner 缓存字体程序并提取独立字形轮廓
 type Outliner struct {
-	Font     *SFNT
-	cffOnce  sync.Once
-	cff      *cff.CFF
-	cffErr   error
-	once     sync.Once
-	program  *ttInterpreter
-	err      error
-	mu       sync.Mutex
-	warnings map[uint16]error
+	Font        *SFNT
+	cffOnce     sync.Once
+	cff         *cff.CFF
+	cffErr      error
+	once        sync.Once
+	program     *ttInterpreter
+	err         error
+	mu          sync.Mutex
+	hasWarnings atomic.Bool
+	warnings    map[uint16]error
 }
 
 // ttCompositeWalk 使用固定栈数组记录TrueType复合字形递归展开时的环检测与预算状态，避免每个简单字形分配map
@@ -441,6 +443,9 @@ func (f *Outliner) Path(path glyphPather, glyph uint16, scale float64) error {
 // 入参: id 字形编号
 // 返回: error 恢复原因，无恢复时为空
 func (f *Outliner) GlyphWarning(id uint16) error {
+	if !f.hasWarnings.Load() {
+		return nil
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.warnings[id]
@@ -546,11 +551,12 @@ func (f *Outliner) phantomPoints(id uint16, data []byte) [4]ttPoint {
 // 入参: id 字形编号, warning 恢复原因
 func (f *Outliner) recordGlyphWarning(id uint16, warning error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.warnings == nil {
 		f.warnings = make(map[uint16]error)
 	}
 	f.warnings[id] = warning
+	f.hasWarnings.Store(true)
+	f.mu.Unlock()
 }
 
 // composite 合成分量变换和点匹配，保留分量顺序及父级字节码

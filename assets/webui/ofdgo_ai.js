@@ -15,6 +15,11 @@ const CONTENT_STORE_MAX_ITEMS = 64;
 const CONTENT_STORE_MAX_CHARS = 24 * 1024 * 1024;
 const CONTENT_STORE_MAX_ENTRY_CHARS = 6 * 1024 * 1024;
 const MULTI_PAGE_COLLECT_CHAR_LIMIT = 4 * 1024 * 1024;
+const AI_BASE64_ASYNC_THRESHOLD = 65536;
+const AI_INVOICE_CONCURRENCY = 4;
+const AI_MSG_WINDOW_THRESHOLD = 40;
+const AI_MSG_KEEP_RECENT = 20;
+const AI_MSG_OVERSCAN_PX = 400;
 const MAX_OUTLINE_NODES = 5000;
 const MAX_CONSECUTIVE_OVERFLOW_RETRIES = 3;
 const KEEP_RECENT_TURNS = 4;
@@ -1090,6 +1095,40 @@ function bytesToBase64(bytes) {
 	return btoa(bin);
 }
 
+async function bytesToBase64Async(input, mime = "application/octet-stream") {
+	if (!input) return "";
+	const isBlob = input instanceof Blob;
+	if (!isBlob) {
+		const arr = input instanceof Uint8Array ? input : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength) : new Uint8Array(input);
+		if (!arr.byteLength) return "";
+		if (arr.byteLength < AI_BASE64_ASYNC_THRESHOLD) return bytesToBase64(arr);
+		if (typeof FileReader !== "function") return bytesToBase64(arr);
+		const blob = new Blob([arr], { type: mime });
+		return await new Promise((resolve, reject) => {
+			const reader = new FileReader();
+			reader.onload = () => {
+				const raw = typeof reader.result === "string" ? reader.result : "";
+				const cut = raw.indexOf(",");
+				resolve(cut >= 0 ? raw.slice(cut + 1) : raw);
+			};
+			reader.onerror = () => reject(reader.error || new Error("附件编码失败"));
+			reader.readAsDataURL(blob);
+		});
+	}
+	if (!input.size) return "";
+	if (typeof FileReader !== "function") return bytesToBase64(new Uint8Array(await input.arrayBuffer()));
+	return await new Promise((resolve, reject) => {
+		const reader = new FileReader();
+		reader.onload = () => {
+			const raw = typeof reader.result === "string" ? reader.result : "";
+			const cut = raw.indexOf(",");
+			resolve(cut >= 0 ? raw.slice(cut + 1) : raw);
+		};
+		reader.onerror = () => reject(reader.error || new Error("附件编码失败"));
+		reader.readAsDataURL(input);
+	});
+}
+
 function isSupportedImageFile(file) {
 	if (!file || typeof file.size !== "number" || file.size <= 0 || file.size > MAX_IMAGE_FILE_BYTES) return false;
 	const t = String(file.type || "").toLowerCase();
@@ -1130,10 +1169,10 @@ async function resolveAttachmentVisionBase64(att) {
 	if (!att) return "";
 	if (att.visionBase64) return att.visionBase64;
 	if (att.visionBlob instanceof Blob) {
-		return bytesToBase64(new Uint8Array(await att.visionBlob.arrayBuffer()));
+		return await bytesToBase64Async(att.visionBlob, att.visionMime || "image/jpeg");
 	}
 	if (att.bytes?.byteLength) {
-		return bytesToBase64(att.bytes);
+		return await bytesToBase64Async(att.bytes, att.visionMime || "image/jpeg");
 	}
 	return "";
 }
@@ -2313,7 +2352,7 @@ const AI_TOOLS = [
 		parameters: { type: "object", properties: {} },
 		async run(ctx) {
 			const st = ctx.getState();
-			if (!st.doc) return { detail: "未打开", result: { opened: false, availableFonts: await ctx.listAvailableFonts(40) } };
+			if (!st.doc) return { detail: "未打开", result: { opened: false, availableFonts: await ctx.listAvailableFonts(40, true) } };
 			return {
 				detail: `共${st.doc.pageCount}页`,
 				result: {
@@ -2327,7 +2366,7 @@ const AI_TOOLS = [
 					currentPage: st.pageIndex + 1,
 					pageCount: st.doc.pageCount,
 					pages: summarizePageSizes(st.doc),
-					availableFonts: await ctx.listAvailableFonts(40),
+					availableFonts: await ctx.listAvailableFonts(40, true),
 					selectedObjects: ctx.getSelectedObjects(),
 					hasHeaderFooter: Boolean(st.lastHeaderFooterResult?.rules?.length),
 					outlineCount: Array.isArray(st.doc.outlines) ? st.doc.outlines.length : 0,
@@ -2352,10 +2391,17 @@ const AI_TOOLS = [
 			const start = clampPage(args.startPage, st.doc.pageCount, 1);
 			const end = Math.max(start, Math.min(st.doc.pageCount, clampPage(args.endPage, st.doc.pageCount, start)));
 			const count = end - start + 1;
-			const rawBatch = await ctx.callWASM("ofdgoPagesText", start - 1, end - 1, true);
-			const pageTexts = Array.isArray(rawBatch) ? rawBatch : [String(rawBatch || "")];
 			if (count === 1) {
-				const text = String(pageTexts[0] ?? "");
+				const rawBatch = await ctx.callWASM("ofdgoPagesText", start - 1, end - 1, { perPage: true });
+				const pageTexts = Array.isArray(rawBatch)
+					? rawBatch
+					: Array.isArray(rawBatch?.texts)
+						? rawBatch.texts
+						: Array.isArray(rawBatch?.pages)
+							? rawBatch.pages
+							: [String(rawBatch || "")];
+				const firstEntry = pageTexts[0];
+				const text = firstEntry && typeof firstEntry === "object" ? String(firstEntry.text ?? "") : String(firstEntry ?? "");
 				return {
 					detail: `第${start}页`,
 					result: { totalPages: st.doc.pageCount, truncated: false, pages: [{ page: start, text }] },
@@ -2363,13 +2409,25 @@ const AI_TOOLS = [
 			}
 			const budget = ctx.getBudget?.() || computeModelBudget(null);
 			const collectLimit = Math.min(MULTI_PAGE_COLLECT_CHAR_LIMIT, Math.max(64000, budget.stepToolTokens * 4));
+			const rawBatch = await ctx.callWASM("ofdgoPagesText", start - 1, end - 1, { perPage: true, collectLimit });
+			const rawObj = rawBatch && typeof rawBatch === "object" && !Array.isArray(rawBatch) ? rawBatch : null;
+			const pageTexts = Array.isArray(rawBatch)
+				? rawBatch
+				: Array.isArray(rawObj?.texts)
+					? rawObj.texts
+					: Array.isArray(rawObj?.pages)
+						? rawObj.pages
+						: [String(rawBatch || "")];
+			const availableCount = Math.min(count, pageTexts.length);
+			const backendTruncated = Boolean(rawObj?.truncated || availableCount < count);
 			const pages = [];
 			let collected = 0;
 			let truncated = false;
 			let nextPage = 0;
-			for (let idx = 0; idx < count; idx++) {
+			for (let idx = 0; idx < availableCount; idx++) {
 				const p = start + idx;
-				const text = String(pageTexts[idx] ?? "");
+				const entry = pageTexts[idx];
+				const text = entry && typeof entry === "object" ? String(entry.text ?? "") : String(entry ?? "");
 				if (pages.length > 0 && collected + text.length > collectLimit) {
 					truncated = true;
 					nextPage = p;
@@ -2377,6 +2435,10 @@ const AI_TOOLS = [
 				}
 				pages.push({ page: p, text });
 				collected += text.length;
+			}
+			if (!truncated && backendTruncated && pages.length < count) {
+				truncated = true;
+				nextPage = Number(rawObj?.nextPage) > 0 ? Number(rawObj.nextPage) : start + pages.length;
 			}
 			const readEnd = pages.length ? pages[pages.length - 1].page : start;
 			return {
@@ -3026,7 +3088,7 @@ const AI_TOOLS = [
 					pageHeight: Number(args.pageHeight) > 20 ? Number(args.pageHeight) : 297,
 					margin: Number(args.margin) > 0 ? Number(args.margin) : 15,
 				};
-				return { layout, fontData: font.bytes ? bytesToBase64(font.bytes) : undefined };
+				return { layout, fontData: font.bytes ? await bytesToBase64Async(font.bytes) : undefined };
 			};
 			const st = ctx.getState();
 			const scope = {
@@ -3213,15 +3275,22 @@ const AI_TOOLS = [
 			const positions = Number.isFinite(targetIdx) && list.length
 				? [Math.max(0, Math.min(list.length - 1, targetIdx - 1))]
 				: list.map((_, i) => i);
-			const invoices = [];
-			for (const pos of positions) {
-				const resolved = resolveInvoiceTarget(list, pos);
-				let detail = null;
-				if (resolved) {
-					detail = await ctx.callWASM("ofdgoInvoice", JSON.stringify({ ...scope, source: resolved.source, index: resolved.sourceIndex })).catch(() => null);
+			const invoices = new Array(positions.length);
+			let cursor = 0;
+			const poolSize = Math.min(AI_INVOICE_CONCURRENCY, positions.length);
+			await Promise.all(Array.from({ length: poolSize }, async () => {
+				while (true) {
+					const idx = cursor++;
+					if (idx >= positions.length) break;
+					const pos = positions[idx];
+					const resolved = resolveInvoiceTarget(list, pos);
+					let detail = null;
+					if (resolved) {
+						detail = await ctx.callWASM("ofdgoInvoice", JSON.stringify({ ...scope, source: resolved.source, index: resolved.sourceIndex })).catch(() => null);
+					}
+					invoices[idx] = summarizeInvoice(list[pos], pos + 1, detail, args || {});
 				}
-				invoices.push(summarizeInvoice(list[pos], pos + 1, detail, args || {}));
-			}
+			}));
 			const issues = Array.isArray(data?.report?.issues) ? data.report.issues.slice(0, 20).map(is => ({ code: is.code, message: is.message, ...(is.field ? { field: is.field } : {}) })) : [];
 			return { detail: `共${list.length}项`, result: { count: list.length, invoices, ...(issues.length ? { issues } : {}) } };
 		},
@@ -3273,7 +3342,7 @@ const AI_TOOLS = [
 						pixelWidth: Number(data.outputWidth || data.pixelWidth) || 0,
 						pixelHeight: Number(data.outputHeight || data.pixelHeight) || 0,
 					},
-					imageBase64: bytesToBase64(optimized.bytes),
+					imageBase64: await bytesToBase64Async(optimized.bytes, optimized.mime),
 					imageMime: optimized.mime,
 				};
 			}
@@ -3299,7 +3368,7 @@ const AI_TOOLS = [
 			return {
 				detail: `第${pageIdx + 1}页`,
 				result: { mode: "page", page: pageIdx + 1, dpi, width: pageInfo.width, height: pageInfo.height },
-				imageBase64: bytesToBase64(optimized.bytes),
+				imageBase64: await bytesToBase64Async(optimized.bytes, optimized.mime),
 				imageMime: optimized.mime,
 			};
 		},
@@ -3340,7 +3409,7 @@ const AI_TOOLS = [
 		},
 		async run(ctx, args) {
 			const created = await ctx.createBlankDocument(args.title, args.width, args.height);
-			const availableFonts = await ctx.listAvailableFonts(24);
+			const availableFonts = await ctx.listAvailableFonts(24, true);
 			return { detail: `共${created.pageCount || 1}页`, result: { ...created, availableFonts } };
 		},
 	},
@@ -7511,6 +7580,15 @@ function sanitizeOpenAIInput(list) {
 
 function normalizeAnthropicBlocks(content) {
 	if (Array.isArray(content)) {
+		let dirty = false;
+		for (let i = 0; i < content.length; i++) {
+			const b = content[i];
+			if (!b || (b.type === "thinking" && !b.signature) || (b.type === "tool_use" && !isPlainObject(b.input))) {
+				dirty = true;
+				break;
+			}
+		}
+		if (!dirty) return content;
 		return content
 			.filter(b => b && !(b.type === "thinking" && !b.signature))
 			.map(b => b.type === "tool_use" && !isPlainObject(b.input) ? { ...b, input: {} } : b);
@@ -7523,11 +7601,12 @@ function sanitizeAnthropicMessages(list) {
 	if (!Array.isArray(list) || !list.length) return;
 	const brokenText = JSON.stringify({ error: "上次操作未完成" });
 	const normalized = [];
-	for (const msg of list) {
+	for (let k = 0; k < list.length; k++) {
+		const msg = list[k];
 		if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue;
 		const blocks = normalizeAnthropicBlocks(msg.content);
 		if (!blocks.length) continue;
-		normalized.push({ role: msg.role, content: blocks });
+		normalized.push(blocks === msg.content ? msg : { role: msg.role, content: blocks });
 	}
 	const out = [];
 	let i = 0;
@@ -7538,8 +7617,16 @@ function sanitizeAnthropicMessages(list) {
 			continue;
 		}
 		if (msg.role === "user") {
-			const clean = msg.content.filter(b => b.type !== "tool_result");
-			if (clean.length) out.push({ role: "user", content: clean });
+			let hasToolResult = false;
+			for (let j = 0; j < msg.content.length; j++) {
+				if (msg.content[j].type === "tool_result") { hasToolResult = true; break; }
+			}
+			if (!hasToolResult) {
+				out.push(msg);
+			} else {
+				const clean = msg.content.filter(b => b.type !== "tool_result");
+				if (clean.length) out.push({ role: "user", content: clean });
+			}
 			i++;
 			continue;
 		}
@@ -7581,20 +7668,34 @@ function sanitizeAnthropicMessages(list) {
 			continue;
 		}
 		const fixedResults = wanted.map(id => resultMap.get(id) || { type: "tool_result", tool_use_id: id, is_error: true, content: [{ type: "text", text: brokenText }] });
+		const nextBlocks = [...fixedResults, ...extras];
+		let sameNext = nextBlocks.length === next.content.length;
+		for (let j = 0; sameNext && j < nextBlocks.length; j++) {
+			if (nextBlocks[j] !== next.content[j]) sameNext = false;
+		}
 		out.push(msg);
-		out.push({ role: "user", content: [...fixedResults, ...extras] });
+		out.push(sameNext ? next : { role: "user", content: nextBlocks });
 		i += 2;
 	}
 	const merged = [];
+	let mergedAny = false;
 	for (const msg of out) {
 		const prev = merged[merged.length - 1];
 		if (prev && prev.role === msg.role) {
-			prev.content = [...prev.content, ...msg.content];
-			invalidateItemMetrics(prev);
+			const combined = { role: prev.role, content: [...prev.content, ...msg.content] };
+			invalidateItemMetrics(combined);
+			merged[merged.length - 1] = combined;
+			mergedAny = true;
 		} else merged.push(msg);
 	}
-	list.splice(0, list.length, ...merged);
-	itemMetricsVersion++;
+	let changed = mergedAny || merged.length !== list.length;
+	for (let k = 0; !changed && k < merged.length; k++) {
+		if (merged[k] !== list[k]) changed = true;
+	}
+	if (changed) {
+		list.splice(0, list.length, ...merged);
+		itemMetricsVersion++;
+	}
 }
 
 function downgradeOpenAIToolOutputImages(session) {
@@ -8122,6 +8223,35 @@ function canAppendInlineMarkdownSuffix(prevText, nextText, suffix) {
 	return true;
 }
 
+function appendInlineDelta(el, prevText, nextText) {
+	if (prevText === nextText) return;
+	if (nextText.startsWith(prevText)) {
+		const suffix = nextText.slice(prevText.length);
+		if (canAppendInlineMarkdownSuffix(prevText, nextText, suffix)) {
+			if (el.lastChild?.nodeType === 3) el.lastChild.appendData(suffix);
+			else el.append(document.createTextNode(suffix));
+			return;
+		}
+	}
+	el.replaceChildren();
+	appendInlineMarkdown(el, nextText);
+}
+
+function splitMarkdownTableCells(row) {
+	return row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+}
+
+function matchMarkdownListLine(tag, line) {
+	const t = line.trim();
+	return tag === "ul" ? t.match(/^[-*•]\s+(.+)$/) : t.match(/^\d+[.)、]\s*(.+)$/);
+}
+
+function canBeMarkdownListPrefix(tag, line) {
+	const t = line.trimStart();
+	if (!t) return true;
+	return tag === "ul" ? /^[-*•]\s*$/.test(t) : /^\d+(?:[.)、]\s*)?$/.test(t);
+}
+
 function patchMarkdownBlockInPlace(node, prevBlk, nextBlk) {
 	if (!node || !prevBlk || !nextBlk || prevBlk.type !== nextBlk.type) return false;
 	if (nextBlk.type === "p") {
@@ -8221,12 +8351,9 @@ function patchMarkdownBlockInPlace(node, prevBlk, nextBlk) {
 				const prevRow = prevRows[lastIdx];
 				const nextRow = nextRows[lastIdx];
 				for (let c = 0; c < colCount; c++) {
+					const prevCell = prevRow[c] || "";
 					const nextCell = nextRow[c] || "";
-					if ((prevRow[c] || "") !== nextCell) {
-						const td = tr.cells[c];
-						td.replaceChildren();
-						appendInlineMarkdown(td, nextCell);
-					}
+					if (prevCell !== nextCell) appendInlineDelta(tr.cells[c], prevCell, nextCell);
 				}
 			}
 		}
@@ -8253,8 +8380,7 @@ function patchMarkdownBlockInPlace(node, prevBlk, nextBlk) {
 			if (prevItems[lastIdx] !== nextItems[lastIdx]) {
 				const li = node.children[lastIdx];
 				if (!li) return false;
-				li.replaceChildren();
-				appendInlineMarkdown(li, nextItems[lastIdx]);
+				appendInlineDelta(li, prevItems[lastIdx], nextItems[lastIdx]);
 			}
 		}
 		if (nextItems.length > prevItems.length) {
@@ -8279,6 +8405,8 @@ function createMarkdownStreamRenderer(container) {
 	let lastTailSig = "";
 	let pendingCR = false;
 	let openFence = null;
+	let openTable = null;
+	let openList = null;
 	const hasClosingFenceLine = (prefixLine, delta) => {
 		if (!delta.includes("`") && !prefixLine.includes("`")) return false;
 		const combined = (prefixLine + delta).replace(/\r\n?/g, "\n");
@@ -8292,9 +8420,7 @@ function createMarkdownStreamRenderer(container) {
 		if (!openFence) return;
 		const appended = openFence.appendedDelta.length ? openFence.appendedDelta.join("") : "";
 		const rawAdded = appended + openFence.deferredTrail;
-		if (rawAdded) {
-			tailBuffer += rawAdded;
-		}
+		if (rawAdded) tailBuffer += rawAdded;
 		if (appended) {
 			const targetBlk = prevTailBlocks[openFence.blockIndex];
 			if (targetBlk?.type === "pre") {
@@ -8305,6 +8431,176 @@ function createMarkdownStreamRenderer(container) {
 		}
 		openFence.deferredTrail = "";
 		openFence = null;
+	};
+	const flushOpenTableToBuffer = () => {
+		if (!openTable) return;
+		const rawAdded = openTable.appendedDelta.length ? openTable.appendedDelta.join("") : "";
+		if (rawAdded) tailBuffer += rawAdded;
+		const targetBlk = prevTailBlocks[openTable.blockIndex];
+		if (targetBlk?.type === "table") {
+			targetBlk.rows = openTable.rows;
+			prevKeys[committedCount + openTable.blockIndex] = `table-stream:${openTable.rows.length}:${openTable.tailRawLine}`;
+		}
+		openTable = null;
+	};
+	const flushOpenListToBuffer = () => {
+		if (!openList) return;
+		const rawAdded = openList.appendedDelta.length ? openList.appendedDelta.join("") : "";
+		if (rawAdded) tailBuffer += rawAdded;
+		const targetBlk = prevTailBlocks[openList.blockIndex];
+		if (targetBlk && (targetBlk.type === "ul" || targetBlk.type === "ol")) {
+			targetBlk.items = openList.items;
+			prevKeys[committedCount + openList.blockIndex] = `${targetBlk.type}:${openList.items.join("\n")}`;
+		}
+		openList = null;
+	};
+	const flushAllOpenStreams = () => {
+		flushOpenFenceToBuffer();
+		flushOpenTableToBuffer();
+		flushOpenListToBuffer();
+	};
+	const tryFastTableDelta = delta => {
+		if (!openTable || !openTable.tbody.isConnected || delta.includes("\r")) return false;
+		const parts = delta.split("\n");
+		let simAtStart = openTable.atLineStart;
+		let simLine = openTable.tailRawLine;
+		for (let i = 0; i < parts.length; i++) {
+			const seg = parts[i];
+			const ended = i < parts.length - 1;
+			simLine = simAtStart ? seg : (simLine + seg);
+			if (ended) {
+				if (!simLine.trim().includes("|")) return false;
+				simLine = "";
+				simAtStart = true;
+			} else if (seg.length > 0) {
+				simAtStart = false;
+				const trimmed = simLine.trim();
+				if (trimmed && !trimmed.includes("|")) return false;
+			}
+		}
+		const tbody = openTable.tbody;
+		const colCount = openTable.colCount;
+		const updateActiveRow = (cells, isNew) => {
+			if (isNew) {
+				tbody.append(buildMarkdownTableRow(cells, colCount));
+				openTable.rows.push(cells);
+				openTable.activeRow = tbody.lastElementChild;
+				openTable.activeCells = cells;
+				return;
+			}
+			const tr = openTable.activeRow;
+			const prevCells = openTable.activeCells;
+			if (!tr || tr.cells.length !== colCount) return;
+			for (let c = 0; c < colCount; c++) {
+				const prevVal = prevCells[c] || "";
+				const nextVal = cells[c] || "";
+				if (prevVal !== nextVal) appendInlineDelta(tr.cells[c], prevVal, nextVal);
+			}
+			openTable.rows[openTable.rows.length - 1] = cells;
+			openTable.activeCells = cells;
+		};
+		for (let i = 0; i < parts.length; i++) {
+			const seg = parts[i];
+			const ended = i < parts.length - 1;
+			if (openTable.atLineStart) {
+				openTable.tailRawLine = seg;
+				if (seg.includes("|")) {
+					openTable.atLineStart = false;
+					updateActiveRow(splitMarkdownTableCells(openTable.tailRawLine), true);
+				} else if (seg.length > 0) {
+					openTable.atLineStart = false;
+					openTable.pendingNoPipe = true;
+				}
+			} else {
+				openTable.tailRawLine += seg;
+				if (openTable.pendingNoPipe) {
+					if (openTable.tailRawLine.includes("|")) {
+						openTable.pendingNoPipe = false;
+						updateActiveRow(splitMarkdownTableCells(openTable.tailRawLine), true);
+					}
+				} else if (seg.length > 0) {
+					updateActiveRow(splitMarkdownTableCells(openTable.tailRawLine), false);
+				}
+			}
+			if (ended) {
+				openTable.stableRows = openTable.rows.length;
+				openTable.activeRow = null;
+				openTable.activeCells = null;
+				openTable.tailRawLine = "";
+				openTable.atLineStart = true;
+				openTable.pendingNoPipe = false;
+			}
+		}
+		openTable.appendedDelta.push(delta);
+		return true;
+	};
+	const tryFastListDelta = delta => {
+		if (!openList || !openList.listEl.isConnected || delta.includes("\r")) return false;
+		const parts = delta.split("\n");
+		let simAtStart = openList.atLineStart;
+		let simLine = openList.tailRawLine;
+		for (let i = 0; i < parts.length; i++) {
+			const seg = parts[i];
+			const ended = i < parts.length - 1;
+			simLine = simAtStart ? seg : (simLine + seg);
+			if (ended) {
+				if (!matchMarkdownListLine(openList.tag, simLine)) return false;
+				simLine = "";
+				simAtStart = true;
+			} else if (seg.length > 0) {
+				simAtStart = false;
+				if (!matchMarkdownListLine(openList.tag, simLine) && !canBeMarkdownListPrefix(openList.tag, simLine)) return false;
+			}
+		}
+		const listEl = openList.listEl;
+		for (let i = 0; i < parts.length; i++) {
+			const seg = parts[i];
+			const ended = i < parts.length - 1;
+			if (openList.atLineStart) {
+				openList.tailRawLine = seg;
+				const m = matchMarkdownListLine(openList.tag, openList.tailRawLine);
+				if (m) {
+					openList.atLineStart = false;
+					openList.pendingLine = false;
+					listEl.append(buildMarkdownListItem(m[1]));
+					openList.items.push(m[1]);
+					openList.activeNode = listEl.lastElementChild;
+					openList.activeText = m[1];
+				} else if (seg.length > 0) {
+					openList.atLineStart = false;
+					openList.pendingLine = true;
+				}
+			} else {
+				openList.tailRawLine += seg;
+				if (openList.pendingLine) {
+					const m = matchMarkdownListLine(openList.tag, openList.tailRawLine);
+					if (m) {
+						openList.pendingLine = false;
+						listEl.append(buildMarkdownListItem(m[1]));
+						openList.items.push(m[1]);
+						openList.activeNode = listEl.lastElementChild;
+						openList.activeText = m[1];
+					}
+				} else if (seg.length > 0) {
+					const m = matchMarkdownListLine(openList.tag, openList.tailRawLine);
+					if (m && openList.activeNode) {
+						appendInlineDelta(openList.activeNode, openList.activeText, m[1]);
+						openList.items[openList.items.length - 1] = m[1];
+						openList.activeText = m[1];
+					}
+				}
+			}
+			if (ended) {
+				openList.stableItems = openList.items.length;
+				openList.activeNode = null;
+				openList.activeText = "";
+				openList.tailRawLine = "";
+				openList.atLineStart = true;
+				openList.pendingLine = false;
+			}
+		}
+		openList.appendedDelta.push(delta);
+		return true;
 	};
 	const resetAll = () => {
 		if (container.childNodes.length) container.replaceChildren();
@@ -8317,6 +8613,136 @@ function createMarkdownStreamRenderer(container) {
 		lastTailSig = "";
 		pendingCR = false;
 		openFence = null;
+		openTable = null;
+		openList = null;
+	};
+	const renderTail = (allowFastStream = true) => {
+		if (!committedCount && !tailBuffer.trim()) {
+			if (prevKeys.length) {
+				container.replaceChildren();
+				prevKeys = [];
+				prevTailBlocks = [];
+			}
+			return;
+		}
+		const tailBlocks = splitMarkdownBlocks(tailBuffer);
+		let tailPrefix = 0;
+		const existingTailLen = prevKeys.length - committedCount;
+		while (tailPrefix < existingTailLen && tailPrefix < tailBlocks.length && prevKeys[committedCount + tailPrefix] === tailBlocks[tailPrefix].key) {
+			tailPrefix++;
+		}
+		const keepTotal = committedCount + tailPrefix;
+		const canPatchTailInPlace = existingTailLen > 0
+			&& tailPrefix === existingTailLen - 1
+			&& tailBlocks.length >= existingTailLen
+			&& container.childNodes.length === committedCount + existingTailLen
+			&& patchMarkdownBlockInPlace(container.lastChild, prevTailBlocks[tailPrefix], tailBlocks[tailPrefix]);
+		if (canPatchTailInPlace) {
+			prevKeys[keepTotal] = tailBlocks[tailPrefix].key;
+			if (tailBlocks.length > existingTailLen) {
+				const frag = document.createDocumentFragment();
+				for (let i = existingTailLen; i < tailBlocks.length; i++) {
+					frag.append(buildMarkdownBlockNode(tailBlocks[i]));
+					prevKeys.push(tailBlocks[i].key);
+				}
+				container.append(frag);
+			}
+			prevTailBlocks = tailBlocks;
+		} else {
+			while (container.childNodes.length > keepTotal) container.lastChild.remove();
+			const frag = document.createDocumentFragment();
+			for (let i = tailPrefix; i < tailBlocks.length; i++) {
+				frag.append(buildMarkdownBlockNode(tailBlocks[i]));
+			}
+			container.append(frag);
+			prevKeys.length = committedCount;
+			for (let i = 0; i < tailBlocks.length; i++) prevKeys.push(tailBlocks[i].key);
+			prevTailBlocks = tailBlocks;
+		}
+		if (tailBlocks.length > 2) {
+			let advance = 0;
+			for (let i = 0; i < tailBlocks.length - 2; i++) {
+				if (!tailBlocks[i].closed) break;
+				advance = i + 1;
+			}
+			if (advance > 0) {
+				const endRel = tailBlocks[advance - 1].endOffset;
+				if (endRel > 0 && endRel <= tailBuffer.length) {
+					tailBuffer = tailBuffer.slice(endRel);
+					committedCount += advance;
+					prevTailBlocks = tailBlocks.slice(advance);
+				}
+			}
+		}
+		if (!allowFastStream) return;
+		const lastIdx = prevTailBlocks.length - 1;
+		const lastBlk = lastIdx >= 0 ? prevTailBlocks[lastIdx] : null;
+		if (lastBlk?.type === "pre" && !lastBlk.closed && tailBuffer.includes("\n")) {
+			const codeEl = container.lastChild?.tagName === "PRE" ? container.lastChild.firstElementChild : null;
+			if (codeEl?.tagName === "CODE") {
+				let textNode = codeEl.firstChild;
+				if (!textNode || textNode.nodeType !== 3) {
+					textNode = document.createTextNode(codeEl.textContent || "");
+					codeEl.replaceChildren(textNode);
+				}
+				const nl = tailBuffer.lastIndexOf("\n");
+				openFence = {
+					codeEl,
+					textNode,
+					tailLine: nl >= 0 ? tailBuffer.slice(nl + 1) : "",
+					blockIndex: lastIdx,
+					appendedDelta: [],
+					deferredTrail: "",
+				};
+			}
+		} else if (lastBlk?.type === "table" && !lastBlk.closed) {
+			const tableNode = container.lastChild?.classList?.contains("ai-table-wrap") ? container.lastChild.firstElementChild : null;
+			const tbody = tableNode?.tBodies?.[0] || null;
+			if (tbody && tbody.rows.length === lastBlk.rows.length) {
+				const endsNL = tailBuffer.endsWith("\n");
+				const nl = tailBuffer.lastIndexOf("\n");
+				const tailRawLine = endsNL ? "" : (nl >= 0 ? tailBuffer.slice(nl + 1) : tailBuffer);
+				const hasActive = !endsNL && lastBlk.rows.length > 0 && tailRawLine.includes("|");
+				if (endsNL || hasActive) {
+					openTable = {
+						tbody,
+						colCount: lastBlk.headers.length,
+						rows: lastBlk.rows.slice(),
+						stableRows: hasActive ? lastBlk.rows.length - 1 : lastBlk.rows.length,
+						activeRow: hasActive ? tbody.lastElementChild : null,
+						activeCells: hasActive ? lastBlk.rows[lastBlk.rows.length - 1] : null,
+						tailRawLine,
+						atLineStart: endsNL,
+						pendingNoPipe: false,
+						blockIndex: lastIdx,
+						appendedDelta: [],
+					};
+				}
+			}
+		} else if ((lastBlk?.type === "ul" || lastBlk?.type === "ol") && !lastBlk.closed) {
+			const listEl = container.lastChild;
+			if (listEl && listEl.tagName === lastBlk.type.toUpperCase() && listEl.children.length === lastBlk.items.length) {
+				const endsNL = tailBuffer.endsWith("\n");
+				const nl = tailBuffer.lastIndexOf("\n");
+				const tailRawLine = endsNL ? "" : (nl >= 0 ? tailBuffer.slice(nl + 1) : tailBuffer);
+				const hasActive = !endsNL && lastBlk.items.length > 0 && Boolean(matchMarkdownListLine(lastBlk.type, tailRawLine));
+				if (endsNL || hasActive) {
+					openList = {
+						listEl,
+						tag: lastBlk.type,
+						items: lastBlk.items.slice(),
+						stableItems: hasActive ? lastBlk.items.length - 1 : lastBlk.items.length,
+						activeNode: hasActive ? listEl.lastElementChild : null,
+						activeText: hasActive ? lastBlk.items[lastBlk.items.length - 1] : "",
+						tailRawLine,
+						atLineStart: endsNL,
+						pendingLine: false,
+						blockIndex: lastIdx,
+						appendedDelta: [],
+					};
+				}
+			}
+		}
 	};
 	return {
 		update(raw) {
@@ -8375,7 +8801,19 @@ function createMarkdownStreamRenderer(container) {
 					lastTailSig = str.slice(Math.max(0, lastLength - 32), lastLength);
 					return;
 				}
-				flushOpenFenceToBuffer();
+				if (openTable && !crJoined && !pendingCR && tryFastTableDelta(delta)) {
+					lastLength = str.length;
+					lastHeadSig = str.slice(0, 32);
+					lastTailSig = str.slice(Math.max(0, lastLength - 32), lastLength);
+					return;
+				}
+				if (openList && !crJoined && !pendingCR && tryFastListDelta(delta)) {
+					lastLength = str.length;
+					lastHeadSig = str.slice(0, 32);
+					lastTailSig = str.slice(Math.max(0, lastLength - 32), lastLength);
+					return;
+				}
+				flushAllOpenStreams();
 				if (crJoined) tailBuffer = tailBuffer.slice(0, -1) + "\n";
 				tailBuffer += delta;
 			} else {
@@ -8386,84 +8824,20 @@ function createMarkdownStreamRenderer(container) {
 			lastLength = str.length;
 			lastHeadSig = str.slice(0, 32);
 			lastTailSig = str.slice(Math.max(0, lastLength - 32), lastLength);
-			if (!committedCount && !tailBuffer.trim()) {
-				if (prevKeys.length) {
-					container.replaceChildren();
-					prevKeys = [];
-					prevTailBlocks = [];
-				}
-				return;
-			}
-			const tailBlocks = splitMarkdownBlocks(tailBuffer);
-			let tailPrefix = 0;
-			const existingTailLen = prevKeys.length - committedCount;
-			while (tailPrefix < existingTailLen && tailPrefix < tailBlocks.length && prevKeys[committedCount + tailPrefix] === tailBlocks[tailPrefix].key) {
-				tailPrefix++;
-			}
-			const keepTotal = committedCount + tailPrefix;
-			const canPatchTailInPlace = existingTailLen > 0
-				&& tailPrefix === existingTailLen - 1
-				&& tailBlocks.length >= existingTailLen
-				&& container.childNodes.length === committedCount + existingTailLen
-				&& patchMarkdownBlockInPlace(container.lastChild, prevTailBlocks[tailPrefix], tailBlocks[tailPrefix]);
-			if (canPatchTailInPlace) {
-				prevKeys[keepTotal] = tailBlocks[tailPrefix].key;
-				if (tailBlocks.length > existingTailLen) {
-					const frag = document.createDocumentFragment();
-					for (let i = existingTailLen; i < tailBlocks.length; i++) {
-						frag.append(buildMarkdownBlockNode(tailBlocks[i]));
-						prevKeys.push(tailBlocks[i].key);
-					}
-					container.append(frag);
-				}
-				prevTailBlocks = tailBlocks;
-			} else {
-				while (container.childNodes.length > keepTotal) container.lastChild.remove();
-				const frag = document.createDocumentFragment();
-				for (let i = tailPrefix; i < tailBlocks.length; i++) {
-					frag.append(buildMarkdownBlockNode(tailBlocks[i]));
-				}
-				container.append(frag);
-				prevKeys.length = committedCount;
-				for (let i = 0; i < tailBlocks.length; i++) prevKeys.push(tailBlocks[i].key);
-				prevTailBlocks = tailBlocks;
-			}
-			if (tailBlocks.length > 2) {
-				let advance = 0;
-				for (let i = 0; i < tailBlocks.length - 2; i++) {
-					if (!tailBlocks[i].closed) break;
-					advance = i + 1;
-				}
-				if (advance > 0) {
-					const endRel = tailBlocks[advance - 1].endOffset;
-					if (endRel > 0 && endRel <= tailBuffer.length) {
-						tailBuffer = tailBuffer.slice(endRel);
-						committedCount += advance;
-						prevTailBlocks = tailBlocks.slice(advance);
-					}
-				}
-			}
-			const lastIdx = prevTailBlocks.length - 1;
-			const lastBlk = lastIdx >= 0 ? prevTailBlocks[lastIdx] : null;
-			if (lastBlk?.type === "pre" && !lastBlk.closed && tailBuffer.includes("\n")) {
-				const codeEl = container.lastChild?.tagName === "PRE" ? container.lastChild.firstElementChild : null;
-				if (codeEl?.tagName === "CODE") {
-					let textNode = codeEl.firstChild;
-					if (!textNode || textNode.nodeType !== 3) {
-						textNode = document.createTextNode(codeEl.textContent || "");
-						codeEl.replaceChildren(textNode);
-					}
-					const nl = tailBuffer.lastIndexOf("\n");
-					openFence = {
-						codeEl,
-						textNode,
-						tailLine: nl >= 0 ? tailBuffer.slice(nl + 1) : "",
-						blockIndex: lastIdx,
-						appendedDelta: [],
-						deferredTrail: "",
-					};
-				}
-			}
+			renderTail(true);
+		},
+		finish() {
+			const hasPending = Boolean(
+				openTable?.pendingNoPipe
+				|| openList?.pendingLine
+				|| openFence?.deferredTrail
+				|| pendingCR
+			);
+			if (!hasPending) return false;
+			pendingCR = false;
+			flushAllOpenStreams();
+			renderTail(false);
+			return true;
 		},
 	};
 }
@@ -8484,6 +8858,10 @@ class AssistantController {
 		this.metricsTip = null;
 		this.scrollSyncToken = 0;
 		this.hydratingConfig = false;
+		this._programmaticScroll = false;
+		this._programmaticScrollRaf = 0;
+		this._programmaticScrollRaf2 = 0;
+		this._programmaticScrollTarget = null;
 		this.bindPanel();
 		window.addEventListener("pagehide", () => {
 			for (const ts of this.tabStates.values()) this.clearTabAttachments(ts);
@@ -8522,10 +8900,12 @@ class AssistantController {
 		const pane = document.createElement("div");
 		pane.className = "ai-session-pane";
 		pane.hidden = !visible;
-		this.options.messages?.append(pane);
+		if (visible) this.options.messages?.append(pane);
 		return {
 			session: this.newSession(),
 			pane,
+			msgEntries: [],
+			windowRaf: 0,
 			pendingAttachments: [],
 			attachments: new Map(),
 			messageObjectURLs: new Set(),
@@ -8727,15 +9107,129 @@ class AssistantController {
 		}
 	}
 
+	scheduleMessageWindow(ts) {
+		if (!ts || ts.windowRaf || this.getTabState() !== ts) return;
+		ts.windowRaf = requestAnimationFrame(() => {
+			ts.windowRaf = 0;
+			this.syncMessageWindow(ts);
+		});
+	}
+
+	syncMessageWindow(ts = this.getTabState()) {
+		if (!ts || this.getTabState() !== ts) return;
+		const pane = ts.pane;
+		const entries = ts.msgEntries;
+		if (!pane?.isConnected || pane.clientHeight <= 0 || !entries?.length) return;
+		const total = entries.length;
+		if (total <= AI_MSG_WINDOW_THRESHOLD) {
+			for (let i = 0; i < total; i++) {
+				const entry = entries[i];
+				if (entry.detached && entry.placeholder?.parentNode === pane) {
+					entry.placeholder.replaceWith(entry.node);
+					entry.detached = false;
+				}
+			}
+			return;
+		}
+		const keepStart = Math.max(0, total - AI_MSG_KEEP_RECENT);
+		const curScrollTop = pane.scrollTop;
+		const viewTop = curScrollTop - AI_MSG_OVERSCAN_PX;
+		const viewBottom = curScrollTop + pane.clientHeight + AI_MSG_OVERSCAN_PX;
+		const metrics = new Array(keepStart);
+		for (let i = 0; i < keepStart; i++) {
+			const entry = entries[i];
+			const el = entry.detached ? entry.placeholder : entry.node;
+			if (!el || el.parentNode !== pane) {
+				metrics[i] = null;
+				continue;
+			}
+			const top = el.offsetTop;
+			const h = el.offsetHeight;
+			metrics[i] = { top, bottom: top + h, h };
+		}
+		const restoredAbove = [];
+		for (let i = 0; i < keepStart; i++) {
+			const m = metrics[i];
+			if (!m) continue;
+			const entry = entries[i];
+			const inRange = m.bottom >= viewTop && m.top <= viewBottom;
+			if (!inRange && !entry.detached) {
+				entry.height = Math.max(24, m.h);
+				if (!entry.placeholder) {
+					const ph = document.createElement("div");
+					ph.className = "ai-msg-placeholder";
+					ph.style.flex = "none";
+					entry.placeholder = ph;
+				}
+				entry.placeholder.style.height = `${entry.height}px`;
+				entry.node.replaceWith(entry.placeholder);
+				entry.detached = true;
+			} else if (inRange && entry.detached) {
+				const oldH = entry.height || m.h;
+				entry.placeholder.replaceWith(entry.node);
+				entry.detached = false;
+				if (m.top < curScrollTop) restoredAbove.push({ entry, oldH });
+			}
+		}
+		for (let i = keepStart; i < total; i++) {
+			const entry = entries[i];
+			if (entry.detached && entry.placeholder?.parentNode === pane) {
+				entry.placeholder.replaceWith(entry.node);
+				entry.detached = false;
+			}
+		}
+		if (restoredAbove.length) {
+			let delta = 0;
+			for (let i = 0; i < restoredAbove.length; i++) {
+				const item = restoredAbove[i];
+				const newH = item.entry.node.offsetHeight;
+				item.entry.height = newH;
+				delta += newH - item.oldH;
+			}
+			if (Math.abs(delta) >= 1) {
+				this.setProgrammaticScroll(pane, Math.max(0, curScrollTop + delta));
+				ts.scrollTop = pane.scrollTop;
+			}
+		}
+	}
+
+	setProgrammaticScroll(pane, top) {
+		if (!pane) return;
+		if (this._programmaticScrollRaf) {
+			cancelAnimationFrame(this._programmaticScrollRaf);
+			this._programmaticScrollRaf = 0;
+		}
+		if (this._programmaticScrollRaf2) {
+			cancelAnimationFrame(this._programmaticScrollRaf2);
+			this._programmaticScrollRaf2 = 0;
+		}
+		this._programmaticScroll = true;
+		pane.scrollTop = top;
+		this._programmaticScrollTarget = { pane, top: pane.scrollTop };
+		this._programmaticScrollRaf = requestAnimationFrame(() => {
+			this._programmaticScrollRaf = 0;
+			this._programmaticScrollRaf2 = requestAnimationFrame(() => {
+				this._programmaticScrollRaf2 = 0;
+				this._programmaticScroll = false;
+				this._programmaticScrollTarget = null;
+			});
+		});
+	}
+
 	restorePaneScroll(ts) {
 		if (!ts?.pane) return;
 		const token = ++this.scrollSyncToken;
 		this.switchingScroll = true;
-		ts.pane.scrollTop = ts.autoScroll ? ts.pane.scrollHeight : ts.scrollTop;
+		this.setProgrammaticScroll(ts.pane, ts.autoScroll ? ts.pane.scrollHeight : ts.scrollTop);
+		if (ts === this.getTabState() && ts.pane.clientHeight > 0) {
+			this.syncMessageWindow(ts);
+			if (ts.autoScroll) this.setProgrammaticScroll(ts.pane, ts.pane.scrollHeight);
+		}
 		requestAnimationFrame(() => {
 			if (token !== this.scrollSyncToken) return;
 			if (ts === this.getTabState() && ts.pane.clientHeight > 0) {
-				ts.pane.scrollTop = ts.autoScroll ? ts.pane.scrollHeight : ts.scrollTop;
+				this.setProgrammaticScroll(ts.pane, ts.autoScroll ? ts.pane.scrollHeight : ts.scrollTop);
+				this.syncMessageWindow(ts);
 			}
 			this.switchingScroll = false;
 		});
@@ -8744,12 +9238,17 @@ class AssistantController {
 	switchTab(tabId) {
 		if (tabId === undefined || tabId === null || tabId === this.currentTabId) return;
 		const prev = this.getTabState(this.currentTabId);
-		if (prev.pane.clientHeight > 0) prev.scrollTop = prev.pane.scrollTop;
+		if (prev.windowRaf) {
+			cancelAnimationFrame(prev.windowRaf);
+			prev.windowRaf = 0;
+		}
+		if (prev.pane.isConnected && prev.pane.clientHeight > 0) prev.scrollTop = prev.pane.scrollTop;
 		prev.pane.hidden = true;
+		prev.pane.remove();
 		this.currentTabId = tabId;
 		const next = this.getTabState(tabId);
-		if (next.pane.parentNode !== this.options.messages) this.options.messages.append(next.pane);
 		next.pane.hidden = false;
+		if (next.pane.parentNode !== this.options.messages) this.options.messages?.append(next.pane);
 		this.restorePaneScroll(next);
 		this.paintStateMetrics(next);
 		this.renderAttachments(next);
@@ -8767,6 +9266,7 @@ class AssistantController {
 		this.tabStates.set(fromId, this.newTabState(false));
 		const existing = this.tabStates.get(toId);
 		if (existing && existing !== src) {
+			if (existing.windowRaf) cancelAnimationFrame(existing.windowRaf);
 			existing.abortController?.abort();
 			this.clearTabAttachments(existing);
 			existing.pane?.remove();
@@ -8776,27 +9276,31 @@ class AssistantController {
 		const show = wasCurrent || this.currentTabId === toId;
 		src.pane.hidden = !show;
 		if (show) {
-			if (src.pane.parentNode !== this.options.messages) this.options.messages.append(src.pane);
+			if (src.pane.parentNode !== this.options.messages) this.options.messages?.append(src.pane);
 			this.restorePaneScroll(src);
 			this.paintStateMetrics(src);
 			this.renderAttachments(src);
 			this.syncRunningUI();
+		} else {
+			src.pane.remove();
 		}
 	}
 
 	dropTab(tabId) {
 		const ts = this.tabStates.get(tabId);
 		if (!ts) return;
+		if (ts.windowRaf) cancelAnimationFrame(ts.windowRaf);
 		ts.abortController?.abort();
 		this.clearTabAttachments(ts);
 		ts.pane?.remove();
+		ts.msgEntries = [];
 		this.tabStates.delete(tabId);
 		if (this.currentTabId === tabId) {
 			const fallbackId = this.options.getTab()?.id ?? 0;
 			this.currentTabId = fallbackId;
 			const next = this.getTabState(fallbackId);
-			if (next.pane.parentNode !== this.options.messages) this.options.messages.append(next.pane);
 			next.pane.hidden = false;
+			if (next.pane.parentNode !== this.options.messages) this.options.messages?.append(next.pane);
 			this.restorePaneScroll(next);
 			this.paintStateMetrics(next);
 			this.renderAttachments(next);
@@ -8952,13 +9456,27 @@ class AssistantController {
 			this.setActiveTab(nextTab);
 			(nextTab === "assistant" ? assistantTab : infoTab).focus();
 		});
+		messages.addEventListener("wheel", event => {
+			if (event.deltaY < 0) {
+				const ts = this.getTabState();
+				const pane = ts?.pane;
+				if (pane && pane.scrollHeight > pane.clientHeight) ts.autoScroll = false;
+			}
+		}, { passive: true });
 		messages.addEventListener("scroll", event => {
 			if (this.switchingScroll) return;
 			const ts = this.getTabState();
 			const pane = ts.pane;
 			if (!pane || event.target !== pane || pane.clientHeight <= 0) return;
+			if (this._programmaticScroll) {
+				const target = this._programmaticScrollTarget;
+				if (!target || (target.pane === pane && Math.abs(pane.scrollTop - target.top) <= 2)) return;
+				this._programmaticScroll = false;
+				this._programmaticScrollTarget = null;
+			}
 			ts.autoScroll = pane.scrollHeight - pane.scrollTop - pane.clientHeight <= 36;
 			ts.scrollTop = pane.scrollTop;
+			if (ts.msgEntries?.length > AI_MSG_WINDOW_THRESHOLD) this.scheduleMessageWindow(ts);
 		}, true);
 		form.addEventListener("submit", event => {
 			event.preventDefault();
@@ -9086,10 +9604,15 @@ class AssistantController {
 
 	resetConversation() {
 		const ts = this.getTabState();
+		if (ts.windowRaf) {
+			cancelAnimationFrame(ts.windowRaf);
+			ts.windowRaf = 0;
+		}
 		this.clearTabAttachments(ts);
 		ts.session = this.newSession();
 		ts.autoScroll = true;
 		ts.scrollTop = 0;
+		ts.msgEntries = [];
 		ts.pane.replaceChildren();
 		this.renderAttachments(ts);
 		this.clearMetrics(ts);
@@ -9123,8 +9646,11 @@ class AssistantController {
 			this._scrollPendingForce = false;
 			if (!targetTs || this.getTabState() !== targetTs || (!forced && !targetTs.autoScroll)) return;
 			const pane = targetTs.pane;
+			if (!pane?.isConnected) return;
 			const maxTop = Math.max(0, pane.scrollHeight - pane.clientHeight);
-			if (Math.abs(pane.scrollTop - maxTop) >= 1) pane.scrollTop = maxTop;
+			if (Math.abs(pane.scrollTop - maxTop) >= 1) {
+				this.setProgrammaticScroll(pane, maxTop);
+			}
 			targetTs.scrollTop = maxTop;
 		});
 	}
@@ -9133,6 +9659,8 @@ class AssistantController {
 		const item = document.createElement("div");
 		item.className = `ai-msg ai-msg-${role}`;
 		this.messageContainer(ts).append(item);
+		ts.msgEntries.push({ node: item, placeholder: null, height: 0, detached: false });
+		if (ts.msgEntries.length > AI_MSG_WINDOW_THRESHOLD) this.scheduleMessageWindow(ts);
 		this.scrollToBottom(ts, forceScroll);
 		return item;
 	}
@@ -9738,6 +10266,7 @@ class AssistantController {
 					session.tokenScale = Math.max(0.6, Math.min(2.2, result.serverInputTokens / estRawReqTokens));
 				}
 				flushRender();
+				if (mdRenderer.finish() && ts.autoScroll) this.scrollToBottom(ts);
 				if (result.inputTokens > 0) totalInputTokens += result.inputTokens;
 				const stepOut = result.outputTokens > 0
 					? result.outputTokens
@@ -10008,6 +10537,7 @@ class AssistantController {
 			}
 		} finally {
 			flushRender();
+			mdRenderer.finish();
 			if (ts.abortController === abortController) ts.abortController = null;
 			this.setStateRunning(ts, false);
 			finishThink();
@@ -10669,20 +11199,47 @@ export function createAssistantFeature(api) {
 		for (const f of fallback) if (!f?.embedded) push(f);
 		return out;
 	};
+	let fontCatalogQueried = false;
+	const warmedFontTabs = new WeakSet();
+	const collectDeclaredFonts = tab => {
+		const base = collectAvailableFonts(tab);
+		const docFonts = tab?.state?.doc?.fonts || [];
+		if (!docFonts.length) return base;
+		const seen = new Set(base.map(f => f.embedded ? `e:${f.id}` : `f:${f.id || f.postscriptName || f.fullName || f.name || ""}`));
+		const out = base.slice();
+		for (let i = 0; i < docFonts.length; i++) {
+			const f = docFonts[i];
+			if (!f || f.disabled || f.embedded) continue;
+			const name = f.fontName || f.familyName || f.id || "";
+			if (!name) continue;
+			const k = `d:${name}`;
+			if (seen.has(k)) continue;
+			seen.add(k);
+			out.push({ id: `declared:${f.id || name}`, name, familyName: f.familyName || "" });
+		}
+		return out;
+	};
 	const ensureFontCatalog = async (signal = null, targetTab = null) => {
 		const tab = targetTab || api.getTab();
-		await raceAbort(api.queryFonts(tab), signal).catch(err => { if (err?.name === "AbortError") throw err; });
-		api.warmFonts(tab);
+		const hasExternal = api.editorFonts().some(f => !f?.embedded);
+		if (!fontCatalogQueried || !hasExternal) {
+			await raceAbort(api.queryFonts(tab), signal).catch(err => { if (err?.name === "AbortError") throw err; });
+			fontCatalogQueried = true;
+		}
+		if (tab && !warmedFontTabs.has(tab)) {
+			warmedFontTabs.add(tab);
+			api.warmFonts(tab);
+		}
 		return tab;
 	};
-	const listAvailableFonts = async (limit = 16, signal = null, targetTab = null) => {
-		const tab = await ensureFontCatalog(signal, targetTab);
-		return pickPromptFontNames(collectAvailableFonts(tab), limit);
+	const listAvailableFonts = async (limit = 16, signal = null, targetTab = null, ensureCatalog = false) => {
+		const tab = ensureCatalog ? await ensureFontCatalog(signal, targetTab) : (targetTab || api.getTab());
+		return pickPromptFontNames(ensureCatalog ? collectAvailableFonts(tab) : collectDeclaredFonts(tab), limit);
 	};
 	const getContextPrompt = async (signal = null, targetTab = null) => {
 		const tab = targetTab || api.getTab();
 		const cur = tab?.state || api.getState();
-		const fonts = await listAvailableFonts(16, signal, tab);
+		const fonts = pickPromptFontNames(collectDeclaredFonts(tab), 16);
 		return AI_PROMPTS.buildContextHeader(cur, fonts, !nativeHost && !fonts.length, getSelectedObjects(tab), controller.listAttachments(tab?.id));
 	};
 	const resolveFont = async (requested = "", options = {}, signal = null, targetTab = null) => {
@@ -10863,9 +11420,9 @@ export function createAssistantFeature(api) {
 				await ensureEditing(ownerTab, signal);
 				assertOwnerAlive();
 			},
-			listAvailableFonts: (limit = 16) => {
+			listAvailableFonts: (limit = 16, ensureCatalog = false) => {
 				assertOwnerAlive();
-				return listAvailableFonts(limit, signal, ownerTab);
+				return listAvailableFonts(limit, signal, ownerTab, ensureCatalog);
 			},
 			resolveFont: (requested = "", options = {}) => {
 				assertOwnerAlive();

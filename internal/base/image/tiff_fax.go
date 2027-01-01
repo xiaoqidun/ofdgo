@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,6 +20,9 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -137,30 +140,50 @@ func decodeTIFFFax(ctx context.Context, data []byte, layout TIFFLayout) (image.I
 			return nil, fmt.Errorf("truncated TIFF fax block table")
 		}
 	}
-	prealloc := int(min(blocks, maxTIFFFaxBlockPrealloc))
-	result := &tiffFaxImage{bounds: image.Rect(0, 0, layout.Width, layout.Height), width: int(width), height: int(height), across: int(across), blocks: make([]image.Image, 0, prealloc)}
-	var reverseBuf []byte
-	for i := uint64(0); i < blocks; i++ {
+	if blocks > maxTIFFFaxBlockPrealloc {
+		for i := uint64(0); i < blocks; i++ {
+			at, err := tiffPlaneValue(data, order, locations, uint32(i))
+			if err != nil {
+				return nil, err
+			}
+			size, err := tiffPlaneValue(data, order, lengths, uint32(i))
+			if err != nil || size == 0 || uint64(at)+uint64(size) > uint64(len(data)) {
+				return nil, fmt.Errorf("truncated TIFF fax block")
+			}
+		}
+	}
+	result := &tiffFaxImage{bounds: image.Rect(0, 0, layout.Width, layout.Height), width: int(width), height: int(height), across: int(across), blocks: make([]image.Image, blocks)}
+	k := pdfgo.Integer(0)
+	if layout.compression == 4 {
+		k = -1
+	} else if layout.compression == 3 && layout.t4&1 != 0 {
+		k = 1
+	}
+	endOfLine := pdfgo.Boolean(layout.compression == 3)
+	byteAlign := pdfgo.Boolean(layout.compression == 2)
+	blackIs1 := pdfgo.Boolean(photo == 1 || photo == 4)
+	checkFillPrefix := layout.compression == 3 && layout.t4&4 != 0
+	decodeBlock := func(i uint64, reverseBuf *[]byte) error {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		at, err := tiffPlaneValue(data, order, locations, uint32(i))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		size, err := tiffPlaneValue(data, order, lengths, uint32(i))
 		if err != nil || size == 0 || uint64(at)+uint64(size) > uint64(len(data)) {
-			return nil, fmt.Errorf("truncated TIFF fax block")
+			return fmt.Errorf("truncated TIFF fax block")
 		}
 		encoded := data[uint64(at) : uint64(at)+uint64(size)]
 		if layout.fillOrder == 2 {
-			if cap(reverseBuf) < len(encoded) {
-				reverseBuf = make([]byte, len(encoded))
+			if cap(*reverseBuf) < len(encoded) {
+				*reverseBuf = make([]byte, len(encoded))
 			}
-			reversed := reverseBuf[:len(encoded)]
+			reversed := (*reverseBuf)[:len(encoded)]
 			for start := 0; start < len(encoded); {
 				if err := ctx.Err(); err != nil {
-					return nil, err
+					return err
 				}
 				end := start + min(32768, len(encoded)-start)
 				for j := start; j < end; j++ {
@@ -170,30 +193,71 @@ func decodeTIFFFax(ctx context.Context, data []byte, layout TIFFLayout) (image.I
 			}
 			encoded = reversed
 		}
-		if layout.compression == 3 && layout.t4&4 != 0 && !validTIFFFaxFillBitsPrefix(encoded) {
-			return nil, fmt.Errorf("TIFF fax block %d: invalid T.4 fill bits alignment", i)
+		if checkFillPrefix && !validTIFFFaxFillBitsPrefix(encoded) {
+			return fmt.Errorf("TIFF fax block %d: invalid T.4 fill bits alignment", i)
 		}
 		rows := height
 		if !tiled {
 			rows = min(height, uint32(uint64(layout.Height)-i*uint64(height)))
 		}
-		k := pdfgo.Integer(0)
-		if layout.compression == 4 {
-			k = -1
-		} else if layout.compression == 3 && layout.t4&1 != 0 {
-			k = 1
-		}
 		params := pdfgo.Dictionary{
 			"K": k, "Columns": pdfgo.Integer(width), "Rows": pdfgo.Integer(rows),
-			"EndOfBlock": pdfgo.Boolean(false), "EndOfLine": pdfgo.Boolean(layout.compression == 3),
-			"EncodedByteAlign": pdfgo.Boolean(layout.compression == 2), "BlackIs1": pdfgo.Boolean(photo == 1 || photo == 4),
+			"EndOfBlock": pdfgo.Boolean(false), "EndOfLine": endOfLine,
+			"EncodedByteAlign": byteAlign, "BlackIs1": blackIs1,
 		}
 		object := &pdfgo.Image{Width: int(width), Height: int(rows), BitsPerComponent: 1, ColorSpace: pdfgo.Name("DeviceGray"), Stream: &pdfgo.Stream{Dictionary: pdfgo.Dictionary{"Filter": pdfgo.Name("CCITTFaxDecode"), "DecodeParms": params}, Data: encoded}}
 		pixels, err := object.DecodeSamplesContext(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("TIFF fax block %d: %w", i, err)
+			return fmt.Errorf("TIFF fax block %d: %w", i, err)
 		}
-		result.blocks = append(result.blocks, pixels)
+		result.blocks[i] = pixels
+		return nil
+	}
+	workers := min(runtime.GOMAXPROCS(0), int(blocks))
+	if workers <= 1 {
+		var reverseBuf []byte
+		for i := uint64(0); i < blocks; i++ {
+			if err := decodeBlock(i, &reverseBuf); err != nil {
+				return nil, err
+			}
+		}
+		return result, ctx.Err()
+	}
+	var nextIdx atomic.Uint64
+	var failed atomic.Bool
+	var errMu sync.Mutex
+	var firstErr error
+	firstErrIdx := ^uint64(0)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			var reverseBuf []byte
+			for {
+				if failed.Load() || ctx.Err() != nil {
+					return
+				}
+				i := nextIdx.Add(1) - 1
+				if i >= blocks {
+					return
+				}
+				if err := decodeBlock(i, &reverseBuf); err != nil {
+					failed.Store(true)
+					errMu.Lock()
+					if i < firstErrIdx {
+						firstErrIdx = i
+						firstErr = err
+					}
+					errMu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -248,5 +312,49 @@ func (s *tiffFaxImage) GrayAt(x, y int) color.Gray {
 		return color.Gray{Y: uint8((19595*r + 38470*g + 7471*bl + 1<<15) >> 24)}
 	default:
 		return color.GrayModel.Convert(block.At(bx, by)).(color.Gray)
+	}
+}
+
+// copyRowToNRGBA 按水平块跨度将传真图像单行批量展开到NRGBA行缓冲
+// 入参: dst 目标行缓冲(长度至少w*4), minX 起始X坐标, sy 源纵坐标, w 宽度
+func (s *tiffFaxImage) copyRowToNRGBA(dst []byte, minX, sy, w int) {
+	if sy < s.bounds.Min.Y || sy >= s.bounds.Max.Y {
+		for x := range w {
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, 255
+		}
+		return
+	}
+	blockRow := (sy / s.height) * s.across
+	by := sy % s.height
+	x := 0
+	for x < w {
+		sx := minX + x
+		if sx < s.bounds.Min.X || sx >= s.bounds.Max.X {
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, 255
+			x++
+			continue
+		}
+		col := sx / s.width
+		bx := sx % s.width
+		span := min(w-x, min(s.width-bx, s.bounds.Max.X-sx))
+		block := s.blocks[blockRow+col]
+		if g, ok := block.(*image.Gray); ok {
+			off := g.PixOffset(bx, by)
+			sRow := g.Pix[off : off+span]
+			for i := range span {
+				v := sRow[i]
+				di := (x + i) * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+			}
+		} else {
+			for i := range span {
+				v := s.GrayAt(sx+i, sy).Y
+				di := (x + i) * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+			}
+		}
+		x += span
 	}
 }

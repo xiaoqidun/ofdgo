@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -43,6 +43,7 @@ const (
 	pdfJPEGMinPixels          = 1024
 	pdfSoftMaskProbeMaxPixels = 32 << 20
 	pdfSharedImageMaxBudget   = 32 << 20
+	pdfSharedRefHubIDLimit    = 4096
 )
 
 // pdfSharedPNGEncoder 复用并发安全的紧凑PNG编码器，避免重复分配DEFLATE与条带缓冲
@@ -153,6 +154,8 @@ type pdfSharedImageCache struct {
 	compEntries map[pdfSharedCompKey][]*pdfSharedCompEntry
 	compOrder   list.List
 	compUsed    int
+	refHubIDs   map[pdfImageKey][]pdfImageResource
+	refHubCount int
 }
 
 // acquirePDFEncodeBuf 从有界缓冲池借用已清空的图像编码字节缓冲
@@ -171,6 +174,23 @@ func releasePDFEncodeBuf(buf *bytes.Buffer) {
 	}
 	buf.Reset()
 	pdfEncodeBufPool.Put(buf)
+}
+
+// detachPDFEncodeBuf 零拷贝移交合适容量的编码字节切片所有权，避免大图像重复bytes.Clone
+// 入参: buf 刚完成编码的字节缓冲
+// 返回: []byte 归调用方独立所有的字节切片
+func detachPDFEncodeBuf(buf *bytes.Buffer) []byte {
+	if buf == nil || buf.Len() == 0 {
+		releasePDFEncodeBuf(buf)
+		return nil
+	}
+	b := buf.Bytes()
+	if len(b) >= 16<<10 || cap(b) <= len(b)*2+4096 {
+		return b
+	}
+	cloned := bytes.Clone(b)
+	releasePDFEncodeBuf(buf)
+	return cloned
 }
 
 // newPDFSharedImageCacheWithRuntime 创建接入Runtime内存预算的跨工作协程有界LRU图像编码缓存
@@ -511,7 +531,7 @@ func pdfSoftMaskAllOpaque(ctx context.Context, smask *pdfgo.Image, allowDecode b
 	return false, decoded, nil
 }
 
-// pdfApplyDecodedSoftMask 将已解码的同尺寸灰度软遮罩无损合成至主图像Alpha通道，避免同一软遮罩整图解码两次
+// pdfApplyDecodedSoftMask 将已解码的同尺寸灰度软遮罩单遍批处理融合至主图像Alpha通道，切片快路与大图分核并行避免装箱与二次遍历
 // 入参: ctx 取消Context, base 主图像像素, smask 已解码灰度软遮罩像素
 // 返回: image.Image 合成后的NRGBA图像, bool 是否适用原地复用合成, error 取消错误
 func pdfApplyDecodedSoftMask(ctx context.Context, base, smask image.Image) (image.Image, bool, error) {
@@ -524,7 +544,6 @@ func pdfApplyDecodedSoftMask(ctx context.Context, base, smask image.Image) (imag
 	if w <= 0 || h <= 0 || sb.Dx() != w || sb.Dy() != h {
 		return base, false, ctx.Err()
 	}
-	smGray, isGray := smask.(*image.Gray)
 	if _, is16 := base.(*image.NRGBA64); is16 {
 		return base, false, ctx.Err()
 	}
@@ -535,96 +554,213 @@ func pdfApplyDecodedSoftMask(ctx context.Context, base, smask image.Image) (imag
 		return base, false, ctx.Err()
 	}
 	var dst *image.NRGBA
+	inPlace := false
 	if nrgba, ok := base.(*image.NRGBA); ok {
 		dst = nrgba
+		inPlace = true
 	} else {
 		dst = image.NewNRGBA(image.Rect(0, 0, w, h))
-		switch src := base.(type) {
-		case *image.RGBA:
-			for y := range h {
-				if y&63 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, false, err
-					}
+	}
+	smGray, isGray := smask.(*image.Gray)
+	smAlpha, isAlpha := smask.(*image.Alpha)
+	smNRGBA, isSMNRGBA := smask.(*image.NRGBA)
+	smRGBA, isSMRGBA := smask.(*image.RGBA)
+	baseRGBA, isBaseRGBA := base.(*image.RGBA)
+	baseGray, isBaseGray := base.(*image.Gray)
+	mulRowAlpha := func(dRow []byte, y int) {
+		if isGray {
+			gOff := smGray.PixOffset(sb.Min.X, sb.Min.Y+y)
+			gRow := smGray.Pix[gOff : gOff+w]
+			x := 0
+			for ; x+4 <= w; x += 4 {
+				d4 := dRow[x*4 : x*4+16]
+				m0, m1, m2, m3 := gRow[x], gRow[x+1], gRow[x+2], gRow[x+3]
+				if a0 := d4[3]; a0 == 255 {
+					d4[3] = m0
+				} else if m0 != 255 {
+					d4[3] = uint8((uint32(a0)*uint32(m0) + 127) / 255)
 				}
-				sOff := src.PixOffset(bb.Min.X, bb.Min.Y+y)
-				dOff := y * dst.Stride
-				for x := range w {
-					sp := sOff + x*4
-					dp := dOff + x*4
-					a := src.Pix[sp+3]
-					switch a {
-					case 0:
-						dst.Pix[dp], dst.Pix[dp+1], dst.Pix[dp+2], dst.Pix[dp+3] = 0, 0, 0, 0
-					case 255:
-						dst.Pix[dp], dst.Pix[dp+1], dst.Pix[dp+2], dst.Pix[dp+3] = src.Pix[sp], src.Pix[sp+1], src.Pix[sp+2], 255
-					default:
-						dst.Pix[dp] = uint8(min(255, (int(src.Pix[sp])*255+int(a)/2)/int(a)))
-						dst.Pix[dp+1] = uint8(min(255, (int(src.Pix[sp+1])*255+int(a)/2)/int(a)))
-						dst.Pix[dp+2] = uint8(min(255, (int(src.Pix[sp+2])*255+int(a)/2)/int(a)))
-						dst.Pix[dp+3] = a
-					}
+				if a1 := d4[7]; a1 == 255 {
+					d4[7] = m1
+				} else if m1 != 255 {
+					d4[7] = uint8((uint32(a1)*uint32(m1) + 127) / 255)
 				}
-			}
-		case *image.Gray:
-			for y := range h {
-				if y&63 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, false, err
-					}
+				if a2 := d4[11]; a2 == 255 {
+					d4[11] = m2
+				} else if m2 != 255 {
+					d4[11] = uint8((uint32(a2)*uint32(m2) + 127) / 255)
 				}
-				sOff := src.PixOffset(bb.Min.X, bb.Min.Y+y)
-				dOff := y * dst.Stride
-				for x := range w {
-					g := src.Pix[sOff+x]
-					dp := dOff + x*4
-					dst.Pix[dp], dst.Pix[dp+1], dst.Pix[dp+2], dst.Pix[dp+3] = g, g, g, 255
+				if a3 := d4[15]; a3 == 255 {
+					d4[15] = m3
+				} else if m3 != 255 {
+					d4[15] = uint8((uint32(a3)*uint32(m3) + 127) / 255)
 				}
 			}
-		default:
-			for y := range h {
-				if y&63 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, false, err
-					}
+			for ; x < w; x++ {
+				m := gRow[x]
+				dp := x*4 + 3
+				a := dRow[dp]
+				if a == 255 {
+					dRow[dp] = m
+				} else if m != 255 {
+					dRow[dp] = uint8((uint32(a)*uint32(m) + 127) / 255)
 				}
-				dOff := y * dst.Stride
-				for x := range w {
-					nc := color.NRGBAModel.Convert(base.At(bb.Min.X+x, bb.Min.Y+y)).(color.NRGBA)
-					dp := dOff + x*4
-					dst.Pix[dp], dst.Pix[dp+1], dst.Pix[dp+2], dst.Pix[dp+3] = nc.R, nc.G, nc.B, nc.A
+			}
+			return
+		}
+		if isAlpha {
+			aOff := smAlpha.PixOffset(sb.Min.X, sb.Min.Y+y)
+			aRow := smAlpha.Pix[aOff : aOff+w]
+			for x := range w {
+				m := aRow[x]
+				dp := x*4 + 3
+				a := dRow[dp]
+				if a == 255 {
+					dRow[dp] = m
+				} else if m != 255 {
+					dRow[dp] = uint8((uint32(a)*uint32(m) + 127) / 255)
 				}
+			}
+			return
+		}
+		if isSMNRGBA {
+			sRow := smNRGBA.Pix[smNRGBA.PixOffset(sb.Min.X, sb.Min.Y+y):]
+			for x := range w {
+				m := sRow[x*4]
+				dp := x*4 + 3
+				a := dRow[dp]
+				if a == 255 {
+					dRow[dp] = m
+				} else if m != 255 {
+					dRow[dp] = uint8((uint32(a)*uint32(m) + 127) / 255)
+				}
+			}
+			return
+		}
+		if isSMRGBA {
+			sRow := smRGBA.Pix[smRGBA.PixOffset(sb.Min.X, sb.Min.Y+y):]
+			for x := range w {
+				m := sRow[x*4]
+				dp := x*4 + 3
+				a := dRow[dp]
+				if a == 255 {
+					dRow[dp] = m
+				} else if m != 255 {
+					dRow[dp] = uint8((uint32(a)*uint32(m) + 127) / 255)
+				}
+			}
+			return
+		}
+		for x := range w {
+			r, _, _, _ := smask.At(sb.Min.X+x, sb.Min.Y+y).RGBA()
+			m := uint8(r >> 8)
+			dp := x*4 + 3
+			a := dRow[dp]
+			if a == 255 {
+				dRow[dp] = m
+			} else if m != 255 {
+				dRow[dp] = uint8((uint32(a)*uint32(m) + 127) / 255)
 			}
 		}
 	}
-	for y := range h {
-		if y&63 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, false, err
+	processBand := func(y0, y1 int) error {
+		hasCancel := ctx != nil && ctx.Done() != nil
+		for y := y0; y < y1; y++ {
+			if hasCancel && (y&63) == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 			}
-		}
-		dOff := dst.PixOffset(dst.Rect.Min.X, dst.Rect.Min.Y+y)
-		var gRow []byte
-		if isGray {
-			gOff := smGray.PixOffset(sb.Min.X, sb.Min.Y+y)
-			gRow = smGray.Pix[gOff : gOff+w]
-		}
-		for x := range w {
-			var m byte
-			if isGray {
-				m = gRow[x]
-			} else {
-				r, _, _, _ := smask.At(sb.Min.X+x, sb.Min.Y+y).RGBA()
-				m = uint8(r >> 8)
+			dOff := dst.PixOffset(dst.Rect.Min.X, dst.Rect.Min.Y+y)
+			dRow := dst.Pix[dOff : dOff+w*4]
+			if !inPlace {
+				if isBaseGray && isGray {
+					sOff := baseGray.PixOffset(bb.Min.X, bb.Min.Y+y)
+					sRow := baseGray.Pix[sOff : sOff+w]
+					gOff := smGray.PixOffset(sb.Min.X, sb.Min.Y+y)
+					gRow := smGray.Pix[gOff : gOff+w]
+					for x := range w {
+						g := sRow[x]
+						dp := x * 4
+						dRow[dp], dRow[dp+1], dRow[dp+2], dRow[dp+3] = g, g, g, gRow[x]
+					}
+					continue
+				}
+				if isBaseRGBA && isGray {
+					sOff := baseRGBA.PixOffset(bb.Min.X, bb.Min.Y+y)
+					sRow := baseRGBA.Pix[sOff : sOff+w*4]
+					gOff := smGray.PixOffset(sb.Min.X, sb.Min.Y+y)
+					gRow := smGray.Pix[gOff : gOff+w]
+					for x := range w {
+						sp := x * 4
+						a := sRow[sp+3]
+						m := gRow[x]
+						switch a {
+						case 0:
+							dRow[sp], dRow[sp+1], dRow[sp+2], dRow[sp+3] = 0, 0, 0, 0
+						case 255:
+							dRow[sp], dRow[sp+1], dRow[sp+2], dRow[sp+3] = sRow[sp], sRow[sp+1], sRow[sp+2], m
+						default:
+							ai := int(a)
+							half := ai >> 1
+							dRow[sp] = uint8(min(255, (int(sRow[sp])*255+half)/ai))
+							dRow[sp+1] = uint8(min(255, (int(sRow[sp+1])*255+half)/ai))
+							dRow[sp+2] = uint8(min(255, (int(sRow[sp+2])*255+half)/ai))
+							if m == 255 {
+								dRow[sp+3] = a
+							} else {
+								dRow[sp+3] = uint8((uint32(a)*uint32(m) + 127) / 255)
+							}
+						}
+					}
+					continue
+				}
+				if isBaseGray {
+					sOff := baseGray.PixOffset(bb.Min.X, bb.Min.Y+y)
+					sRow := baseGray.Pix[sOff : sOff+w]
+					for x := range w {
+						g := sRow[x]
+						dp := x * 4
+						dRow[dp], dRow[dp+1], dRow[dp+2], dRow[dp+3] = g, g, g, 255
+					}
+				} else {
+					baseimage.CopyRowToNRGBA(dRow, base, bb.Min.Y+y)
+				}
 			}
-			dp := dOff + x*4
-			a := dst.Pix[dp+3]
-			if a == 255 {
-				dst.Pix[dp+3] = m
-			} else if m != 255 {
-				dst.Pix[dp+3] = uint8((uint32(a)*uint32(m) + 127) / 255)
-			}
+			mulRowAlpha(dRow, y)
 		}
+		return nil
+	}
+	workers := conversionWorkers(ctx)
+	if workers > 1 && int64(w)*int64(h) >= 65536 && h >= 16 {
+		if workers > h/8 {
+			workers = max(1, h/8)
+		}
+		var wg sync.WaitGroup
+		var firstErr error
+		var errOnce sync.Once
+		for wi := range workers {
+			y0 := wi * h / workers
+			y1 := (wi + 1) * h / workers
+			if y0 >= y1 {
+				continue
+			}
+			wg.Add(1)
+			go func(start, end int) {
+				defer wg.Done()
+				if err := processBand(start, end); err != nil {
+					errOnce.Do(func() { firstErr = err })
+				}
+			}(y0, y1)
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return nil, false, firstErr
+		}
+		return dst, true, nil
+	}
+	if err := processBand(0, h); err != nil {
+		return nil, false, err
 	}
 	return dst, true, nil
 }
@@ -1233,29 +1369,32 @@ func encodeLossyPhotoCandidate(ctx context.Context, decoded image.Image, workers
 		return nil, false, err
 	}
 	jpgBuf := acquirePDFEncodeBuf()
-	defer releasePDFEncodeBuf(jpgBuf)
 	if err := encodePDFJPEGModeContext(ctx, jpgBuf, decoded, pdfPhotoJPEGQuality, workers, !fastPreview); err != nil {
+		releasePDFEncodeBuf(jpgBuf)
 		return nil, false, err
 	}
 	if err := ctx.Err(); err != nil {
+		releasePDFEncodeBuf(jpgBuf)
 		return nil, false, err
 	}
 	if fastPreview {
-		return bytes.Clone(jpgBuf.Bytes()), true, nil
+		return detachPDFEncodeBuf(jpgBuf), true, nil
 	}
 	b := decoded.Bounds()
 	pixels := int64(b.Dx()) * int64(b.Dy())
 	if pixels < pdfPhotoMinPixels || pdfImageMostlyFlat(decoded) || int64(jpgBuf.Len())*4 >= pixels*3 {
 		pngBuf := acquirePDFEncodeBuf()
-		defer releasePDFEncodeBuf(pngBuf)
 		if err := encodePDFPNGContext(ctx, pngBuf, decoded, true, workers); err == nil && pngBuf.Len() <= jpgBuf.Len() {
-			return bytes.Clone(pngBuf.Bytes()), false, nil
+			releasePDFEncodeBuf(jpgBuf)
+			return detachPDFEncodeBuf(pngBuf), false, nil
 		}
+		releasePDFEncodeBuf(pngBuf)
 		if err := ctx.Err(); err != nil {
+			releasePDFEncodeBuf(jpgBuf)
 			return nil, false, err
 		}
 	}
-	return bytes.Clone(jpgBuf.Bytes()), true, nil
+	return detachPDFEncodeBuf(jpgBuf), true, nil
 }
 
 // pdfImageIsBinary 检查已解码图像是否仅包含纯黑纯白不透明像素
@@ -1356,8 +1495,8 @@ func tryDirectBinaryJBIG2(ctx context.Context, source *pdfgo.Image, workers, png
 		return nil, "", image.Point{}, decoded, false, nil
 	}
 	jb2Buf := acquirePDFEncodeBuf()
-	defer releasePDFEncodeBuf(jb2Buf)
 	if err := jbig2.EncodeContext(ctx, jb2Buf, decoded, nil); err != nil {
+		releasePDFEncodeBuf(jb2Buf)
 		if ctx.Err() != nil {
 			return nil, "", image.Point{}, nil, false, ctx.Err()
 		}
@@ -1366,15 +1505,58 @@ func tryDirectBinaryJBIG2(ctx context.Context, source *pdfgo.Image, workers, png
 	size := decoded.Bounds().Size()
 	if uint64(size.X)*uint64(size.Y) < 4096 {
 		pngBuf := acquirePDFEncodeBuf()
-		defer releasePDFEncodeBuf(pngBuf)
 		if err := encodePDFPNGLevelContext(ctx, pngBuf, decoded, true, workers, pngLevel); err == nil && pngBuf.Len() <= jb2Buf.Len() {
-			return bytes.Clone(pngBuf.Bytes()), "png", size, nil, true, nil
+			releasePDFEncodeBuf(jb2Buf)
+			return detachPDFEncodeBuf(pngBuf), "png", size, nil, true, nil
 		}
+		releasePDFEncodeBuf(pngBuf)
 		if ctx.Err() != nil {
+			releasePDFEncodeBuf(jb2Buf)
 			return nil, "", image.Point{}, nil, false, ctx.Err()
 		}
 	}
-	return bytes.Clone(jb2Buf.Bytes()), "jbig2", size, nil, true, nil
+	return detachPDFEncodeBuf(jb2Buf), "jbig2", size, nil, true, nil
+}
+
+// lookupHubID 按PDF间接引用与参数在跨工作协程共享表中查询已分配的最终文档级图像ID，命中免解码编码与SHA-256
+// 入参: key 图像流及参数键, space 有效颜色空间
+// 返回: string 最终文档级图像ID, bool 是否命中
+func (c *pdfSharedImageCache) lookupHubID(key pdfImageKey, space pdfgo.Object) (string, bool) {
+	if c == nil || key.ref == (pdfgo.Reference{}) {
+		return "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, item := range c.refHubIDs[key] {
+		if pdfgo.EqualObject(item.space, space) {
+			return item.id, true
+		}
+	}
+	return "", false
+}
+
+// recordHubID 在有界容量内登记PDF间接引用对应的最终文档级图像ID供跨工作协程零拷贝复用
+// 入参: key 图像流及参数键, space 有效颜色空间, id 最终文档级图像ID
+func (c *pdfSharedImageCache) recordHubID(key pdfImageKey, space pdfgo.Object, id string) {
+	if c == nil || key.ref == (pdfgo.Reference{}) || id == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, item := range c.refHubIDs[key] {
+		if pdfgo.EqualObject(item.space, space) {
+			return
+		}
+	}
+	if c.refHubCount >= pdfSharedRefHubIDLimit {
+		clear(c.refHubIDs)
+		c.refHubCount = 0
+	}
+	if c.refHubIDs == nil {
+		c.refHubIDs = make(map[pdfImageKey][]pdfImageResource)
+	}
+	c.refHubIDs[key] = append(c.refHubIDs[key], pdfImageResource{space: space, id: id})
+	c.refHubCount++
 }
 
 // setRefCounts 注入预扫描得到的PDF图像间接引用频次，仅对多处引用图像启用跨Goroutine缓存
@@ -1473,6 +1655,8 @@ func (c *pdfSharedImageCache) clear() {
 	clear(c.compEntries)
 	c.compOrder.Init()
 	c.compUsed = 0
+	clear(c.refHubIDs)
+	c.refHubCount = 0
 	c.mu.Unlock()
 }
 
@@ -1821,6 +2005,16 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 			break
 		}
 	}
+	if id == "" && p.sharedHub != nil && allowRefKey && key.ref != (pdfgo.Reference{}) {
+		if hubID, hit := p.sharedImages.lookupHubID(key, source.ColorSpace); hit {
+			id = hubID
+			p.recordHubImageShell(hubID)
+			if p.imageIDs == nil {
+				p.imageIDs = make(map[pdfImageKey][]pdfImageResource)
+			}
+			p.imageIDs[key] = append(p.imageIDs[key], pdfImageResource{space: source.ColorSpace, id: id})
+		}
+	}
 	streamCached := id != ""
 	var contentKey pdfImageContentKey
 	cacheable := false
@@ -2032,8 +2226,10 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 					}
 					encodeErr = encodePDFPNGInspectContext(p.ctx, encoded, decoded, stats, workers, pngLevel, p.fastPreview)
 					if encodeErr == nil {
-						data, format, size = bytes.Clone(encoded.Bytes()), "png", decoded.Bounds().Size()
+						data, format, size = detachPDFEncodeBuf(encoded), "png", decoded.Bounds().Size()
 						prepared = !stats.binary
+					} else {
+						releasePDFEncodeBuf(encoded)
 					}
 				} else {
 					preserveICC := p.warning != nil || effectiveSource.Intent == "" || effectiveSource.Intent == "RelativeColorimetric"
@@ -2043,16 +2239,17 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 						PreserveICC:      preserveICC,
 					})
 					if encodeErr == nil {
-						data = bytes.Clone(encoded.Bytes())
+						data = detachPDFEncodeBuf(encoded)
 						if pngSize, bitDepth, colorType, ok := pdfInspectPNGHeader(data); ok {
 							size, format = pngSize, "png"
 							if colorType == 2 || colorType == 4 || colorType == 6 || bitDepth == 16 {
 								prepared = true
 							}
 						}
+					} else {
+						releasePDFEncodeBuf(encoded)
 					}
 				}
-				releasePDFEncodeBuf(encoded)
 			}
 			if encodeErr == nil && !effectiveSource.ImageMask && p.compression.Mode == CompressionLossy {
 				if !optimized {
@@ -2078,7 +2275,15 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 		}
 		prevResLen := len(p.editor.resources)
 		markedOptimized := false
-		if prepared {
+		if p.sharedHub != nil && prepared {
+			id, err = p.registerHubPreparedImage(data, size, format, checksum, optimized)
+			if err == nil {
+				markedOptimized = true
+				if allowRefKey && key.ref != (pdfgo.Reference{}) {
+					p.sharedImages.recordHubID(key, source.ColorSpace, id)
+				}
+			}
+		} else if prepared {
 			id, err = p.editor.addOwnedPreparedImageContext(p.ctx, data, size, format, checksum)
 			if err == nil && p.workerImageChecksums != nil {
 				p.workerImageChecksums[id] = checksum

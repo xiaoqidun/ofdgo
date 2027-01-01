@@ -27,11 +27,43 @@ const CONVERT_FONT_FALLBACK_LIMIT = 16;
 const FONT_PICKER_VIRTUAL_THRESHOLD = 36;
 const FONT_PICKER_OVERSCAN = 6;
 const FONT_PICKER_DEFAULT_HEIGHT = 30;
+const FONT_IMPORT_CONCURRENCY = 4;
 const SHA256_WORKER_MIN_BYTES = 4096;
+const SHA256_WORKER_IDLE_MS = 30000;
 const BOLD_STYLE_RE = /\b(?:bold|semibold|demibold|extrabold|ultrabold|black|heavy)\b|粗体|加粗|特粗/i;
 const ITALIC_STYLE_RE = /\b(?:italic|oblique)\b|斜体/i;
 const utf8Encoder = new TextEncoder();
 const utf16beDecoder = new TextDecoder("utf-16be");
+const fontNormLabelCache = new WeakMap();
+const fontSearchTextCache = new WeakMap();
+const fontAliasesCache = new WeakMap();
+
+function normalizeFontQueryText(value) {
+	return String(value || "").normalize("NFKC").toLocaleLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function getFontNormalizedLabel(font) {
+	if (!font || typeof font !== "object") return "";
+	const raw = font.menuFamily || font.fullName || font.name || "";
+	const cached = fontNormLabelCache.get(font);
+	if (cached && cached.raw === raw) return cached.norm;
+	const norm = raw.normalize("NFKC").toLocaleLowerCase();
+	fontNormLabelCache.set(font, { raw, norm });
+	return norm;
+}
+
+function getFontSearchText(font) {
+	if (!font || typeof font !== "object") return "";
+	const namesLen = font.names?.length || 0;
+	const sig = `${font.menuFamily || ""}\0${font.menuStyle || ""}\0${font.fullName || ""}\0${font.name || ""}\0${font.family || ""}\0${font.style || ""}\0${font.postscriptName || ""}\0${namesLen}`;
+	const cached = fontSearchTextCache.get(font);
+	if (cached && cached.sig === sig) return cached.text;
+	const parts = [font.menuFamily, font.menuStyle, font.fullName, font.name, font.family, font.style, font.postscriptName];
+	if (namesLen) parts.push(...font.names);
+	const text = normalizeFontQueryText(parts.filter(Boolean).join(" "));
+	fontSearchTextCache.set(font, { sig, text });
+	return text;
+}
 const MAC_ROMAN_HIGH = [
 	0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1, 0x00E0, 0x00E2, 0x00E4, 0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8,
 	0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3, 0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC,
@@ -59,7 +91,8 @@ export class FontPicker {
 			input, toggle, list, onChange, onOpen, groupFonts,
 			fonts: [], groups: [], records: [], matches: [], options: new Map(),
 			value: "", active: -1, open: false, selectedOption: null,
-			virtualItemHeight: FONT_PICKER_DEFAULT_HEIGHT, virtualRange: null, virtualFrame: 0,
+			virtualItemHeight: FONT_PICKER_DEFAULT_HEIGHT, virtualHeightMeasured: false,
+			virtualRange: null, virtualFrame: 0,
 			topSpacer: null, bottomSpacer: null,
 		});
 		input.addEventListener("input", () => this.show(input.value));
@@ -91,7 +124,7 @@ export class FontPicker {
 		this.listPointer = bindDropdownPointer(list, index => this.choose(index), () => {
 			if (this.open && !this.input.disabled && document.activeElement !== this.input) this.input.focus({ preventScroll: true });
 		});
-		window.addEventListener("resize", () => this.close());
+		window.addEventListener("resize", () => { this.virtualHeightMeasured = false; this.close(); });
 		window.addEventListener("blur", () => this.close());
 	}
 
@@ -104,7 +137,7 @@ export class FontPicker {
 		this.groups = fonts.map((_, index) => [index]);
 		this.names = new Map();
 		for (const font of fonts) {
-			const name = (font.menuFamily || font.fullName || font.name).normalize("NFKC").toLocaleLowerCase();
+			const name = getFontNormalizedLabel(font);
 			this.names.set(name, (this.names.get(name) || 0) + 1);
 		}
 		const key = font => font ? (font.richKey ? `r:${font.richKey}` : `${font.embedded ? "e" : font.file || ["stored", "upload"].includes(font.source) ? "u" : "s"}:${font.id ?? font.postscriptName ?? ""}`) : "";
@@ -123,7 +156,7 @@ export class FontPicker {
 			this.names.clear();
 			for (const group of groups) {
 				const idx = group.find(i => !fonts[i].bold && !fonts[i].italic && !fonts[i].disabled) ?? group[0];
-				const font = fonts[idx], name = (font.menuFamily || font.fullName || font.name).normalize("NFKC").toLocaleLowerCase();
+				const font = fonts[idx], name = getFontNormalizedLabel(font);
 				this.names.set(name, (this.names.get(name) || 0) + 1);
 			}
 			if (this.open) {
@@ -155,7 +188,7 @@ export class FontPicker {
 	}
 
 	sourceLabel(font) {
-		const name = (font.menuFamily || font.fullName || font.name).normalize("NFKC").toLocaleLowerCase();
+		const name = getFontNormalizedLabel(font);
 		if ((this.names.get(name) || 0) < 2) return "";
 		return font.embedded ? "内嵌" : font.file || ["stored", "upload"].includes(font.source) ? "上传" : "系统";
 	}
@@ -239,12 +272,15 @@ export class FontPicker {
 		}
 		frag.append(this.bottomSpacer);
 		this.list.replaceChildren(frag);
-		if (sampleNode && this.open) {
+		if (!this.virtualHeightMeasured && sampleNode && this.open) {
 			const measured = sampleNode.offsetHeight;
-			if (measured >= 16 && measured <= 80 && Math.abs(measured - this.virtualItemHeight) >= 1) {
-				this.virtualItemHeight = measured;
-				this.topSpacer.style.height = `${start * measured}px`;
-				this.bottomSpacer.style.height = `${Math.max(0, total - end) * measured}px`;
+			if (measured >= 16 && measured <= 80) {
+				this.virtualHeightMeasured = true;
+				if (Math.abs(measured - this.virtualItemHeight) >= 1) {
+					this.virtualItemHeight = measured;
+					this.topSpacer.style.height = `${start * measured}px`;
+					this.bottomSpacer.style.height = `${Math.max(0, total - end) * measured}px`;
+				}
 			}
 		}
 		this.syncSelectedOption();
@@ -265,12 +301,15 @@ export class FontPicker {
 		if (this.input.disabled) return;
 		const queryChanged = this.query !== query;
 		this.query = query;
-		const normalize = value => value.normalize("NFKC").toLocaleLowerCase().replace(/\s+/g, " ").trim();
-		const terms = normalize(query).split(" ").filter(Boolean);
-		if (!this.records) this.records = this.groups.map(group => ({ group, text: normalize(group.flatMap(index => {
-			const font = this.fonts[index];
-			return [font.menuFamily, font.menuStyle, font.fullName, font.name, font.family, font.style, font.postscriptName, ...(font.names || [])];
-		}).filter(Boolean).join(" ")) }));
+		const terms = normalizeFontQueryText(query).split(" ").filter(Boolean);
+		if (!this.records) this.records = this.groups.map(group => {
+			let text = "";
+			for (let i = 0; i < group.length; i++) {
+				const part = getFontSearchText(this.fonts[group[i]]);
+				if (part) text = text ? `${text} ${part}` : part;
+			}
+			return { group, text };
+		});
 		this.matches = this.records.filter(({ text }) => terms.every(term => text.includes(term))).map(({ group }) => {
 			const index = group.find(index => !this.fonts[index].bold && !this.fonts[index].italic && !this.fonts[index].disabled) ?? group[0];
 			return { font: this.fonts[index], index, group };
@@ -1395,32 +1434,40 @@ export class FontManager {
 		let saved = true;
 		let persistedAny = false;
 		let changed = false;
+		let completed = 0;
 		const metaCache = await this.loadFaceMetaCache();
 		try {
 			for (let start = 0; start < list.length; start += FONT_STORE_BATCH) {
 				const end = Math.min(list.length, start + FONT_STORE_BATCH);
-				const batch = [];
+				const batchLen = end - start;
+				const batch = new Array(batchLen);
 				const metaBatch = [];
-				for (let i = start; i < end; i++) {
-					onProgress?.(i + 1, list.length);
-					const file = list[i];
-					const bytes = new Uint8Array(await file.arrayBuffer());
-					const checksum = await sha256Hex(bytes);
-					const faces = await probeSFNTFaces(bytes);
-					const blob = file instanceof Blob && file.size === bytes.byteLength ? file : new Blob([bytes]);
-					const rec = this.record(file.name, blob, "upload");
-					rec.checksum = checksum;
-					if (Array.isArray(faces) && faces.length) {
-						rec.faces = faces;
-						const metaKey = userFaceMetaKey(rec);
-						if (metaKey && !metaCache.has(metaKey)) {
-							const entry = { key: metaKey, faces };
-							metaCache.set(metaKey, entry);
-							metaBatch.push(entry);
+				let cursor = 0;
+				const workerCount = Math.min(FONT_IMPORT_CONCURRENCY, batchLen);
+				await Promise.all(Array.from({ length: workerCount }, async () => {
+					while (true) {
+						const offset = cursor++;
+						if (offset >= batchLen) break;
+						const file = list[start + offset];
+						const bytes = new Uint8Array(await file.arrayBuffer());
+						const [checksum, faces] = await Promise.all([sha256Hex(bytes), probeSFNTFaces(bytes)]);
+						const blob = file instanceof Blob && file.size === bytes.byteLength ? file : new Blob([bytes]);
+						const rec = this.record(file.name, blob, "upload");
+						rec.checksum = checksum;
+						if (Array.isArray(faces) && faces.length) {
+							rec.faces = faces;
+							const metaKey = userFaceMetaKey(rec);
+							if (metaKey && !metaCache.has(metaKey)) {
+								const entry = { key: metaKey, faces };
+								metaCache.set(metaKey, entry);
+								metaBatch.push(entry);
+							}
 						}
+						batch[offset] = rec;
+						completed++;
+						onProgress?.(completed, list.length);
 					}
-					batch.push(rec);
-				}
+				}));
 				if (saved) {
 					try {
 						await this.store(batch);
@@ -1634,10 +1681,33 @@ function sha256JS(bytes) {
 let sha256Worker = null;
 let sha256WorkerFailed = false;
 let sha256WorkerSeq = 0;
+let sha256WorkerIdleTimer = 0;
 const sha256WorkerPending = new Map();
 
+function clearSHA256WorkerIdleTimer() {
+	if (sha256WorkerIdleTimer) {
+		clearTimeout(sha256WorkerIdleTimer);
+		sha256WorkerIdleTimer = 0;
+	}
+}
+
+function scheduleSHA256WorkerIdleTerminate() {
+	clearSHA256WorkerIdleTimer();
+	if (!sha256Worker || sha256WorkerPending.size > 0) return;
+	sha256WorkerIdleTimer = setTimeout(() => {
+		sha256WorkerIdleTimer = 0;
+		if (!sha256Worker || sha256WorkerPending.size > 0) return;
+		const worker = sha256Worker;
+		sha256Worker = null;
+		try { worker.terminate(); } catch {}
+	}, SHA256_WORKER_IDLE_MS);
+}
+
 function ensureSHA256Worker() {
-	if (sha256Worker) return sha256Worker;
+	if (sha256Worker) {
+		clearSHA256WorkerIdleTimer();
+		return sha256Worker;
+	}
 	if (sha256WorkerFailed || typeof Worker !== "function" || typeof Blob !== "function" || typeof URL?.createObjectURL !== "function") return null;
 	let blobUrl = "";
 	const revokeBlobUrl = () => {
@@ -1652,13 +1722,16 @@ function ensureSHA256Worker() {
 		worker.onmessage = ({ data }) => {
 			revokeBlobUrl();
 			const entry = sha256WorkerPending.get(data.id);
-			if (!entry) return;
-			sha256WorkerPending.delete(data.id);
-			if (data.error) entry.reject(new Error(data.error));
-			else entry.resolve(data.hex);
+			if (entry) {
+				sha256WorkerPending.delete(data.id);
+				if (data.error) entry.reject(new Error(data.error));
+				else entry.resolve(data.hex);
+			}
+			if (sha256Worker === worker && sha256WorkerPending.size === 0) scheduleSHA256WorkerIdleTerminate();
 		};
 		worker.onerror = () => {
 			revokeBlobUrl();
+			clearSHA256WorkerIdleTimer();
 			sha256WorkerFailed = true;
 			if (sha256Worker === worker) sha256Worker = null;
 			for (const entry of sha256WorkerPending.values()) entry.reject(new Error("后台线程异常"));
@@ -1684,6 +1757,7 @@ async function sha256Hex(data) {
 		const worker = ensureSHA256Worker();
 		if (worker) {
 			try {
+				clearSHA256WorkerIdleTimer();
 				const copy = bytes.slice();
 				const id = ++sha256WorkerSeq;
 				return await new Promise((resolve, reject) => {
@@ -1692,6 +1766,7 @@ async function sha256Hex(data) {
 						worker.postMessage({ id, bytes: copy.buffer }, [copy.buffer]);
 					} catch (err) {
 						sha256WorkerPending.delete(id);
+						if (sha256Worker === worker && sha256WorkerPending.size === 0) scheduleSHA256WorkerIdleTerminate();
 						reject(err);
 					}
 				});
@@ -2031,8 +2106,12 @@ export function fontChoiceStyle(font) {
 }
 
 export function fontChoiceAliases(font) {
+	if (!font || typeof font !== "object") return new Set();
+	const namesLen = font.names?.length || 0;
+	const sig = `${font.postscriptName || ""}\0${font.fullName || ""}\0${font.family || ""}\0${font.menuFamily || ""}\0${font.name || ""}\0${font.fontName || ""}\0${font.familyName || ""}\0${namesLen}`;
+	const cached = fontAliasesCache.get(font);
+	if (cached && cached.sig === sig) return cached.set;
 	const set = new Set();
-	if (!font) return set;
 	const add = value => {
 		const norm = normalizeFontAlias(value);
 		if (norm) set.add(norm);
@@ -2045,6 +2124,7 @@ export function fontChoiceAliases(font) {
 	add(font.fontName);
 	add(font.familyName);
 	for (const alias of font.names || []) add(alias);
+	fontAliasesCache.set(font, { sig, set });
 	return set;
 }
 

@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -34,6 +34,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
 
@@ -51,6 +52,9 @@ const (
 	pdfPendingImageBytesLimit = 16 << 20
 	pdfPendingImageCountLimit = 64
 )
+
+// pdfBitmapStampCacheMaxEntries 限制单会话跨页位图印章XObject缓存的最大条目数
+const pdfBitmapStampCacheMaxEntries = 128
 
 // pdfFastHashSeed1与pdfFastHashSeed2为进程级高速128位非加密去重哈希种子
 var (
@@ -203,6 +207,25 @@ type pdfStampFormGroup struct {
 	err      error
 }
 
+// pdfBitmapStampKey 按位图印章指纹、长度及兼容透明度标志标识跨页复用的PDF位图印章XObject
+type pdfBitmapStampKey struct {
+	hash             [16]byte
+	length           int
+	transparentWhite bool
+	alpha            uint8
+}
+
+// pdfBitmapStampEntry 保存并发去重编码后的位图印章PDF图像XObject引用与像素尺寸
+type pdfBitmapStampEntry struct {
+	done     chan struct{}
+	canceled bool
+	name     pdfgo.Name
+	ref      pdfgo.Reference
+	w        int
+	h        int
+	err      error
+}
+
 // pdfFontSourceKey 按字体字节摘要与声明样式去重缓存PDF输出字体来源
 type pdfFontSourceKey struct {
 	digest [32]byte
@@ -238,6 +261,10 @@ type pdfStreamSession struct {
 	imgUniqueSeq          atomic.Uint64
 	pendingImages         []*pdfEncodedImageEntry
 	pendingImageBytes     int
+	bitmapStampMu         sync.Mutex
+	bitmapStamps          map[pdfBitmapStampKey]*pdfBitmapStampEntry
+	pageRendererPool      sync.Pool
+	formScratchPool       sync.Pool
 	formMu                sync.Mutex
 	formSeq               int
 	tilingSeq             int
@@ -272,6 +299,16 @@ type pdfRenderer struct {
 	localFontSources  map[pdfFontSourceKey]*codecpdf.FontSource
 	localFontEntries  map[*codecpdf.FontSource]*codecpdf.FontEntry
 	localBoundUnicode map[*codecpdf.FontEntry]map[uint16]rune
+	lastFontID        string
+	lastFontDef       *Font
+	lastFontPrepared  *PreparedFont
+	lastFontMetrics   FontMetrics
+	lastFontSrc       *codecpdf.FontSource
+	lastFontEntry     *codecpdf.FontEntry
+	lastFontBold      bool
+	lastFontItalic    bool
+	lastFontAscent    uint16
+	lastFontUPEM      uint16
 	textGlyphBuf      []pdfTextPreparedGlyph
 	textBatchBuf      []pdfGlyphItem
 	textCodeGlyphBuf  []codecpdf.TextGlyph
@@ -407,6 +444,7 @@ func newPDFStreamSession(writer *pdfgo.StreamWriter, compression CompressionOpti
 		rawCache:       make(map[pdfRawCacheKey]*pdfRawImage),
 		rawDigest:      make(map[[16]byte]*pdfRawImage),
 		imgEntries:     make(map[pdfImageCacheKey]*pdfEncodedImageEntry),
+		bitmapStamps:   make(map[pdfBitmapStampKey]*pdfBitmapStampEntry),
 		templateForms:  make(map[pdfTemplateFormKey]*pdfFormEntry),
 		stampSizes:     make(map[[16]byte][2]float64),
 		stampForms:     make(map[pdfStampFormKey]*pdfStampFormGroup),
@@ -1293,6 +1331,138 @@ func isPDFCancelError(ctx context.Context, err error) bool {
 	return err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (ctx != nil && ctx.Err() != nil))
 }
 
+// acquirePageRenderer 从当前PDF会话池借出或创建页面渲染器，跨页复用ContentBuilder与局部暂存切片
+// 入参: ctx 取消Context, r 渲染器, width 页面宽度(毫米), height 页面高度(毫米)
+// 返回: *pdfRenderer 页面渲染器
+func (s *pdfStreamSession) acquirePageRenderer(ctx context.Context, r *Renderer, width, height float64) *pdfRenderer {
+	if cached, ok := s.pageRendererPool.Get().(*pdfRenderer); ok && cached != nil {
+		cached.resetForPage(ctx, r, width, height)
+		return cached
+	}
+	p := newPDFPageRenderer(s, ctx, r, width, height)
+	p.localFontSources = make(map[pdfFontSourceKey]*codecpdf.FontSource, 8)
+	return p
+}
+
+// releasePageRenderer 清空页面引用并将页面渲染器归还至当前会话池复用
+// 入参: p 页面渲染器
+func (s *pdfStreamSession) releasePageRenderer(p *pdfRenderer) {
+	if s == nil || p == nil {
+		return
+	}
+	p.ctx = nil
+	p.renderer = nil
+	p.zw = nil
+	p.activeComp = nil
+	p.clearLastFontCache()
+	if cap(p.zbuf) > 1<<20 {
+		p.zbuf = nil
+	} else {
+		p.zbuf = p.zbuf[:0]
+	}
+	s.pageRendererPool.Put(p)
+}
+
+// acquireFormRenderer 从当前PDF会话池借出复用切片缓冲的表单渲染器并绑定全新Form内容构建器
+// 入参: ctx 取消Context, r 渲染器, width 表单宽度(毫米), height 表单高度(毫米), zw 可选复用的ZlibWriter
+// 返回: *pdfRenderer 表单渲染器
+func (s *pdfStreamSession) acquireFormRenderer(ctx context.Context, r *Renderer, width, height float64, zw *gfxgo.ZlibWriter) *pdfRenderer {
+	if cached, ok := s.formScratchPool.Get().(*pdfRenderer); ok && cached != nil {
+		cached.ctx = ctx
+		cached.renderer = r
+		if cached.geometry == nil {
+			cached.geometry, _ = r.Geometry()
+		}
+		cached.zw = zw
+		cached.activeComp = nil
+		cached.width = width
+		cached.height = height
+		cached.content = codecpdf.NewFormContentBuilder(s)
+		cached.contentStack = cached.contentStack[:0]
+		cached.sizeStack = cached.sizeStack[:0]
+		cached.groupAlphas = cached.groupAlphas[:0]
+		cached.clearLastFontCache()
+		cached.imageScale = 0
+		cached.imageError = nil
+		cached.pattern = false
+		clear(cached.patternReferences)
+		cached.patternPage = nil
+		cached.text = PageText{}
+		return cached
+	}
+	return newPDFFormRenderer(s, ctx, r, width, height, zw)
+}
+
+// releaseFormRenderer 截断超大暂存切片并归还表单渲染器至当前会话池复用
+// 入参: p 表单渲染器
+func (s *pdfStreamSession) releaseFormRenderer(p *pdfRenderer) {
+	if s == nil || p == nil {
+		return
+	}
+	p.ctx = nil
+	p.renderer = nil
+	p.zw = nil
+	p.activeComp = nil
+	p.content = nil
+	p.clearLastFontCache()
+	if cap(p.zbuf) > 1<<20 {
+		p.zbuf = nil
+	} else {
+		p.zbuf = p.zbuf[:0]
+	}
+	if cap(p.textGlyphBuf) > 4096 {
+		p.textGlyphBuf = nil
+	} else {
+		p.textGlyphBuf = p.textGlyphBuf[:0]
+	}
+	if cap(p.textBatchBuf) > 4096 {
+		p.textBatchBuf = nil
+	} else {
+		p.textBatchBuf = p.textBatchBuf[:0]
+	}
+	if cap(p.textCodeGlyphBuf) > 4096 {
+		p.textCodeGlyphBuf = nil
+	} else {
+		p.textCodeGlyphBuf = p.textCodeGlyphBuf[:0]
+	}
+	clear(p.textBatchIDs)
+	if cap(p.trEntryBuf) > 1024 {
+		p.trEntryBuf = nil
+	} else {
+		p.trEntryBuf = p.trEntryBuf[:0]
+	}
+	if cap(p.trGlyphBuf) > 4096 {
+		p.trGlyphBuf = nil
+	} else {
+		p.trGlyphBuf = p.trGlyphBuf[:0]
+	}
+	if cap(p.tcGlyphScratch) > 4096 {
+		p.tcGlyphScratch = nil
+	} else {
+		p.tcGlyphScratch = p.tcGlyphScratch[:0]
+	}
+	if cap(p.pathSegBuf) > 4096 {
+		p.pathSegBuf = nil
+	} else {
+		p.pathSegBuf = p.pathSegBuf[:0]
+	}
+	s.formScratchPool.Put(p)
+}
+
+// clearLastFontCache 清空页内单槽热字体缓存，防止跨页资源作用域串联
+func (p *pdfRenderer) clearLastFontCache() {
+	p.lastFontID = ""
+	p.lastFontDef = nil
+	p.lastFontPrepared = nil
+	p.lastFontMetrics = nil
+	p.lastFontSrc = nil
+	p.lastFontEntry = nil
+	p.lastFontBold = false
+	p.lastFontItalic = false
+	p.lastFontAscent = 0
+	p.lastFontUPEM = 0
+}
+
 // attachSource 登记直通图像对应的包内来源路径并绑定按需重载与回退像素解码回调
 // 入参: reader 所属阅读器, srcPath 规范化包内路径, allowRGBAPNG 是否启用RGBA PNG流式分流
 func (p *pdfRawImage) attachSource(reader *Reader, srcPath string, allowRGBAPNG bool) {
@@ -2079,6 +2249,7 @@ func (p *pdfRenderer) resetForPage(ctx context.Context, r *Renderer, width, heig
 	p.contentStack = p.contentStack[:0]
 	p.sizeStack = p.sizeStack[:0]
 	p.groupAlphas = p.groupAlphas[:0]
+	p.clearLastFontCache()
 	if cap(p.textGlyphBuf) > 4096 {
 		p.textGlyphBuf = nil
 	} else {
@@ -2364,7 +2535,8 @@ func (p *pdfRenderer) renderTemplatePage(template *PageContent, offsetX, offsetY
 		}
 		close(entry.done)
 	}()
-	subPDF := newPDFFormRenderer(p.session, p.ctx, p.renderer, p.width, p.height, p.zw)
+	subPDF := p.session.acquireFormRenderer(p.ctx, p.renderer, p.width, p.height, p.zw)
+	defer p.session.releaseFormRenderer(subPDF)
 	initLen := len(subPDF.content.Bytes())
 	subPDF.activeComp = p.activeComp
 	subPDF.patternPage = p.patternPage
@@ -2547,7 +2719,8 @@ func (p *pdfRenderer) renderCompositeForm(ref *CompositeGraphicUnit, object Comp
 		p.session.formMu.Unlock()
 		close(entry.done)
 	}()
-	subPDF := newPDFFormRenderer(p.session, p.ctx, p.renderer, ref.Width, ref.Height, p.zw)
+	subPDF := p.session.acquireFormRenderer(p.ctx, p.renderer, ref.Width, ref.Height, p.zw)
+	defer p.session.releaseFormRenderer(subPDF)
 	subPDF.activeComp = entry
 	subPDF.imageScale = subScale
 	func() {
@@ -2623,7 +2796,92 @@ func (p *pdfRenderer) DrawObject(object *GraphicObject, state RenderState) error
 	}
 }
 
-// DrawStamp 将签章外观写入PDF内容流，OFD印章复用共享Form XObject
+// registerBitmapStamp 按内容指纹、长度及兼容透明度标志有界并发去重解码并缓存PDF位图印章XObject
+// 入参: ctx 取消上下文, src 调用方阅读器, data 原始印章图像字节, transparentWhite 是否透明化白底, alpha 印章透明度
+// 返回: pdfgo.Name 图像资源名, pdfgo.Reference 对象引用, int 像素宽度, int 像素高度, error 解码或编码错误
+func (s *pdfStreamSession) registerBitmapStamp(ctx context.Context, src *Reader, data []byte, transparentWhite bool, alpha uint8) (pdfgo.Name, pdfgo.Reference, int, int, error) {
+	key := pdfBitmapStampKey{
+		hash:             pdfFastHash128(data),
+		length:           len(data),
+		transparentWhite: transparentWhite,
+		alpha:            alpha,
+	}
+	var entry *pdfBitmapStampEntry
+	for {
+		if err := pdfContextErr(ctx); err != nil {
+			return "", pdfgo.Reference{}, 0, 0, err
+		}
+		s.bitmapStampMu.Lock()
+		if existing, ok := s.bitmapStamps[key]; ok {
+			s.bitmapStampMu.Unlock()
+			select {
+			case <-pdfContextDone(ctx):
+				return "", pdfgo.Reference{}, 0, 0, pdfContextErr(ctx)
+			case <-existing.done:
+				if existing.canceled && pdfContextErr(ctx) == nil {
+					continue
+				}
+				return existing.name, existing.ref, existing.w, existing.h, existing.err
+			}
+		}
+		if len(s.bitmapStamps) >= pdfBitmapStampCacheMaxEntries {
+			clear(s.bitmapStamps)
+		}
+		entry = &pdfBitmapStampEntry{done: make(chan struct{})}
+		s.bitmapStamps[key] = entry
+		s.bitmapStampMu.Unlock()
+		break
+	}
+	completed := false
+	var err error
+	defer func() {
+		canceled := isPDFCancelError(ctx, err)
+		if !completed {
+			entry.err = fmt.Errorf("PDF bitmap stamp aborted")
+		}
+		if canceled {
+			entry.canceled = true
+		}
+		if !completed || canceled {
+			s.bitmapStampMu.Lock()
+			if s.bitmapStamps[key] == entry {
+				delete(s.bitmapStamps, key)
+			}
+			s.bitmapStampMu.Unlock()
+		}
+		close(entry.done)
+	}()
+	var img image.Image
+	img, _, err = baseimage.DecodeContext(ctx, data)
+	if err != nil {
+		entry.err = err
+		completed = true
+		return "", pdfgo.Reference{}, 0, 0, err
+	}
+	if transparentWhite || alpha < 255 {
+		img, err = baseimage.ApplyStampCompatibility(ctx, img, transparentWhite, alpha)
+		if err != nil {
+			entry.err = err
+			completed = true
+			return "", pdfgo.Reference{}, 0, 0, err
+		}
+	}
+	img = wrapEncodedImage(img)
+	bounds := img.Bounds()
+	if bounds.Empty() {
+		completed = true
+		return "", pdfgo.Reference{}, 0, 0, nil
+	}
+	w, h := bounds.Dx(), bounds.Dy()
+	var name pdfgo.Name
+	var ref pdfgo.Reference
+	name, ref, err = s.registerImage(ctx, src, img, nil, key, image.Point{}, nil)
+	entry.name, entry.ref, entry.w, entry.h, entry.err = name, ref, w, h, err
+	completed = true
+	return name, ref, w, h, err
+}
+
+// DrawStamp 将签章外观写入PDF内容流，OFD印章复用共享Form XObject，位图印章按指纹有界跨页复用XObject
 // 入参: stamp 印章定义
 // 返回: error 渲染或编码错误
 func (p *pdfRenderer) DrawStamp(stamp Stamp) error {
@@ -2639,21 +2897,17 @@ func (p *pdfRenderer) DrawStamp(stamp Stamp) error {
 	if stamp.Type == "ofd" {
 		return p.drawOFDStamp(stamp)
 	}
-	img, _, err := baseimage.DecodeContext(p.ctx, stamp.Data)
+	transparentWhite := p.renderer.compatibility.TransparentStampBackground
+	alpha := p.renderer.compatibility.stampAlphaByte()
+	var src *Reader
+	if p.renderer != nil {
+		src = p.renderer.reader
+	}
+	name, ref, w, h, err := p.session.registerBitmapStamp(p.ctx, src, stamp.Data, transparentWhite, alpha)
 	if err != nil {
 		return err
 	}
-	transparentWhite := p.renderer.compatibility.TransparentStampBackground
-	alpha := p.renderer.compatibility.stampAlphaByte()
-	if transparentWhite || alpha < 255 {
-		img, err = baseimage.ApplyStampCompatibility(p.ctx, img, transparentWhite, alpha)
-		if err != nil {
-			return err
-		}
-	}
-	img = wrapEncodedImage(img)
-	bounds := img.Bounds()
-	if bounds.Empty() {
+	if w <= 0 || h <= 0 || name == "" {
 		return nil
 	}
 	var clip *GeometryPath
@@ -2668,8 +2922,29 @@ func (p *pdfRenderer) DrawStamp(stamp Stamp) error {
 		rect := geometryRectangle(Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0})
 		clip = &rect
 	}
-	placed := TranslationMatrix(stamp.Box.X, stamp.Box.Y).Multiply(Matrix{a: stamp.Box.W / float64(bounds.Dx()), d: stamp.Box.H / float64(bounds.Dy())})
-	return p.emitImage(img, placed, clip, nil, nil)
+	placed := TranslationMatrix(stamp.Box.X, stamp.Box.Y).Multiply(Matrix{a: stamp.Box.W / float64(w), d: stamp.Box.H / float64(h)})
+	fh := float64(h)
+	pdfMat := gfxgo.Affine(placed.a, -placed.b, -placed.c, placed.d, placed.e+placed.c*fh, p.height-placed.f-placed.d*fh)
+	var pdfClip gfxgo.Path
+	if clip != nil {
+		outline, oErr := geometryRectangle(Box{W: float64(w), H: float64(h)}).Transform(placed)
+		contained := false
+		if oErr == nil {
+			if rect, ok := geometryRectangleBounds(*clip); ok {
+				if ob, bErr := outline.Bounds(); bErr == nil {
+					contained = ob.X >= rect.X-1e-6 && ob.Y >= rect.Y-1e-6 && ob.X+ob.W <= rect.X+rect.W+1e-6 && ob.Y+ob.H <= rect.Y+rect.H+1e-6
+				}
+			}
+		}
+		if !contained {
+			pdfClip, err = pdfGeometryClipPath(clip, p.height)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	p.content.DrawImageAlpha(name, ref, w, h, pdfMat, pdfClip, 255)
+	return nil
 }
 
 // drawOFDStamp 将OFD矢量印章编译为全局复用的PDF Form XObject并应用页面定位与骑缝裁剪
@@ -2867,10 +3142,11 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 			forms := make([]pdfStampPageForm, 0, len(pages))
 			for _, item := range pages {
 				sealBox := item.box
-				subPDF := newPDFFormRenderer(p.session, ctx, child, sealBox.W, sealBox.H, p.zw)
+				subPDF := p.session.acquireFormRenderer(ctx, child, sealBox.W, sealBox.H, p.zw)
 				subPDF.activeComp = p.activeComp
 				subPDF.imageScale = subScale
 				if err := subPDF.renderPage(item.content, false); err != nil {
+					p.session.releaseFormRenderer(subPDF)
 					compileErr = err
 					break
 				}
@@ -2881,6 +3157,8 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 					data = subPDF.compressStream(raw)
 					compressed = true
 				}
+				res := subPDF.content.Resources().Clone()
+				p.session.releaseFormRenderer(subPDF)
 				name, formRef := p.session.allocFormNameRef()
 				p.session.enqueueForm(&pdfFormEntry{
 					name:              name,
@@ -2888,7 +3166,7 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 					width:             sealBox.W,
 					height:            sealBox.H,
 					transparencyGroup: needGroup,
-					resources:         subPDF.content.Resources(),
+					resources:         res,
 					data:              data,
 					compressed:        compressed,
 				})
@@ -3785,7 +4063,8 @@ func (p *pdfRenderer) tryFillTilingPattern(path GeometryPath, evenOdd bool, clip
 		}
 		close(entry.done)
 	}()
-	subPDF := newPDFFormRenderer(p.session, p.ctx, p.renderer, superW, superH, p.zw)
+	subPDF := p.session.acquireFormRenderer(p.ctx, p.renderer, superW, superH, p.zw)
+	defer p.session.releaseFormRenderer(subPDF)
 	initLen := len(subPDF.content.Bytes())
 	subPDF.activeComp = p.activeComp
 	subPDF.imageScale = subScale
@@ -4134,20 +4413,47 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 			}
 		}
 	}
-	prepared, err := p.renderer.prepareFontLazy(object.Font)
-	if err != nil {
-		return err
-	}
+	var prepared *PreparedFont
 	var fontSrc *codecpdf.FontSource
+	var fontEntry *codecpdf.FontEntry
 	var metrics FontMetrics
+	var def *Font
 	var fauxBold, fauxItalic float64
-	if prepared.available() {
-		metrics, err = p.renderer.preparedMetricsLazy(prepared)
+	if p.lastFontID == object.Font && p.lastFontPrepared != nil && p.lastFontDef == p.renderer.fontDefinition(object.Font) {
+		prepared = p.lastFontPrepared
+		def = p.lastFontDef
+		metrics = p.lastFontMetrics
+		fontSrc = p.lastFontSrc
+		fontEntry = p.lastFontEntry
+	} else {
+		prepared, err = p.renderer.prepareFontLazy(object.Font)
 		if err != nil {
 			return err
 		}
-		def := p.renderer.fontDefinition(object.Font)
-		fontSrc, _ = p.fontSourceCached(prepared, metrics, def)
+		if prepared.available() {
+			metrics, err = p.renderer.preparedMetricsLazy(prepared)
+			if err != nil {
+				return err
+			}
+			def = p.renderer.fontDefinition(object.Font)
+			fontSrc, _ = p.fontSourceCached(prepared, metrics, def)
+			if fontSrc != nil {
+				fontEntry = p.fontEntryCached(fontSrc)
+			}
+			ascent, _, _ := metrics.VerticalMetrics()
+			p.lastFontID = object.Font
+			p.lastFontDef = def
+			p.lastFontPrepared = prepared
+			p.lastFontMetrics = metrics
+			p.lastFontSrc = fontSrc
+			p.lastFontEntry = fontEntry
+			p.lastFontBold = preparedFontBold(prepared, metrics)
+			p.lastFontItalic = preparedFontItalic(prepared, metrics)
+			p.lastFontAscent = ascent
+			p.lastFontUPEM = metrics.UnitsPerEm()
+		}
+	}
+	if prepared.available() {
 		bold := object.Weight >= 700
 		italic := object.Italic
 		if def != nil {
@@ -4161,15 +4467,14 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 				italic = true
 			}
 		}
-		if bold && !preparedFontBold(prepared, metrics) {
+		if bold && !p.lastFontBold {
 			fauxBold = 0.015
 		}
-		if italic && !preparedFontItalic(prepared, metrics) {
+		if italic && !p.lastFontItalic {
 			fauxItalic = 0.3
 		}
-		ascent, _, _ := metrics.VerticalMetrics()
-		unit := sizeMM / float64(metrics.UnitsPerEm())
-		effectiveObj.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
+		unit := sizeMM / float64(p.lastFontUPEM)
+		effectiveObj.TextCode = textCodeOrigins(object.TextCode, float64(p.lastFontAscent)*unit)
 	}
 	isStamp := p.renderer != nil && p.renderer.renderingStamp
 	if !isStamp && !p.pattern && p.renderer.OnPageText != nil {
@@ -4268,7 +4573,7 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 			invisibleText: invisibleText,
 			objAlpha:      objAlpha,
 		}
-		handled, emitErr := p.emitNativePDFTextSinglePass(effectiveObj, object.Font, fontSrc, sfntMetrics, hasSFNT, transforms, sizeMM, hScale, matrix, glyphLinear, fauxBold, fauxItalic, fillPaint, strokePaint, shouldFill, shouldStroke, pdfFauxBold, textStyle, &rc, fbCtx)
+		handled, emitErr := p.emitNativePDFTextSinglePass(effectiveObj, object.Font, fontSrc, fontEntry, sfntMetrics, hasSFNT, transforms, sizeMM, hScale, matrix, glyphLinear, fauxBold, fauxItalic, fillPaint, strokePaint, shouldFill, shouldStroke, pdfFauxBold, textStyle, &rc, fbCtx)
 		if emitErr != nil || handled {
 			return emitErr
 		}
@@ -4445,12 +4750,14 @@ func (p *pdfRenderer) emitFallbackGlyphItem(obj TextObject, item pdfTextPrepared
 }
 
 // emitNativePDFTextSinglePass 单遍完成字形支持校验、逐字缺字回退、Unicode绑定、Boundary裁剪消元与批量TJ写出
-// 入参: obj 文字对象, fontID 字体标识, fontSrc PDF字体来源, sfntMetrics 字体边界快轨度量, hasSFNT 是否含内置SFNT度量, transforms 字形变换游标, sizeMM 毫米字号, hScale 水平缩放, matrix 页面矩阵, glyphLinear 字形线性矩阵, fauxBold 伪粗体, fauxItalic 伪斜体, fillPaint 填充画刷, strokePaint 描边画刷, shouldFill 是否填充, shouldStroke 是否描边, pdfFauxBold 是否伪粗体描边, textStyle 文本渲染模式样式, rc 已解析裁剪, fb 缺字回退上下文
+// 入参: obj 文字对象, fontID 字体标识, fontSrc PDF字体来源, entry 预查字体登记项, sfntMetrics 字体边界快轨度量, hasSFNT 是否含内置SFNT度量, transforms 字形变换游标, sizeMM 毫米字号, hScale 水平缩放, matrix 页面矩阵, glyphLinear 字形线性矩阵, fauxBold 伪粗体, fauxItalic 伪斜体, fillPaint 填充画刷, strokePaint 描边画刷, shouldFill 是否填充, shouldStroke 是否描边, pdfFauxBold 是否伪粗体描边, textStyle 文本渲染模式样式, rc 已解析裁剪, fb 缺字回退上下文
 // 返回: bool 是否已由原生文字路径处理, error 裁剪或编码错误
-func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string, fontSrc *codecpdf.FontSource, sfntMetrics sfntFontMetrics, hasSFNT bool, transforms textGlyphTransformCursor, sizeMM, hScale float64, matrix, glyphLinear Matrix, fauxBold, fauxItalic float64, fillPaint, strokePaint Paint, shouldFill, shouldStroke, pdfFauxBold bool, textStyle *codecpdf.TextStrokeStyle, rc *resolvedClip, fb pdfTextFallbackCtx) (bool, error) {
+func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string, fontSrc *codecpdf.FontSource, entry *codecpdf.FontEntry, sfntMetrics sfntFontMetrics, hasSFNT bool, transforms textGlyphTransformCursor, sizeMM, hScale float64, matrix, glyphLinear Matrix, fauxBold, fauxItalic float64, fillPaint, strokePaint Paint, shouldFill, shouldStroke, pdfFauxBold bool, textStyle *codecpdf.TextStrokeStyle, rc *resolvedClip, fb pdfTextFallbackCtx) (bool, error) {
 	transforms.index = 0
 	numGlyphs := int(fontSrc.SFNT.NumGlyphs())
-	entry := p.fontEntryCached(fontSrc)
+	if entry == nil {
+		entry = p.fontEntryCached(fontSrc)
+	}
 	needGlyphText := entry != nil && entry.StandardName != ""
 	needsActual := obj.ReadDirection != 0 || obj.CharDirection != 0
 	lines := newTextLineScanner(obj)
@@ -4504,11 +4811,51 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 		}
 		positioner := NewTextPositioner(tc, obj.ReadDirection)
 		if tc.Index == "" && len(transforms.entries) == 0 {
+			val := tc.Value
+			if strings.ContainsAny(val, "\r\n") {
+				val = strings.TrimSpace(val)
+			}
+			hasEscape := strings.Contains(val, "\\")
 			var prevPosX, prevPosY float64
 			idx := 0
-			forEachTextCodeRune(tc.Value, func(ch rune) {
+			for bi := 0; bi < len(val); {
+				var ch rune
+				if hasEscape && val[bi] == '\\' && bi+5 <= len(val) {
+					if code, ok := parseHex4Code(val[bi+1 : bi+5]); ok {
+						decoded := rune(code)
+						if !utf16.IsSurrogate(decoded) {
+							ch = decoded
+							bi += 5
+						} else if decoded >= 0xd800 && decoded <= 0xdbff && bi+10 <= len(val) && val[bi+5] == '\\' {
+							if low, ok := parseHex4Code(val[bi+6 : bi+10]); ok && low >= 0xdc00 && low <= 0xdfff {
+								ch = utf16.DecodeRune(decoded, rune(low))
+								bi += 10
+							} else {
+								r, sz := utf8.DecodeRuneInString(val[bi:])
+								ch = r
+								bi += sz
+							}
+						} else {
+							r, sz := utf8.DecodeRuneInString(val[bi:])
+							ch = r
+							bi += sz
+						}
+					} else {
+						r, sz := utf8.DecodeRuneInString(val[bi:])
+						ch = r
+						bi += sz
+					}
+				} else if val[bi] < utf8.RuneSelf {
+					ch = rune(val[bi])
+					bi++
+				} else {
+					r, sz := utf8.DecodeRuneInString(val[bi:])
+					ch = r
+					bi += sz
+				}
 				pos := positioner.Next()
-				px, py := matrix.Transform(pos.X, pos.Y)
+				px := matrix.a*pos.X + matrix.c*pos.Y + matrix.e
+				py := matrix.b*pos.X + matrix.d*pos.Y + matrix.f
 				lineJump := idx > 0 && pdfIsBaselineJump(obj.ReadDirection, prevPosX, prevPosY, pos.X, pos.Y, sizeMM)
 				if lineJump {
 					needsActual = true
@@ -4529,7 +4876,7 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 						missing:    true,
 					})
 					idx++
-					return
+					continue
 				}
 				validCount++
 				if allInsideBoundary {
@@ -4565,7 +4912,7 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 					lineBreak:  (idx == 0 && tcLineBreak) || lineJump,
 				})
 				idx++
-			})
+			}
 			codePos += idx
 			continue
 		}
@@ -4852,9 +5199,6 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 	}
 	var batchY, batchPX, batchPY float64
 	gMat := glyphLinear.Multiply(Matrix{a: hScale, d: 1})
-	makeTextMat := func(px, py float64) gfxgo.Matrix {
-		return gfxgo.Affine(gMat.a, -gMat.b, -gMat.c, gMat.d, px, p.height-py)
-	}
 	var textGlyphsBuf [64]codecpdf.TextGlyph
 	flushBatch := func() {
 		if len(batch) == 0 {
@@ -4881,7 +5225,7 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 			}
 			glyphs[i] = codecpdf.TextGlyph{ID: item.id, Text: item.glyph.Text, XAdvance: adv}
 		}
-		p.content.RenderGlyphs(fontSrc, sizeMM, false, gfxFill, makeTextMat(batchPX, batchPY), inlineFauxBold, fauxItalic, glyphs)
+		p.content.RenderGlyphs(fontSrc, sizeMM, false, gfxFill, gfxgo.Affine(gMat.a, -gMat.b, -gMat.c, gMat.d, batchPX, p.height-batchPY), inlineFauxBold, fauxItalic, glyphs)
 		batch = batch[:0]
 		clear(batchIDs)
 	}
@@ -4915,6 +5259,9 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 		item := prepared[i]
 		if item.missing {
 			closeScope()
+			makeTextMat := func(px, py float64) gfxgo.Matrix {
+				return gfxgo.Affine(gMat.a, -gMat.b, -gMat.c, gMat.d, px, p.height-py)
+			}
 			if err := p.emitFallbackGlyphItem(obj, item, sizeMM, makeTextMat, fauxItalic, fillPaint, strokePaint, shouldFill, shouldStroke, pdfClip, fb); err != nil {
 				p.textBatchBuf = batch[:0]
 				return true, err
@@ -4944,7 +5291,7 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 		flushBatch()
 		adv := int32(fontSrc.SFNT.GlyphAdvance(item.id))
 		textGlyphsBuf[0] = codecpdf.TextGlyph{ID: item.id, Text: item.text, XAdvance: adv}
-		p.content.RenderGlyphs(fontSrc, sizeMM, false, gfxFill, makeTextMat(item.px, item.py), inlineFauxBold, fauxItalic, textGlyphsBuf[:1])
+		p.content.RenderGlyphs(fontSrc, sizeMM, false, gfxFill, gfxgo.Affine(gMat.a, -gMat.b, -gMat.c, gMat.d, item.px, p.height-item.py), inlineFauxBold, fauxItalic, textGlyphsBuf[:1])
 	}
 	closeScope()
 	p.textBatchBuf = batch[:0]

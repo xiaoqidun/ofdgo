@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -170,6 +170,41 @@ func saveToDirectoryLimit(srcPath, dir, jobName string, maxAttempts int) (string
 		return "", err
 	}
 	defer src.Close()
+	tmp, err := os.CreateTemp(targetDir, ".ofdgo-save-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	bufPtr := acquireSpoolCopyBuf()
+	_, copyErr := io.CopyBuffer(tmp, src, *bufPtr)
+	releaseSpoolCopyBuf(bufPtr)
+	var syncErr error
+	if copyErr == nil {
+		syncErr = tmp.Sync()
+	}
+	var chmodErr error
+	if copyErr == nil && syncErr == nil {
+		chmodErr = tmp.Chmod(0644)
+	}
+	closeErr := tmp.Close()
+	if copyErr != nil {
+		return "", copyErr
+	}
+	if syncErr != nil {
+		return "", syncErr
+	}
+	if chmodErr != nil {
+		return "", chmodErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
 	base := SanitizeFileName(jobName)
 	for index := range maxAttempts {
 		name := base + ".ofd"
@@ -177,29 +212,22 @@ func saveToDirectoryLimit(srcPath, dir, jobName string, maxAttempts int) (string
 			name = fmt.Sprintf("%s (%d).ofd", base, index)
 		}
 		candidate := filepath.Join(targetDir, name)
-		dst, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		placeholder, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 		if errors.Is(err, os.ErrExist) {
 			continue
 		}
 		if err != nil {
 			return "", err
 		}
-		_, copyErr := io.Copy(dst, src)
-		var syncErr error
-		if copyErr == nil {
-			syncErr = dst.Sync()
-		}
-		closeErr := dst.Close()
-		if copyErr != nil || syncErr != nil || closeErr != nil {
+		if closeErr := placeholder.Close(); closeErr != nil {
 			_ = os.Remove(candidate)
-			if copyErr != nil {
-				return "", copyErr
-			}
-			if syncErr != nil {
-				return "", syncErr
-			}
 			return "", closeErr
 		}
+		if err := os.Rename(tmpPath, candidate); err != nil {
+			_ = os.Remove(candidate)
+			return "", err
+		}
+		committed = true
 		return candidate, nil
 	}
 	return "", errors.New("同名文件数量超过上限")
@@ -328,7 +356,12 @@ func (s *Server) convertJobToOFD(ctx context.Context, srcPath, declaredFormat, d
 	if err != nil {
 		return 0, "", err
 	}
-	defer input.Close()
+	inputOpen := true
+	defer func() {
+		if inputOpen {
+			_ = input.Close()
+		}
+	}()
 	format, err := resolveInputFormat(input, declaredFormat)
 	if err != nil {
 		return 0, "", err
@@ -336,6 +369,26 @@ func (s *Server) convertJobToOFD(ctx context.Context, srcPath, declaredFormat, d
 	fontMode := ofdgo.FontEmbed
 	if format == ofdgo.FormatOFD {
 		fontMode = ofdgo.FontKeep
+		report, convertErr := ofdgo.Convert(ctx, input, nil, ofdgo.ConvertOptions{
+			Runtime:       s.options.Runtime,
+			InputFormat:   format,
+			OutputFormat:  ofdgo.FormatOFD,
+			FontMode:      fontMode,
+			SkipUnchanged: true,
+		})
+		if convertErr != nil {
+			return 0, format, convertErr
+		}
+		if report.Unchanged {
+			inputOpen = false
+			if closeErr := input.Close(); closeErr != nil {
+				return 0, format, closeErr
+			}
+			if renameErr := os.Rename(srcPath, dstPath); renameErr != nil {
+				return 0, format, renameErr
+			}
+			return report.Pages, report.InputFormat, nil
+		}
 	}
 	outFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {

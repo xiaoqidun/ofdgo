@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -646,20 +646,46 @@ func applyEightBitProfileRows(ctx context.Context, source image.Image, result *i
 			return false, nil
 		}
 		minX, minY := bounds.Min.X, bounds.Min.Y
+		sub := src.SubsampleRatio
 		return true, parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
 			srcRow := make([]byte, w*3)
 			rgbRow := make([]byte, w*3)
 			for rowIdx := y0; rowIdx < y1; rowIdx++ {
-				if err := ctx.Err(); err != nil {
-					return err
+				if rowIdx&31 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 				}
 				y := minY + rowIdx
 				yBase := src.YOffset(minX, y)
-				for x := range w {
-					ci := src.COffset(minX+x, y)
-					rv, gv, bv := color.YCbCrToRGB(src.Y[yBase+x], src.Cb[ci], src.Cr[ci])
-					to := x * 3
-					srcRow[to], srcRow[to+1], srcRow[to+2] = rv, gv, bv
+				yRow := src.Y[yBase : yBase+w]
+				if sub == image.YCbCrSubsampleRatio444 || sub == image.YCbCrSubsampleRatio440 {
+					cOff := src.COffset(minX, y)
+					cbRow := src.Cb[cOff : cOff+w]
+					crRow := src.Cr[cOff : cOff+w]
+					for x := range w {
+						rv, gv, bv := ycbcrToRGBExact(yRow[x], cbRow[x], crRow[x])
+						to := x * 3
+						srcRow[to], srcRow[to+1], srcRow[to+2] = rv, gv, bv
+					}
+				} else if (sub == image.YCbCrSubsampleRatio422 || sub == image.YCbCrSubsampleRatio420) && (minX&1) == 0 {
+					cOff := src.COffset(minX, y)
+					cw := (w + 1) >> 1
+					cbRow := src.Cb[cOff : cOff+cw]
+					crRow := src.Cr[cOff : cOff+cw]
+					for x := range w {
+						cx := x >> 1
+						rv, gv, bv := ycbcrToRGBExact(yRow[x], cbRow[cx], crRow[cx])
+						to := x * 3
+						srcRow[to], srcRow[to+1], srcRow[to+2] = rv, gv, bv
+					}
+				} else {
+					for x := range w {
+						ci := src.COffset(minX+x, y)
+						rv, gv, bv := ycbcrToRGBExact(yRow[x], src.Cb[ci], src.Cr[ci])
+						to := x * 3
+						srcRow[to], srcRow[to+1], srcRow[to+2] = rv, gv, bv
+					}
 				}
 				if err := conv.ConvertRow(rgbRow, srcRow); err != nil {
 					return err
@@ -681,21 +707,48 @@ func applyEightBitProfileRows(ctx context.Context, source image.Image, result *i
 			return false, nil
 		}
 		minX, minY := bounds.Min.X, bounds.Min.Y
+		sub := src.SubsampleRatio
 		return true, parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
 			srcRow := make([]byte, w*3)
 			rgbRow := make([]byte, w*3)
 			for rowIdx := y0; rowIdx < y1; rowIdx++ {
-				if err := ctx.Err(); err != nil {
-					return err
+				if rowIdx&31 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 				}
 				y := minY + rowIdx
 				yBase := src.YOffset(minX, y)
 				aBase := src.AOffset(minX, y)
-				for x := range w {
-					ci := src.COffset(minX+x, y)
-					rv, gv, bv := color.YCbCrToRGB(src.Y[yBase+x], src.Cb[ci], src.Cr[ci])
-					to := x * 3
-					srcRow[to], srcRow[to+1], srcRow[to+2] = rv, gv, bv
+				yRow := src.Y[yBase : yBase+w]
+				aRow := src.A[aBase : aBase+w]
+				if sub == image.YCbCrSubsampleRatio444 || sub == image.YCbCrSubsampleRatio440 {
+					cOff := src.COffset(minX, y)
+					cbRow := src.Cb[cOff : cOff+w]
+					crRow := src.Cr[cOff : cOff+w]
+					for x := range w {
+						rv, gv, bv := ycbcrToRGBExact(yRow[x], cbRow[x], crRow[x])
+						to := x * 3
+						srcRow[to], srcRow[to+1], srcRow[to+2] = rv, gv, bv
+					}
+				} else if (sub == image.YCbCrSubsampleRatio422 || sub == image.YCbCrSubsampleRatio420) && (minX&1) == 0 {
+					cOff := src.COffset(minX, y)
+					cw := (w + 1) >> 1
+					cbRow := src.Cb[cOff : cOff+cw]
+					crRow := src.Cr[cOff : cOff+cw]
+					for x := range w {
+						cx := x >> 1
+						rv, gv, bv := ycbcrToRGBExact(yRow[x], cbRow[cx], crRow[cx])
+						to := x * 3
+						srcRow[to], srcRow[to+1], srcRow[to+2] = rv, gv, bv
+					}
+				} else {
+					for x := range w {
+						ci := src.COffset(minX+x, y)
+						rv, gv, bv := ycbcrToRGBExact(yRow[x], src.Cb[ci], src.Cr[ci])
+						to := x * 3
+						srcRow[to], srcRow[to+1], srcRow[to+2] = rv, gv, bv
+					}
 				}
 				if err := conv.ConvertRow(rgbRow, srcRow); err != nil {
 					return err
@@ -703,7 +756,7 @@ func applyEightBitProfileRows(ctx context.Context, source image.Image, result *i
 				dRow := result.Pix[rowIdx*result.Stride:]
 				for x := range w {
 					so, do := x*3, x*8
-					rv, gv, bv, av := rgbRow[so], rgbRow[so+1], rgbRow[so+2], src.A[aBase+x]
+					rv, gv, bv, av := rgbRow[so], rgbRow[so+1], rgbRow[so+2], aRow[x]
 					dRow[do], dRow[do+1] = rv, rv
 					dRow[do+2], dRow[do+3] = gv, gv
 					dRow[do+4], dRow[do+5] = bv, bv

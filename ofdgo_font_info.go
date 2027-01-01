@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1560,7 +1560,7 @@ func (r *Renderer) fontInfo(font Font, fontPath string) FontInfo {
 			var face FontFace
 			var faceOK bool
 			if typed, ok := metrics.(*sfntFontMetrics); ok {
-				if _, _, resolvedFace, faceErr := typed.resolvedWrite(); faceErr == nil {
+				if resolvedFace, faceErr := typed.resolvedFace(); faceErr == nil {
 					face = resolvedFace
 					faceOK = true
 				}
@@ -1738,7 +1738,7 @@ func (r *Reader) cachedPageHeader(cleanPath string) (PageContent, bool) {
 // 入参: cleanPath 规范化包内路径, content 页面头部
 func (r *Reader) storePageHeader(cleanPath string, content PageContent) {
 	if r.pageHeaders == nil {
-		r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
+		r.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
 	}
 	fileData, inFiles := r.currentFiles()[cleanPath]
 	var source []byte

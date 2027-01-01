@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -392,11 +392,28 @@ func (s Stamp) Bounds() Box {
 // 入参: stamps 签名外观列表
 // 返回: []SignatureStampPosition 签名外观位置信息, error 错误信息
 func (r *Reader) SignatureStampPositions(stamps []SignatureStamp) ([]SignatureStampPosition, error) {
-	doc, err := r.docStructure()
-	if err != nil {
-		return nil, err
+	return r.signatureStampPositionsWithPages(stamps, nil)
+}
+
+// signatureStampPositionsWithPages 使用可选共享页ID索引解析签名外观位置信息
+// 入参: stamps 签名外观列表, pages 预构建页ID到1基页码索引，为nil时按需构建
+// 返回: []SignatureStampPosition 签名外观位置信息, error 错误信息
+func (r *Reader) signatureStampPositionsWithPages(stamps []SignatureStamp, pages map[string]int) ([]SignatureStampPosition, error) {
+	if len(stamps) == 0 {
+		if pages == nil {
+			if _, err := r.docStructure(); err != nil {
+				return nil, err
+			}
+		}
+		return []SignatureStampPosition{}, nil
 	}
-	pages := signaturePageNumbers(doc)
+	if pages == nil {
+		doc, err := r.docStructure()
+		if err != nil {
+			return nil, err
+		}
+		pages = signaturePageNumbers(doc)
+	}
 	positions := make([]SignatureStampPosition, 0, len(stamps))
 	for _, stamp := range stamps {
 		page, ok := resourceValue(pages, stamp.PageRef)
@@ -795,6 +812,9 @@ func (r *Reader) ensurePageStampsContext(ctx context.Context, pageID string) err
 		}
 		if stamp.sealSource == (stampSealSource{}) {
 			continue
+		}
+		if r.stampSealCache == nil {
+			r.stampSealCache = newStampSealCache(r.runtime)
 		}
 		media, err := r.stampSealCache.load(ctx, r, stamp.sealSource)
 		if err != nil {

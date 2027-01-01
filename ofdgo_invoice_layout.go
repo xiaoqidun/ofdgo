@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,12 +20,50 @@ import (
 	"maps"
 	"math"
 	"math/big"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+)
+
+// invoiceFieldProbe与invoiceFieldPtrMap静态映射发票字段地址到公共字段名，消除每次绑定的临时对象构造
+var (
+	invoiceFieldProbe  = Invoice{Items: []InvoiceItem{{}}}
+	invoiceFieldPtrMap = map[*string]invoiceProbeTarget{
+		&invoiceFieldProbe.Kind:                   {field: "kind"},
+		&invoiceFieldProbe.Standard:               {field: "standard"},
+		&invoiceFieldProbe.Version:                {field: "version"},
+		&invoiceFieldProbe.Number:                 {field: "number"},
+		&invoiceFieldProbe.Code:                   {field: "code"},
+		&invoiceFieldProbe.Date:                   {field: "date"},
+		&invoiceFieldProbe.Currency:               {field: "currency"},
+		&invoiceFieldProbe.Status:                 {field: "status"},
+		&invoiceFieldProbe.Buyer.Name:             {field: "buyer.name"},
+		&invoiceFieldProbe.Buyer.TaxID:            {field: "buyer.taxId"},
+		&invoiceFieldProbe.Buyer.Address:          {field: "buyer.address"},
+		&invoiceFieldProbe.Buyer.Phone:            {field: "buyer.phone"},
+		&invoiceFieldProbe.Buyer.Bank:             {field: "buyer.bank"},
+		&invoiceFieldProbe.Buyer.Account:          {field: "buyer.account"},
+		&invoiceFieldProbe.Seller.Name:            {field: "seller.name"},
+		&invoiceFieldProbe.Seller.TaxID:           {field: "seller.taxId"},
+		&invoiceFieldProbe.Seller.Address:         {field: "seller.address"},
+		&invoiceFieldProbe.Seller.Phone:           {field: "seller.phone"},
+		&invoiceFieldProbe.Seller.Bank:            {field: "seller.bank"},
+		&invoiceFieldProbe.Seller.Account:         {field: "seller.account"},
+		&invoiceFieldProbe.Amount:                 {field: "amount"},
+		&invoiceFieldProbe.TaxAmount:              {field: "taxAmount"},
+		&invoiceFieldProbe.TotalAmount:            {field: "totalAmount"},
+		&invoiceFieldProbe.Remarks:                {field: "remarks"},
+		&invoiceFieldProbe.Items[0].Name:          {field: "items.name", item: true},
+		&invoiceFieldProbe.Items[0].Specification: {field: "items.specification", item: true},
+		&invoiceFieldProbe.Items[0].Unit:          {field: "items.unit", item: true},
+		&invoiceFieldProbe.Items[0].Quantity:      {field: "items.quantity", item: true},
+		&invoiceFieldProbe.Items[0].UnitPrice:     {field: "items.unitPrice", item: true},
+		&invoiceFieldProbe.Items[0].Amount:        {field: "items.amount", item: true},
+		&invoiceFieldProbe.Items[0].TaxRate:       {field: "items.taxRate", item: true},
+		&invoiceFieldProbe.Items[0].TaxAmount:     {field: "items.taxAmount", item: true},
+	}
 )
 
 // InvoiceLayout 指定发票信息页的字体资源及毫米尺寸，不代表税务机关的固定票样
@@ -76,6 +114,20 @@ type invoiceSyncStyle struct {
 	origMaxX      float64
 	origMinY      float64
 	origMaxY      float64
+}
+
+// invoiceProbeTarget 保存静态发票字段指针映射的字段名与是否明细标志
+type invoiceProbeTarget struct {
+	field string
+	item  bool
+}
+
+// invoiceFactBucketKey 用于发票事实去重哈希分桶的复合键
+type invoiceFactBucketKey struct {
+	name      string
+	namespace string
+	value     string
+	nodePath  string
 }
 
 // invoiceNumericText 判断字符串是否为不带单位的有限十进制数字
@@ -259,13 +311,31 @@ func invoiceLayoutFields(invoice Invoice) []invoiceLayoutField {
 			fields = append(fields, invoiceLayoutField{fmt.Sprintf("facts.%d", i), fact.Name, fact.Value, -1})
 		}
 	}
+	hasItemFields := false
+	for _, item := range invoice.Items {
+		if len(item.Fields) > 0 {
+			hasItemFields = true
+			break
+		}
+	}
+	var factBuckets map[invoiceFactBucketKey][]int
+	if hasItemFields && len(invoice.Facts) > 0 {
+		factBuckets = make(map[invoiceFactBucketKey][]int, len(invoice.Facts))
+		for idx, existing := range invoice.Facts {
+			key := invoiceFactBucketKey{name: existing.Name, namespace: existing.Namespace, value: existing.Value, nodePath: existing.Source.NodePath}
+			factBuckets[key] = append(factBuckets[key], idx)
+		}
+	}
 	for i, item := range invoice.Items {
 		for j, fact := range item.Fields {
 			duplicate := false
-			for _, existing := range invoice.Facts {
-				if reflect.DeepEqual(existing, fact) {
-					duplicate = true
-					break
+			if factBuckets != nil {
+				key := invoiceFactBucketKey{name: fact.Name, namespace: fact.Namespace, value: fact.Value, nodePath: fact.Source.NodePath}
+				for _, idx := range factBuckets[key] {
+					if invoiceFactEqual(invoice.Facts[idx], fact) {
+						duplicate = true
+						break
+					}
 				}
 			}
 			if !duplicate && invoiceLayoutFactVisible(invoice, fact) {
@@ -352,23 +422,15 @@ func invoiceFactBinding(value Invoice, fact InvoiceFact) (InvoiceBinding, bool) 
 		}
 		return InvoiceBinding{}, false
 	}
-	probe := Invoice{Items: []InvoiceItem{{}}}
 	if kind, _ := invoiceTaxonomy(fact.Namespace); kind != "" && kind == value.Kind {
-		if field := invoiceXMLField(&probe, kind, fact.Name); field != nil {
-			*field = "mapped"
-			for _, candidate := range invoiceLayoutFields(probe) {
-				if candidate.value == "mapped" && candidate.item < 0 {
-					return InvoiceBinding{Field: candidate.field, Item: -1}, true
-				}
+		if field := invoiceXMLField(&invoiceFieldProbe, kind, fact.Name); field != nil {
+			if target, ok := invoiceFieldPtrMap[field]; ok && !target.item {
+				return InvoiceBinding{Field: target.field, Item: -1}, true
 			}
 		}
-		probe = Invoice{Items: []InvoiceItem{{}}}
-		if field := invoiceItemField(&probe.Items[0], kind, fact.Name); field != nil {
-			*field = "mapped"
-			for _, candidate := range invoiceLayoutFields(probe) {
-				if candidate.value == "mapped" && candidate.item >= 0 {
-					return findItem(candidate.field)
-				}
+		if field := invoiceItemField(&invoiceFieldProbe.Items[0], kind, fact.Name); field != nil {
+			if target, ok := invoiceFieldPtrMap[field]; ok && target.item {
+				return findItem(target.field)
 			}
 		}
 	}
@@ -385,24 +447,18 @@ func invoiceFactBinding(value Invoice, fact InvoiceFact) (InvoiceBinding, bool) 
 			clean.WriteString(strings.TrimPrefix(name, "{}"))
 		}
 		if valid {
-			if clean.String() == "/EInvoice/Header/Version" {
+			pathStr := clean.String()
+			if pathStr == "/EInvoice/Header/Version" {
 				return InvoiceBinding{Field: "version", Item: -1}, true
 			}
-			if field, _ := invoicePlainField(&probe, nil, clean.String()); field != nil {
-				*field = "mapped"
-				for _, candidate := range invoiceLayoutFields(probe) {
-					if candidate.value == "mapped" && candidate.item < 0 {
-						return InvoiceBinding{Field: candidate.field, Item: -1}, true
-					}
+			if field, _ := invoicePlainField(&invoiceFieldProbe, nil, pathStr); field != nil {
+				if target, ok := invoiceFieldPtrMap[field]; ok && !target.item {
+					return InvoiceBinding{Field: target.field, Item: -1}, true
 				}
 			}
-			probe = Invoice{Items: []InvoiceItem{{}}}
-			if field, _ := invoicePlainField(&probe, &probe.Items[0], clean.String()); field != nil {
-				*field = "mapped"
-				for _, candidate := range invoiceLayoutFields(probe) {
-					if candidate.value == "mapped" && candidate.item >= 0 {
-						return findItem(candidate.field)
-					}
+			if field, _ := invoicePlainField(&invoiceFieldProbe, &invoiceFieldProbe.Items[0], pathStr); field != nil {
+				if target, ok := invoiceFieldPtrMap[field]; ok && target.item {
+					return findItem(target.field)
 				}
 			}
 		}
@@ -411,7 +467,7 @@ func invoiceFactBinding(value Invoice, fact InvoiceFact) (InvoiceBinding, bool) 
 }
 
 // invoiceEDRMFactBinding 按2019版完整路径识别摘要与原始字段的同一语义
-// 入参: value 发票，fact 原始字段
+// 入参: value 发票, fact 原始字段
 // 返回: 公共字段关联及是否明确映射
 func invoiceEDRMFactBinding(value Invoice, fact InvoiceFact) (InvoiceBinding, bool) {
 	if value.Standard != InvoiceStandardEDRM2019 && value.Standard != ofdNamespace2016 || fact.Namespace != value.Standard {
@@ -431,24 +487,21 @@ func invoiceEDRMFactBinding(value Invoice, fact InvoiceFact) (InvoiceBinding, bo
 		path.WriteByte('/')
 		path.WriteString(strings.TrimPrefix(name, "{}"))
 	}
-	probe := Invoice{Items: []InvoiceItem{{}}}
-	field, _ := invoiceEDRMField(&probe, &probe.Items[0], path.String())
+	field, _ := invoiceEDRMField(&invoiceFieldProbe, &invoiceFieldProbe.Items[0], path.String())
 	if field == nil {
 		return InvoiceBinding{}, false
 	}
-	*field = "mapped"
-	for _, candidate := range invoiceLayoutFields(probe) {
-		if candidate.value != "mapped" {
-			continue
-		}
-		if candidate.item < 0 {
-			return InvoiceBinding{Field: candidate.field, Item: -1}, true
-		}
-		for i, item := range value.Items {
-			for _, existing := range item.Fields {
-				if existing.Source.NodePath == fact.Source.NodePath {
-					return InvoiceBinding{Field: candidate.field, Item: i}, true
-				}
+	target, ok := invoiceFieldPtrMap[field]
+	if !ok {
+		return InvoiceBinding{}, false
+	}
+	if !target.item {
+		return InvoiceBinding{Field: target.field, Item: -1}, true
+	}
+	for i, item := range value.Items {
+		for _, existing := range item.Fields {
+			if existing.Source.NodePath == fact.Source.NodePath {
+				return InvoiceBinding{Field: target.field, Item: i}, true
 			}
 		}
 	}

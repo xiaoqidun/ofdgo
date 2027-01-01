@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1331,7 +1331,7 @@ func (e *Editor) pageActiveCompositeResources(page int, excludeIDs map[string]bo
 	}
 	active := make(map[string]bool)
 	visiting := make(map[string]bool)
-	if !isUnloadedSourcePage(e.pages[page]) {
+	if !isUnloadedSourcePagePtr(&e.pages[page]) {
 		for _, layer := range e.pages[page].Content.Layer {
 			for _, obj := range layer.Objects {
 				if obj.Type != "CompositeObject" || obj.CompositeObject == nil {
@@ -1442,7 +1442,7 @@ func (e *Editor) expandRichTextObjectIDs(page int, ids []string) []string {
 	var pageContent *PageContent
 	var positions map[string]editorObjectPosition
 	var normPositions map[string]editorObjectPosition
-	if page >= 0 && page < len(e.pages) && !isUnloadedSourcePage(e.pages[page]) {
+	if page >= 0 && page < len(e.pages) && !isUnloadedSourcePagePtr(&e.pages[page]) {
 		pageContent = &e.pages[page]
 		positions = e.objectPositions(pageContent)
 	}
@@ -1725,22 +1725,6 @@ func (v *editorValidation) appendOwnedObjects(ctx context.Context, page int, obj
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if e.maxID+uint64(len(objects))+1 > maxUnitID {
-		return fmt.Errorf("MaxUnitID %d exceeds uint32 range", e.maxID+uint64(len(objects)))
-	}
-	for i := range objects {
-		id := formatUnitID(e.maxID + uint64(i) + 1)
-		switch objects[i].Type {
-		case "TextObject":
-			objects[i].TextObject.ID = id
-		case "PathObject":
-			objects[i].PathObject.ID = id
-		case "ImageObject":
-			objects[i].ImageObject.ID = id
-		case "CompositeObject":
-			objects[i].CompositeObject.ID = id
-		}
-	}
 	prevRev := e.revision
 	canKeepPrecollect := e.precollectedFontValid && e.precollectedFontRevision == prevRev && !e.materializingPending && e.source == nil && len(e.origins) == 0
 	precollectOK := false
@@ -1760,13 +1744,33 @@ func (v *editorValidation) appendOwnedObjects(ctx context.Context, page int, obj
 	if target < len(layers) {
 		target = len(layers) - 1
 	}
-	e.maxID += uint64(len(objects))
-	if target == len(layers) || layers[target].DrawParam != "" {
-		layerID, err := e.nextID()
-		if err != nil {
-			e.maxID -= uint64(len(objects))
-			e.precollectedFontValid = false
-			return err
+	needLayer := target == len(layers) || layers[target].DrawParam != ""
+	need := uint64(len(objects))
+	if needLayer {
+		need++
+	}
+	baseID, err := e.allocIDRange(need)
+	if err != nil {
+		e.precollectedFontValid = false
+		return err
+	}
+	for i := range objects {
+		id := formatUnitID(baseID + uint64(i) + 1)
+		switch objects[i].Type {
+		case "TextObject":
+			objects[i].TextObject.ID = id
+		case "PathObject":
+			objects[i].PathObject.ID = id
+		case "ImageObject":
+			objects[i].ImageObject.ID = id
+		case "CompositeObject":
+			objects[i].CompositeObject.ID = id
+		}
+	}
+	if needLayer {
+		layerID := formatUnitID(baseID + uint64(len(objects)) + 1)
+		if e.tempIDPrefix != "" {
+			layerID = e.tempIDPrefix + layerID
 		}
 		layers = append(layers, Layer{ID: layerID, Type: "Body"})
 		target = len(layers) - 1

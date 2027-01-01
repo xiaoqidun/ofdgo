@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,11 +15,27 @@
 package ofdgo
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
 	"math"
+	"strconv"
+	"time"
 )
+
+// watermarkSkeletonCacheLimit 限制单次批量水印调用内按页框缓存的预编码骨架上限
+const watermarkSkeletonCacheLimit = 64
+
+// watermarkArenaChunk 限制单块连续图元切片的分配规模，兼顾局部性与大网格内存安全
+const watermarkArenaChunk = 1024
+
+// watermarkXMLSkeleton 缓存同尺寸无局部作用域页面的预编码水印注解固定片段
+type watermarkXMLSkeleton struct {
+	parts    [][]byte
+	objCount int
+	fixedLen int
+}
 
 // WatermarkOptions 配置水印旋转、居中和平铺，RelativeArea为页面归一化比例区域，nil使用整页
 // Angle为顺时针角度，Gap为平铺最小毫米间距，零值使用10毫米
@@ -94,7 +110,11 @@ func layoutWatermark(ctx context.Context, base GraphicObject, bounds, box Box, o
 	}
 	total := colCount * rowCount
 	annotation := Annotation{Type: "Watermark", Creator: options.Creator, Appearance: &Appearance{Boundary: editorBoxString(area)}}
-	annotation.Appearance.Objects = make([]GraphicObject, 0, min(total, 1024))
+	annotation.Appearance.Objects = make([]GraphicObject, 0, min(total, watermarkArenaChunk))
+	isText := base.Type == "TextObject"
+	var textArena []TextObject
+	var imageArena []ImageObject
+	arenaPos := 0
 	for row := 0; row < rowCount; row++ {
 		if err := ctx.Err(); err != nil {
 			return Annotation{}, err
@@ -109,19 +129,158 @@ func layoutWatermark(ctx context.Context, base GraphicObject, bounds, box Box, o
 			y := (float64(row)+0.5)*area.H/rows - bounds.Y - bounds.H/2
 			object := base
 			boundary := editorBoxString(Box{X: x, Y: y, W: extent.W, H: extent.H})
-			if object.Type == "TextObject" {
-				copied := *object.TextObject
-				copied.Boundary = boundary
-				object.TextObject = &copied
+			if isText {
+				if arenaPos == len(textArena) {
+					rem := total - len(annotation.Appearance.Objects)
+					textArena = make([]TextObject, min(rem, watermarkArenaChunk))
+					arenaPos = 0
+				}
+				textArena[arenaPos] = *object.TextObject
+				textArena[arenaPos].Boundary = boundary
+				object.TextObject = &textArena[arenaPos]
+				arenaPos++
 			} else {
-				copied := *object.ImageObject
-				copied.Boundary = boundary
-				object.ImageObject = &copied
+				if arenaPos == len(imageArena) {
+					rem := total - len(annotation.Appearance.Objects)
+					imageArena = make([]ImageObject, min(rem, watermarkArenaChunk))
+					arenaPos = 0
+				}
+				imageArena[arenaPos] = *object.ImageObject
+				imageArena[arenaPos].Boundary = boundary
+				object.ImageObject = &imageArena[arenaPos]
+				arenaPos++
 			}
 			annotation.Appearance.Objects = append(annotation.Appearance.Objects, object)
 		}
 	}
 	return annotation, nil
+}
+
+// prepareWatermarkAnnotationWithSkeleton 仅校验一次基准平铺图元并构建可复用的水印注解XML骨架
+// 入参: index 页面索引, annotation 水印注解, validation 复用的校验上下文, date 统一修改日期
+// 返回: string 注解标识, []byte 注解XML, *watermarkXMLSkeleton 可复用骨架, error 校验或编码错误
+func (e *Editor) prepareWatermarkAnnotationWithSkeleton(index int, annotation Annotation, validation *editorValidation, date string) (string, []byte, *watermarkXMLSkeleton, error) {
+	if index < 0 || index >= len(e.pages) {
+		return "", nil, nil, fmt.Errorf("page index %d out of range", index)
+	}
+	if annotation.Appearance == nil {
+		return "", nil, nil, fmt.Errorf("annotation has no appearance")
+	}
+	if _, err := creationBox(annotation.Appearance.Boundary); err != nil {
+		return "", nil, nil, err
+	}
+	if err := e.prepareSourceIDs(); err != nil {
+		return "", nil, nil, err
+	}
+	objects := annotation.Appearance.Objects
+	if uint64(len(objects)+1) > maxUnitID-e.maxID {
+		return "", nil, nil, fmt.Errorf("MaxUnitID exceeds uint32 range")
+	}
+	id, err := e.nextID()
+	if err != nil {
+		return "", nil, nil, err
+	}
+	var out bytes.Buffer
+	out.Grow(256 + len(objects)*192)
+	idSpans := make([][2]int, 0, len(objects)+1)
+	out.WriteString(`<ofd:Annot ID="`)
+	idStart := out.Len()
+	_ = xml.EscapeText(&out, []byte(id))
+	idSpans = append(idSpans, [2]int{idStart, out.Len()})
+	out.WriteString(`" Type="`)
+	_ = xml.EscapeText(&out, []byte(annotation.Type))
+	out.WriteString(`" Creator="`)
+	_ = xml.EscapeText(&out, []byte(annotation.Creator))
+	out.WriteString(`" LastModDate="`)
+	_ = xml.EscapeText(&out, []byte(date))
+	out.WriteString(`" xmlns:ofd="`)
+	out.WriteString(ofdNamespace2016)
+	out.WriteString(`"><ofd:Appearance Boundary="`)
+	_ = xml.EscapeText(&out, []byte(annotation.Appearance.Boundary))
+	out.WriteString(`">`)
+	var templatePrepared GraphicObject
+	canReuseTemplate := false
+	for i, object := range objects {
+		objID, err := e.nextID()
+		if err != nil {
+			return "", nil, nil, err
+		}
+		var prepared GraphicObject
+		if i == 0 {
+			prepared, err = validation.prepareObject(objID, object)
+			if err != nil {
+				return "", nil, nil, err
+			}
+			templatePrepared = prepared
+			canReuseTemplate = true
+		} else if canReuseTemplate {
+			prepared = templatePrepared
+			if prepared.Type == "TextObject" && prepared.TextObject != nil && object.TextObject != nil {
+				copied := *prepared.TextObject
+				copied.ID = objID
+				copied.Boundary = object.TextObject.Boundary
+				prepared.TextObject = &copied
+			} else if prepared.Type == "ImageObject" && prepared.ImageObject != nil && object.ImageObject != nil {
+				copied := *prepared.ImageObject
+				copied.ID = objID
+				copied.Boundary = object.ImageObject.Boundary
+				prepared.ImageObject = &copied
+			} else {
+				prepared, err = validation.prepareObject(objID, object)
+				if err != nil {
+					return "", nil, nil, err
+				}
+			}
+		}
+		encoded, err := editorObjectXML(prepared)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		trimmed := bytes.TrimPrefix(encoded, []byte(xml.Header))
+		prefixLen := len(`<ofd:`) + len(prepared.Type) + len(` ID="`)
+		objBase := out.Len()
+		out.Write(trimmed)
+		idSpans = append(idSpans, [2]int{objBase + prefixLen, objBase + prefixLen + len(objID)})
+	}
+	out.WriteString(`</ofd:Appearance></ofd:Annot>`)
+	raw := out.Bytes()
+	parts := make([][]byte, len(idSpans)+1)
+	cursor := 0
+	fixedLen := 0
+	for i, span := range idSpans {
+		parts[i] = raw[cursor:span[0]]
+		fixedLen += len(parts[i])
+		cursor = span[1]
+	}
+	parts[len(idSpans)] = raw[cursor:]
+	fixedLen += len(parts[len(idSpans)])
+	skel := &watermarkXMLSkeleton{
+		parts:    parts,
+		objCount: len(objects),
+		fixedLen: fixedLen,
+	}
+	return id, raw, skel, nil
+}
+
+// instantiateWatermarkSkeleton 通过替换递增对象标识零解析实例化缓存的水印注解XML骨架
+// 入参: skel 预编码水印XML骨架
+// 返回: string 注解标识, []byte 独立注解XML, error 标识溢出错误
+func (e *Editor) instantiateWatermarkSkeleton(skel *watermarkXMLSkeleton) (string, []byte, error) {
+	if uint64(skel.objCount+1) > maxUnitID-e.maxID {
+		return "", nil, fmt.Errorf("MaxUnitID exceeds uint32 range")
+	}
+	buf := make([]byte, 0, skel.fixedLen+(skel.objCount+1)*10)
+	e.maxID++
+	annotNum := e.maxID
+	buf = append(buf, skel.parts[0]...)
+	buf = strconv.AppendUint(buf, annotNum, 10)
+	for i := range skel.objCount {
+		e.maxID++
+		buf = append(buf, skel.parts[i+1]...)
+		buf = strconv.AppendUint(buf, e.maxID, 10)
+	}
+	buf = append(buf, skel.parts[skel.objCount+1]...)
+	return formatUnitID(annotNum), buf, nil
 }
 
 // AddWatermarks 向指定页面添加文字或图片水印，复用编辑器字体来源及后端，一次操作计入一条撤销记录
@@ -256,7 +415,7 @@ func (e *Editor) AddWatermarks(ctx context.Context, indexes []int, object Graphi
 		if edit.source != nil && len(indexes) >= 32 {
 			selected := make([]Page, 0, len(indexes))
 			for _, index := range indexes {
-				if isUnloadedSourcePage(edit.pages[index]) {
+				if isUnloadedSourcePagePtr(&edit.pages[index]) {
 					if src := edit.source.page(edit.pages[index].ID); src != nil {
 						selected = append(selected, src.ref)
 					}
@@ -268,15 +427,16 @@ func (e *Editor) AddWatermarks(ctx context.Context, indexes []int, object Graphi
 				}
 			}
 		}
+		dateStr := time.Now().Format("2006-01-02")
+		skeletons := make(map[Box]*watermarkXMLSkeleton, 4)
+		var sharedPageObject GraphicObject
+		hasSharedPageObject := false
+		sharedValidation := &editorValidation{Editor: edit}
 		for _, index := range indexes {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			dstScope, area, err := edit.watermarkPageMeta(ctx, index)
-			if err != nil {
-				return err
-			}
-			pageObject, _, err := edit.remapCopiedObject(cloneEditorData(baseObject), srcOrigin, srcScope, dstScope, index)
 			if err != nil {
 				return err
 			}
@@ -291,6 +451,42 @@ func (e *Editor) AddWatermarks(ctx context.Context, indexes []int, object Graphi
 				boxStr = "0 0 210 297"
 			}
 			pageBox, err := ParseBox(boxStr)
+			if err != nil {
+				return err
+			}
+			if len(dstScope) == 0 {
+				if skel := skeletons[pageBox]; skel != nil {
+					id, data, err := edit.instantiateWatermarkSkeleton(skel)
+					if err != nil {
+						return err
+					}
+					ids = append(ids, id)
+					items = append(items, data)
+					continue
+				}
+				if !hasSharedPageObject {
+					sharedPageObject, _, err = edit.remapCopiedObject(cloneEditorData(baseObject), srcOrigin, srcScope, nil, index)
+					if err != nil {
+						return err
+					}
+					hasSharedPageObject = true
+				}
+				annotation, err := layoutWatermark(ctx, sharedPageObject, bounds, box, options, pageBox)
+				if err != nil {
+					return err
+				}
+				id, data, skel, err := edit.prepareWatermarkAnnotationWithSkeleton(index, annotation, sharedValidation, dateStr)
+				if err != nil {
+					return err
+				}
+				if len(skeletons) < watermarkSkeletonCacheLimit {
+					skeletons[pageBox] = skel
+				}
+				ids = append(ids, id)
+				items = append(items, data)
+				continue
+			}
+			pageObject, _, err := edit.remapCopiedObject(cloneEditorData(baseObject), srcOrigin, srcScope, dstScope, index)
 			if err != nil {
 				return err
 			}
@@ -328,7 +524,18 @@ func (e *Editor) watermarkMeasureReader(ctx context.Context, baseObject GraphicO
 		if r.files == nil {
 			r.files = make(map[string][]byte, len(e.resources))
 		}
+		needComposites := false
+		if baseObject.Type == "TextObject" && baseObject.TextObject != nil {
+			t := baseObject.TextObject
+			needComposites = t.DrawParam != "" || (t.FillColor != nil && t.FillColor.Pattern != nil) || (t.StrokeColor != nil && t.StrokeColor.Pattern != nil)
+		} else if baseObject.Type == "ImageObject" && baseObject.ImageObject != nil {
+			im := baseObject.ImageObject
+			needComposites = im.DrawParam != "" || (im.Border != nil && im.Border.BorderColor != nil && im.Border.BorderColor.Pattern != nil)
+		}
 		for _, res := range e.resources {
+			if res.composite != "" && !needComposites {
+				continue
+			}
 			name := cleanPackagePath(res.name)
 			if name == "." {
 				name = ""
@@ -504,7 +711,7 @@ func (e *Editor) watermarkPageMeta(ctx context.Context, index int) ([]*parsedRes
 		return e.pageLocalScope(index), area, nil
 	}
 	reader := e.source.reader
-	if !isUnloadedSourcePage(e.pages[index]) {
+	if !isUnloadedSourcePagePtr(&e.pages[index]) {
 		scope := e.pageLocalScope(index)
 		area, err := reader.resolvePageAreaContext(ctx, e.pages[index].Area, e.pages[index].Template)
 		if err != nil {

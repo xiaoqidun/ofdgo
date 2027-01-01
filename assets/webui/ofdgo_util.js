@@ -1,4 +1,14 @@
 const VIRTUAL_MAX_SCROLL_HEIGHT = 4000000;
+const DIALOG_SCROLL_CONTAINER_SELECTOR = "textarea, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .form-status, .gradient-stop-head, #gradientStops, [data-scroll-container]";
+
+function isDialogScrollContainer(node, panel) {
+	if (node === panel) return true;
+	const tag = node.tagName;
+	if (tag === "TEXTAREA") return true;
+	if (node.matches?.(DIALOG_SCROLL_CONTAINER_SELECTOR)) return true;
+	const ov = node.style?.overflow || node.style?.overflowY || node.style?.overflowX || "";
+	return ov === "auto" || ov === "scroll";
+}
 
 export class VirtualList {
 	constructor(container, render) {
@@ -12,6 +22,7 @@ export class VirtualList {
 		this.viewportWidth = 0;
 		this.viewportHeight = 0;
 		this.pendingHeights = new Map();
+		this._orderedIndices = [];
 		this.viewportChanged = false;
 		this.scrollFrame = 0;
 		this.frame = 0;
@@ -225,21 +236,44 @@ export class VirtualList {
 		const vOff = this.virtualOffset(scrollTop, top);
 		this.lastVOff = vOff;
 		const first = this.index(Math.max(0, top - height)), last = Math.min(view.items.length, this.index(top + height * 2) + 1);
-		const indices = new Set();
-		for (let index = first; index < last; index++) indices.add(index);
 		const active = document.activeElement;
-		for (const [index, row] of this.rows) if (row.contains(active)) indices.add(index);
-		if (extra !== undefined) indices.add(extra);
-		for (const [index, row] of this.rows) if (!indices.has(index)) {
-			this.observer.unobserve(row);
-			row.remove();
-			this.rows.delete(index);
-			this.pendingHeights.delete(index);
+		let activeIndex = -1;
+		if (active && this.content.contains(active)) {
+			const activeRow = active.closest?.("[data-list-index]");
+			if (activeRow) {
+				const candidate = Number(activeRow.dataset.listIndex);
+				if (this.rows.get(candidate) === activeRow) activeIndex = candidate;
+			}
 		}
+		const extraIndex = typeof extra === "number" && extra >= 0 && extra < view.items.length ? extra : -1;
+		for (const [index, row] of this.rows) {
+			if ((index < first || index >= last) && index !== activeIndex && index !== extraIndex) {
+				this.observer.unobserve(row);
+				row.remove();
+				this.rows.delete(index);
+				this.pendingHeights.delete(index);
+			}
+		}
+		const ordered = this._orderedIndices;
+		ordered.length = 0;
+		const addBeforeA = activeIndex >= 0 && activeIndex < first ? activeIndex : -1;
+		const addBeforeB = extraIndex >= 0 && extraIndex < first && extraIndex !== addBeforeA ? extraIndex : -1;
+		if (addBeforeA >= 0 && addBeforeB >= 0) {
+			if (addBeforeA < addBeforeB) ordered.push(addBeforeA, addBeforeB);
+			else ordered.push(addBeforeB, addBeforeA);
+		} else if (addBeforeA >= 0) ordered.push(addBeforeA);
+		else if (addBeforeB >= 0) ordered.push(addBeforeB);
+		for (let index = first; index < last; index++) ordered.push(index);
+		const addAfterA = activeIndex >= last ? activeIndex : -1;
+		const addAfterB = extraIndex >= last && extraIndex !== addAfterA ? extraIndex : -1;
+		if (addAfterA >= 0 && addAfterB >= 0) {
+			if (addAfterA < addAfterB) ordered.push(addAfterA, addAfterB);
+			else ordered.push(addAfterB, addAfterA);
+		} else if (addAfterA >= 0) ordered.push(addAfterA);
+		else if (addAfterB >= 0) ordered.push(addAfterB);
 		let position = 0;
-		const sorted = [...indices].sort((a, b) => a - b);
-		for (let s = 0; s < sorted.length; s++) {
-			const index = sorted[s];
+		for (let s = 0; s < ordered.length; s++) {
+			const index = ordered[s];
 			let row = this.rows.get(index);
 			const y = this.offsets[index] - vOff;
 			const transform = `translate3d(0, ${y}px, 0)`;
@@ -612,18 +646,58 @@ export class DocumentDialogs {
 	}
 
 	snapshot(panel) {
-		const nodes = [panel, ...panel.querySelectorAll("*")].map(node => ({ node,
-			children: [...node.childNodes], attributes: [...node.attributes].filter(attribute => node !== panel || attribute.name !== "open").map(attribute => [attribute.name, attribute.value]),
-			value: "value" in node && node.type !== "file" ? node.value : undefined,
-			checked: node.checked, indeterminate: node.indeterminate, selected: node.selected,
-			files: node.type === "file" ? [...node.files] : undefined, scrollTop: node.scrollTop, scrollLeft: node.scrollLeft,
-			selectionStart: node.selectionStart, selectionEnd: node.selectionEnd, selectionDirection: node.selectionDirection,
-			text: [...node.childNodes].filter(child => child.nodeType === 3).map(child => [child, child.data]) }));
+		const isOpen = Boolean(panel.open);
+		const allNodes = [panel, ...panel.querySelectorAll("*")];
+		const scrollNodes = [];
+		const nodes = new Array(allNodes.length);
+		for (let i = 0; i < allNodes.length; i++) {
+			const node = allNodes[i];
+			const tag = node.tagName;
+			const isFormControl = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "OPTION";
+			const childNodes = node.childNodes;
+			const children = [...childNodes];
+			const text = [];
+			for (let j = 0; j < childNodes.length; j++) {
+				if (childNodes[j].nodeType === 3) text.push([childNodes[j], childNodes[j].data]);
+			}
+			const attributes = [];
+			for (let j = 0; j < node.attributes.length; j++) {
+				const attr = node.attributes[j];
+				if (node !== panel || attr.name !== "open") attributes.push([attr.name, attr.value]);
+			}
+			const item = {
+				node,
+				children,
+				attributes,
+				value: isFormControl && "value" in node && node.type !== "file" ? node.value : undefined,
+				checked: isFormControl ? node.checked : undefined,
+				indeterminate: isFormControl ? node.indeterminate : undefined,
+				selected: isFormControl ? node.selected : undefined,
+				files: tag === "INPUT" && node.type === "file" ? [...node.files] : undefined,
+				scrollTop: undefined,
+				scrollLeft: undefined,
+				selectionStart: tag === "INPUT" || tag === "TEXTAREA" ? node.selectionStart : null,
+				selectionEnd: tag === "INPUT" || tag === "TEXTAREA" ? node.selectionEnd : null,
+				selectionDirection: tag === "INPUT" || tag === "TEXTAREA" ? node.selectionDirection : null,
+				text,
+			};
+			if (isDialogScrollContainer(node, panel)) {
+				if (isOpen) {
+					item.scrollTop = node.scrollTop;
+					item.scrollLeft = node.scrollLeft;
+				} else {
+					item.scrollTop = 0;
+					item.scrollLeft = 0;
+				}
+				scrollNodes.push(item);
+			}
+			nodes[i] = item;
+		}
 		const focus = panel.contains(this.document.activeElement) ? this.document.activeElement : null;
 		const range = this.document.getSelection();
 		const selection = !focus?.matches("input, textarea") && range?.anchorNode && panel.contains(range.anchorNode) && panel.contains(range.focusNode)
 			? { anchor: range.anchorNode, start: range.anchorOffset, focus: range.focusNode, end: range.focusOffset } : null;
-		return { nodes, focus, selection, returnValue: panel.returnValue };
+		return { nodes, scrollNodes, focus, selection, returnValue: panel.returnValue };
 	}
 
 	applySnapshot(snapshot, panel) {
@@ -643,8 +717,10 @@ export class DocumentDialogs {
 				setInputFiles(node, item.files);
 			}
 			if (item.selectionStart != null && typeof node.setSelectionRange === "function") node.setSelectionRange(item.selectionStart, item.selectionEnd, item.selectionDirection);
-			node.scrollTop = item.scrollTop;
-			node.scrollLeft = item.scrollLeft;
+		}
+		for (const item of snapshot.scrollNodes || snapshot.nodes) {
+			if (item.scrollTop !== undefined) item.node.scrollTop = item.scrollTop;
+			if (item.scrollLeft !== undefined) item.node.scrollLeft = item.scrollLeft;
 		}
 		panel.returnValue = snapshot.returnValue;
 	}
@@ -722,13 +798,19 @@ export class DocumentDialogs {
 		if (restore || !panel.contains(this.document.activeElement)) target.focus({ preventScroll: true });
 		const selection = restore && this.current().entries.get(panel)?.snapshot?.selection;
 		if (selection?.anchor?.isConnected && selection.focus?.isConnected) this.document.getSelection().setBaseAndExtent(selection.anchor, selection.start, selection.focus, selection.end);
-		if (restore) for (const item of this.current().entries.get(panel)?.snapshot?.nodes || []) { item.node.scrollTop = item.scrollTop; item.node.scrollLeft = item.scrollLeft; }
+		if (restore) {
+			const snap = this.current().entries.get(panel)?.snapshot;
+			for (const item of snap?.scrollNodes || snap?.nodes || []) {
+				if (item.scrollTop !== undefined) item.node.scrollTop = item.scrollTop;
+				if (item.scrollLeft !== undefined) item.node.scrollLeft = item.scrollLeft;
+			}
+		}
 	}
 }
 
 export class SelectPicker {
 	constructor(onOpen, beforeOpen = null) {
-		Object.assign(this, { onOpen, beforeOpen, select: null, options: [], active: -1, activeOption: null, selected: -1, activeValue: "", query: "", queryTime: 0, touchClick: false, openSeq: 0, opening: null, resizeObserver: null, ancestorObserver: null });
+		Object.assign(this, { onOpen, beforeOpen, select: null, options: [], active: -1, activeOption: null, selected: -1, activeValue: "", query: "", queryTime: 0, touchClick: false, openSeq: 0, opening: null, resizeObserver: null, ancestorObserver: null, measuredSize: null });
 		this.handleScroll = event => {
 			if (this.select && !this.list.contains(event.target)) this.sync();
 		};
@@ -876,7 +958,8 @@ export class SelectPicker {
 		}));
 		if (!this.options.length) { this.close(); return; }
 		this.activeOption = null;
-		this.list.replaceChildren();
+		this.measuredSize = null;
+		const frag = document.createDocumentFragment();
 		let group = null;
 		for (const [index, item] of this.options.entries()) {
 			const { option, disabled } = item;
@@ -885,7 +968,7 @@ export class SelectPicker {
 				const heading = document.createElement("div");
 				heading.className = "dropdown-group";
 				heading.textContent = group.label;
-				this.list.append(heading);
+				frag.append(heading);
 			}
 			const row = document.createElement("div");
 			row.className = "dropdown-option";
@@ -897,8 +980,9 @@ export class SelectPicker {
 			row.append(label);
 			row.title = option.title;
 			item.row = row;
-			this.list.append(row);
+			frag.append(row);
 		}
+		this.list.replaceChildren(frag);
 		const targetOption = changed
 			? (hiddenPlaceholder
 				? (activeValue ? this.options.find(({ option, disabled }) => !disabled && option.value === activeValue)?.option || null : null)
@@ -919,7 +1003,9 @@ export class SelectPicker {
 	}
 
 	position() {
-		if (this.select && !positionDropdown(this.list, this.anchorFor(this.select), true)) this.close();
+		if (!this.select) return;
+		this.measuredSize ||= {};
+		if (!positionDropdown(this.list, this.anchorFor(this.select), true, this.measuredSize)) this.close();
 	}
 
 	activate(index) {
@@ -969,6 +1055,7 @@ export class SelectPicker {
 		this.active = this.selected = -1;
 		this.activeValue = "";
 		this.activeOption = null;
+		this.measuredSize = null;
 		this.query = "";
 		this.queryTime = 0;
 	}
@@ -1032,7 +1119,7 @@ export function setInputFiles(input, files) {
 	}});
 }
 
-export function positionDropdown(list, anchor, fit = false) {
+export function positionDropdown(list, anchor, fit = false, measureCache = null) {
 	const rect = anchor.getBoundingClientRect(), viewport = window.visualViewport;
 	const left = viewport?.offsetLeft || 0, top = viewport?.offsetTop || 0;
 	const width = viewport?.width || window.innerWidth, height = viewport?.height || window.innerHeight;
@@ -1041,13 +1128,38 @@ export function positionDropdown(list, anchor, fit = false) {
 	const limit = Math.min(280, Math.max(below, above));
 	if (limit < 20) return false;
 	const minimum = Math.min(rect.width, width - 16);
-	Object.assign(list.style, { width: fit ? "max-content" : `${minimum}px`, minWidth: `${minimum}px`, maxWidth: `${width - 16}px`, maxHeight: `${limit}px` });
-	const size = list.getBoundingClientRect();
+	const maxWidth = width - 16;
+	const nextWidth = fit ? "max-content" : `${minimum}px`;
+	const nextMinWidth = `${minimum}px`;
+	const nextMaxWidth = `${maxWidth}px`;
+	const nextMaxHeight = `${limit}px`;
+	if (list.style.width !== nextWidth) list.style.width = nextWidth;
+	if (list.style.minWidth !== nextMinWidth) list.style.minWidth = nextMinWidth;
+	if (list.style.maxWidth !== nextMaxWidth) list.style.maxWidth = nextMaxWidth;
+	if (list.style.maxHeight !== nextMaxHeight) list.style.maxHeight = nextMaxHeight;
+	const cacheHit = measureCache
+		&& measureCache.fit === fit
+		&& measureCache.minWidth === minimum
+		&& measureCache.maxWidth === maxWidth
+		&& measureCache.maxHeight === limit
+		&& measureCache.width > 0
+		&& measureCache.height > 0;
+	const size = cacheHit ? measureCache : list.getBoundingClientRect();
+	if (!cacheHit && measureCache && size.width > 0 && size.height > 0) {
+		measureCache.fit = fit;
+		measureCache.minWidth = minimum;
+		measureCache.maxWidth = maxWidth;
+		measureCache.maxHeight = limit;
+		measureCache.width = size.width;
+		measureCache.height = size.height;
+	}
 	const preferredLeft = fit && anchor.closest(".toolbar, .editor-toolbar") && size.width > rect.width
 		? rect.left + (rect.width - size.width) / 2
 		: rect.left;
-	Object.assign(list.style, { left: `${Math.max(left + 8, Math.min(preferredLeft, left + width - size.width - 8))}px`,
-		top: `${below >= size.height || below >= above ? rect.bottom + 4 : rect.top - size.height - 4}px` });
+	const nextLeft = `${Math.max(left + 8, Math.min(preferredLeft, left + width - size.width - 8))}px`;
+	const nextTop = `${below >= size.height || below >= above ? rect.bottom + 4 : rect.top - size.height - 4}px`;
+	if (list.style.left !== nextLeft) list.style.left = nextLeft;
+	if (list.style.top !== nextTop) list.style.top = nextTop;
 	return true;
 }
 

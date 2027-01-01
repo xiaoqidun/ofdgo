@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,7 +15,6 @@
 package ofdgo
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -30,18 +29,36 @@ import (
 	"unicode/utf8"
 
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
-	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
 	"github.com/xiaoqidun/xpsgo"
 )
 
-// xpsPageRenderer 实现PageVisitor并向xpsgo.DirectPageBuilder流式输出矢量图元、文字与隔离透明组
+// xpsElementSink 抽象DirectPageBuilder与内存Canvas录制器共用的四项流式元素输出接口
+type xpsElementSink interface {
+	PushCanvas(opts *xpsgo.DirectCanvasOptions) error
+	PopCanvas() error
+	WritePathDirect(data *xpsgo.Geometry, opts *xpsgo.DirectPathOptions) error
+	WriteGlyphsDirect(fontURI string, font *xpsgo.FontResource, emSize float64, origin xpsgo.Point, clusters []xpsgo.GlyphBuildCluster, opts *xpsgo.DirectGlyphsOptions) error
+}
+
+// xpsCanvasSink 将流式元素调用录制为标准*xpsgo.Canvas对象树，供原生VisualBrush底纹与远程ResourceDictionary模板复用
+type xpsCanvasSink struct {
+	ctx       context.Context
+	root      *xpsgo.Canvas
+	stack     []*xpsgo.Canvas
+	elemCount int
+	maxElems  int
+	hasVisual bool
+	limitHit  bool
+}
+
+// xpsPageRenderer 实现PageVisitor并向xpsElementSink流式输出矢量图元、文字与隔离透明组
 type xpsPageRenderer struct {
 	ctx               context.Context
 	session           *xpsStreamSession
 	renderer          *Renderer
 	geometry          GeometryBackend
-	builder           *xpsgo.DirectPageBuilder
+	builder           xpsElementSink
 	scratch           *xpsPageScratch
 	widthMM           float64
 	heightMM          float64
@@ -52,6 +69,8 @@ type xpsPageRenderer struct {
 	glyphBounds       map[xpsGlyphBoundsKey]Box
 	pendingGlyphs     *xpsPendingGlyphRun
 	text              PageText
+	collectLinks      bool
+	actionSources     []actionSource
 }
 
 // xpsPendingGlyphRun 暂存同容器同样式相邻文本行以便按ECMA-388 Indices标准合批为单个Glyphs元素
@@ -82,6 +101,118 @@ type xpsPositionedCluster struct {
 	text  string
 	start int
 	end   int
+}
+
+// newXPSCanvasSink 创建带元素数量上限的XPS画布录制器
+// 入参: ctx 取消上下文, clip 可选根画布裁剪几何, maxElems 最大录制元素数
+// 返回: *xpsCanvasSink 录制器实例
+func newXPSCanvasSink(ctx context.Context, clip *xpsgo.Geometry, maxElems int) *xpsCanvasSink {
+	root := &xpsgo.Canvas{ElementProperties: xpsgo.ElementProperties{Opacity: 1, Clip: cloneXPSGeometry(clip)}}
+	return &xpsCanvasSink{ctx: ctx, root: root, stack: []*xpsgo.Canvas{root}, maxElems: maxElems}
+}
+
+// cloneXPSMatrix 复制可选XPS仿射矩阵指针
+// 入参: m 源矩阵指针
+// 返回: *xpsgo.Matrix 独立矩阵副本
+func cloneXPSMatrix(m *xpsgo.Matrix) *xpsgo.Matrix {
+	if m == nil {
+		return nil
+	}
+	v := *m
+	return &v
+}
+
+// cloneXPSGeometry 深拷贝XPS几何视图，避免后续复用的GeometryBuilder覆写其切片
+// 入参: g 源几何视图
+// 返回: *xpsgo.Geometry 独立几何副本
+func cloneXPSGeometry(g *xpsgo.Geometry) *xpsgo.Geometry {
+	if g == nil {
+		return nil
+	}
+	out := &xpsgo.Geometry{
+		ResourceKey:       g.ResourceKey,
+		FillRule:          g.FillRule,
+		Transform:         cloneXPSMatrix(g.Transform),
+		TransformResource: g.TransformResource,
+	}
+	if len(g.Figures) > 0 {
+		out.Figures = make([]xpsgo.GeometryFigure, len(g.Figures))
+		for i, fig := range g.Figures {
+			fig.Segments = slices.Clone(fig.Segments)
+			out.Figures[i] = fig
+		}
+	}
+	return out
+}
+
+// directBrushToModel 将值类型DirectBrush转换为独立*xpsgo.Brush模型
+// 入参: b 流式画刷值
+// 返回: *xpsgo.Brush 画刷模型指针
+func directBrushToModel(b xpsgo.DirectBrush) *xpsgo.Brush {
+	switch b.Kind {
+	case xpsgo.DirectBrushNone:
+		return nil
+	case xpsgo.DirectBrushSolid8:
+		brush := xpsgo.SolidBrush(b.Solid)
+		if b.Opacity != 0 {
+			brush.Opacity = b.Opacity
+		}
+		brush.Transform = cloneXPSMatrix(b.Transform)
+		return brush
+	case xpsgo.DirectBrushColor:
+		c := b.Color
+		c.Components = slices.Clone(c.Components)
+		return &xpsgo.Brush{Kind: xpsgo.BrushSolidColor, Opacity: b.Opacity, Transform: cloneXPSMatrix(b.Transform), Color: c}
+	case xpsgo.DirectBrushImage:
+		return &xpsgo.Brush{
+			Kind:            xpsgo.BrushImage,
+			Opacity:         b.Opacity,
+			Transform:       cloneXPSMatrix(b.Transform),
+			ImageSource:     b.ImageSource,
+			ImageProfileURI: b.ImageProfileURI,
+			Viewbox:         b.Viewbox,
+			Viewport:        b.Viewport,
+			TileMode:        b.TileMode,
+		}
+	case xpsgo.DirectBrushLinearGradient:
+		stops := make([]xpsgo.GradientStop, len(b.Stops))
+		for i, st := range b.Stops {
+			st.Color.Components = slices.Clone(st.Color.Components)
+			stops[i] = st
+		}
+		return &xpsgo.Brush{
+			Kind:                   xpsgo.BrushLinearGradient,
+			Opacity:                b.Opacity,
+			Transform:              cloneXPSMatrix(b.Transform),
+			StartPoint:             b.StartPoint,
+			EndPoint:               b.EndPoint,
+			SpreadMethod:           b.SpreadMethod,
+			ColorInterpolationMode: b.ColorSpace,
+			Stops:                  stops,
+		}
+	case xpsgo.DirectBrushRadialGradient:
+		stops := make([]xpsgo.GradientStop, len(b.Stops))
+		for i, st := range b.Stops {
+			st.Color.Components = slices.Clone(st.Color.Components)
+			stops[i] = st
+		}
+		return &xpsgo.Brush{
+			Kind:                   xpsgo.BrushRadialGradient,
+			Opacity:                b.Opacity,
+			Transform:              cloneXPSMatrix(b.Transform),
+			Center:                 b.Center,
+			GradientOrigin:         b.GradientOrigin,
+			RadiusX:                b.RadiusX,
+			RadiusY:                b.RadiusY,
+			SpreadMethod:           b.SpreadMethod,
+			ColorInterpolationMode: b.ColorSpace,
+			Stops:                  stops,
+		}
+	case xpsgo.DirectBrushModel:
+		return b.Model
+	default:
+		return nil
+	}
 }
 
 // xpsRunHasText 判断单段字形簇是否包含清洗后非空的可搜索原文
@@ -497,106 +628,6 @@ func xpsResolveGlyphID(metrics FontMetrics, numGlyphs int, glyph textGlyph) (uin
 	return 0, false
 }
 
-// xpsSFNTChecksum 计算OpenType表或整文件按大端32位字累加的校验和，末尾不足四字节补零
-// 入参: data 表数据或字体字节
-// 返回: uint32 32位校验和
-func xpsSFNTChecksum(data []byte) uint32 {
-	var sum uint32
-	i := 0
-	for ; i+4 <= len(data); i += 4 {
-		sum += binary.BigEndian.Uint32(data[i : i+4])
-	}
-	if i < len(data) {
-		var tail [4]byte
-		copy(tail[:], data[i:])
-		sum += binary.BigEndian.Uint32(tail[:])
-	}
-	return sum
-}
-
-// xpsClearFontRestrictions 复制SFNT或TTC字体字节并清除各字面OS/2表的fsType嵌入限制标志，同步重算表校验和与head校验调整值
-// 入参: data 原始只读字体字节
-// 返回: []byte 清除限制标志后的字体副本, bool 是否实际修改了任意fsType
-func xpsClearFontRestrictions(data []byte) ([]byte, bool) {
-	if len(data) < 12 {
-		return nil, false
-	}
-	var faceOffsets []uint64
-	isTTC := string(data[:4]) == "ttcf"
-	if isTTC {
-		numFonts := uint64(binary.BigEndian.Uint32(data[8:12]))
-		if numFonts == 0 || 12+numFonts*4 > uint64(len(data)) {
-			return nil, false
-		}
-		faceOffsets = make([]uint64, numFonts)
-		for i := range numFonts {
-			faceOffsets[i] = uint64(binary.BigEndian.Uint32(data[12+i*4 : 16+i*4]))
-		}
-	} else {
-		faceOffsets = []uint64{0}
-	}
-	cloned := bytes.Clone(data)
-	type headEntry struct {
-		recOff uint64
-		tblOff uint64
-		tblLen uint64
-	}
-	var heads []headEntry
-	uniqueHeads := make(map[uint64]struct{}, len(faceOffsets))
-	modified := false
-	for _, faceOff := range faceOffsets {
-		if faceOff+12 > uint64(len(cloned)) {
-			return nil, false
-		}
-		numTables := uint64(binary.BigEndian.Uint16(cloned[faceOff+4 : faceOff+6]))
-		if faceOff+12+numTables*16 > uint64(len(cloned)) {
-			return nil, false
-		}
-		for t := range numTables {
-			recOff := faceOff + 12 + t*16
-			tag := string(cloned[recOff : recOff+4])
-			tblOff := uint64(binary.BigEndian.Uint32(cloned[recOff+8 : recOff+12]))
-			tblLen := uint64(binary.BigEndian.Uint32(cloned[recOff+12 : recOff+16]))
-			if tblOff > uint64(len(cloned)) || tblLen > uint64(len(cloned))-tblOff {
-				continue
-			}
-			switch tag {
-			case "OS/2":
-				if tblLen >= 10 {
-					if binary.BigEndian.Uint16(cloned[tblOff+8:tblOff+10]) != 0 {
-						cloned[tblOff+8] = 0
-						cloned[tblOff+9] = 0
-						modified = true
-					}
-					sum := xpsSFNTChecksum(cloned[tblOff : tblOff+tblLen])
-					if binary.BigEndian.Uint32(cloned[recOff+4:recOff+8]) != sum {
-						binary.BigEndian.PutUint32(cloned[recOff+4:recOff+8], sum)
-					}
-				}
-			case "head":
-				if tblLen >= 12 {
-					heads = append(heads, headEntry{recOff: recOff, tblOff: tblOff, tblLen: tblLen})
-					uniqueHeads[tblOff] = struct{}{}
-				}
-			}
-		}
-	}
-	if !modified {
-		return nil, false
-	}
-	if !isTTC && len(uniqueHeads) == 1 && len(heads) > 0 {
-		h := heads[0]
-		clear(cloned[h.tblOff+8 : h.tblOff+12])
-		headSum := xpsSFNTChecksum(cloned[h.tblOff : h.tblOff+h.tblLen])
-		for _, item := range heads {
-			binary.BigEndian.PutUint32(cloned[item.recOff+4:item.recOff+8], headSum)
-		}
-		total := xpsSFNTChecksum(cloned)
-		binary.BigEndian.PutUint32(cloned[h.tblOff+8:h.tblOff+12], 0xB1B0AFBA-total)
-	}
-	return cloned, true
-}
-
 // xpsCapFromString 将OFD线帽字符串映射为XPS LineCap
 // 入参: cap 线帽名
 // 返回: xpsgo.LineCap XPS线帽
@@ -629,6 +660,181 @@ func xpsJoinFromOptions(join string, limit float64) (xpsgo.LineJoin, float64) {
 		}
 		return xpsgo.LineJoinMiter, limit
 	}
+}
+
+// xpsNativePatternTileMode 判断无重叠OFD底纹的反射策略能否无损映射为XPS原生VisualBrush的TileMode
+// 入参: reflect 反射方式, w 单元格宽, h 单元格高, xstep 横向步进, ystep 纵向步进
+// 返回: xpsgo.TileMode 原生平铺模式, bool 是否支持无损原生映射
+func xpsNativePatternTileMode(reflect string, w, h, xstep, ystep float64) (xpsgo.TileMode, bool) {
+	switch reflect {
+	case "", "Normal":
+		return xpsgo.TileRepeat, true
+	case "Column":
+		return xpsgo.TileFlipX, math.Abs(xstep-w) <= 1e-5
+	case "Row":
+		return xpsgo.TileFlipY, math.Abs(ystep-h) <= 1e-5
+	case "RowAndColumn":
+		return xpsgo.TileFlipXY, math.Abs(xstep-w) <= 1e-5 && math.Abs(ystep-h) <= 1e-5
+	default:
+		return xpsgo.TileNone, false
+	}
+}
+
+// xpsReadSFNTUnitsPerEm 轻量读取单面SFNT的head表unitsPerEm字段，零整字体解析与克隆
+// 入参: data SFNT字节
+// 返回: uint16 unitsPerEm值，不可读时返回0
+func xpsReadSFNTUnitsPerEm(data []byte) uint16 {
+	if len(data) < 12 {
+		return 0
+	}
+	numTables := int(binary.BigEndian.Uint16(data[4:6]))
+	if 12+numTables*16 > len(data) {
+		return 0
+	}
+	for i := range numTables {
+		off := 12 + i*16
+		if data[off] == 'h' && data[off+1] == 'e' && data[off+2] == 'a' && data[off+3] == 'd' {
+			tblOff := int(binary.BigEndian.Uint32(data[off+8 : off+12]))
+			tblLen := int(binary.BigEndian.Uint32(data[off+12 : off+16]))
+			if tblOff >= 0 && tblLen >= 20 && tblOff+20 <= len(data) {
+				return binary.BigEndian.Uint16(data[tblOff+18 : tblOff+20])
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+// PushCanvas 向录制树压入新的Canvas子容器
+// 入参: opts 画布属性选项
+// 返回: error 预算或状态错误
+func (s *xpsCanvasSink) PushCanvas(opts *xpsgo.DirectCanvasOptions) error {
+	if s.maxElems > 0 && s.elemCount >= s.maxElems {
+		s.limitHit = true
+		return nil
+	}
+	s.elemCount++
+	c := &xpsgo.Canvas{ElementProperties: xpsgo.ElementProperties{Opacity: 1}}
+	if opts != nil {
+		c.Name = opts.Name
+		c.Language = opts.Language
+		c.NavigateURI = opts.NavigateURI
+		if opts.Opacity != nil {
+			c.Opacity = *opts.Opacity
+		}
+		c.RenderTransform = cloneXPSMatrix(opts.RenderTransform)
+		c.RenderTransformResource = opts.RenderTransformResource
+		c.Clip = cloneXPSGeometry(opts.Clip)
+		c.OpacityMask = opts.OpacityMask
+		c.EdgeMode = opts.EdgeMode
+		c.AutomationName = opts.AutomationName
+		c.AutomationHelpText = opts.AutomationHelpText
+		c.Resources = opts.Resources
+	}
+	parent := s.stack[len(s.stack)-1]
+	parent.Elements = append(parent.Elements, c)
+	s.stack = append(s.stack, c)
+	return nil
+}
+
+// PopCanvas 弹出当前录制的Canvas容器
+// 返回: error 栈平衡错误
+func (s *xpsCanvasSink) PopCanvas() error {
+	if s.limitHit {
+		return nil
+	}
+	if len(s.stack) > 1 {
+		s.stack = s.stack[:len(s.stack)-1]
+	}
+	return nil
+}
+
+// WritePathDirect 将流式路径录制为*xpsgo.Path元素并附加到当前Canvas
+// 入参: data 路径几何视图, opts 路径属性选项
+// 返回: error 构建错误
+func (s *xpsCanvasSink) WritePathDirect(data *xpsgo.Geometry, opts *xpsgo.DirectPathOptions) error {
+	if s.maxElems > 0 && s.elemCount >= s.maxElems {
+		s.limitHit = true
+		return nil
+	}
+	s.elemCount++
+	p := &xpsgo.Path{
+		ElementProperties: xpsgo.ElementProperties{Opacity: 1},
+		Data:              cloneXPSGeometry(data),
+	}
+	if opts != nil {
+		p.Name = opts.Name
+		p.Language = opts.Language
+		p.NavigateURI = opts.NavigateURI
+		if opts.Opacity != nil {
+			p.Opacity = *opts.Opacity
+		}
+		p.RenderTransform = cloneXPSMatrix(opts.RenderTransform)
+		p.RenderTransformResource = opts.RenderTransformResource
+		p.Clip = cloneXPSGeometry(opts.Clip)
+		p.OpacityMask = opts.OpacityMask
+		p.Fill = directBrushToModel(opts.Fill)
+		p.Stroke = directBrushToModel(opts.Stroke)
+		if p.Fill != nil && p.Fill.Kind == xpsgo.BrushVisual || p.Stroke != nil && p.Stroke.Kind == xpsgo.BrushVisual {
+			s.hasVisual = true
+		}
+		p.StrokeThickness = opts.StrokeThickness
+		if len(opts.StrokeDashArray) > 0 {
+			p.StrokeDashArray = slices.Clone(opts.StrokeDashArray)
+		}
+		p.StrokeDashOffset = opts.StrokeDashOffset
+		p.StrokeDashCap = opts.StrokeDashCap
+		p.StrokeStartLineCap = opts.StrokeStartLineCap
+		p.StrokeEndLineCap = opts.StrokeEndLineCap
+		p.StrokeLineJoin = opts.StrokeLineJoin
+		p.StrokeMiterLimit = opts.StrokeMiterLimit
+		p.SnapsToDevicePixels = opts.SnapsToDevicePixels
+		p.AutomationName = opts.AutomationName
+		p.AutomationHelpText = opts.AutomationHelpText
+	}
+	parent := s.stack[len(s.stack)-1]
+	parent.Elements = append(parent.Elements, p)
+	return nil
+}
+
+// WriteGlyphsDirect 将流式字形序列录制为*xpsgo.Glyphs元素并附加到当前Canvas
+// 入参: fontURI 字体URI, font 可选解析字体资源, emSize 96DPI字号, origin 起始基线坐标, clusters 字形簇切片, opts 字形属性选项
+// 返回: error 构建错误
+func (s *xpsCanvasSink) WriteGlyphsDirect(fontURI string, font *xpsgo.FontResource, emSize float64, origin xpsgo.Point, clusters []xpsgo.GlyphBuildCluster, opts *xpsgo.DirectGlyphsOptions) error {
+	if s.maxElems > 0 && s.elemCount >= s.maxElems {
+		s.limitHit = true
+		return nil
+	}
+	s.elemCount++
+	var bo xpsgo.GlyphsBuildOptions
+	if opts != nil {
+		bo = xpsgo.GlyphsBuildOptions{
+			BidiLevel:               opts.BidiLevel,
+			IsSideways:              opts.IsSideways,
+			StyleSimulations:        opts.StyleSimulations,
+			Fill:                    directBrushToModel(opts.Fill),
+			CaretStops:              opts.CaretStops,
+			DeviceFontName:          opts.DeviceFontName,
+			Name:                    opts.Name,
+			Language:                opts.Language,
+			NavigateURI:             opts.NavigateURI,
+			Opacity:                 opts.Opacity,
+			RenderTransform:         cloneXPSMatrix(opts.RenderTransform),
+			RenderTransformResource: opts.RenderTransformResource,
+			Clip:                    cloneXPSGeometry(opts.Clip),
+			OpacityMask:             opts.OpacityMask,
+			Tracking:                opts.Tracking,
+			OmitDefaultAdvanceWidth: opts.OmitDefaultAdvanceWidth,
+			RejectMissingGlyphs:     opts.RejectMissingGlyphs,
+		}
+	}
+	g, err := xpsgo.NewGlyphsBuilder(fontURI, font, emSize).BuildClusters(s.ctx, clusters, origin, &bo)
+	if err != nil {
+		return err
+	}
+	parent := s.stack[len(s.stack)-1]
+	parent.Elements = append(parent.Elements, g)
+	return nil
 }
 
 // ensureScratch 返回当前渲染器可复用的临时缓冲集合，缺省时按需惰性创建
@@ -780,6 +986,15 @@ func (r *xpsPageRenderer) writeXPSTextGlyphsDirect(
 	}
 	itemsBuf := scratch.scratchItems
 	gIdx := 0
+	boldExtra := 0.0
+	if fauxBold {
+		boldExtra = 2
+	}
+	canOmitAdv := font != nil && font.metrics != nil && font.unitsPerEm > 0
+	invUpem100 := 0.0
+	if canOmitAdv {
+		invUpem100 = 100.0 / float64(font.unitsPerEm)
+	}
 	for ci, cl := range run {
 		txt := textsBuf[ci]
 		if hasAnyText && txt == "" {
@@ -796,8 +1011,10 @@ func (r *xpsPageRenderer) writeXPSTextGlyphsDirect(
 				if adv < 0 {
 					adv = 0
 				}
-				item.AdvanceWidth = adv
-				item.HasAdvanceWidth = true
+				if !canOmitAdv || math.Abs(adv-(float64(font.metrics.GlyphAdvance(g.gid))*invUpem100+boldExtra)) > 1e-6 {
+					item.AdvanceWidth = adv
+					item.HasAdvanceWidth = true
+				}
 			}
 			itemsBuf[gIdx] = item
 			gIdx++
@@ -818,7 +1035,7 @@ func (r *xpsPageRenderer) writeXPSTextGlyphsDirect(
 		mat = xpsgo.Matrix{A: xpsLin.A, B: xpsLin.B, C: xpsLin.C, D: xpsLin.D, E: origin.X, F: origin.Y}
 		opts.RenderTransform = &mat
 	}
-	if err := r.builder.WriteGlyphsDirect(font.uri, font.resource, emSizeXPS, emitOrigin, clustersBuf, &opts); err != nil {
+	if err := r.builder.WriteGlyphsDirect(font.uri, nil, emSizeXPS, emitOrigin, clustersBuf, &opts); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -854,7 +1071,182 @@ func (r *xpsPageRenderer) flushPendingGlyphs() {
 	}
 }
 
-// DrawObject 将单个OFD图形对象按类型分发写入XPS页面，实现PageVisitor
+// observeCompositeAction 在单遍遍历中同步采集复合图元自身的点击动作，消除二次全页遍历
+// 入参: object 复合图元对象, state 继承状态
+func (r *xpsPageRenderer) observeCompositeAction(object *CompositeObject, state RenderState) {
+	if r.pattern || !r.collectLinks || object == nil || len(object.Actions) == 0 {
+		return
+	}
+	goObj := GraphicObject{Type: "CompositeObject", CompositeObject: object}
+	r.actionSources = appendWalkActionSource(r.actionSources, &goObj, state)
+}
+
+// renderTemplatePage 在多页导出时将无子模板的模板页注册为共享远程ResourceDictionary并通过VisualBrush跨页复用
+// 入参: template 模板页内容, offsetX 页面视口横偏移, offsetY 页面视口纵偏移, pageOrigin 页面原点变换
+// 返回: bool 是否已由共享字典复用处理, error 录制或写入错误
+func (r *xpsPageRenderer) renderTemplatePage(template *PageContent, offsetX, offsetY float64, pageOrigin *Matrix) (bool, error) {
+	if r.session == nil || r.session.totalPages <= 1 || r.renderer == nil || r.renderer.OnPageText != nil || r.renderer.stampBgPending || r.pattern || r.canvasDepth != 0 || template == nil {
+		return false, nil
+	}
+	if r.widthMM <= 0 || r.heightMM <= 0 {
+		return false, nil
+	}
+	key := xpsTemplateKey{
+		template:      template,
+		widthMM:       r.widthMM,
+		heightMM:      r.heightMM,
+		offsetX:       offsetX,
+		offsetY:       offsetY,
+		printing:      r.renderer.printing,
+		printContents: r.renderer.printContents,
+		compat:        r.renderer.compatibility.normalized(),
+	}
+	entry, err := r.session.getOrBuildTemplateDictionary(r.ctx, key, func() (*xpsCachedTemplate, error) {
+		sink := newXPSCanvasSink(r.ctx, nil, 4096)
+		subScratch := newXPSPageScratch()
+		sub := &xpsPageRenderer{
+			ctx:          r.ctx,
+			session:      r.session,
+			renderer:     r.renderer,
+			geometry:     r.geometry,
+			builder:      sink,
+			scratch:      subScratch,
+			widthMM:      r.widthMM,
+			heightMM:     r.heightMM,
+			patternPage:  r.patternPage,
+			glyphBounds:  subScratch.glyphBounds,
+			collectLinks: !r.renderer.printing,
+		}
+		unbind := r.renderer.bindPageResources(template)
+		defer unbind()
+		for order := range 3 {
+			if err := r.renderer.walkLayers(template.Content.Layer, order, pageOrigin, sub); err != nil {
+				return nil, err
+			}
+		}
+		sub.flushPendingGlyphs()
+		if sessErr := r.session.sessionErr(); sessErr != nil {
+			return nil, sessErr
+		}
+		if sink.limitHit || sink.hasVisual {
+			return &xpsCachedTemplate{unsupported: true}, nil
+		}
+		if len(sink.root.Elements) == 0 {
+			return &xpsCachedTemplate{empty: true, actionSources: slices.Clone(sub.actionSources)}, nil
+		}
+		dict := &xpsgo.ResourceDictionary{
+			Entries: []xpsgo.ResourceEntry{{Key: "T", Value: sink.root}},
+		}
+		dictURI, err := r.session.writer.AddResourceDictionaryWithOptions(r.ctx, dict, true)
+		if err != nil {
+			return nil, err
+		}
+		return &xpsCachedTemplate{dictURI: dictURI, actionSources: slices.Clone(sub.actionSources)}, nil
+	})
+	if err != nil {
+		return true, err
+	}
+	if entry == nil || entry.unsupported {
+		return false, nil
+	}
+	if r.collectLinks && len(entry.actionSources) > 0 {
+		r.actionSources = append(r.actionSources, entry.actionSources...)
+	}
+	if entry.empty || entry.dictURI == "" {
+		return true, nil
+	}
+	r.flushPendingGlyphs()
+	u := codecxps.UnitPerMM
+	pageRect := xpsgo.Rect{Width: r.widthMM * u, Height: r.heightMM * u}
+	if err := r.builder.PushCanvas(&xpsgo.DirectCanvasOptions{
+		Resources: &xpsgo.ResourceDictionary{Source: entry.dictURI},
+	}); err != nil {
+		return true, err
+	}
+	rectGeo, err := r.ensureScratch().pathGB.Reset(xpsgo.GeometryNonZero).Rect(pageRect).View()
+	if err != nil {
+		_ = r.builder.PopCanvas()
+		return true, err
+	}
+	vb := &xpsgo.Brush{
+		Kind:            xpsgo.BrushVisual,
+		Opacity:         1,
+		Viewbox:         pageRect,
+		Viewport:        pageRect,
+		TileMode:        xpsgo.TileNone,
+		VisualReference: "T",
+	}
+	if err := r.builder.WritePathDirect(rectGeo, &xpsgo.DirectPathOptions{
+		Fill: xpsgo.ModelDirectBrush(vb),
+	}); err != nil {
+		_ = r.builder.PopCanvas()
+		return true, err
+	}
+	return true, r.builder.PopCanvas()
+}
+
+// getOrBuildTemplateDictionary 按模板键单飞构建并缓存共享远程资源字典
+// 入参: ctx 取消上下文, key 模板缓存键, build 首次录制落盘回调
+// 返回: *xpsCachedTemplate 缓存条目, error 构建或写入错误
+func (s *xpsStreamSession) getOrBuildTemplateDictionary(ctx context.Context, key xpsTemplateKey, build func() (*xpsCachedTemplate, error)) (*xpsCachedTemplate, error) {
+	for {
+		s.tplMu.Lock()
+		if existing, ok := s.tplEntries[key]; ok {
+			s.tplMu.Unlock()
+			return existing, nil
+		}
+		if call, ok := s.tplInflight[key]; ok {
+			s.tplMu.Unlock()
+			select {
+			case <-call.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if call.err == nil {
+				return call.entry, nil
+			}
+			if errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			return nil, call.err
+		}
+		call := &xpsTemplateCall{done: make(chan struct{})}
+		if s.tplInflight == nil {
+			s.tplInflight = make(map[xpsTemplateKey]*xpsTemplateCall)
+		}
+		s.tplInflight[key] = call
+		s.tplMu.Unlock()
+		var entry *xpsCachedTemplate
+		var err error
+		func() {
+			defer func() {
+				call.entry, call.err = entry, err
+				s.tplMu.Lock()
+				if err == nil && entry != nil {
+					if s.tplEntries == nil {
+						s.tplEntries = make(map[xpsTemplateKey]*xpsCachedTemplate)
+					}
+					if len(s.tplEntries) >= xpsTemplateMaxEntries {
+						clear(s.tplEntries)
+					}
+					s.tplEntries[key] = entry
+				}
+				if s.tplInflight[key] == call {
+					delete(s.tplInflight, key)
+				}
+				s.tplMu.Unlock()
+				close(call.done)
+			}()
+			entry, err = build()
+		}()
+		return entry, err
+	}
+}
+
+// DrawObject 将单个OFD图形对象按类型分发写入XPS页面并在单遍遍历中同步采集点击动作，实现PageVisitor
 // 入参: object 图形对象, state 继承状态
 // 返回: error 渲染或编码错误
 func (r *xpsPageRenderer) DrawObject(object *GraphicObject, state RenderState) error {
@@ -863,6 +1255,9 @@ func (r *xpsPageRenderer) DrawObject(object *GraphicObject, state RenderState) e
 	}
 	if err := r.session.sessionErr(); err != nil {
 		return err
+	}
+	if !r.pattern && r.collectLinks {
+		r.actionSources = appendWalkActionSource(r.actionSources, object, state)
 	}
 	if state.Hidden {
 		return nil
@@ -879,7 +1274,7 @@ func (r *xpsPageRenderer) DrawObject(object *GraphicObject, state RenderState) e
 	}
 }
 
-// DrawStamp 将签章外观写入XPS页面，OFD矢量印章直接以变换裁剪Canvas组嵌入，实现PageVisitor
+// DrawStamp 将签章外观写入XPS页面，OFD矢量印章嵌入Canvas组、位图印章按指纹跨页复用，实现PageVisitor
 // 入参: stamp 印章定义
 // 返回: error 渲染或编码错误
 func (r *xpsPageRenderer) DrawStamp(stamp Stamp) error {
@@ -895,21 +1290,13 @@ func (r *xpsPageRenderer) DrawStamp(stamp Stamp) error {
 	if stamp.Type == "ofd" {
 		return r.drawOFDStamp(stamp)
 	}
-	img, _, err := baseimage.DecodeContext(r.ctx, stamp.Data)
+	transparentWhite := r.renderer.compatibility.TransparentStampBackground
+	alpha := r.renderer.compatibility.stampAlphaByte()
+	cached, err := r.session.getOrEncodeBitmapStamp(r.ctx, stamp.Data, transparentWhite, alpha)
 	if err != nil {
 		return err
 	}
-	transparentWhite := r.renderer.compatibility.TransparentStampBackground
-	alpha := r.renderer.compatibility.stampAlphaByte()
-	if transparentWhite || alpha < 255 {
-		img, err = baseimage.ApplyStampCompatibility(r.ctx, img, transparentWhite, alpha)
-		if err != nil {
-			return err
-		}
-	}
-	img = wrapEncodedImage(img)
-	bounds := img.Bounds()
-	if bounds.Empty() {
+	if cached.img.uri == "" || cached.pixelW <= 0 || cached.pixelH <= 0 {
 		return nil
 	}
 	var clip *GeometryPath
@@ -924,8 +1311,8 @@ func (r *xpsPageRenderer) DrawStamp(stamp Stamp) error {
 		rect := geometryRectangle(Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0})
 		clip = &rect
 	}
-	placed := TranslationMatrix(stamp.Box.X, stamp.Box.Y).Multiply(Matrix{a: stamp.Box.W / float64(bounds.Dx()), d: stamp.Box.H / float64(bounds.Dy())})
-	return r.emitImage(img, placed, clip)
+	placed := TranslationMatrix(stamp.Box.X, stamp.Box.Y).Multiply(Matrix{a: stamp.Box.W / float64(cached.pixelW), d: stamp.Box.H / float64(cached.pixelH)})
+	return r.emitExportedImage(cached.img, cached.pixelW, cached.pixelH, placed, clip)
 }
 
 // drawOFDStamp 将OFD矢量印章渲染为带缩放定位、骑缝裁剪与透明度隔离的XPS Canvas子树，并跨页复用已解析印章
@@ -1872,6 +2259,13 @@ func (r *xpsPageRenderer) fillPattern(path GeometryPath, evenOdd bool, clip *Geo
 	if patternAlpha == 0 {
 		return nil
 	}
+	if !r.pattern && xstep >= pattern.Width-1e-6 && ystep >= pattern.Height-1e-6 {
+		if tileMode, nativeOK := xpsNativePatternTileMode(pattern.ReflectMethod, pattern.Width, pattern.Height, xstep, ystep); nativeOK {
+			if emitted, vErr := r.tryEmitNativePatternVisualBrush(area, matrix, pattern, xstep, ystep, patternAlpha, tileMode); emitted || vErr != nil {
+				return vErr
+			}
+		}
+	}
 	if patternAlpha < 255 {
 		if r.BeginTransparencyGroup(patternAlpha) {
 			defer r.EndTransparencyGroup()
@@ -1921,6 +2315,82 @@ func (r *xpsPageRenderer) fillPattern(path GeometryPath, evenOdd bool, clip *Geo
 		}
 	}
 	return nil
+}
+
+// tryEmitNativePatternVisualBrush 将无重叠OFD底纹单元格录制为XPS原生VisualBrush并按TileMode直出平铺填充
+// 入参: area 已裁剪填充区域, matrix 底纹空间到页面毫米矩阵, pattern 底纹定义, xstep 横向步进, ystep 纵向步进, patternAlpha 不透明度, tileMode 平铺模式
+// 返回: bool 是否已由原生VisualBrush输出, error 录制或写入错误
+func (r *xpsPageRenderer) tryEmitNativePatternVisualBrush(area GeometryPath, matrix Matrix, pattern *PatternPaint, xstep, ystep float64, patternAlpha uint8, tileMode xpsgo.TileMode) (bool, error) {
+	u := codecxps.UnitPerMM
+	cellClipGeo, err := r.ensureScratch().clipGB.Reset(xpsgo.GeometryNonZero).
+		Rect(xpsgo.Rect{Width: pattern.Width * u, Height: pattern.Height * u}).
+		View()
+	if err != nil {
+		return false, nil
+	}
+	sink := newXPSCanvasSink(r.ctx, cellClipGeo, 512)
+	subScratch := newXPSPageScratch()
+	if r.patternReferences == nil {
+		r.patternReferences = make(map[*Pattern]bool)
+	}
+	r.patternReferences[pattern.Pattern] = true
+	defer delete(r.patternReferences, pattern.Pattern)
+	sub := &xpsPageRenderer{
+		ctx:               r.ctx,
+		session:           r.session,
+		renderer:          r.renderer,
+		geometry:          r.geometry,
+		builder:           sink,
+		scratch:           subScratch,
+		widthMM:           pattern.Width,
+		heightMM:          pattern.Height,
+		pattern:           true,
+		patternPage:       r.patternPage,
+		patternReferences: r.patternReferences,
+		glyphBounds:       subScratch.glyphBounds,
+	}
+	idMat := IdentityMatrix()
+	for obj := range pattern.CellContent.objects() {
+		copyObj := obj
+		if err := r.renderer.WalkObjectContext(r.ctx, &copyObj, RenderState{Parent: &idMat, BoundaryInCTM: true}, sub); err != nil {
+			return false, nil
+		}
+		if sink.limitHit || sink.hasVisual {
+			return false, nil
+		}
+	}
+	sub.flushPendingGlyphs()
+	if r.session.sessionErr() != nil {
+		return true, r.session.sessionErr()
+	}
+	if sink.limitHit || sink.hasVisual {
+		return false, nil
+	}
+	if len(sink.root.Elements) == 0 {
+		return true, nil
+	}
+	gp, err := geometryToGfxPath(area)
+	if err != nil {
+		return false, err
+	}
+	geo, err := fillXPSGeometryBuilder(r.ensureScratch().pathGB, gp, xpsgo.GeometryNonZero, true, true)
+	if err != nil || geo == nil || len(geo.Figures) == 0 {
+		return false, err
+	}
+	r.flushPendingGlyphs()
+	vbMat := xpsgo.Matrix{A: matrix.a, B: matrix.b, C: matrix.c, D: matrix.d, E: matrix.e * u, F: matrix.f * u}
+	vb := &xpsgo.Brush{
+		Kind:      xpsgo.BrushVisual,
+		Opacity:   float64(patternAlpha) / 255.0,
+		Transform: &vbMat,
+		Viewbox:   xpsgo.Rect{Width: xstep * u, Height: ystep * u},
+		Viewport:  xpsgo.Rect{Width: xstep * u, Height: ystep * u},
+		TileMode:  tileMode,
+		Visual:    sink.root,
+	}
+	return true, r.builder.WritePathDirect(geo, &xpsgo.DirectPathOptions{
+		Fill: xpsgo.ModelDirectBrush(vb),
+	})
 }
 
 // drawImageObject 将OFD图像对象与可选边框写入XPS页面，保留PNG/JPEG零重编码直通
@@ -2196,11 +2666,11 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 	if !finite(emSizeXPS) || emSizeXPS <= 1e-4 {
 		return false
 	}
-	exportedFont, ok := pr.session.registerPreparedFont(pr.ctx, pr.renderer, prepared)
+	exportedFont, ok := pr.session.registerPreparedFont(pr.ctx, pr.renderer, prepared, metrics)
 	if pr.session.sessionErr() != nil {
 		return true
 	}
-	if !ok || exportedFont == nil || exportedFont.resource == nil || exportedFont.resource.UnitsPerEm == 0 {
+	if !ok || exportedFont == nil || exportedFont.unitsPerEm == 0 {
 		return false
 	}
 	numGlyphs := 0
@@ -2601,10 +3071,10 @@ func (f *xpsExportFont) reverseCmapTable(metrics FontMetrics, data []byte) map[u
 	return f.reverseCmap
 }
 
-// registerPreparedFont 优先按已备字体摘要零物化命中已注册字体，未命中时按需物化整字体并注册
-// 入参: ctx 取消Context, r 渲染器, prepared 已准备字体
+// registerPreparedFont 优先按已备字体摘要零物化命中已注册字体，未命中时单次注册延迟子集字体免二次解析与整字体克隆
+// 入参: ctx 取消Context, r 渲染器, prepared 已准备字体, metrics 可选已解析字体度量
 // 返回: *xpsExportFont 已注册字体, bool 是否成功
-func (s *xpsStreamSession) registerPreparedFont(ctx context.Context, r *Renderer, prepared *PreparedFont) (*xpsExportFont, bool) {
+func (s *xpsStreamSession) registerPreparedFont(ctx context.Context, r *Renderer, prepared *PreparedFont, metrics FontMetrics) (*xpsExportFont, bool) {
 	if !prepared.available() {
 		return nil, false
 	}
@@ -2626,13 +3096,23 @@ func (s *xpsStreamSession) registerPreparedFont(ctx context.Context, r *Renderer
 		key = r.fontDigest(data)
 		prepared.digest = key
 	}
-	return s.registerSFNTData(ctx, data, key)
+	if metrics == nil && prepared.lazyMetrics != nil {
+		metrics = prepared.lazyMetrics
+	}
+	return s.registerSFNTDataWithMetrics(ctx, data, key, metrics)
 }
 
 // registerSFNTData 按内容哈希分片singleflight去重注册原始SFNT字体数据为延迟子集化混淆字体
 // 入参: ctx 取消Context, data SFNT字体字节, key 可选预计算SHA-256摘要
 // 返回: *xpsExportFont 已注册字体, bool 是否成功
 func (s *xpsStreamSession) registerSFNTData(ctx context.Context, data []byte, key [32]byte) (*xpsExportFont, bool) {
+	return s.registerSFNTDataWithMetrics(ctx, data, key, nil)
+}
+
+// registerSFNTDataWithMetrics 按内容哈希分片singleflight去重单次注册延迟子集化混淆字体，复用已有FontMetrics免二次解析与整字体拷贝
+// 入参: ctx 取消Context, data SFNT字体字节, key 可选预计算SHA-256摘要, metrics 可选已解析字体度量
+// 返回: *xpsExportFont 已注册字体, bool 是否成功
+func (s *xpsStreamSession) registerSFNTDataWithMetrics(ctx context.Context, data []byte, key [32]byte, metrics FontMetrics) (*xpsExportFont, bool) {
 	if len(data) == 0 {
 		return nil, false
 	}
@@ -2688,45 +3168,32 @@ func (s *xpsStreamSession) registerSFNTData(ctx context.Context, data []byte, ke
 				shard.mu.Unlock()
 				close(call.done)
 			}()
-			parsed, err := xpsgo.ParseFontResource(ctx, data, 0)
-			if err != nil || parsed == nil {
-				if ctx.Err() != nil {
-					canceled = true
-					s.recordErr(ctx.Err())
-				}
+			upem := uint16(0)
+			if metrics != nil {
+				upem = metrics.UnitsPerEm()
+			}
+			if upem == 0 {
+				upem = xpsReadSFNTUnitsPerEm(data)
+			}
+			if upem == 0 {
 				return
 			}
 			obfuscate := true
 			uri, regErr := s.writer.RegisterDeferredFont(ctx, data, &xpsgo.AddFontOptions{
 				Obfuscate: &obfuscate,
 			})
-			if regErr != nil && errors.Is(regErr, xpsgo.ErrRestricted) && ctx.Err() == nil {
-				if sanitized, changed := xpsClearFontRestrictions(data); changed {
-					if retryURI, retryErr := s.writer.RegisterDeferredFont(ctx, sanitized, &xpsgo.AddFontOptions{
-						Obfuscate: &obfuscate,
-					}); retryErr == nil {
-						if parsedSanitized, parseErr := xpsgo.ParseFontResource(ctx, sanitized, 0); parseErr == nil && parsedSanitized != nil {
-							parsed = parsedSanitized
-						}
-						uri = retryURI
-						regErr = nil
-					} else {
-						regErr = retryErr
-					}
-				}
-			}
 			if regErr != nil {
 				if ctx.Err() != nil {
 					canceled = true
 					s.recordErr(ctx.Err())
-				} else if errors.Is(regErr, xpsgo.ErrRestricted) || errors.Is(regErr, xpsgo.ErrUnsupported) {
+				} else if errors.Is(regErr, xpsgo.ErrUnsupported) {
 					cacheNeg = true
 				} else {
 					s.recordErr(regErr)
 				}
 				return
 			}
-			entry = &xpsExportFont{uri: uri, resource: parsed}
+			entry = &xpsExportFont{uri: uri, unitsPerEm: upem, metrics: metrics}
 		}()
 		return entry, entry != nil
 	}

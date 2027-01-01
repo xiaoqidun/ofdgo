@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -768,16 +768,112 @@ func (c *semanticCompiler) fillPatternGfxExpand(ctx context.Context, path Geomet
 	}
 	prevPatternPage := c.renderer.patternPage
 	defer func() { c.renderer.patternPage = prevPatternPage }()
+	reflectX := pattern.ReflectMethod == "Column" || pattern.ReflectMethod == "RowAndColumn"
+	reflectY := pattern.ReflectMethod == "Row" || pattern.ReflectMethod == "RowAndColumn"
+	if !c.gfxNonSRGB && patternCellTranslatable(pattern) {
+		tileScale := max(c.gfxScale*math.Sqrt(math.Abs(matrix.a*matrix.d-matrix.b*matrix.c)), 1)
+		cellClipPath := geometryRectangle(Box{W: pattern.Width, H: pattern.Height})
+		var scenes [4]*gfxgo.Scene
+		var built [4]bool
+		getTileScene := func(variant int) (*gfxgo.Scene, error) {
+			if built[variant] {
+				return scenes[variant], nil
+			}
+			localMat := IdentityMatrix()
+			if variant&1 != 0 {
+				localMat = localMat.Multiply(Matrix{a: -1, d: 1, e: pattern.Width})
+			}
+			if variant&2 != 0 {
+				localMat = localMat.Multiply(Matrix{a: 1, d: -1, f: pattern.Height})
+			}
+			tileClip, clipErr := c.geometry.Transform(cellClipPath, localMat)
+			if clipErr != nil {
+				return nil, clipErr
+			}
+			subRec := gfxgo.NewRecorder()
+			subState := &gfxRecordState{surfaceCache: c.renderer.gfxSurfaceCache(), transient: c.gfxState != nil && c.gfxState.transient, batchExport: c.gfxState != nil && c.gfxState.batchExport}
+			tilePage := localMat
+			child := &semanticCompiler{
+				renderer:          c.renderer,
+				geometry:          c.geometry,
+				patterns:          c.patterns,
+				pattern:           true,
+				patternReferences: c.patternReferences,
+				patternPage:       &tilePage,
+				pageScopes:        c.pageScopes,
+				gfxRec:            subRec,
+				gfxScale:          tileScale,
+				gfxPxScale:        gfxgo.Identity(),
+				gfxPageW:          pattern.Width,
+				gfxPageH:          pattern.Height,
+				gfxPixelH:         max(1, int(math.Floor(pattern.Height*tileScale+0.5))),
+				gfxState:          subState,
+				gfxPattern:        true,
+				gfxPatterns:       c.gfxPatterns,
+				gfxStampStack:     c.gfxStampStack,
+			}
+			c.renderer.patternPage = &tilePage
+			for object := range pattern.CellContent.objects() {
+				if err := ctx.Err(); err != nil {
+					if c.gfxState != nil && len(subState.pooledSurfaces) > 0 {
+						c.gfxState.pooledSurfaces = append(c.gfxState.pooledSurfaces, subState.pooledSurfaces...)
+					}
+					return nil, err
+				}
+				if !useGroup && patternAlpha < 255 {
+					object = mergeGraphicObjectAlpha(object, pattern.Alpha)
+				}
+				if err := c.renderer.WalkObjectContext(ctx, &object, RenderState{Defaults: nil, Parent: &localMat, BoundaryInCTM: true, Clip: &tileClip}, child); err != nil {
+					if c.gfxState != nil && len(subState.pooledSurfaces) > 0 {
+						c.gfxState.pooledSurfaces = append(c.gfxState.pooledSurfaces, subState.pooledSurfaces...)
+					}
+					return nil, err
+				}
+			}
+			if c.gfxState != nil && len(subState.pooledSurfaces) > 0 {
+				c.gfxState.pooledSurfaces = append(c.gfxState.pooledSurfaces, subState.pooledSurfaces...)
+			}
+			scene := subRec.Finish()
+			scenes[variant] = scene
+			built[variant] = true
+			return scene, nil
+		}
+		for x, endX := int(startXF), int(endXF); x <= endX; x++ {
+			for y, endY := int(startYF), int(endYF); y <= endY; y++ {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				variant := 0
+				if reflectX && x%2 != 0 {
+					variant |= 1
+				}
+				if reflectY && y%2 != 0 {
+					variant |= 2
+				}
+				scene, sErr := getTileScene(variant)
+				if sErr != nil {
+					return sErr
+				}
+				if scene == nil || scene.Empty() {
+					continue
+				}
+				tile := matrix.Multiply(TranslationMatrix(float64(x)*xstep, float64(y)*ystep))
+				c.gfxRec.SetMatrix(c.gfxPxScale)
+				c.gfxRec.DrawScene(scene, gfxgo.Affine(tile.a, tile.b, tile.c, tile.d, tile.e, tile.f), 1)
+			}
+		}
+		return nil
+	}
 	for x, endX := int(startXF), int(endXF); x <= endX; x++ {
 		for y, endY := int(startYF), int(endYF); y <= endY; y++ {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			tile := matrix.Multiply(TranslationMatrix(float64(x)*xstep, float64(y)*ystep))
-			if x%2 != 0 && (pattern.ReflectMethod == "Column" || pattern.ReflectMethod == "RowAndColumn") {
+			if x%2 != 0 && reflectX {
 				tile = tile.Multiply(Matrix{a: -1, d: 1, e: pattern.Width})
 			}
-			if y%2 != 0 && (pattern.ReflectMethod == "Row" || pattern.ReflectMethod == "RowAndColumn") {
+			if y%2 != 0 && reflectY {
 				tile = tile.Multiply(Matrix{a: 1, d: -1, f: pattern.Height})
 			}
 			cellClip, err := c.renderer.geometryExtentClip(pattern.Width, pattern.Height, tile, nil)

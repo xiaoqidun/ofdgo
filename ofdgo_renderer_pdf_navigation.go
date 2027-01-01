@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -515,6 +515,44 @@ func (n *pdfNavigation) addPage(renderer *Renderer, index int, page *PageContent
 	return ctx.Err()
 }
 
+// resolveNavPageBox 确保PDF导航目标所在页面具有有效物理盒框，缺省时按需单页解析并回填
+// 入参: ctx 取消上下文, pages 页面描述切片, index 目标零基页码
+// 返回: Box 页面物理盒框, error 读取错误
+func (n *pdfNavigation) resolveNavPageBox(ctx context.Context, pages []RenderDocumentPage, index int) (Box, error) {
+	if index < 0 || index >= len(pages) {
+		return Box{}, nil
+	}
+	if rasterPositive(pages[index].Box.W) && rasterPositive(pages[index].Box.H) {
+		return pages[index].Box, nil
+	}
+	if n.source == nil {
+		return pages[index].Box, nil
+	}
+	var box Box
+	if pages[index].Content != nil {
+		r := &Renderer{reader: n.source}
+		var err error
+		box, err = r.PageBoxContext(ctx, pages[index].Content)
+		if err != nil {
+			return Box{}, err
+		}
+	} else if pages[index].Source.BaseLoc != "" {
+		hdr, err := n.source.readPageHeaderContext(ctx, pages[index].Source)
+		if err != nil {
+			return Box{}, err
+		}
+		r := &Renderer{reader: n.source}
+		box, err = r.PageBoxContext(ctx, &hdr)
+		if err != nil {
+			return Box{}, err
+		}
+	}
+	if rasterPositive(box.W) && rasterPositive(box.H) {
+		pages[index].Box = box
+	}
+	return pages[index].Box, nil
+}
+
 // actionTarget 转换动作及资源引用，选页未包含的目标不写入
 // 入参: action 动作, page 来源页索引，负值表示文档, source 动作来源, bookmarks 书签, pageIndex 页面索引表, pages 页面数据
 // 返回: *pdfNavigationAction 导航动作，nil表示无输出动作, error 目标参数错误
@@ -528,7 +566,11 @@ func (n *pdfNavigation) actionTarget(action Action, page int, source actionSourc
 		if !ok {
 			return nil, nil
 		}
-		destination, err := pdfDestination(*dest, pages[target].Box)
+		targetBox, boxErr := n.resolveNavPageBox(context.Background(), pages, target)
+		if boxErr != nil {
+			return nil, boxErr
+		}
+		destination, err := pdfDestination(*dest, targetBox)
 		if err != nil {
 			return nil, err
 		}

@@ -59,6 +59,8 @@ const RAW_CALL_OPERATIONS = new Set([
 	"ofdgoListHeaderFooter", "ofdgoActionList", "ofdgoDocumentVersions",
 	"ofdgoPackageDocuments", "ofdgoPageSettings", "ofdgoOutputFormats", "ofdgoExportFormats",
 	"ofdgoMatchNativeLocalFonts",
+	"ofdgoToolThumb", "ofdgoInspectImage", "ofdgoPrintSideImage", "ofdgoImagePreview",
+	"ofdgoExportPage", "ofdgoToolExtract", "ofdgoToolSplit", "ofdgoToolMerge", "ofdgoToolStitch",
 ]);
 const PURE_JSON_OPERATIONS = new Set([
 	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckTextFont", "ofdgoDeclaredResources", "ofdgoDestinationView",
@@ -101,6 +103,7 @@ const SOURCE_REPLACE_OPERATIONS = new Set([
 ]);
 let engineModule = null;
 let compiledEngineModule = null;
+let moduleCloneUnsupported = false;
 let engineScheduler = null;
 let engineSequence = 0;
 
@@ -762,6 +765,12 @@ class BrowserWorker {
 					try { this.worker.postMessage({ type: "font", engineID: msg.engineID, request: msg.request, aborted: true }); } catch {}
 					return;
 				}
+			} else if (msg.type === "tool-file" && msg.id != null) {
+				const key = requestKey(this, msg);
+				if (this.canceledIDs.has(key)) {
+					try { this.worker.postMessage({ type: "tool-file-ack", engineID: msg.engineID, request: msg.request, aborted: true }); } catch {}
+					return;
+				}
 			}
 			engineScheduler.complete(this, msg);
 			if (msg.type === "exit" && (!this.shared || !msg.engineID)) this.terminate();
@@ -771,21 +780,39 @@ class BrowserWorker {
 		this.worker.onerror = event => { this.terminate(); this.fail("onerror", event); };
 		this.worker.onmessageerror = event => { this.terminate(); this.fail("onmessageerror", event); };
 		this.moduleSent = false;
+		const postModuleToWorker = module => {
+			if (this.closed) return;
+			if (!moduleCloneUnsupported && module) {
+				try {
+					this.worker.postMessage({ type: "module", module });
+					return;
+				} catch {
+					moduleCloneUnsupported = true;
+				}
+			}
+			try {
+				this.worker.postMessage({ type: "module", url: "./ofdgo.wasm" });
+			} catch {}
+		};
 		const sendModule = () => {
 			if (this.closed || this.moduleSent) return;
 			this.moduleSent = true;
-			if (compiledEngineModule) {
-				this.worker.postMessage({ type: "module", module: compiledEngineModule });
+			if (moduleCloneUnsupported) {
+				postModuleToWorker(null);
 				return;
 			}
-			preloadEngineModule().then(module => { if (!this.closed) this.worker.postMessage({ type: "module", module }); }, error => { if (!this.closed) this.worker.postMessage({ type: "module", error: error.message }); });
+			if (compiledEngineModule) {
+				postModuleToWorker(compiledEngineModule);
+				return;
+			}
+			preloadEngineModule().then(module => postModuleToWorker(module), error => { if (!this.closed) this.worker.postMessage({ type: "module", error: error.message }); });
 		};
 		this.worker.addEventListener("message", event => {
 			if (event.data.type !== "module") return;
 			event.stopImmediatePropagation();
 			sendModule();
 		});
-		if (compiledEngineModule) sendModule();
+		if (compiledEngineModule || moduleCloneUnsupported) sendModule();
 		if (!this.shared) this.worker.postMessage({type:"open", engineID:this.engineID, transient:!!options.page});
 	}
 
@@ -1968,30 +1995,57 @@ class NativeHost {
 				signal.throwIfAborted();
 			}
 			const dataBase = 4 + metaLen;
-			const binKind = meta?.__bin;
-			if (binKind) delete meta.__bin;
-			if (meta?.ok && meta.data && typeof meta.data === "object") {
-				if (binKind === "bytes") {
-					meta.data.bytes = new Uint8Array(buf, dataBase);
-				} else if (binKind === "bitmap") {
-					meta.data.bitmapBytes = new Uint8Array(buf, dataBase);
-					meta.data.bitmapLength = meta.data.bitmapBytes.byteLength;
-					meta.data.bitmapMode = true;
-					if (typeof meta.data.svg !== "string") meta.data.svg = "";
-				} else if (binKind === "richTextFonts" && Array.isArray(meta.data)) {
-					for (let i = 0; i < meta.data.length; i++) {
-						const entry = meta.data[i];
-						if (!entry || typeof entry.offset !== "number" || typeof entry.length !== "number") continue;
-						const start = dataBase + entry.offset;
-						if (entry.length > 0 && start >= dataBase && start + entry.length <= buf.byteLength) {
-							entry.data = new Uint8Array(buf.slice(start, start + entry.length));
-						} else {
-							entry.data = new Uint8Array(0);
+			const binKind = typeof meta?.__bin === "string" ? meta.__bin : "";
+			if ("__bin" in (meta || {})) delete meta.__bin;
+			const binPack = Array.isArray(meta?.__binPack) ? meta.__binPack : null;
+			if ("__binPack" in (meta || {})) delete meta.__binPack;
+			if (meta?.ok) {
+				if (binKind) {
+					if (binKind === "bitmap") {
+						if (!meta.data || typeof meta.data !== "object") meta.data = {};
+						meta.data.bitmapBytes = new Uint8Array(buf, dataBase);
+						meta.data.bitmapLength = meta.data.bitmapBytes.byteLength;
+						meta.data.bitmapMode = true;
+						if (typeof meta.data.svg !== "string") meta.data.svg = "";
+					} else if (binKind === "richTextFonts" && Array.isArray(meta.data)) {
+						for (let i = 0; i < meta.data.length; i++) {
+							const entry = meta.data[i];
+							if (!entry || typeof entry.offset !== "number" || typeof entry.length !== "number") continue;
+							const start = dataBase + entry.offset;
+							if (entry.length > 0 && start >= dataBase && start + entry.length <= buf.byteLength) {
+								entry.data = new Uint8Array(buf.slice(start, start + entry.length));
+							} else {
+								entry.data = new Uint8Array(0);
+							}
+							delete entry.offset;
+							delete entry.length;
 						}
-						delete entry.offset;
-						delete entry.length;
+					} else {
+						if (!meta.data || typeof meta.data !== "object") meta.data = {};
+						meta.data[binKind] = new Uint8Array(buf, dataBase);
 					}
-				} else {
+				}
+				if (binPack) {
+					if (!meta.data || typeof meta.data !== "object") meta.data = {};
+					for (let i = 0; i < binPack.length; i++) {
+						const item = binPack[i];
+						if (!item || typeof item.key !== "string" || typeof item.offset !== "number" || typeof item.length !== "number") continue;
+						const start = dataBase + item.offset;
+						if (item.length < 0 || start < dataBase || start + item.length > buf.byteLength) continue;
+						const slice = item.length > 0 ? new Uint8Array(buf, start, item.length) : new Uint8Array(0);
+						if (typeof item.list === "string" && item.list) {
+							const list = meta.data[item.list];
+							if (Array.isArray(list) && typeof item.index === "number" && list[item.index] && typeof list[item.index] === "object") {
+								list[item.index][item.key] = slice;
+							}
+						} else if (Array.isArray(meta.data) && typeof item.index === "number" && meta.data[item.index] && typeof meta.data[item.index] === "object") {
+							meta.data[item.index][item.key] = slice;
+						} else if (item.index == null) {
+							meta.data[item.key] = slice;
+						}
+					}
+				}
+				if (!binKind && !binPack && meta.data && typeof meta.data === "object") {
 					meta.data.svg = utf8Decoder.decode(new Uint8Array(buf, dataBase));
 				}
 			}
@@ -2452,8 +2506,26 @@ class NativeHost {
 						}
 						catch (error) { await host.release(result, {temporaryOnly:true}); throw error; }
 						if (closed) { await host.release(result, {temporaryOnly:true}); return; }
+						const wrapNativeFontItem = item => {
+							if (!item || typeof item !== "object") return item;
+							if (item.file) {
+								const { file, ...font } = item;
+								return { ...font, nativeFile: file instanceof NativeFile ? file : new NativeFile(file) };
+							}
+							if (item.nativeFile && !(item.nativeFile instanceof NativeFile) && typeof item.nativeFile === "object") {
+								return { ...item, nativeFile: new NativeFile(item.nativeFile) };
+							}
+							return item;
+						};
 						if (data.name === "ofdgoMatchNativeLocalFonts" && Array.isArray(decoded?.data?.fonts)) {
-							decoded.data.fonts = decoded.data.fonts.map(({file, ...font}) => file ? {...font, nativeFile: new NativeFile(file)} : font);
+							decoded.data.fonts = decoded.data.fonts.map(wrapNativeFontItem);
+						} else if (data.name === "ofdgoOpen" && decoded?.data?.matchedNativeFonts) {
+							const matched = decoded.data.matchedNativeFonts;
+							if (Array.isArray(matched)) {
+								decoded.data.matchedNativeFonts = matched.map(wrapNativeFontItem);
+							} else if (Array.isArray(matched.fonts)) {
+								matched.fonts = matched.fonts.map(wrapNativeFontItem);
+							}
 						}
 						emit({id:data.id, ...decoded});
 					} finally {

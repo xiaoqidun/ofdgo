@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,9 +18,11 @@ package webui
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"math"
+	"strings"
 
 	"github.com/xiaoqidun/ofdgo"
 )
@@ -171,6 +173,42 @@ func toolDiagnosticsToJS(list []ofdgo.Diagnostic) []any {
 		out[i] = item
 	}
 	return out
+}
+
+// toolOnFileCallback 提取选项对象中可选的流式单文件回调函数
+// 入参: settings 前端配置对象
+// 返回: platformValue 回调函数值, bool 是否提供了有效回调
+func toolOnFileCallback(settings platformValue) (platformValue, bool) {
+	if isNilValue(settings) || settings.Type() != platformTypeObject {
+		return platformNull(), false
+	}
+	fn := settings.Get("onFile")
+	if isNilValue(fn) || fn.Type() != platformTypeFunction {
+		return platformNull(), false
+	}
+	return fn, true
+}
+
+// invokeToolOnFileDefault 默认同步调用流式单文件回调，供原生与测试环境使用
+// 入参: ctx 取消上下文, fn 回调函数, name 文件名, ext 扩展名, mime 媒体类型, data 文件字节, index 零基序号, total 总数（未知时为0）
+// 返回: error 取消或回调执行错误
+func invokeToolOnFileDefault(ctx context.Context, fn platformValue, name, ext, mime string, data []byte, index, total int) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	payload := map[string]any{
+		"name":      name,
+		"extension": ext,
+		"mime":      mime,
+		"bytes":     bytesToJS(data),
+		"size":      len(data),
+		"index":     index,
+		"total":     total,
+	}
+	_, err := invokePlatform(fn, payload)
+	return err
 }
 
 // toolRendererOptions 收集当前引擎与会话已注册的字体目录、字体文件系统及渲染后端供拼拆复用
@@ -460,8 +498,50 @@ func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
 			opts.PagePlan = plan
 		}
 	}
+	ctx := e.operationContext()
+	if dirWriter := outputDirWriterFromContext(ctx); dirWriter != nil {
+		mergeName := "merged"
+		if !isNilValue(settings) && settings.Type() == platformTypeObject {
+			if v := strings.TrimSpace(optionalString(settings.Get("name"))); v != "" {
+				mergeName = v
+			}
+		}
+		targetExt := ofdgo.FormatExtension(opts.OutputFormat)
+		finalName, wc, openErr := dirWriter.OpenWriter(outputFileNameWithExt(mergeName, targetExt))
+		if openErr != nil {
+			return nil, openErr
+		}
+		cw := &countingWriter{w: wc}
+		rep, err := ofdgo.Merge(ctx, items, cw, opts)
+		if err != nil {
+			if aborter, ok := wc.(interface{ Abort() error }); ok {
+				_ = aborter.Abort()
+			} else {
+				_ = wc.Close()
+			}
+			return nil, err
+		}
+		if closeErr := wc.Close(); closeErr != nil {
+			return nil, closeErr
+		}
+		ext := ofdgo.FormatExtension(rep.OutputFormat)
+		mime := ofdgo.FormatMIME(rep.OutputFormat)
+		return successResult(map[string]any{
+			"format":         rep.OutputFormat,
+			"extension":      ext,
+			"mime":           mime,
+			"pages":          rep.Pages,
+			"documents":      rep.Documents,
+			"name":           finalName,
+			"size":           cw.n,
+			"written":        true,
+			"files":          []any{map[string]any{"name": finalName, "extension": ext, "mime": mime, "size": cw.n, "written": true}},
+			"streamedToDisk": true,
+			"warnings":       toolDiagnosticsToJS(rep.Warnings),
+		}), nil
+	}
 	var outBuf bytes.Buffer
-	rep, err := ofdgo.Merge(e.operationContext(), items, &outBuf, opts)
+	rep, err := ofdgo.Merge(ctx, items, &outBuf, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -612,6 +692,78 @@ func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
 			"warnings":  toolDiagnosticsToJS(rep.Warnings),
 		}), nil
 	}
+	ctx := e.operationContext()
+	if dirWriter := outputDirWriterFromContext(ctx); dirWriter != nil {
+		var writtenFiles []any
+		opts.PartOutput = func(part ofdgo.SplitPartInfo, export func(io.Writer) error) error {
+			finalName, n, wErr := writeStreamToDir(dirWriter, outputFileNameWithExt(part.Name, part.Extension), export)
+			if wErr != nil {
+				return wErr
+			}
+			writtenFiles = append(writtenFiles, map[string]any{
+				"name":      finalName,
+				"extension": part.Extension,
+				"mime":      part.MIME,
+				"size":      n,
+				"written":   true,
+			})
+			return nil
+		}
+		rep, err := ofdgo.Split(ctx, input, nil, opts)
+		if err != nil {
+			return nil, err
+		}
+		if writtenFiles == nil {
+			writtenFiles = []any{}
+		}
+		return successResult(map[string]any{
+			"archive":        false,
+			"format":         rep.OutputFormat,
+			"count":          len(writtenFiles),
+			"files":          writtenFiles,
+			"streamedToDisk": true,
+			"warnings":       toolDiagnosticsToJS(rep.Warnings),
+		}), nil
+	}
+	if onFileFn, hasOnFile := toolOnFileCallback(settings); hasOnFile {
+		var streamedFiles []any
+		idx := 0
+		opts.PartOutput = func(part ofdgo.SplitPartInfo, export func(io.Writer) error) error {
+			var buf bytes.Buffer
+			if err := export(&buf); err != nil {
+				return err
+			}
+			raw := buf.Bytes()
+			n := len(raw)
+			if err := toolOnFileInvoker(ctx, onFileFn, part.Name, part.Extension, part.MIME, raw, idx, 0); err != nil {
+				return err
+			}
+			idx++
+			streamedFiles = append(streamedFiles, map[string]any{
+				"name":      part.Name,
+				"extension": part.Extension,
+				"mime":      part.MIME,
+				"size":      n,
+				"streamed":  true,
+			})
+			return nil
+		}
+		rep, err := ofdgo.Split(ctx, input, nil, opts)
+		if err != nil {
+			return nil, err
+		}
+		if streamedFiles == nil {
+			streamedFiles = []any{}
+		}
+		return successResult(map[string]any{
+			"archive":            false,
+			"format":             rep.OutputFormat,
+			"count":              len(streamedFiles),
+			"files":              streamedFiles,
+			"streamedToCallback": true,
+			"warnings":           toolDiagnosticsToJS(rep.Warnings),
+		}), nil
+	}
 	var files []toolFileOutput
 	opts.PartOutput = func(part ofdgo.SplitPartInfo, export func(io.Writer) error) error {
 		var buf bytes.Buffer
@@ -626,7 +778,7 @@ func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
 		})
 		return nil
 	}
-	rep, err := ofdgo.Split(e.operationContext(), input, nil, opts)
+	rep, err := ofdgo.Split(ctx, input, nil, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -732,8 +884,97 @@ func (e *businessEngine) toolStitch(args []platformValue) (any, error) {
 			}
 		}
 	}
+	ctx := e.operationContext()
+	archive := !isNilValue(settings) && settings.Type() == platformTypeObject && optionalBool(settings.Get("archive"))
+	if !archive {
+		if dirWriter := outputDirWriterFromContext(ctx); dirWriter != nil {
+			var writtenFiles []any
+			var totalSize int64
+			opts.PartOutput = func(part ofdgo.StitchPartInfo, export func(io.Writer) error) error {
+				finalName, n, wErr := writeStreamToDir(dirWriter, outputFileNameWithExt(part.Name, part.Extension), export)
+				if wErr != nil {
+					return wErr
+				}
+				totalSize += n
+				writtenFiles = append(writtenFiles, map[string]any{
+					"name":      finalName,
+					"extension": part.Extension,
+					"mime":      part.MIME,
+					"size":      n,
+					"written":   true,
+				})
+				return nil
+			}
+			rep, err := ofdgo.Stitch(ctx, items, nil, opts)
+			if err != nil {
+				return nil, err
+			}
+			if writtenFiles == nil {
+				writtenFiles = []any{}
+			}
+			return successResult(map[string]any{
+				"archive":        false,
+				"format":         rep.OutputFormat,
+				"extension":      ofdgo.FormatExtension(rep.OutputFormat),
+				"mime":           ofdgo.FormatMIME(rep.OutputFormat),
+				"pages":          rep.Pages,
+				"width":          rep.Width,
+				"height":         rep.Height,
+				"count":          len(writtenFiles),
+				"size":           totalSize,
+				"files":          writtenFiles,
+				"streamedToDisk": true,
+			}), nil
+		}
+		if onFileFn, hasOnFile := toolOnFileCallback(settings); hasOnFile {
+			var streamedFiles []any
+			var totalSize int64
+			idx := 0
+			opts.PartOutput = func(part ofdgo.StitchPartInfo, export func(io.Writer) error) error {
+				var buf bytes.Buffer
+				if err := export(&buf); err != nil {
+					return err
+				}
+				raw := buf.Bytes()
+				n := len(raw)
+				if err := toolOnFileInvoker(ctx, onFileFn, part.Name, part.Extension, part.MIME, raw, idx, 0); err != nil {
+					return err
+				}
+				idx++
+				totalSize += int64(n)
+				streamedFiles = append(streamedFiles, map[string]any{
+					"name":      part.Name,
+					"extension": part.Extension,
+					"mime":      part.MIME,
+					"size":      n,
+					"streamed":  true,
+				})
+				return nil
+			}
+			rep, err := ofdgo.Stitch(ctx, items, nil, opts)
+			if err != nil {
+				return nil, err
+			}
+			if streamedFiles == nil {
+				streamedFiles = []any{}
+			}
+			return successResult(map[string]any{
+				"archive":            false,
+				"format":             rep.OutputFormat,
+				"extension":          ofdgo.FormatExtension(rep.OutputFormat),
+				"mime":               ofdgo.FormatMIME(rep.OutputFormat),
+				"pages":              rep.Pages,
+				"width":              rep.Width,
+				"height":             rep.Height,
+				"count":              len(streamedFiles),
+				"size":               totalSize,
+				"files":              streamedFiles,
+				"streamedToCallback": true,
+			}), nil
+		}
+	}
 	var outBuf bytes.Buffer
-	rep, err := ofdgo.Stitch(e.operationContext(), items, &outBuf, opts)
+	rep, err := ofdgo.Stitch(ctx, items, &outBuf, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -895,6 +1136,76 @@ func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 			"bytes":     bytesToJS(zipBuf.Bytes()),
 		}), nil
 	}
+	ctx := e.operationContext()
+	if dirWriter := outputDirWriterFromContext(ctx); dirWriter != nil {
+		var writtenFiles []any
+		opts.ImageOutput = func(info ofdgo.ExtractedImageInfo, export func(io.Writer) error) error {
+			finalName, n, wErr := writeStreamToDir(dirWriter, outputFileNameWithExt(info.Name, info.Extension), export)
+			if wErr != nil {
+				return wErr
+			}
+			writtenFiles = append(writtenFiles, map[string]any{
+				"name":      finalName,
+				"extension": info.Extension,
+				"mime":      info.MIME,
+				"size":      n,
+				"written":   true,
+			})
+			return nil
+		}
+		rep, err := ofdgo.ExtractImages(ctx, input, nil, opts)
+		if err != nil {
+			return nil, err
+		}
+		if writtenFiles == nil {
+			writtenFiles = []any{}
+		}
+		return successResult(map[string]any{
+			"archive":        false,
+			"mode":           string(rep.Mode),
+			"count":          len(writtenFiles),
+			"files":          writtenFiles,
+			"streamedToDisk": true,
+		}), nil
+	}
+	if onFileFn, hasOnFile := toolOnFileCallback(settings); hasOnFile {
+		var streamedFiles []any
+		idx := 0
+		opts.ImageOutput = func(info ofdgo.ExtractedImageInfo, export func(io.Writer) error) error {
+			var buf bytes.Buffer
+			if err := export(&buf); err != nil {
+				return err
+			}
+			raw := buf.Bytes()
+			n := len(raw)
+			if err := toolOnFileInvoker(ctx, onFileFn, info.Name, info.Extension, info.MIME, raw, idx, 0); err != nil {
+				return err
+			}
+			idx++
+			streamedFiles = append(streamedFiles, map[string]any{
+				"name":      info.Name,
+				"extension": info.Extension,
+				"mime":      info.MIME,
+				"size":      n,
+				"streamed":  true,
+			})
+			return nil
+		}
+		rep, err := ofdgo.ExtractImages(ctx, input, nil, opts)
+		if err != nil {
+			return nil, err
+		}
+		if streamedFiles == nil {
+			streamedFiles = []any{}
+		}
+		return successResult(map[string]any{
+			"archive":            false,
+			"mode":               string(rep.Mode),
+			"count":              len(streamedFiles),
+			"files":              streamedFiles,
+			"streamedToCallback": true,
+		}), nil
+	}
 	var files []toolFileOutput
 	opts.ImageOutput = func(info ofdgo.ExtractedImageInfo, export func(io.Writer) error) error {
 		var buf bytes.Buffer
@@ -909,7 +1220,7 @@ func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 		})
 		return nil
 	}
-	rep, err := ofdgo.ExtractImages(e.operationContext(), input, nil, opts)
+	rep, err := ofdgo.ExtractImages(ctx, input, nil, opts)
 	if err != nil {
 		return nil, err
 	}

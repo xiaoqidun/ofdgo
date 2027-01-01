@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -47,6 +47,12 @@ type editorXMLReader struct {
 	data   []byte
 	offset int
 	ctx    context.Context
+}
+
+// editorXMLAttrChange 描述单个标准属性的批量更新或删除项，value为nil表示删除
+type editorXMLAttrChange struct {
+	name  string
+	value *string
 }
 
 // editorXMLPrefix 跳过UTF-8字节序标记和XML空白，探测后保留首个内容字节
@@ -1252,6 +1258,57 @@ func editorXMLEncodedFragment(data []byte, node *editorXML, namespace string) ([
 		fragment = editorPatchXML(fragment, []editorXMLPatch{{position, position, []byte(" xmlns:ofd=\"" + ofdNamespace2016 + "\"")}})
 	}
 	return editorXMLGenerated(fragment, namespace)
+}
+
+// editorXMLAttributesChange 单次解码起始标签并批量更新或删除多个标准属性，保留命名空间前缀与其余属性
+// 入参: data 原文, node 目标节点, changes 属性变更列表
+// 返回: editorXMLPatch 标签补丁, error 编码错误
+func editorXMLAttributesChange(data []byte, node *editorXML, changes []editorXMLAttrChange) (editorXMLPatch, error) {
+	patch := editorXMLPatch{start: node.start, end: node.open, data: data[node.start:node.open]}
+	needChange := false
+	for _, ch := range changes {
+		if ch.value == nil {
+			if node.hasAttr(ch.name) {
+				needChange = true
+				break
+			}
+		} else if !node.hasAttr(ch.name) || node.attr(ch.name) != *ch.value {
+			needChange = true
+			break
+		}
+	}
+	if !needChange {
+		return patch, nil
+	}
+	d := xml.NewDecoder(bytes.NewReader(patch.data))
+	token, err := d.RawToken()
+	if err != nil {
+		return editorXMLPatch{}, err
+	}
+	start := token.(xml.StartElement)
+	for _, ch := range changes {
+		found := false
+		for i, attr := range start.Attr {
+			if attr.Name.Space == "" && attr.Name.Local == ch.name {
+				if ch.value == nil {
+					start.Attr = append(start.Attr[:i], start.Attr[i+1:]...)
+				} else {
+					start.Attr[i].Value = *ch.value
+				}
+				found = true
+				break
+			}
+		}
+		if !found && ch.value != nil {
+			start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: ch.name}, Value: *ch.value})
+		}
+	}
+	encoded, err := encodeStartElementToken(start, node.open == node.end)
+	if err != nil {
+		return editorXMLPatch{}, err
+	}
+	patch.data = encoded
+	return patch, nil
 }
 
 // editorXMLAttributePatch 生成标准属性的起始标签补丁，不复制子树

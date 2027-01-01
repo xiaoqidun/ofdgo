@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -258,6 +258,29 @@ type tableOwnerGrid struct {
 	cols int
 	row  []int
 	col  []int
+}
+
+// tableCellPass 保存单个主单元格的富文本排版结果与尺寸度量，供多页切片直接复用
+type tableCellPass struct {
+	row, col   int
+	rs, cs     int
+	pad        TablePadding
+	spanW      float64
+	innerW     float64
+	rich       richLayout
+	contentH   float64
+	needH      float64
+	valign     TableVerticalAlign
+	background string
+}
+
+// tableMeasureCache 缓存整张表格的列宽、逐格富文本排版结果与两阶段求解行高
+type tableMeasureCache struct {
+	colOffsets []float64
+	colWidths  []float64
+	rowHeights []float64
+	cells      [][]tableCellPass
+	valid      [][]bool
 }
 
 // NewTable 创建带默认网格样式的空白表格
@@ -602,6 +625,14 @@ func buildTableOwnerGrid(t Table) tableOwnerGrid {
 // 入参: t 完整表格, headerRows 表头行索引列表, startRow 起始行, endRow 结束行, rowHeights 整表测量行高，可选
 // 返回: Table 独立分页子表
 func tableSliceRows(t Table, headerRows []int, startRow, endRow int, rowHeights []float64) Table {
+	out, _ := tableSliceRowsWithOwners(t, buildTableOwnerGrid(t), headerRows, startRow, endRow, rowHeights)
+	return out
+}
+
+// tableSliceRowsWithOwners 复用已有单元格归属网格提取分页子表并返回每行对应的源表行号
+// 入参: t 完整表格, owners 单元格归属网格, headerRows 表头行索引列表, startRow 起始行, endRow 结束行, rowHeights 整表测量行高，可选
+// 返回: Table 独立分页子表, []int 各子表行对应的源表行号
+func tableSliceRowsWithOwners(t Table, owners tableOwnerGrid, headerRows []int, startRow, endRow int, rowHeights []float64) (Table, []int) {
 	selected := make([]int, 0, len(headerRows)+endRow-startRow+1)
 	for _, hr := range headerRows {
 		if hr < startRow {
@@ -624,7 +655,6 @@ func tableSliceRows(t Table, headerRows []int, startRow, endRow int, rowHeights 
 		out.Rows[i] = t.Rows[srcRow]
 		out.Cells[i] = make([]TableCell, cols)
 	}
-	owners := buildTableOwnerGrid(t)
 	hasHeights := len(rowHeights) == len(t.Rows)
 	for i, srcRow := range selected {
 		for c := range cols {
@@ -711,7 +741,7 @@ func tableSliceRows(t Table, headerRows []int, startRow, endRow int, rowHeights 
 			}
 		}
 	}
-	return out
+	return out, selected
 }
 
 // cloneTableRichText 零反射深拷贝单元格富文本模型
@@ -1081,6 +1111,214 @@ func borderStyleRank(style TableBorderStyle) int {
 		return 1
 	default:
 		return 0
+	}
+}
+
+// solveTableRowHeights 按两阶段规则求解单行及跨行合并单元格的行高分布
+// 入参: table 表格模型, masters 主单元格测算列表
+// 返回: []float64 各行高度毫米
+func solveTableRowHeights(table Table, masters []tableCellPass) []float64 {
+	rows := len(table.Rows)
+	rowHeights := make([]float64, rows)
+	for r := range rows {
+		rowHeights[r] = table.Rows[r].Height
+	}
+	for _, m := range masters {
+		if m.rs == 1 && table.Rows[m.row].AutoHeight && m.needH > rowHeights[m.row] {
+			rowHeights[m.row] = m.needH
+		}
+	}
+	for _, m := range masters {
+		if m.rs <= 1 {
+			continue
+		}
+		var spanH float64
+		target := -1
+		for dr := range m.rs {
+			spanH += rowHeights[m.row+dr]
+			if table.Rows[m.row+dr].AutoHeight {
+				target = m.row + dr
+			}
+		}
+		if target >= 0 && m.needH > spanH {
+			rowHeights[target] += m.needH - spanH
+		}
+	}
+	return rowHeights
+}
+
+// solveTableRowHeightsFromGrid 基于二维缓存网格求解整表两阶段行高
+// 入参: table 表格模型, cells 二维主格测算表, valid 主格有效标记表
+// 返回: []float64 各行高度毫米
+func solveTableRowHeightsFromGrid(table Table, cells [][]tableCellPass, valid [][]bool) []float64 {
+	rows, cols := len(table.Rows), len(table.Columns)
+	rowHeights := make([]float64, rows)
+	for r := range rows {
+		rowHeights[r] = table.Rows[r].Height
+		if !table.Rows[r].AutoHeight {
+			continue
+		}
+		for c := range cols {
+			if valid[r][c] {
+				m := cells[r][c]
+				if m.rs == 1 && m.needH > rowHeights[r] {
+					rowHeights[r] = m.needH
+				}
+			}
+		}
+	}
+	for r := range rows {
+		for c := range cols {
+			if !valid[r][c] {
+				continue
+			}
+			m := cells[r][c]
+			if m.rs <= 1 {
+				continue
+			}
+			var spanH float64
+			target := -1
+			for dr := range m.rs {
+				spanH += rowHeights[r+dr]
+				if table.Rows[r+dr].AutoHeight {
+					target = r + dr
+				}
+			}
+			if target >= 0 && m.needH > spanH {
+				rowHeights[target] += m.needH - spanH
+			}
+		}
+	}
+	return rowHeights
+}
+
+// assembleTableFromMasters 基于已测算的主单元格列表执行行高求解、背景与去重边框拼装
+// 入参: table 表格模型, colOffsets 列累积偏移, colWidths 列宽数组, masters 主单元格测算列表, cloneObjects 是否克隆缓存的富文本图元
+// 返回: tableLayoutResult 排版几何与标准图元
+func assembleTableFromMasters(table Table, colOffsets, colWidths []float64, masters []tableCellPass, cloneObjects bool) tableLayoutResult {
+	rows, cols := len(table.Rows), len(table.Columns)
+	rowHeights := solveTableRowHeights(table, masters)
+	rowOffsets := make([]float64, rows+1)
+	for r := range rows {
+		rowOffsets[r+1] = rowOffsets[r] + rowHeights[r]
+	}
+	totalW, totalH := colOffsets[cols], rowOffsets[rows]
+	var objects []GraphicObject
+	for _, m := range masters {
+		if m.background == "" {
+			continue
+		}
+		box := Box{
+			X: colOffsets[m.col],
+			Y: rowOffsets[m.row],
+			W: colOffsets[m.col+m.cs] - colOffsets[m.col],
+			H: rowOffsets[m.row+m.rs] - rowOffsets[m.row],
+		}
+		objects = append(objects, richRectangle(box, m.background))
+	}
+	anchors := make([][]int, len(masters))
+	cellLayouts := make([]TableCellLayout, len(masters))
+	bounds := Box{X: 0, Y: 0, W: totalW, H: totalH}
+	for i, m := range masters {
+		cellBox := Box{
+			X: colOffsets[m.col],
+			Y: rowOffsets[m.row],
+			W: colOffsets[m.col+m.cs] - colOffsets[m.col],
+			H: rowOffsets[m.row+m.rs] - rowOffsets[m.row],
+		}
+		innerH := max(0, cellBox.H-m.pad.Top-m.pad.Bottom)
+		contentBox := Box{X: cellBox.X + m.pad.Left, Y: cellBox.Y + m.pad.Top, W: m.innerW, H: innerH}
+		cellLayouts[i] = TableCellLayout{
+			Row:           m.row,
+			Col:           m.col,
+			RowSpan:       m.rs,
+			ColSpan:       m.cs,
+			Box:           cellBox,
+			ContentBox:    contentBox,
+			ContentHeight: m.contentH,
+		}
+		offsetY := m.pad.Top
+		switch m.valign {
+		case TableVAlignMiddle:
+			if innerH > m.contentH {
+				offsetY = m.pad.Top + (innerH-m.contentH)/2
+			}
+		case TableVAlignBottom:
+			if innerH > m.contentH {
+				offsetY = cellBox.H - m.pad.Bottom - m.contentH
+			}
+		}
+		dx, dy := cellBox.X+m.pad.Left, cellBox.Y+offsetY
+		fixedClip := true
+		for dr := range m.rs {
+			if table.Rows[m.row+dr].AutoHeight {
+				fixedClip = false
+				break
+			}
+		}
+		needClip := fixedClip && (m.contentH > innerH+0.01 || m.rich.bounds.Y < -0.01 || m.rich.bounds.X < -0.01 || m.rich.bounds.X+m.rich.bounds.W > m.innerW+0.01)
+		if needClip && (contentBox.W <= 0 || contentBox.H <= 0) {
+			keep := make([]bool, len(m.rich.objects))
+			for _, a := range m.rich.anchors {
+				keep[a] = true
+			}
+			remap := make([]int, len(m.rich.objects))
+			for idx, obj := range m.rich.objects {
+				if !keep[idx] {
+					continue
+				}
+				if cloneObjects {
+					obj = copyEditorGraphicObject(obj)
+				}
+				placed := transformEditorMatrix(obj, TranslationMatrix(dx, dy))
+				applyTableCellClip(&placed, Box{X: contentBox.X, Y: contentBox.Y})
+				remap[idx] = len(objects)
+				objects = append(objects, placed)
+			}
+			anchors[i] = make([]int, len(m.rich.anchors))
+			for k, a := range m.rich.anchors {
+				anchors[i][k] = remap[a]
+			}
+		} else {
+			baseIdx := len(objects)
+			anchors[i] = make([]int, len(m.rich.anchors))
+			for k, a := range m.rich.anchors {
+				anchors[i][k] = baseIdx + a
+			}
+			for _, obj := range m.rich.objects {
+				if cloneObjects {
+					obj = copyEditorGraphicObject(obj)
+				}
+				placed := transformEditorMatrix(obj, TranslationMatrix(dx, dy))
+				if needClip {
+					applyTableCellClip(&placed, contentBox)
+				}
+				objects = append(objects, placed)
+			}
+		}
+		if !needClip {
+			shifted := Box{X: m.rich.bounds.X + dx, Y: m.rich.bounds.Y + dy, W: m.rich.bounds.W, H: m.rich.bounds.H}
+			bounds = richUnion(bounds, shifted)
+		}
+	}
+	borderObjs, borderBounds := buildTableBorderObjects(table, colOffsets, rowOffsets)
+	objects = append(objects, borderObjs...)
+	if borderBounds.W > 0 && borderBounds.H > 0 {
+		bounds = richUnion(bounds, borderBounds)
+	}
+	return tableLayoutResult{
+		layout: TableLayout{
+			Width:      totalW,
+			Height:     totalH,
+			ColOffsets: colOffsets[:cols],
+			ColWidths:  colWidths,
+			RowOffsets: rowOffsets[:rows],
+			RowHeights: rowHeights,
+			Cells:      cellLayouts,
+		},
+		objects: objects,
+		bounds:  bounds,
+		anchors: anchors,
 	}
 }
 
@@ -2929,6 +3167,179 @@ func (t Table) effectiveVAlign(cell TableCell) TableVerticalAlign {
 	return TableVAlignMiddle
 }
 
+// clone 浅拷贝缓存的行切片索引，只读共享未修改单元格的富文本排版结果
+// 返回: *tableMeasureCache 可独立局部拆行的缓存副本
+func (c *tableMeasureCache) clone() *tableMeasureCache {
+	if c == nil {
+		return nil
+	}
+	cells := make([][]tableCellPass, len(c.cells))
+	valid := make([][]bool, len(c.valid))
+	for r := range c.cells {
+		cells[r] = slices.Clone(c.cells[r])
+		valid[r] = slices.Clone(c.valid[r])
+	}
+	return &tableMeasureCache{
+		colOffsets: slices.Clone(c.colOffsets),
+		colWidths:  slices.Clone(c.colWidths),
+		rowHeights: slices.Clone(c.rowHeights),
+		cells:      cells,
+		valid:      valid,
+	}
+}
+
+// measureTableCell 仅计算单个主单元格的富文本排版与高度需求，不生成表格背景与边框图元
+// 入参: table 表格模型, colOffsets 列累积偏移, r 行索引, c 列索引
+// 返回: tableCellPass 单元格测算结果, error 排版错误
+func (e *Editor) measureTableCell(table Table, colOffsets []float64, r, c int) (tableCellPass, error) {
+	cell := table.Cells[r][c]
+	rs, cs := cellSpan(cell)
+	spanW := colOffsets[c+cs] - colOffsets[c]
+	pad := table.effectivePadding(cell)
+	innerW := spanW - pad.Left - pad.Right
+	if innerW < 1 {
+		pad.Left, pad.Right = min(pad.Left, max(0, (spanW-1)/2)), min(pad.Right, max(0, (spanW-1)/2))
+		innerW = max(1, spanW-pad.Left-pad.Right)
+	}
+	content := cell.Content
+	content.AutoWidth = false
+	content.Layout.Wrap = true
+	rl, err := e.layoutRichText(content, innerW)
+	if err != nil {
+		return tableCellPass{}, fmt.Errorf("table cell (%d,%d): %w", r, c, err)
+	}
+	contentH := max(0, rl.bounds.Y+rl.bounds.H)
+	return tableCellPass{
+		row:        r,
+		col:        c,
+		rs:         rs,
+		cs:         cs,
+		pad:        pad,
+		spanW:      spanW,
+		innerW:     innerW,
+		rich:       rl,
+		contentH:   contentH,
+		needH:      contentH + pad.Top + pad.Bottom,
+		valign:     table.effectiveVAlign(cell),
+		background: cell.Background,
+	}, nil
+}
+
+// measureTable 按行测高并缓存全部主单元格的富文本排版结果，不构造全表图元与边框
+// 入参: table 表格模型
+// 返回: *tableMeasureCache 整表测高缓存, error 校验或排版错误
+func (e *Editor) measureTable(table Table) (*tableMeasureCache, error) {
+	if err := table.Validate(); err != nil {
+		return nil, err
+	}
+	rows, cols := len(table.Rows), len(table.Columns)
+	colOffsets := make([]float64, cols+1)
+	colWidths := make([]float64, cols)
+	for c := range cols {
+		colWidths[c] = table.Columns[c].Width
+		colOffsets[c+1] = colOffsets[c] + colWidths[c]
+	}
+	cells := make([][]tableCellPass, rows)
+	valid := make([][]bool, rows)
+	for r := range rows {
+		cells[r] = make([]tableCellPass, cols)
+		valid[r] = make([]bool, cols)
+		for c := range cols {
+			if table.Cells[r][c].Covered {
+				continue
+			}
+			pass, err := e.measureTableCell(table, colOffsets, r, c)
+			if err != nil {
+				return nil, err
+			}
+			cells[r][c] = pass
+			valid[r][c] = true
+		}
+	}
+	return &tableMeasureCache{
+		colOffsets: colOffsets,
+		colWidths:  colWidths,
+		rowHeights: solveTableRowHeightsFromGrid(table, cells, valid),
+		cells:      cells,
+		valid:      valid,
+	}, nil
+}
+
+// tableCellUsesScopedFont 判断单元格引用的字体是否被当前页局部资源作用域覆盖
+// 入参: cell 单元格模型
+// 返回: bool 是否受当前页局部字体作用域影响
+func (e *Editor) tableCellUsesScopedFont(cell TableCell) bool {
+	if len(e.pageScope) == 0 {
+		return false
+	}
+	for _, run := range cell.Content.Runs {
+		if f, ok := e.pageScopeFont(run.Format.Font); ok && f != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// layoutTableSliceFromCache 复用整表测高缓存组装单页表格切片，仅对局部变更格重新排版
+// 入参: slice 单页切片表格, srcRows 切片各行对应的源表行号, cache 整表测高缓存, dirtyCells 切片内被改写的单元格集合
+// 返回: tableLayoutResult 单页表格排版结果, error 校验或排版错误
+func (e *Editor) layoutTableSliceFromCache(slice Table, srcRows []int, cache *tableMeasureCache, dirtyCells map[[2]int]bool) (tableLayoutResult, error) {
+	if err := slice.Validate(); err != nil {
+		return tableLayoutResult{}, err
+	}
+	rows, cols := len(slice.Rows), len(slice.Columns)
+	colOffsets := cache.colOffsets
+	colWidths := cache.colWidths
+	if len(colWidths) != cols {
+		colOffsets = make([]float64, cols+1)
+		colWidths = make([]float64, cols)
+		for c := range cols {
+			colWidths[c] = slice.Columns[c].Width
+			colOffsets[c+1] = colOffsets[c] + colWidths[c]
+		}
+	}
+	masters := make([]tableCellPass, 0, rows*cols)
+	for r := range rows {
+		srcRow := -1
+		if r < len(srcRows) {
+			srcRow = srcRows[r]
+		}
+		for c := range cols {
+			cell := slice.Cells[r][c]
+			if cell.Covered {
+				continue
+			}
+			rs, cs := cellSpan(cell)
+			spanW := colOffsets[c+cs] - colOffsets[c]
+			pad := slice.effectivePadding(cell)
+			innerW := spanW - pad.Left - pad.Right
+			if innerW < 1 {
+				pad.Left, pad.Right = min(pad.Left, max(0, (spanW-1)/2)), min(pad.Right, max(0, (spanW-1)/2))
+				innerW = max(1, spanW-pad.Left-pad.Right)
+			}
+			canReuse := srcRow >= 0 && srcRow < len(cache.valid) && c < len(cache.valid[srcRow]) && cache.valid[srcRow][c] && !dirtyCells[[2]int{r, c}] && !e.tableCellUsesScopedFont(cell)
+			if canReuse {
+				cached := cache.cells[srcRow][c]
+				if cached.cs == cs && cached.spanW == spanW && cached.innerW == innerW && cached.pad == pad {
+					cached.row = r
+					cached.col = c
+					cached.rs = rs
+					cached.valign = slice.effectiveVAlign(cell)
+					cached.background = cell.Background
+					masters = append(masters, cached)
+					continue
+				}
+			}
+			pass, err := e.measureTableCell(slice, colOffsets, r, c)
+			if err != nil {
+				return tableLayoutResult{}, err
+			}
+			masters = append(masters, pass)
+		}
+	}
+	return assembleTableFromMasters(slice, colOffsets, colWidths, masters, true), nil
+}
+
 // layoutTable 统一执行单元格富文本排版、两阶段行高求解、背景与去重边框合成
 // 入参: table 表格模型
 // 返回: tableLayoutResult 排版几何与标准图元, error 校验或排版错误
@@ -2943,196 +3354,18 @@ func (e *Editor) layoutTable(table Table) (tableLayoutResult, error) {
 		colWidths[c] = table.Columns[c].Width
 		colOffsets[c+1] = colOffsets[c] + colWidths[c]
 	}
-	type cellPass struct {
-		row, col   int
-		rs, cs     int
-		pad        TablePadding
-		spanW      float64
-		innerW     float64
-		rich       richLayout
-		contentH   float64
-		needH      float64
-		valign     TableVerticalAlign
-		background string
-	}
-	masters := make([]cellPass, 0, rows*cols)
+	masters := make([]tableCellPass, 0, rows*cols)
 	for r := range rows {
 		for c := range cols {
-			cell := table.Cells[r][c]
-			if cell.Covered {
+			if table.Cells[r][c].Covered {
 				continue
 			}
-			rs, cs := cellSpan(cell)
-			spanW := colOffsets[c+cs] - colOffsets[c]
-			pad := table.effectivePadding(cell)
-			innerW := spanW - pad.Left - pad.Right
-			if innerW < 1 {
-				pad.Left, pad.Right = min(pad.Left, max(0, (spanW-1)/2)), min(pad.Right, max(0, (spanW-1)/2))
-				innerW = max(1, spanW-pad.Left-pad.Right)
-			}
-			content := cell.Content
-			content.AutoWidth = false
-			content.Layout.Wrap = true
-			rl, err := e.layoutRichText(content, innerW)
+			pass, err := e.measureTableCell(table, colOffsets, r, c)
 			if err != nil {
-				return tableLayoutResult{}, fmt.Errorf("table cell (%d,%d): %w", r, c, err)
+				return tableLayoutResult{}, err
 			}
-			contentH := max(0, rl.bounds.Y+rl.bounds.H)
-			masters = append(masters, cellPass{
-				row:        r,
-				col:        c,
-				rs:         rs,
-				cs:         cs,
-				pad:        pad,
-				spanW:      spanW,
-				innerW:     innerW,
-				rich:       rl,
-				contentH:   contentH,
-				needH:      contentH + pad.Top + pad.Bottom,
-				valign:     table.effectiveVAlign(cell),
-				background: cell.Background,
-			})
+			masters = append(masters, pass)
 		}
 	}
-	rowHeights := make([]float64, rows)
-	for r := range rows {
-		rowHeights[r] = table.Rows[r].Height
-	}
-	for _, m := range masters {
-		if m.rs == 1 && table.Rows[m.row].AutoHeight && m.needH > rowHeights[m.row] {
-			rowHeights[m.row] = m.needH
-		}
-	}
-	for _, m := range masters {
-		if m.rs <= 1 {
-			continue
-		}
-		var spanH float64
-		target := -1
-		for dr := range m.rs {
-			spanH += rowHeights[m.row+dr]
-			if table.Rows[m.row+dr].AutoHeight {
-				target = m.row + dr
-			}
-		}
-		if target >= 0 && m.needH > spanH {
-			rowHeights[target] += m.needH - spanH
-		}
-	}
-	rowOffsets := make([]float64, rows+1)
-	for r := range rows {
-		rowOffsets[r+1] = rowOffsets[r] + rowHeights[r]
-	}
-	totalW, totalH := colOffsets[cols], rowOffsets[rows]
-	var objects []GraphicObject
-	for _, m := range masters {
-		if m.background == "" {
-			continue
-		}
-		box := Box{
-			X: colOffsets[m.col],
-			Y: rowOffsets[m.row],
-			W: colOffsets[m.col+m.cs] - colOffsets[m.col],
-			H: rowOffsets[m.row+m.rs] - rowOffsets[m.row],
-		}
-		objects = append(objects, richRectangle(box, m.background))
-	}
-	anchors := make([][]int, len(masters))
-	cellLayouts := make([]TableCellLayout, len(masters))
-	bounds := Box{X: 0, Y: 0, W: totalW, H: totalH}
-	for i, m := range masters {
-		cellBox := Box{
-			X: colOffsets[m.col],
-			Y: rowOffsets[m.row],
-			W: colOffsets[m.col+m.cs] - colOffsets[m.col],
-			H: rowOffsets[m.row+m.rs] - rowOffsets[m.row],
-		}
-		innerH := max(0, cellBox.H-m.pad.Top-m.pad.Bottom)
-		contentBox := Box{X: cellBox.X + m.pad.Left, Y: cellBox.Y + m.pad.Top, W: m.innerW, H: innerH}
-		cellLayouts[i] = TableCellLayout{
-			Row:           m.row,
-			Col:           m.col,
-			RowSpan:       m.rs,
-			ColSpan:       m.cs,
-			Box:           cellBox,
-			ContentBox:    contentBox,
-			ContentHeight: m.contentH,
-		}
-		offsetY := m.pad.Top
-		switch m.valign {
-		case TableVAlignMiddle:
-			if innerH > m.contentH {
-				offsetY = m.pad.Top + (innerH-m.contentH)/2
-			}
-		case TableVAlignBottom:
-			if innerH > m.contentH {
-				offsetY = cellBox.H - m.pad.Bottom - m.contentH
-			}
-		}
-		dx, dy := cellBox.X+m.pad.Left, cellBox.Y+offsetY
-		fixedClip := true
-		for dr := range m.rs {
-			if table.Rows[m.row+dr].AutoHeight {
-				fixedClip = false
-				break
-			}
-		}
-		needClip := fixedClip && (m.contentH > innerH+0.01 || m.rich.bounds.Y < -0.01 || m.rich.bounds.X < -0.01 || m.rich.bounds.X+m.rich.bounds.W > m.innerW+0.01)
-		if needClip && (contentBox.W <= 0 || contentBox.H <= 0) {
-			keep := make([]bool, len(m.rich.objects))
-			for _, a := range m.rich.anchors {
-				keep[a] = true
-			}
-			remap := make([]int, len(m.rich.objects))
-			for idx, obj := range m.rich.objects {
-				if !keep[idx] {
-					continue
-				}
-				placed := transformEditorMatrix(obj, TranslationMatrix(dx, dy))
-				applyTableCellClip(&placed, Box{X: contentBox.X, Y: contentBox.Y})
-				remap[idx] = len(objects)
-				objects = append(objects, placed)
-			}
-			anchors[i] = make([]int, len(m.rich.anchors))
-			for k, a := range m.rich.anchors {
-				anchors[i][k] = remap[a]
-			}
-		} else {
-			baseIdx := len(objects)
-			anchors[i] = make([]int, len(m.rich.anchors))
-			for k, a := range m.rich.anchors {
-				anchors[i][k] = baseIdx + a
-			}
-			for _, obj := range m.rich.objects {
-				placed := transformEditorMatrix(obj, TranslationMatrix(dx, dy))
-				if needClip {
-					applyTableCellClip(&placed, contentBox)
-				}
-				objects = append(objects, placed)
-			}
-		}
-		if !needClip {
-			shifted := Box{X: m.rich.bounds.X + dx, Y: m.rich.bounds.Y + dy, W: m.rich.bounds.W, H: m.rich.bounds.H}
-			bounds = richUnion(bounds, shifted)
-		}
-	}
-	borderObjs, borderBounds := buildTableBorderObjects(table, colOffsets, rowOffsets)
-	objects = append(objects, borderObjs...)
-	if borderBounds.W > 0 && borderBounds.H > 0 {
-		bounds = richUnion(bounds, borderBounds)
-	}
-	return tableLayoutResult{
-		layout: TableLayout{
-			Width:      totalW,
-			Height:     totalH,
-			ColOffsets: colOffsets[:cols],
-			ColWidths:  colWidths,
-			RowOffsets: rowOffsets[:rows],
-			RowHeights: rowHeights,
-			Cells:      cellLayouts,
-		},
-		objects: objects,
-		bounds:  bounds,
-		anchors: anchors,
-	}, nil
+	return assembleTableFromMasters(table, colOffsets, colWidths, masters, false), nil
 }

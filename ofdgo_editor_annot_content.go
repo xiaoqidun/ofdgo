@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -960,7 +960,7 @@ func (e *Editor) prepareAnnotationWithIDs(index int, annotation Annotation) (str
 			return "", nil, nil, fmt.Errorf("use composite copy to insert existing complex content")
 		}
 	}
-	if uint64(len(objects)) > maxUnitID-e.maxID {
+	if uint64(len(objects)) > maxUnitID-e.currentMaxID() {
 		return "", nil, nil, fmt.Errorf("MaxUnitID exceeds uint32 range")
 	}
 	var content bytes.Buffer

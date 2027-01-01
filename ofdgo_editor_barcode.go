@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -461,21 +461,14 @@ func (e *Editor) prepareBarcode(box Box, options BarcodeOptions) (GraphicObject,
 			},
 		})
 	}
-	resID, err := e.addOwnedVector(context.Background(), objects, box.W, box.H)
+	resID, digest, err := e.addOwnedVectorWithDigest(context.Background(), objects, box.W, box.H)
 	if err != nil {
 		return GraphicObject{}, barcodeMetadata{}, err
-	}
-	unit, err := e.compositeDefinition(resID)
-	if err != nil {
-		return GraphicObject{}, barcodeMetadata{}, err
-	}
-	if unit == nil || unit.unit == nil {
-		return GraphicObject{}, barcodeMetadata{}, fmt.Errorf("barcode composite resource %q is empty", resID)
 	}
 	meta := barcodeMetadata{
 		Version: 1,
 		Options: norm,
-		Digest:  richTextDigest(unit.unit.Objects),
+		Digest:  digest,
 	}
 	object := GraphicObject{
 		Type: "CompositeObject",

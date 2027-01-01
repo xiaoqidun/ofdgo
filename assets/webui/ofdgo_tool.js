@@ -11,7 +11,8 @@ const SPLICE_LOSSLESS_ONLY_FORMATS = new Set(["png", "bmp", "tiff", "jb2"]);
 const SPLICE_NO_ALPHA_FORMATS = new Set(["jpg", "bmp", "jb2"]);
 const SPLICE_BACKEND_TOOLS = new Set(["ofdgoToolMerge", "ofdgoToolSplit", "ofdgoToolStitch", "ofdgoToolExtract", "ofdgoToolThumb"]);
 const CREDENTIAL_ERROR_CODES = new Set(["credentialsRequired", "invalidCredentials", "pdfPassword"]);
-const SPLIT_VISUAL_BATCH = 80;
+const SPLICE_WORKER_IDLE_MS = 35000;
+const SPLICE_VIRTUAL_BUFFER_ROWS = 2;
 const SPLICE_DOC_TYPES = [{
 	description: "支持的文件",
 	accept: {
@@ -257,7 +258,6 @@ export function mountSpliceFeature(deps) {
 		splitCuts: new Set(),
 		splitRangeText: "",
 		splitPlans: [],
-		splitVisualLimit: SPLIT_VISUAL_BATCH,
 		splitOpts: { format: "same", compression: 0, dpi: 300, naming: "{名称}_{序号}", output: nativeHost || window.showDirectoryPicker ? "directory" : "archive" },
 		stitchLayout: "grid",
 		stitchPreset: "2x2",
@@ -304,6 +304,9 @@ export function mountSpliceFeature(deps) {
 	let thumbObserver = null;
 	let workerSlot = null;
 	let workerPromise = null;
+	let workerIdleTimer = 0;
+	let activeVirtualGrid = null;
+	let splitVisualCtx = null;
 	let workerSeq = 0;
 	let fontKeySeq = 0;
 	let fileSeq = 0;
@@ -316,9 +319,149 @@ export function mountSpliceFeature(deps) {
 	let assetObjectURLs = [];
 	let rendered = false;
 	let hasCurrentDoc = Boolean(deps.hasCurrentDocument?.());
-	const splitRowObserver = typeof ResizeObserver === "function" ? new ResizeObserver(entries => {
-		for (const entry of entries) syncSplitRowEnds(entry.target);
-	}) : null;
+
+	function clearWorkerIdleTimer() {
+		if (!workerIdleTimer) return;
+		clearTimeout(workerIdleTimer);
+		workerIdleTimer = 0;
+	}
+
+	function scheduleWorkerIdleReclaim() {
+		clearWorkerIdleTimer();
+		if (!workerSlot || panel.open || state.running || loadingFiles || activeRequests.size > 0) return;
+		workerIdleTimer = setTimeout(() => {
+			workerIdleTimer = 0;
+			if (!workerSlot || panel.open || state.running || loadingFiles || activeRequests.size > 0) return;
+			const slot = workerSlot;
+			workerSlot = null;
+			workerPromise = null;
+			slot.error = new Error("空闲回收");
+			try { slot.worker.terminate(); } catch {}
+		}, SPLICE_WORKER_IDLE_MS);
+	}
+
+	function destroyVirtualGrid() {
+		if (!activeVirtualGrid) return;
+		activeVirtualGrid.destroy();
+		activeVirtualGrid = null;
+	}
+
+	function mountVirtualGrid({ scrollEl, gridEl, count, minColWidth, colGap, rowGap, estRowHeight, initialScrollTop = 0, buildItemHTML, onAfterRender }) {
+		destroyVirtualGrid();
+		if (!scrollEl || !gridEl) return null;
+		let totalCount = Math.max(0, Number(count) || 0);
+		let rowHeight = estRowHeight;
+		let measured = false;
+		let lastStart = -1;
+		let lastEnd = -1;
+		let lastCols = 0;
+		let version = 0;
+		let rafId = 0;
+		let destroyed = false;
+		let pendingScrollTop = initialScrollTop > 0 ? initialScrollTop : 0;
+		const computeCols = () => {
+			const cs = scrollEl.clientWidth > 0 ? getComputedStyle(scrollEl) : null;
+			const padX = cs ? (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) : 24;
+			const rawW = gridEl.clientWidth || Math.max(0, scrollEl.clientWidth - padX);
+			const w = rawW > 0 ? rawW : 840;
+			return Math.max(1, Math.floor((w + colGap) / (minColWidth + colGap)));
+		};
+		const renderWindow = (force = false) => {
+			if (destroyed) return;
+			if (totalCount <= 0) {
+				if (lastStart !== 0 || lastEnd !== 0 || force) {
+					gridEl.style.paddingTop = "0px";
+					gridEl.style.paddingBottom = "0px";
+					gridEl.replaceChildren();
+					lastStart = 0;
+					lastEnd = 0;
+				}
+				return;
+			}
+			const cols = computeCols();
+			const stride = rowHeight + rowGap;
+			const totalRows = Math.ceil(totalCount / cols);
+			const viewH = scrollEl.clientHeight > 0 ? scrollEl.clientHeight : 420;
+			const scrollTop = Math.max(0, pendingScrollTop > 0 ? pendingScrollTop : scrollEl.scrollTop);
+			const firstRow = Math.max(0, Math.floor(scrollTop / stride));
+			const lastRow = Math.min(totalRows - 1, Math.ceil((scrollTop + viewH) / stride));
+			const startRow = Math.max(0, firstRow - SPLICE_VIRTUAL_BUFFER_ROWS);
+			const endRow = Math.min(totalRows - 1, lastRow + SPLICE_VIRTUAL_BUFFER_ROWS);
+			const startIdx = startRow * cols;
+			const endIdx = Math.min(totalCount, (endRow + 1) * cols);
+			if (!force && startIdx === lastStart && endIdx === lastEnd && cols === lastCols) return;
+			const topPad = startRow * stride;
+			const bottomPad = Math.max(0, (totalRows - 1 - endRow) * stride);
+			gridEl.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+			gridEl.style.paddingTop = `${topPad}px`;
+			gridEl.style.paddingBottom = `${bottomPad}px`;
+			const parts = new Array(endIdx - startIdx);
+			for (let idx = startIdx; idx < endIdx; idx++) {
+				parts[idx - startIdx] = buildItemHTML(idx, cols);
+			}
+			gridEl.innerHTML = parts.join("");
+			lastStart = startIdx;
+			lastEnd = endIdx;
+			lastCols = cols;
+			if (!measured && gridEl.firstElementChild) {
+				const rectH = gridEl.firstElementChild.getBoundingClientRect().height;
+				if (rectH > 20) {
+					measured = true;
+					if (Math.abs(rectH - rowHeight) > 1) {
+						rowHeight = rectH;
+						const nextStride = rowHeight + rowGap;
+						gridEl.style.paddingTop = `${startRow * nextStride}px`;
+						gridEl.style.paddingBottom = `${Math.max(0, (totalRows - 1 - endRow) * nextStride)}px`;
+					}
+				}
+			}
+			if (pendingScrollTop > 0) {
+				const targetTop = pendingScrollTop;
+				pendingScrollTop = 0;
+				scrollEl.scrollTop = targetTop;
+			}
+			onAfterRender?.(startIdx, endIdx, cols);
+		};
+		const schedule = (force = false) => {
+			if (destroyed) return;
+			if (force) version++;
+			if (rafId) return;
+			const capturedVersion = version;
+			rafId = requestAnimationFrame(() => {
+				rafId = 0;
+				renderWindow(force || capturedVersion !== version);
+			});
+		};
+		const onScroll = () => schedule(false);
+		scrollEl.addEventListener("scroll", onScroll, { passive: true });
+		let ro = null;
+		if (typeof ResizeObserver === "function") {
+			ro = new ResizeObserver(() => schedule(true));
+			ro.observe(scrollEl);
+		}
+		renderWindow(true);
+		const api = {
+			refresh(force = true) { renderWindow(force); },
+			updateCount(nextCount) {
+				totalCount = Math.max(0, Number(nextCount) || 0);
+				renderWindow(true);
+			},
+			getCols() { return lastCols || computeCols(); },
+			getRange() { return [lastStart, lastEnd]; },
+			destroy() {
+				if (destroyed) return;
+				destroyed = true;
+				if (rafId) {
+					cancelAnimationFrame(rafId);
+					rafId = 0;
+				}
+				scrollEl.removeEventListener("scroll", onScroll);
+				ro?.disconnect();
+			},
+		};
+		activeVirtualGrid = api;
+		return api;
+	}
 
 	function clearMergePassword() {
 		state.mergeOpts.password = "";
@@ -357,17 +500,6 @@ export function mountSpliceFeature(deps) {
 			e.preventDefault();
 			container.scrollLeft += delta;
 		}, { passive: false });
-	}
-
-	function syncSplitRowEnds(strip) {
-		if (!strip) return;
-		const items = strip.children;
-		for (let i = 0; i < items.length; i++) {
-			const next = items[i + 1];
-			const rowEnd = Boolean(next && next.offsetTop > items[i].offsetTop);
-			if (rowEnd) items[i].dataset.rowEnd = "true";
-			else delete items[i].dataset.rowEnd;
-		}
 	}
 
 	function revokeAssetURLs() {
@@ -413,10 +545,12 @@ export function mountSpliceFeature(deps) {
 	function postWorkerCall(slot, name, args, options = null) {
 		const signal = options?.signal || null;
 		if (signal?.aborted) return Promise.reject(Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" }));
+		clearWorkerIdleTimer();
 		const id = ++workerSeq;
 		const isTask = Boolean(options?.task);
 		const isThumb = Boolean(options?.thumb);
 		const sourceId = String(options?.sourceId || "");
+		const onFile = typeof options?.onFile === "function" ? options.onFile : null;
 		return new Promise((resolve, reject) => {
 			let cleanup = null;
 			if (signal) {
@@ -428,12 +562,13 @@ export function mountSpliceFeature(deps) {
 				signal.addEventListener("abort", onAbort, { once: true });
 				cleanup = () => signal.removeEventListener("abort", onAbort);
 			}
-			activeRequests.set(id, { slot, resolve, reject, task: isTask, thumb: isThumb, sourceId, cleanup });
+			activeRequests.set(id, { slot, resolve, reject, task: isTask, thumb: isThumb, sourceId, onFile, cleanup });
 			try {
 				slot.worker.postMessage({ id, name, args });
 			} catch (err) {
 				activeRequests.delete(id);
 				cleanup?.();
+				scheduleWorkerIdleReclaim();
 				reject(err);
 			}
 		});
@@ -489,6 +624,7 @@ export function mountSpliceFeature(deps) {
 	}
 
 	function ensureWorker() {
+		clearWorkerIdleTimer();
 		if (workerSlot && !workerSlot.error) return Promise.resolve(workerSlot);
 		if (workerPromise) return workerPromise;
 		workerPromise = new Promise((resolve, reject) => {
@@ -499,6 +635,7 @@ export function mountSpliceFeature(deps) {
 				slot.error = err;
 				if (workerSlot === slot) workerSlot = null;
 				workerPromise = null;
+				clearWorkerIdleTimer();
 				try { worker.terminate(); } catch {}
 				for (const [id, req] of activeRequests) {
 					if (req.slot !== slot) continue;
@@ -524,6 +661,23 @@ export function mountSpliceFeature(deps) {
 					fail(new Error(data.error || "拼拆引擎退出"));
 					return;
 				}
+				if (data.type === "tool-file") {
+					const req = activeRequests.get(data.id);
+					if (!req || typeof req.onFile !== "function") {
+						try { worker.postMessage({ type: "tool-file-ack", request: data.request, aborted: true }); } catch {}
+						return;
+					}
+					Promise.resolve().then(() => req.onFile(data.file)).then(
+						() => {
+							try { worker.postMessage({ type: "tool-file-ack", request: data.request, aborted: false }); } catch {}
+						},
+						err => {
+							const aborted = Boolean(err?.canceled || err?.name === "AbortError" || state.canceled);
+							try { worker.postMessage({ type: "tool-file-ack", request: data.request, error: aborted ? "" : (err?.message || "写入失败"), aborted }); } catch {}
+						},
+					);
+					return;
+				}
 				const req = activeRequests.get(data.id);
 				if (!req) return;
 				activeRequests.delete(data.id);
@@ -534,6 +688,7 @@ export function mountSpliceFeature(deps) {
 					code: String(data.code || ""),
 					name: data.canceled ? "AbortError" : "Error",
 				}));
+				scheduleWorkerIdleReclaim();
 			};
 		});
 		return workerPromise;
@@ -589,12 +744,15 @@ export function mountSpliceFeature(deps) {
 		const next = Boolean(running);
 		if (state.running === next) {
 			syncRunningUI();
+			if (!next) scheduleWorkerIdleReclaim();
 			return;
 		}
 		state.running = next;
 		if (!next) state.canceled = false;
+		else clearWorkerIdleTimer();
 		deps.onRunningChange?.(next);
 		syncRunningUI();
+		if (!next) scheduleWorkerIdleReclaim();
 	}
 
 	function syncCurrentDoc(available) {
@@ -905,7 +1063,6 @@ export function mountSpliceFeature(deps) {
 				state.splitActiveIndex = startIdx;
 				state.splitCuts = new Set();
 				state.splitRangeText = "";
-				state.splitVisualLimit = SPLIT_VISUAL_BATCH;
 				refreshOk = await refreshSplitPlans(tempCreds[0], { skipRender: true });
 			} else if (targetMode === "stitch") {
 				for (const item of probed) {
@@ -944,6 +1101,7 @@ export function mountSpliceFeature(deps) {
 		} finally {
 			wipeCredentialCollection(tempCreds);
 			loadingFiles = false;
+			scheduleWorkerIdleReclaim();
 		}
 	}
 
@@ -1119,9 +1277,15 @@ export function mountSpliceFeature(deps) {
 		if (rangeEl && state.splitMode === "ranges") rangeEl.value = state.splitRangeText;
 		const plans = state.splitPlans;
 		const { pageToGroup, activeCuts } = computeSplitVisualMap(plans, allowCuts);
+		if (splitVisualCtx && splitVisualCtx.sourceId === src.id) {
+			splitVisualCtx.plans = plans;
+			splitVisualCtx.visualMap = { pageToGroup, activeCuts };
+			splitVisualCtx.allowCuts = allowCuts;
+		}
 		const items = splitStrip.children;
-		for (let p = 0; p < items.length; p++) {
-			const itemEl = items[p];
+		for (let i = 0; i < items.length; i++) {
+			const itemEl = items[i];
+			const p = itemEl.dataset.pageIndex !== undefined ? Number(itemEl.dataset.pageIndex) : i;
 			const gi = pageToGroup.has(p) ? pageToGroup.get(p) : -1;
 			const col = gi >= 0 ? SOURCE_COLORS[gi % SOURCE_COLORS.length] : "#8e969e";
 			const pillText = gi >= 0 ? (plans[gi]?.title || `第${pad2(gi + 1)}份`) : "未选";
@@ -1220,7 +1384,8 @@ export function mountSpliceFeature(deps) {
 					thumbUrl = URL.createObjectURL(new Blob([item.thumb], { type: "image/png" }));
 					nextURLs.push(thumbUrl);
 				}
-				return { ...item, thumbUrl, selected: true };
+				const { thumb: _, ...rest } = item;
+				return { ...rest, thumbUrl, selected: true };
 			});
 			revokeAssetURLs();
 			assetObjectURLs = nextURLs;
@@ -1239,10 +1404,13 @@ export function mountSpliceFeature(deps) {
 		}
 	}
 
-	async function writeFilesToDirHandle(dir, files) {
-		if (!dir) return false;
+	function createDirStreamWriter(dir) {
 		const used = new Set();
-		for (const f of files) {
+		let chain = Promise.resolve();
+		let count = 0;
+		const writeSingle = async f => {
+			if (!dir || !f) return;
+			if (state.canceled) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
 			const ext = f.extension ? `.${f.extension}` : "";
 			let base = String(f.name || "output").trim() || "output";
 			if (ext && base.toLowerCase().endsWith(ext.toLowerCase())) base = base.slice(0, -ext.length) || "output";
@@ -1255,14 +1423,35 @@ export function mountSpliceFeature(deps) {
 				try {
 					await writer.write(f.bytes);
 					await writer.close();
+					count++;
 				} catch (err) {
 					await writer.abort?.().catch(() => {});
 					throw err;
 				}
 			} finally {
+				f.bytes = null;
 				releaseFiles([handle]);
 			}
-		}
+		};
+		return {
+			write(file) {
+				const task = chain.then(() => writeSingle(file));
+				chain = task.catch(() => {});
+				return task;
+			},
+			flush() {
+				return chain;
+			},
+			get count() {
+				return count;
+			},
+		};
+	}
+
+	async function writeFilesToDirHandle(dir, files) {
+		if (!dir) return false;
+		const writer = createDirStreamWriter(dir);
+		for (const f of files) await writer.write(f);
 		return true;
 	}
 
@@ -1287,6 +1476,8 @@ export function mountSpliceFeature(deps) {
 				return;
 			}
 		}
+		const nativeDirId = nativeHost && targetDir ? (targetDir.nativeHandle || targetDir.id || "") : "";
+		const browserStreamDir = !nativeHost && targetDir ? targetDir : null;
 		cancelThumbRequests();
 		setRunning(true);
 		setStatus("正在处理");
@@ -1330,6 +1521,7 @@ export function mountSpliceFeature(deps) {
 							fontMode: fmt === "ofd" ? (Number(state.mergeOpts.fontMode) || 0) : 0,
 							outlineMode: isDoc ? state.mergeOpts.outline : "none",
 							...(pwdBytes ? { outputPassword: pwdBytes } : {}),
+							...(nativeDirId ? { outputDirHandle: nativeDirId } : {}),
 							padEvenPages: state.mergePadEven && !usePlan,
 							continuousPageNumbers: state.mergePageNum,
 							pagePlan,
@@ -1341,7 +1533,10 @@ export function mountSpliceFeature(deps) {
 				}, { confirmDecrypt: "合并结果将不保留原加密，是否按明文继续？" });
 				const outName = `${stripExt(sources[0]?.name || "合并文档")}_合并.${res.extension}`;
 				const doneText = res.documents > 1 ? `完成 · ${res.documents}卷 · ${res.pages}页` : `完成 · ${res.pages}页`;
-				if (state.mergeOpts.output === "open" && deps.openBytesInTab && SPLICE_DOC_FORMATS.has(res.format)) {
+				if (res?.streamedToDisk === true) {
+					clearMergePassword();
+					setStatus(doneText);
+				} else if (state.mergeOpts.output === "open" && deps.openBytesInTab && SPLICE_DOC_FORMATS.has(res.format)) {
 					clearMergePassword();
 					setStatus(doneText);
 					deps.closePanelAll?.();
@@ -1355,39 +1550,52 @@ export function mountSpliceFeature(deps) {
 				const sources = state.splitSources.slice();
 				const allFiles = [];
 				let totalCount = 0;
+				let streamedCount = 0;
 				const useArchive = state.splitOpts.output === "archive";
+				const dirStream = !useArchive && browserStreamDir ? createDirStreamWriter(browserStreamDir) : null;
 				for (let i = 0; i < sources.length; i++) {
 					if (state.canceled) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
 					const src = sources[i];
+					const prevStreamCount = dirStream ? dirStream.count : 0;
 					const { result: res } = await runWithSourceCredentials(
 						src,
 						(attemptCred, allowDecrypted) => callTool("ofdgoToolSplit", [src.file, buildSplitPayload(src, {
 							archive: useArchive,
 							allowDecrypted,
+							...(!useArchive && nativeDirId ? { outputDirHandle: nativeDirId } : {}),
+							...(!useArchive && dirStream ? { streamToCallback: true } : {}),
 							...(attemptCred ? { credentials: attemptCred } : {}),
-						})], { task: true }),
+						})], { task: true, ...(dirStream ? { onFile: file => dirStream.write(file) } : {}) }),
 						{ confirmDecrypt: `“${src.name}”拆分结果将不保留原加密，是否按明文继续？` },
 					);
 					if (useArchive && res?.bytes) {
 						await deps.downloadBytes(res.bytes, "application/zip", `${stripExt(src.name)}_拆分.zip`);
 						totalCount += Number(res.count) || 0;
+					} else if (res?.streamedToDisk === true) {
+						streamedCount += Number(res.count) || (Array.isArray(res.files) ? res.files.length : 0);
+					} else if (res?.streamedToCallback === true && dirStream) {
+						await dirStream.flush();
+						streamedCount += (dirStream.count - prevStreamCount) || Number(res.count) || 0;
 					} else if (Array.isArray(res?.files)) {
 						for (const f of res.files) allFiles.push(f);
 					}
 				}
 				if (useArchive) {
 					setStatus(`完成 · ${totalCount}份`);
-				} else if (allFiles.length) {
-					if (targetDir) {
-						await writeFilesToDirHandle(targetDir, allFiles);
-					} else {
-						for (const f of allFiles) await deps.downloadBytes(f.bytes, f.mime, `${f.name}.${f.extension}`);
+				} else if (allFiles.length || streamedCount > 0) {
+					if (allFiles.length) {
+						if (targetDir) {
+							await writeFilesToDirHandle(targetDir, allFiles);
+						} else {
+							for (const f of allFiles) await deps.downloadBytes(f.bytes, f.mime, `${f.name}.${f.extension}`);
+						}
 					}
-					setStatus(`完成 · ${allFiles.length}份`);
+					setStatus(`完成 · ${streamedCount + allFiles.length}份`);
 				}
 			} else if (state.mode === "stitch") {
 				const sources = state.stitchItems.slice();
 				const isGrid = state.stitchLayout === "grid";
+				const dirStream = browserStreamDir ? createDirStreamWriter(browserStreamDir) : null;
 				const res = await runWithMultiSourceCredentials(sources, (attemptCreds, allowDecrypted) => {
 					const items = sources.map((it, idx) => ({
 						name: it.name,
@@ -1419,18 +1627,28 @@ export function mountSpliceFeature(deps) {
 							width: Number(state.stitchPaperW) || 210,
 							height: Number(state.stitchPaperH) || 297,
 						},
+						...(nativeDirId ? { outputDirHandle: nativeDirId } : {}),
+						...(dirStream ? { streamToCallback: true } : {}),
 						...(allowDecrypted ? { allowDecrypted: true } : {}),
-					}], { task: true });
+					}], { task: true, ...(dirStream ? { onFile: file => dirStream.write(file) } : {}) });
 				}, { confirmDecrypt: "拼图结果将不保留原加密，是否按明文继续？" });
-				const outName = `${stripExt(sources[0]?.name || "拼图")}_拼图.${res.extension}`;
-				await deps.downloadBytes(res.bytes, res.mime, outName);
-				setStatus(`完成 · ${res.pages}页`);
+				if (res?.streamedToDisk === true) {
+					setStatus(`完成 · ${res.pages || res.count || 0}页`);
+				} else if (res?.streamedToCallback === true && dirStream) {
+					await dirStream.flush();
+					setStatus(`完成 · ${res.pages || dirStream.count || 0}页`);
+				} else {
+					const outName = `${stripExt(sources[0]?.name || "拼图")}_拼图.${res.extension}`;
+					await deps.downloadBytes(res.bytes, res.mime, outName);
+					setStatus(`完成 · ${res.pages}页`);
+				}
 			} else {
 				if (state.extractSubMode === "embedded") {
 					const src = state.extractSource;
 					const selectedIds = state.extractAssets.filter(a => a.selected).map(a => a.id);
 					if (!src || !selectedIds.length) return;
 					const useArchive = state.extractEmbedOutput === "archive";
+					const dirStream = !useArchive && browserStreamDir ? createDirStreamWriter(browserStreamDir) : null;
 					const { result: res } = await runWithSourceCredentials(
 						src,
 						(attemptCred, allowDecrypted) => callTool("ofdgoToolExtract", [src.file, {
@@ -1444,17 +1662,26 @@ export function mountSpliceFeature(deps) {
 							minPx: Number(state.extractMinPx) || 0,
 							selectedIds,
 							archive: useArchive,
+							...(!useArchive && nativeDirId ? { outputDirHandle: nativeDirId } : {}),
+							...(!useArchive && dirStream ? { streamToCallback: true } : {}),
 							...(allowDecrypted ? { allowDecrypted: true } : {}),
 							...(attemptCred ? { credentials: attemptCred } : {}),
-						}], { task: true }),
+						}], { task: true, ...(dirStream ? { onFile: file => dirStream.write(file) } : {}) }),
 						{ confirmDecrypt: `“${src.name}”提取结果将不保留原加密，是否按明文继续？` },
 					);
 					const count = Number(res.count) || 0;
-					if (!count) {
+					if (!count && res?.streamedToDisk !== true && res?.streamedToCallback !== true) {
 						setStatus("无匹配图片");
 					} else if (useArchive && res.bytes) {
 						await deps.downloadBytes(res.bytes, "application/zip", `${stripExt(src.name)}_原图.zip`);
 						setStatus(`完成 · ${count}张`);
+					} else if (res?.streamedToDisk === true) {
+						const written = count || (Array.isArray(res.files) ? res.files.length : 0);
+						setStatus(written ? `完成 · ${written}张` : "无匹配图片");
+					} else if (res?.streamedToCallback === true && dirStream) {
+						await dirStream.flush();
+						const written = dirStream.count || count;
+						setStatus(written ? `完成 · ${written}张` : "无匹配图片");
 					} else if (Array.isArray(res.files) && res.files.length) {
 						if (targetDir) await writeFilesToDirHandle(targetDir, res.files);
 						else for (const f of res.files) await deps.downloadBytes(f.bytes, f.mime, `${f.name}.${f.extension}`);
@@ -1464,11 +1691,14 @@ export function mountSpliceFeature(deps) {
 					const sources = state.extractPageFiles.slice();
 					const filesOut = [];
 					let totalCount = 0;
+					let streamedCount = 0;
 					const useArchive = state.extractPageOutput === "archive";
+					const dirStream = !useArchive && browserStreamDir ? createDirStreamWriter(browserStreamDir) : null;
 					const fmt = state.extractPageFormat;
 					const colorMode = fmt === "jb2" ? "mono" : (SPLICE_NO_ALPHA_FORMATS.has(fmt) && state.extractPageColor === "alpha" ? "color" : state.extractPageColor);
 					for (const src of sources) {
 						if (state.canceled) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+						const prevStreamCount = dirStream ? dirStream.count : 0;
 						const { result: res } = await runWithSourceCredentials(
 							src,
 							(attemptCred, allowDecrypted) => callTool("ofdgoToolExtract", [src.file, {
@@ -1480,24 +1710,33 @@ export function mountSpliceFeature(deps) {
 								dpi: Number(state.extractPageDPI) || 300,
 								colorMode,
 								archive: useArchive,
+								...(!useArchive && nativeDirId ? { outputDirHandle: nativeDirId } : {}),
+								...(!useArchive && dirStream ? { streamToCallback: true } : {}),
 								...(allowDecrypted ? { allowDecrypted: true } : {}),
 								...(attemptCred ? { credentials: attemptCred } : {}),
-							}], { task: true }),
+							}], { task: true, ...(dirStream ? { onFile: file => dirStream.write(file) } : {}) }),
 							{ confirmDecrypt: `“${src.name}”导出结果将不保留原加密，是否按明文继续？` },
 						);
 						if (useArchive && res.bytes) {
 							await deps.downloadBytes(res.bytes, "application/zip", `${stripExt(src.name)}_出图.zip`);
 							totalCount += Number(res.count) || 0;
+						} else if (res?.streamedToDisk === true) {
+							streamedCount += Number(res.count) || (Array.isArray(res.files) ? res.files.length : 0);
+						} else if (res?.streamedToCallback === true && dirStream) {
+							await dirStream.flush();
+							streamedCount += (dirStream.count - prevStreamCount) || Number(res.count) || 0;
 						} else if (Array.isArray(res.files)) {
 							for (const f of res.files) filesOut.push(f);
 						}
 					}
 					if (useArchive) {
 						setStatus(`完成 · ${totalCount}张`);
-					} else if (filesOut.length) {
-						if (targetDir) await writeFilesToDirHandle(targetDir, filesOut);
-						else for (const f of filesOut) await deps.downloadBytes(f.bytes, f.mime, `${f.name}.${f.extension}`);
-						setStatus(`完成 · ${filesOut.length}张`);
+					} else if (filesOut.length || streamedCount > 0) {
+						if (filesOut.length) {
+							if (targetDir) await writeFilesToDirHandle(targetDir, filesOut);
+							else for (const f of filesOut) await deps.downloadBytes(f.bytes, f.mime, `${f.name}.${f.extension}`);
+						}
+						setStatus(`完成 · ${streamedCount + filesOut.length}张`);
 					}
 				}
 			}
@@ -1593,7 +1832,8 @@ export function mountSpliceFeature(deps) {
 	}
 
 	function render() {
-		splitRowObserver?.disconnect();
+		destroyVirtualGrid();
+		splitVisualCtx = null;
 		rendered = true;
 		hasCurrentDoc = Boolean(deps.hasCurrentDocument?.());
 		modeTabs.querySelectorAll("[data-mode]").forEach(b => {
@@ -1712,38 +1952,53 @@ export function mountSpliceFeature(deps) {
 				state.mergePageNum = b.dataset.num === "1";
 				render();
 			});
-			panelBody.querySelectorAll("[data-m-range]").forEach(inp => inp.onchange = () => {
-				const f = state.mergeFiles.find(x => x.id === inp.dataset.mRange);
-				if (f) {
-					f.range = inp.value.trim();
-					rebuildMergePagesFromFiles();
-					render();
-				}
-			});
-			panelBody.querySelectorAll("[data-m-rot]").forEach(sel => sel.onchange = () => {
-				const f = state.mergeFiles.find(x => x.id === sel.dataset.mRot);
-				if (f) { f.rotate = Number(sel.value) || 0; rebuildMergePagesFromFiles(); render(); }
-			});
-			panelBody.querySelectorAll("[data-m-up]").forEach(b => b.onclick = () => {
-				const i = Number(b.dataset.mUp);
-				if (i > 0) { [state.mergeFiles[i - 1], state.mergeFiles[i]] = [state.mergeFiles[i], state.mergeFiles[i - 1]]; rebuildMergePagesFromFiles(); render(); }
-			});
-			panelBody.querySelectorAll("[data-m-dn]").forEach(b => b.onclick = () => {
-				const i = Number(b.dataset.mDn);
-				if (i < state.mergeFiles.length - 1) { [state.mergeFiles[i + 1], state.mergeFiles[i]] = [state.mergeFiles[i], state.mergeFiles[i + 1]]; rebuildMergePagesFromFiles(); render(); }
-			});
-			panelBody.querySelectorAll("[data-m-rm]").forEach(b => b.onclick = () => {
-				const [removed] = state.mergeFiles.splice(Number(b.dataset.mRm), 1);
-				if (removed) {
-					cancelThumbRequests(removed.id);
-					revokeThumbsForFile(removed.id);
-					releaseFiles([removed.file]);
-				}
-				rebuildMergePagesFromFiles();
-				render();
-			});
+			const mergeFileById = new Map(state.mergeFiles.map(f => [f.id, f]));
+			const mergeTbody = panelBody.querySelector(".splice-table-merge tbody");
+			if (mergeTbody) {
+				mergeTbody.addEventListener("change", e => {
+					const target = e.target;
+					if (target.dataset.mRange) {
+						const f = mergeFileById.get(target.dataset.mRange);
+						if (f) {
+							f.range = target.value.trim();
+							rebuildMergePagesFromFiles();
+							render();
+						}
+					} else if (target.dataset.mRot) {
+						const f = mergeFileById.get(target.dataset.mRot);
+						if (f) {
+							f.rotate = Number(target.value) || 0;
+							rebuildMergePagesFromFiles();
+							render();
+						}
+					}
+				});
+				mergeTbody.addEventListener("click", e => {
+					const btn = e.target.closest("button");
+					if (!btn || btn.disabled) return;
+					if (btn.dataset.mUp !== undefined) {
+						const i = Number(btn.dataset.mUp);
+						if (i > 0) { [state.mergeFiles[i - 1], state.mergeFiles[i]] = [state.mergeFiles[i], state.mergeFiles[i - 1]]; rebuildMergePagesFromFiles(); render(); }
+					} else if (btn.dataset.mDn !== undefined) {
+						const i = Number(btn.dataset.mDn);
+						if (i < state.mergeFiles.length - 1) { [state.mergeFiles[i + 1], state.mergeFiles[i]] = [state.mergeFiles[i], state.mergeFiles[i + 1]]; rebuildMergePagesFromFiles(); render(); }
+					} else if (btn.dataset.mRm !== undefined) {
+						const [removed] = state.mergeFiles.splice(Number(btn.dataset.mRm), 1);
+						if (removed) {
+							cancelThumbRequests(removed.id);
+							revokeThumbsForFile(removed.id);
+							releaseFiles([removed.file]);
+						}
+						rebuildMergePagesFromFiles();
+						render();
+					}
+				});
+			}
 		} else {
+			const prevScrollTop = panelBody.querySelector(".splice-grid-scroll")?.scrollTop || 0;
 			const hasPages = state.mergePages.length > 0;
+			const mergePageIndexMap = new Map();
+			for (let i = 0; i < state.mergePages.length; i++) mergePageIndexMap.set(state.mergePages[i].uid, i);
 			const filtered = state.mergeFilterFile === "all" ? state.mergePages : state.mergePages.filter(p => p.fileId === state.mergeFilterFile);
 			const hasFiltered = filtered.length > 0;
 			const hasSelected = filtered.some(p => state.selectedMergePages.has(p.uid));
@@ -1768,30 +2023,54 @@ export function mountSpliceFeature(deps) {
 						${state.mergeFiles.map(f => `<button type="button" class="splice-chip" data-selected="${state.mergeFilterFile === f.id}" data-filter="${f.id}"><span class="splice-dot" style="background:${f.color}"></span>${escapeHTML(extUpper(f.name, f.format))}</button>`).join("")}
 					</div>` : ""}
 				</div>
-				<div class="splice-grid-scroll">
-					${filtered.length ? `<div class="splice-page-grid">${filtered.map(p => {
-						const key = p.blank ? "" : `${p.fileId}:${p.pageIndex}`;
-						return `<div class="splice-page-card" data-selected="${state.selectedMergePages.has(p.uid)}" draggable="true" data-uid="${p.uid}">
-							<div class="splice-stripe" style="background:${p.color}"></div>
-							<div class="splice-thumb-box${p.blank ? " blank" : ""}" style="transform:rotate(${p.rotate}deg)">
-								${p.blank ? `<span>${escapeHTML(p.fmt)}</span>` : `<img data-thumb-key="${escapeHTML(key)}" alt="" hidden><span class="splice-thumb-ph">P${p.pageIndex + 1}</span>`}
-							</div>
-							<div class="splice-card-meta"><span>#${pad2(state.mergePages.indexOf(p) + 1)}</span><span>${p.blank ? escapeHTML(p.fmt) : `${escapeHTML(p.fmt)}·${p.pageIndex + 1}`}${p.rotate ? ` ${p.rotate}°` : ""}</span></div>
-						</div>`;
-					}).join("")}</div>` : `<div class="splice-empty">暂无页面</div>`}
+				<div class="splice-grid-scroll" id="cmPageScroll">
+					${filtered.length ? `<div class="splice-page-grid" id="cmPageGrid"></div>` : `<div class="splice-empty">暂无页面</div>`}
 				</div>
 			</div>`;
 			let dragUid = "";
+			const pageScroll = panelBody.querySelector("#cmPageScroll");
+			const pageGrid = panelBody.querySelector("#cmPageGrid");
 			const syncMergePageSelection = () => {
 				const delBtn = panelBody.querySelector("#cmpDel");
 				if (delBtn) delBtn.disabled = !filtered.some(p => state.selectedMergePages.has(p.uid));
-				panelBody.querySelectorAll(".splice-page-card").forEach(card => {
-					card.dataset.selected = state.selectedMergePages.has(card.dataset.uid) ? "true" : "false";
-				});
+				if (pageGrid) {
+					const cards = pageGrid.children;
+					for (let i = 0; i < cards.length; i++) {
+						const card = cards[i];
+						card.dataset.selected = state.selectedMergePages.has(card.dataset.uid) ? "true" : "false";
+					}
+				}
 				headStat.textContent = `${state.mergeFiles.length}文件 · ${state.mergePages.length}页`;
 			};
-			panelBody.querySelectorAll(".splice-page-card").forEach(card => {
-				card.onclick = () => {
+			if (pageScroll && pageGrid && filtered.length) {
+				mountVirtualGrid({
+					scrollEl: pageScroll,
+					gridEl: pageGrid,
+					count: filtered.length,
+					minColWidth: 110,
+					colGap: 10,
+					rowGap: 10,
+					estRowHeight: 138,
+					initialScrollTop: prevScrollTop,
+					buildItemHTML: idx => {
+						const p = filtered[idx];
+						const globalNo = (mergePageIndexMap.get(p.uid) ?? idx) + 1;
+						const key = p.blank ? "" : `${p.fileId}:${p.pageIndex}`;
+						const cachedUrl = key ? thumbCache.get(key) : "";
+						const thumbHTML = p.blank
+							? `<span>${escapeHTML(p.fmt)}</span>`
+							: `<img data-thumb-key="${escapeHTML(key)}" alt=""${cachedUrl ? ` src="${escapeHTML(cachedUrl)}"` : " hidden"}><span class="splice-thumb-ph">P${p.pageIndex + 1}</span>`;
+						return `<div class="splice-page-card" data-selected="${state.selectedMergePages.has(p.uid)}" draggable="true" data-uid="${p.uid}">
+							<div class="splice-stripe" style="background:${p.color}"></div>
+							<div class="splice-thumb-box${p.blank ? " blank" : ""}" style="transform:rotate(${p.rotate}deg)">${thumbHTML}</div>
+							<div class="splice-card-meta"><span>#${pad2(globalNo)}</span><span>${p.blank ? escapeHTML(p.fmt) : `${escapeHTML(p.fmt)}·${p.pageIndex + 1}`}${p.rotate ? ` ${p.rotate}°` : ""}</span></div>
+						</div>`;
+					},
+					onAfterRender: () => scheduleVisibleThumbs(),
+				});
+				pageGrid.addEventListener("click", e => {
+					const card = e.target.closest(".splice-page-card");
+					if (!card) return;
 					const uid = card.dataset.uid;
 					if (state.selectedMergePages.has(uid)) state.selectedMergePages.delete(uid);
 					else state.selectedMergePages.add(uid);
@@ -1799,32 +2078,44 @@ export function mountSpliceFeature(deps) {
 					const delBtn = panelBody.querySelector("#cmpDel");
 					if (delBtn) delBtn.disabled = !filtered.some(p => state.selectedMergePages.has(p.uid));
 					headStat.textContent = `${state.mergeFiles.length}文件 · ${state.mergePages.length}页`;
-				};
-				card.ondragstart = e => {
+				});
+				pageGrid.addEventListener("dragstart", e => {
+					const card = e.target.closest(".splice-page-card");
+					if (!card) return;
 					dragUid = card.dataset.uid;
 					if (e.dataTransfer) {
 						e.dataTransfer.effectAllowed = "move";
 						try { e.dataTransfer.setData("text/plain", dragUid); } catch {}
 					}
-				};
-				card.ondragover = e => { e.preventDefault(); card.classList.add("drag-over"); };
-				card.ondragleave = () => card.classList.remove("drag-over");
-				card.ondrop = e => {
+				});
+				pageGrid.addEventListener("dragover", e => {
+					const card = e.target.closest(".splice-page-card");
+					if (!card) return;
+					e.preventDefault();
+					card.classList.add("drag-over");
+				});
+				pageGrid.addEventListener("dragleave", e => {
+					const card = e.target.closest(".splice-page-card");
+					if (card && !card.contains(e.relatedTarget)) card.classList.remove("drag-over");
+				});
+				pageGrid.addEventListener("drop", e => {
+					const card = e.target.closest(".splice-page-card");
+					if (!card) return;
 					e.preventDefault();
 					card.classList.remove("drag-over");
 					const sourceUid = dragUid || e.dataTransfer?.getData("text/plain") || "";
 					const target = card.dataset.uid;
 					if (!sourceUid || sourceUid === target) return;
-					const from = state.mergePages.findIndex(x => x.uid === sourceUid);
-					const to = state.mergePages.findIndex(x => x.uid === target);
-					if (from >= 0 && to >= 0) {
+					const from = mergePageIndexMap.get(sourceUid);
+					const to = mergePageIndexMap.get(target);
+					if (from !== undefined && to !== undefined) {
 						const [moved] = state.mergePages.splice(from, 1);
 						state.mergePages.splice(to, 0, moved);
 						state.mergePagesEdited = true;
 						render();
 					}
-				};
-			});
+				});
+			}
 			panelBody.querySelectorAll("[data-filter]").forEach(b => b.onclick = () => {
 				state.mergeFilterFile = b.dataset.filter;
 				if (state.mergeFilterFile !== "all") {
@@ -1850,21 +2141,25 @@ export function mountSpliceFeature(deps) {
 					targetMap.set(p.uid, p);
 				});
 				state.mergePagesEdited = true;
-				panelBody.querySelectorAll(".splice-page-card").forEach(card => {
-					const p = targetMap.get(card.dataset.uid);
-					if (!p) return;
-					const box = card.querySelector(".splice-thumb-box");
-					if (box) box.style.transform = `rotate(${p.rotate}deg)`;
-					const labelEl = card.querySelector(".splice-card-meta > span:last-child");
-					if (labelEl) labelEl.textContent = `${p.blank ? p.fmt : `${p.fmt}·${p.pageIndex + 1}`}${p.rotate ? ` ${p.rotate}°` : ""}`;
-				});
+				if (pageGrid) {
+					const cards = pageGrid.children;
+					for (let i = 0; i < cards.length; i++) {
+						const card = cards[i];
+						const p = targetMap.get(card.dataset.uid);
+						if (!p) continue;
+						const box = card.querySelector(".splice-thumb-box");
+						if (box) box.style.transform = `rotate(${p.rotate}deg)`;
+						const labelEl = card.querySelector(".splice-card-meta > span:last-child");
+						if (labelEl) labelEl.textContent = `${p.blank ? p.fmt : `${p.fmt}·${p.pageIndex + 1}`}${p.rotate ? ` ${p.rotate}°` : ""}`;
+					}
+				}
 				headStat.textContent = `${state.mergeFiles.length}文件 · ${state.mergePages.length}页`;
 			};
 			panelBody.querySelector("#cmpRotL").onclick = () => rotateSel(-90);
 			panelBody.querySelector("#cmpRotR").onclick = () => rotateSel(90);
 			panelBody.querySelector("#cmpBlank").onclick = () => {
 				const visibleSelected = filtered.find(p => state.selectedMergePages.has(p.uid));
-				const idx = visibleSelected ? state.mergePages.indexOf(visibleSelected) + 1 : state.mergePages.length;
+				const idx = visibleSelected ? (mergePageIndexMap.get(visibleSelected.uid) ?? state.mergePages.length - 1) + 1 : state.mergePages.length;
 				state.mergePages.splice(idx, 0, { uid: `blank_${++blankPageSeq}`, fileId: "blank", fmt: "空白", pageIndex: -1, rotate: 0, color: "#8e969e", blank: true });
 				state.mergePagesEdited = true;
 				render();
@@ -1877,7 +2172,6 @@ export function mountSpliceFeature(deps) {
 				state.mergePagesEdited = true;
 				render();
 			};
-			scheduleVisibleThumbs();
 		}
 
 		const mp = state.mergeOpts.paper;
@@ -1995,29 +2289,47 @@ export function mountSpliceFeature(deps) {
 				bindHorizontalWheel(panelBody.querySelector(".splice-plan-tags"));
 				drawTileSplitPreview();
 			} else {
-				const buildSplitItemHTML = (p, curPlans, visualMap, cutsAllowed) => {
-					const gi = visualMap.pageToGroup.has(p) ? visualMap.pageToGroup.get(p) : -1;
-					const col = gi >= 0 ? SOURCE_COLORS[gi % SOURCE_COLORS.length] : "#8e969e";
-					const pillText = gi >= 0 ? (curPlans[gi]?.title || `第${pad2(gi + 1)}份`) : "未选";
-					const cutAfter = cutsAllowed && visualMap.activeCuts.has(p + 1);
-					const cutSlot = cutsAllowed && p + 1 < src.pages
-						? `<div class="splice-cut-slot${cutAfter ? " active" : ""}" data-cut="${p + 1}"><span class="splice-cut-btn">✂</span></div>`
-						: "";
-					return `<div class="splice-split-item"><div class="splice-split-card"><div class="splice-group-pill" style="background:color-mix(in srgb,${col} 15%,transparent);color:${col}">${escapeHTML(pillText)}</div><div class="splice-thumb-box"><img data-thumb-key="${escapeHTML(`${src.id}:${p}`)}" alt="" hidden><span class="splice-thumb-ph">P${p + 1}</span></div><span class="splice-num">第${pad2(p + 1)}页</span></div>${cutSlot}</div>`;
+				const ctx = {
+					sourceId: src.id,
+					plans,
+					visualMap: computeSplitVisualMap(plans, allowCuts),
+					allowCuts,
 				};
-				const initVisual = computeSplitVisualMap(plans, allowCuts);
-				let shownCount = Math.min(src.pages, Math.max(SPLIT_VISUAL_BATCH, state.splitVisualLimit));
-				const itemsHTML = [];
-				for (let p = 0; p < shownCount; p++) itemsHTML.push(buildSplitItemHTML(p, plans, initVisual, allowCuts));
-				const moreBarHTML = shownCount < src.pages
-					? `<div class="splice-more-bar" id="csMoreBar"><span id="csMoreStat">已显示${shownCount}/${src.pages}页</span><button type="button" class="button splice-mini" id="csLoadMore">加载更多</button><button type="button" class="button splice-mini" id="csLoadAll">加载全部</button></div>`
-					: "";
-				panelBody.innerHTML = `<div class="splice-surface">${subbar}<div class="splice-grid-scroll" id="csSplitScroll"><div class="splice-split-strip" data-source-id="${escapeHTML(src.id)}" data-page-count="${src.pages}" data-allow-cuts="${allowCuts ? "1" : "0"}" data-split-mode="${escapeHTML(state.splitMode)}">${itemsHTML.join("")}</div>${moreBarHTML}</div>${planBar}</div>`;
+				splitVisualCtx = ctx;
+				panelBody.innerHTML = `<div class="splice-surface">${subbar}<div class="splice-grid-scroll" id="csSplitScroll"><div class="splice-split-strip" data-source-id="${escapeHTML(src.id)}" data-page-count="${src.pages}" data-allow-cuts="${allowCuts ? "1" : "0"}" data-split-mode="${escapeHTML(state.splitMode)}"></div></div>${planBar}</div>`;
 				bindHorizontalWheel(panelBody.querySelector(".splice-plan-tags"));
 				const splitStrip = panelBody.querySelector(".splice-split-strip");
 				const splitScroll = panelBody.querySelector("#csSplitScroll");
-				const bindCutSlot = slot => {
-					slot.onclick = () => {
+				if (splitStrip && splitScroll) {
+					mountVirtualGrid({
+						scrollEl: splitScroll,
+						gridEl: splitStrip,
+						count: src.pages,
+						minColWidth: 114,
+						colGap: 20,
+						rowGap: 10,
+						estRowHeight: 151,
+						buildItemHTML: (p, cols) => {
+							const curPlans = ctx.plans;
+							const visualMap = ctx.visualMap;
+							const cutsAllowed = ctx.allowCuts;
+							const gi = visualMap.pageToGroup.has(p) ? visualMap.pageToGroup.get(p) : -1;
+							const col = gi >= 0 ? SOURCE_COLORS[gi % SOURCE_COLORS.length] : "#8e969e";
+							const pillText = gi >= 0 ? (curPlans[gi]?.title || `第${pad2(gi + 1)}份`) : "未选";
+							const cutAfter = cutsAllowed && visualMap.activeCuts.has(p + 1);
+							const cutSlot = cutsAllowed && p + 1 < src.pages
+								? `<div class="splice-cut-slot${cutAfter ? " active" : ""}" data-cut="${p + 1}"><span class="splice-cut-btn">✂</span></div>`
+								: "";
+							const rowEndAttr = (p + 1) % cols === 0 && p + 1 < src.pages ? ` data-row-end="true"` : "";
+							const thumbKey = `${src.id}:${p}`;
+							const cachedUrl = thumbCache.get(thumbKey) || "";
+							return `<div class="splice-split-item" data-page-index="${p}"${rowEndAttr}><div class="splice-split-card"><div class="splice-group-pill" style="background:color-mix(in srgb,${col} 15%,transparent);color:${col}">${escapeHTML(pillText)}</div><div class="splice-thumb-box"><img data-thumb-key="${escapeHTML(thumbKey)}" alt=""${cachedUrl ? ` src="${escapeHTML(cachedUrl)}"` : " hidden"}><span class="splice-thumb-ph">P${p + 1}</span></div><span class="splice-num">第${pad2(p + 1)}页</span></div>${cutSlot}</div>`;
+						},
+						onAfterRender: () => scheduleVisibleThumbs(),
+					});
+					splitStrip.addEventListener("click", e => {
+						const slot = e.target.closest("[data-cut]");
+						if (!slot) return;
 						const curSrc = activeSplitSource();
 						const curPlans = state.splitPlans;
 						const pos = Number(slot.dataset.cut);
@@ -2032,54 +2344,8 @@ export function mountSpliceFeature(deps) {
 						state.splitCuts = next;
 						state.splitRangeText = curSrc && next.size ? buildSplitRangeExprFromCuts(curSrc.pages) : "";
 						void refreshSplitPlans();
-					};
-				};
-				const appendVisualPages = targetCount => {
-					if (!splitStrip) return;
-					const nextCount = Math.min(src.pages, Math.max(shownCount, targetCount));
-					if (nextCount <= shownCount) return;
-					const curPlans = state.splitPlans;
-					const curAllowCuts = splitStrip.dataset.allowCuts === "1";
-					const curVisual = computeSplitVisualMap(curPlans, curAllowCuts);
-					const fragHTML = [];
-					for (let p = shownCount; p < nextCount; p++) fragHTML.push(buildSplitItemHTML(p, curPlans, curVisual, curAllowCuts));
-					const prevLen = splitStrip.children.length;
-					splitStrip.insertAdjacentHTML("beforeend", fragHTML.join(""));
-					for (let i = prevLen; i < splitStrip.children.length; i++) {
-						const slot = splitStrip.children[i].querySelector("[data-cut]");
-						if (slot) bindCutSlot(slot);
-					}
-					shownCount = nextCount;
-					state.splitVisualLimit = nextCount;
-					const moreBar = panelBody.querySelector("#csMoreBar");
-					if (moreBar) {
-						if (shownCount >= src.pages) moreBar.remove();
-						else {
-							const statEl = moreBar.querySelector("#csMoreStat");
-							if (statEl) statEl.textContent = `已显示${shownCount}/${src.pages}页`;
-						}
-					}
-					syncSplitRowEnds(splitStrip);
-					scheduleVisibleThumbs();
-				};
-				if (splitStrip) {
-					splitStrip.querySelectorAll("[data-cut]").forEach(bindCutSlot);
-					syncSplitRowEnds(splitStrip);
-					splitRowObserver?.observe(splitStrip);
+					});
 				}
-				const moreBtn = panelBody.querySelector("#csLoadMore");
-				if (moreBtn) moreBtn.onclick = () => appendVisualPages(shownCount + SPLIT_VISUAL_BATCH);
-				const allBtn = panelBody.querySelector("#csLoadAll");
-				if (allBtn) allBtn.onclick = () => appendVisualPages(src.pages);
-				if (splitScroll && shownCount < src.pages) {
-					splitScroll.addEventListener("scroll", () => {
-						if (shownCount >= src.pages) return;
-						if (splitScroll.scrollTop + splitScroll.clientHeight >= splitScroll.scrollHeight - 160) {
-							appendVisualPages(shownCount + SPLIT_VISUAL_BATCH);
-						}
-					}, { passive: true });
-				}
-				scheduleVisibleThumbs();
 			}
 		} else {
 			panelBody.innerHTML = `
@@ -2104,7 +2370,6 @@ export function mountSpliceFeature(deps) {
 			state.splitActiveIndex = Number(srcPick.value) || 0;
 			state.splitCuts = new Set();
 			state.splitRangeText = "";
-			state.splitVisualLimit = SPLIT_VISUAL_BATCH;
 			void refreshSplitPlans();
 		};
 		const rmSrcBtn = panelBody.querySelector("#csRmSrc");
@@ -2118,7 +2383,6 @@ export function mountSpliceFeature(deps) {
 			state.splitActiveIndex = Math.max(0, Math.min(state.splitActiveIndex, state.splitSources.length - 1));
 			state.splitCuts = new Set();
 			state.splitRangeText = "";
-			state.splitVisualLimit = SPLIT_VISUAL_BATCH;
 			setStatus("");
 			void refreshSplitPlans();
 		};
@@ -2167,7 +2431,6 @@ export function mountSpliceFeature(deps) {
 			state.splitCuts = new Set();
 			state.splitRangeText = "";
 			state.splitPlans = [];
-			state.splitVisualLimit = SPLIT_VISUAL_BATCH;
 			releaseFiles(oldFiles);
 			setStatus("");
 			render();
@@ -2535,29 +2798,63 @@ export function mountSpliceFeature(deps) {
 						<div class="splice-inline-opt splice-extract-filter"><label>过滤</label><select id="ceMinPx"><option value="0"${state.extractMinPx === 0 ? " selected" : ""}>不限</option><option value="64"${state.extractMinPx === 64 ? " selected" : ""}>≥64px</option><option value="128"${state.extractMinPx === 128 ? " selected" : ""}>≥128px</option><option value="256"${state.extractMinPx === 256 ? " selected" : ""}>≥256px</option></select></div>
 					</div>
 				</div>
-				<div class="splice-grid-scroll">
-					${state.extractAssets.length ? `<div class="splice-extract-grid">${state.extractAssets.map(a => `
-					<div class="splice-asset-card" data-selected="${a.selected}" data-aid="${escapeHTML(a.id)}">
-						<div class="splice-asset-thumb">${a.thumbUrl ? `<img src="${a.thumbUrl}" alt="">` : `<span>${escapeHTML(extUpper(a.name, a.format))}</span>`}<span class="splice-asset-check">${a.selected ? "✓" : ""}</span></div>
-						<div class="splice-fname">${escapeHTML(a.name)}</div>
-						<div class="splice-card-meta"><span>${a.width}×${a.height}</span><span>${formatByteSize(a.bytes)}</span></div>
-						<div class="splice-card-meta"><span>${escapeHTML(extUpper(a.name, a.format))}</span><span>${a.occurrences > 1 ? `×${a.occurrences}` : "独立"}</span></div>
-					</div>`).join("")}</div>` : `<div class="splice-empty">暂无图片</div>`}
+				<div class="splice-grid-scroll" id="ceAssetScroll">
+					${state.extractAssets.length ? `<div class="splice-extract-grid" id="ceAssetGrid"></div>` : `<div class="splice-empty">暂无图片</div>`}
 				</div>
 			</div>`;
+			const assetMap = new Map();
+			for (let i = 0; i < state.extractAssets.length; i++) assetMap.set(state.extractAssets[i].id, state.extractAssets[i]);
+			const assetScroll = panelBody.querySelector("#ceAssetScroll");
+			const assetGrid = panelBody.querySelector("#ceAssetGrid");
 			const syncExtractSelectionUI = () => {
 				const sel = state.extractAssets.filter(a => a.selected).length;
 				headStat.textContent = `${sel}/${state.extractAssets.length}张`;
-				const map = new Map(state.extractAssets.map(a => [a.id, a]));
-				panelBody.querySelectorAll("[data-aid]").forEach(card => {
-					const item = map.get(card.dataset.aid);
-					if (!item) return;
-					card.dataset.selected = item.selected ? "true" : "false";
-					const chk = card.querySelector(".splice-asset-check");
-					if (chk) chk.textContent = item.selected ? "✓" : "";
-				});
+				if (assetGrid) {
+					const cards = assetGrid.children;
+					for (let i = 0; i < cards.length; i++) {
+						const card = cards[i];
+						const item = assetMap.get(card.dataset.aid);
+						if (!item) continue;
+						card.dataset.selected = item.selected ? "true" : "false";
+						const chk = card.querySelector(".splice-asset-check");
+						if (chk) chk.textContent = item.selected ? "✓" : "";
+					}
+				}
 				updateRunButton();
 			};
+			if (assetScroll && assetGrid && state.extractAssets.length) {
+				mountVirtualGrid({
+					scrollEl: assetScroll,
+					gridEl: assetGrid,
+					count: state.extractAssets.length,
+					minColWidth: 150,
+					colGap: 10,
+					rowGap: 10,
+					estRowHeight: 168,
+					buildItemHTML: idx => {
+						const a = state.extractAssets[idx];
+						return `<div class="splice-asset-card" data-selected="${a.selected}" data-aid="${escapeHTML(a.id)}">
+							<div class="splice-asset-thumb">${a.thumbUrl ? `<img src="${a.thumbUrl}" alt="">` : `<span>${escapeHTML(extUpper(a.name, a.format))}</span>`}<span class="splice-asset-check">${a.selected ? "✓" : ""}</span></div>
+							<div class="splice-fname">${escapeHTML(a.name)}</div>
+							<div class="splice-card-meta"><span>${a.width}×${a.height}</span><span>${formatByteSize(a.bytes)}</span></div>
+							<div class="splice-card-meta"><span>${escapeHTML(extUpper(a.name, a.format))}</span><span>${a.occurrences > 1 ? `×${a.occurrences}` : "独立"}</span></div>
+						</div>`;
+					},
+				});
+				assetGrid.addEventListener("click", e => {
+					const c = e.target.closest("[data-aid]");
+					if (!c) return;
+					const item = assetMap.get(c.dataset.aid);
+					if (!item) return;
+					item.selected = !item.selected;
+					c.dataset.selected = item.selected ? "true" : "false";
+					const chk = c.querySelector(".splice-asset-check");
+					if (chk) chk.textContent = item.selected ? "✓" : "";
+					const sel = state.extractAssets.filter(a => a.selected).length;
+					headStat.textContent = `${sel}/${state.extractAssets.length}张`;
+					updateRunButton();
+				});
+			}
 			panelBody.querySelector("#ceAll").onclick = () => {
 				if (!state.extractAssets.length) return;
 				const allSel = state.extractAssets.every(a => a.selected);
@@ -2577,17 +2874,6 @@ export function mountSpliceFeature(deps) {
 			};
 			panelBody.querySelectorAll("#ceDedup button").forEach(b => b.onclick = () => { state.extractDedup = b.dataset.d === "1"; void refreshExtractAssets(); });
 			panelBody.querySelector("#ceMinPx").onchange = e => { state.extractMinPx = Number(e.target.value) || 0; void refreshExtractAssets(); };
-			panelBody.querySelectorAll("[data-aid]").forEach(c => c.onclick = () => {
-				const item = state.extractAssets.find(x => x.id === c.dataset.aid);
-				if (!item) return;
-				item.selected = !item.selected;
-				c.dataset.selected = item.selected ? "true" : "false";
-				const chk = c.querySelector(".splice-asset-check");
-				if (chk) chk.textContent = item.selected ? "✓" : "";
-				const sel = state.extractAssets.filter(a => a.selected).length;
-				headStat.textContent = `${sel}/${state.extractAssets.length}张`;
-				updateRunButton();
-			});
 			panelOptions.innerHTML = `
 			<div class="splice-options-grid">
 				<div class="splice-opt"><label>格式</label><select id="coEFmt"><option value="raw"${state.extractEmbedFormat === "raw" ? " selected" : ""}>原样</option><option value="png"${state.extractEmbedFormat === "png" ? " selected" : ""}>PNG</option><option value="jpg"${state.extractEmbedFormat === "jpg" ? " selected" : ""}>JPG</option><option value="bmp"${state.extractEmbedFormat === "bmp" ? " selected" : ""}>BMP</option><option value="tiff"${state.extractEmbedFormat === "tiff" ? " selected" : ""}>TIFF</option><option value="jb2"${state.extractEmbedFormat === "jb2" ? " selected" : ""}>JB2</option><option value="jp2"${state.extractEmbedFormat === "jp2" ? " selected" : ""}>JP2</option><option value="jxl"${state.extractEmbedFormat === "jxl" ? " selected" : ""}>JXL</option><option value="jxr"${state.extractEmbedFormat === "jxr" ? " selected" : ""}>JXR</option></select></div>
@@ -2620,25 +2906,31 @@ export function mountSpliceFeature(deps) {
 					${state.extractPageFiles.length ? "" : `<div class="splice-empty">暂无文件</div>`}
 				</div>
 			</div>`;
+			const extractPageMap = new Map(state.extractPageFiles.map(f => [f.id, f]));
 			const updateExtractPageEstimate = f => {
 				const cell = panelBody.querySelector(`[data-ep-est="${CSS.escape(f.id)}"]`);
 				if (cell) cell.textContent = `${parseMergeRangeIndices(f.range, f.pages).length}张${state.extractPageFormat.toUpperCase()}`;
 			};
-			panelBody.querySelectorAll("[data-ep-range]").forEach(inp => {
-				const syncRange = () => {
-					const f = state.extractPageFiles.find(x => x.id === inp.dataset.epRange);
+			const extractTbody = panelBody.querySelector(".splice-table-extract tbody");
+			if (extractTbody) {
+				const onRangeSync = e => {
+					const inp = e.target;
+					if (!inp.dataset.epRange) return;
+					const f = extractPageMap.get(inp.dataset.epRange);
 					if (!f) return;
 					f.range = inp.value.trim();
 					updateExtractPageEstimate(f);
 				};
-				inp.oninput = syncRange;
-				inp.onchange = syncRange;
-			});
-			panelBody.querySelectorAll("[data-ep-rm]").forEach(b => b.onclick = () => {
-				const [removed] = state.extractPageFiles.splice(Number(b.dataset.epRm), 1);
-				if (removed) releaseFiles([removed.file]);
-				render();
-			});
+				extractTbody.addEventListener("input", onRangeSync);
+				extractTbody.addEventListener("change", onRangeSync);
+				extractTbody.addEventListener("click", e => {
+					const btn = e.target.closest("[data-ep-rm]");
+					if (!btn) return;
+					const [removed] = state.extractPageFiles.splice(Number(btn.dataset.epRm), 1);
+					if (removed) releaseFiles([removed.file]);
+					render();
+				});
+			}
 			panelOptions.innerHTML = `
 			<div class="splice-options-grid">
 				<div class="splice-opt"><label>格式</label><select id="coPFmt"><option value="png"${state.extractPageFormat === "png" ? " selected" : ""}>PNG</option><option value="jpg"${state.extractPageFormat === "jpg" ? " selected" : ""}>JPG</option><option value="bmp"${state.extractPageFormat === "bmp" ? " selected" : ""}>BMP</option><option value="tiff"${state.extractPageFormat === "tiff" ? " selected" : ""}>TIFF</option><option value="jb2"${state.extractPageFormat === "jb2" ? " selected" : ""}>JB2</option><option value="jp2"${state.extractPageFormat === "jp2" ? " selected" : ""}>JP2</option><option value="jxl"${state.extractPageFormat === "jxl" ? " selected" : ""}>JXL</option><option value="jxr"${state.extractPageFormat === "jxr" ? " selected" : ""}>JXR</option><option value="svg"${state.extractPageFormat === "svg" ? " selected" : ""}>SVG</option></select></div>
@@ -2651,7 +2943,7 @@ export function mountSpliceFeature(deps) {
 				syncExtractPageOptionControls();
 				const nextFmt = state.extractPageFormat.toUpperCase();
 				panelBody.querySelectorAll("[data-ep-est]").forEach(cell => {
-					const f = state.extractPageFiles.find(x => x.id === cell.dataset.epEst);
+					const f = extractPageMap.get(cell.dataset.epEst);
 					if (f) cell.textContent = `${parseMergeRangeIndices(f.range, f.pages).length}张${nextFmt}`;
 				});
 			};
@@ -2734,16 +3026,17 @@ export function mountSpliceFeature(deps) {
 	panel.addEventListener("close", () => {
 		cancelThumbRequests();
 		clearMergePassword();
-		splitRowObserver?.disconnect();
 		if (thumbObserver) {
 			thumbObserver.disconnect();
 			thumbObserver = null;
 		}
+		scheduleWorkerIdleReclaim();
 	});
 	runBtn.addEventListener("click", () => void runActiveMode());
 
 	window.addEventListener("unload", () => {
-		splitRowObserver?.disconnect();
+		clearWorkerIdleTimer();
+		destroyVirtualGrid();
 		if (thumbObserver) {
 			thumbObserver.disconnect();
 			thumbObserver = null;
@@ -2755,6 +3048,7 @@ export function mountSpliceFeature(deps) {
 
 	return {
 		open() {
+			clearWorkerIdleTimer();
 			deps.detachOther?.();
 			if (!rendered) render();
 			else {
@@ -2765,11 +3059,7 @@ export function mountSpliceFeature(deps) {
 				scheduleVisibleThumbs();
 			}
 			if (!panel.open) panel.showModal();
-			const splitStrip = panelBody.querySelector(".splice-split-strip");
-			if (splitStrip) {
-				splitRowObserver?.observe(splitStrip);
-				syncSplitRowEnds(splitStrip);
-			}
+			if (activeVirtualGrid) activeVirtualGrid.refresh(true);
 		},
 		callTool,
 		isRunning: () => state.running,

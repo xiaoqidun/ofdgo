@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -36,6 +36,7 @@ import (
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/xiaoqidun/gfxgo"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
@@ -116,6 +117,7 @@ type ooxPDFEmbedSlotRec struct {
 	bold         bool
 	italic       bool
 	rawName      string
+	verified     bool
 	verifiedData []byte
 }
 
@@ -186,6 +188,10 @@ type ooxPDFDirectCache struct {
 	ttcFaces               map[ooxPDFTTCFaceCacheKey]ooxPDFTTCFaceEntry
 	ttcFacesOrder          []ooxPDFTTCFaceCacheKey
 	ttcFacesBytes          int64
+	progDigestMu           sync.Mutex
+	progDigests            map[ooxFontPtrKey][32]byte
+	progDigestOrder        []ooxFontPtrKey
+	progDigestKeep         [][]byte
 	toUniMu                sync.Mutex
 	toUniCache             map[ooxPDFToUniCacheKey]map[rune]uint16
 	toUniOrder             []ooxPDFToUniCacheKey
@@ -1572,6 +1578,144 @@ func ooxRetargetPageEmbedFontFamily(ep *ooxExtractedPage, rawSum [32]byte, origF
 	}
 }
 
+// ooxValidatePDFEmbeddedFontWithVert 零序列化校验PDF嵌入字体的SFNT结构与Unicode覆盖率，避免每页空跑SerializeOTF与ParseSFNT
+// 入参: program 原始SFNT字体字节, fontName PDF内部字体名, toUniMap 横排ToUnicode映射, usedRuneToGID 横排实测字符到GID映射, vertToUniMap 竖排ToUnicode映射, vertUsedRuneToGID 竖排实测字符到GID映射, rawName 原始PDF字体名, fam 原规范化字族名, bold 是否粗体, italic 是否斜体
+// 返回: bool 是否满足安全嵌入覆盖率要求
+func ooxValidatePDFEmbeddedFontWithVert(program []byte, fontName string, toUniMap, usedRuneToGID, vertToUniMap, vertUsedRuneToGID map[rune]uint16, rawName, fam string, bold, italic bool) bool {
+	if len(program) < 12 {
+		return false
+	}
+	single, ok := ooxExtractSingleFaceSFNT(program, []string{rawName, fontName, fam}, bold, italic)
+	if !ok {
+		return false
+	}
+	sfnt, rawTables, numGlyphs, _, hasValidCmap, okBasic := ooxParseSFNTBasic(single)
+	if !okBasic {
+		return false
+	}
+	usedTotal, usedHit, usedMismatch := 0, 0, 0
+	for r, gid := range usedRuneToGID {
+		if unicode.IsSpace(r) || r == 0 {
+			continue
+		}
+		usedTotal++
+		if hasValidCmap && sfnt != nil {
+			cg := sfnt.GlyphIndex(r)
+			if cg != 0 && cg < numGlyphs {
+				usedHit++
+				if gid > 0 && gid < numGlyphs && cg != gid {
+					usedMismatch++
+				}
+			}
+		}
+	}
+	vertMissingInNative := false
+	if hasValidCmap && sfnt != nil {
+		for r, vgid := range vertUsedRuneToGID {
+			if unicode.IsSpace(r) || r == 0 {
+				continue
+			}
+			cg := sfnt.GlyphIndex(r)
+			if cg == 0 || cg >= numGlyphs {
+				gid := vgid
+				if gid == 0 {
+					gid = vertToUniMap[r]
+				}
+				if gid > 0 && gid < numGlyphs {
+					vertMissingInNative = true
+					break
+				}
+			}
+		}
+	}
+	if hasValidCmap && !vertMissingInNative && (usedTotal == 0 || (usedHit == usedTotal && usedMismatch == 0)) {
+		return true
+	}
+	hasHorizMap := func(r rune) bool {
+		if g := usedRuneToGID[r]; g > 0 && g < numGlyphs {
+			return true
+		}
+		if g := toUniMap[r]; g > 0 && g < numGlyphs {
+			return true
+		}
+		return false
+	}
+	hasVertMap := func(r rune) bool {
+		if g := vertUsedRuneToGID[r]; g > 0 && g < numGlyphs {
+			return true
+		}
+		if g := vertToUniMap[r]; g > 0 && g < numGlyphs {
+			return true
+		}
+		return false
+	}
+	hasAnyEntry := false
+	for r, g := range toUniMap {
+		if r > 0 && g > 0 && g < numGlyphs {
+			hasAnyEntry = true
+			break
+		}
+	}
+	if !hasAnyEntry {
+		for r, g := range usedRuneToGID {
+			if r > 0 && g > 0 && g < numGlyphs {
+				hasAnyEntry = true
+				break
+			}
+		}
+	}
+	pureVertOnly := usedTotal == 0 && !hasAnyEntry && (len(vertToUniMap) > 0 || len(vertUsedRuneToGID) > 0)
+	if !hasAnyEntry && !pureVertOnly {
+		if !hasValidCmap {
+			return false
+		}
+		if cmapRaw := rawTables["cmap"]; len(cmapRaw) == 0 {
+			return false
+		}
+	}
+	if usedTotal > 0 {
+		keepNativeBase := hasValidCmap && usedMismatch == 0
+		if hasValidCmap && usedMismatch > 0 {
+			pureCovered := 0
+			for r := range usedRuneToGID {
+				if unicode.IsSpace(r) || r == 0 {
+					continue
+				}
+				if hasHorizMap(r) {
+					pureCovered++
+				}
+			}
+			if pureCovered*10 < usedTotal*9 && usedHit > usedMismatch {
+				keepNativeBase = true
+			}
+		}
+		covered := 0
+		for r := range usedRuneToGID {
+			if unicode.IsSpace(r) || r == 0 {
+				continue
+			}
+			if hasHorizMap(r) || (keepNativeBase && sfnt != nil && sfnt.GlyphIndex(r) > 0 && sfnt.GlyphIndex(r) < numGlyphs) {
+				covered++
+			}
+		}
+		return covered*10 >= usedTotal*9
+	}
+	if pureVertOnly && !hasValidCmap {
+		vertTotal, vertCovered := 0, 0
+		for r := range vertUsedRuneToGID {
+			if unicode.IsSpace(r) || r == 0 {
+				continue
+			}
+			vertTotal++
+			if hasVertMap(r) {
+				vertCovered++
+			}
+		}
+		return vertTotal == 0 || vertCovered*10 >= vertTotal*9
+	}
+	return true
+}
+
 // ooxSanitizePDFEmbeddedFontDataWithVert 隔离横排标准cmap校验与竖排变体GID并按需重建安全Unicode cmap及name表
 // 入参: program 原始SFNT字体字节, fontName PDF内部字体名, toUniMap 横排ToUnicode映射, usedRuneToGID 横排实测字符到GID映射, vertToUniMap 竖排ToUnicode映射, vertUsedRuneToGID 竖排实测字符到GID映射, rawName 原始PDF字体名, fam 原规范化字族名, targetFam 目标导出字族名, bold 是否粗体, italic 是否斜体
 // 返回: []byte 可安全嵌入的完整SFNT字节, bool 是否通过完整性校验
@@ -2010,9 +2154,26 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 		}
 		return fv.sum, true
 	}
+	type pdfClipMemoKey struct {
+		ptr *pdfgo.SceneClip
+		n   int
+	}
+	type pdfClipMemoVal struct {
+		cur          gfxgo.Rect
+		hasClip      bool
+		empty        bool
+		presetGeom   string
+		adjVals      map[string]float64
+		nonRectClips []ooxClipPathRule
+	}
+	clipMemo := make(map[pdfClipMemoKey]pdfClipMemoVal, 16)
 	intersectClips := func(clips []pdfgo.SceneClip) (gfxgo.Rect, bool, bool, string, map[string]float64, []ooxClipPathRule) {
 		if len(clips) == 0 {
 			return gfxgo.Rect{}, false, false, "", nil, nil
+		}
+		mKey := pdfClipMemoKey{ptr: unsafe.SliceData(clips), n: len(clips)}
+		if cached, hit := clipMemo[mKey]; hit {
+			return cached.cur, cached.hasClip, cached.empty, cached.presetGeom, cached.adjVals, cached.nonRectClips
 		}
 		cur := pageRect
 		hasClip := false
@@ -2022,11 +2183,13 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 		for _, cl := range clips {
 			gp, cb, ok := ooxPDFPathToGFX(cl.Path, pageMat)
 			if !ok {
+				clipMemo[mKey] = pdfClipMemoVal{hasClip: true, empty: true}
 				return gfxgo.Rect{}, true, true, "", nil, nil
 			}
 			cur = cur.Intersect(cb)
 			hasClip = true
 			if cur.Empty() {
+				clipMemo[mKey] = pdfClipMemoVal{hasClip: true, empty: true}
 				return gfxgo.Rect{}, true, true, "", nil, nil
 			}
 			if cl.Geometry != pdfgo.PathGeometryRect {
@@ -2056,6 +2219,7 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 				adjVals = nil
 			}
 		}
+		clipMemo[mKey] = pdfClipMemoVal{cur: cur, hasClip: hasClip, empty: false, presetGeom: presetGeom, adjVals: adjVals, nonRectClips: nonRectClips}
 		return cur, hasClip, false, presetGeom, adjVals, nonRectClips
 	}
 	var walkNodes func(nodes []*pdfgo.SceneNode, groupAlpha float64) error
@@ -2941,7 +3105,7 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 				markDropped(collectKey)
 				continue
 			}
-			if _, okCheck := ooxSanitizePDFEmbeddedFontDataWithVert(single, rec.font.Name, toUniMap, rec.runeToGID, vertToUniMap, rec.vertRuneToGID, rec.rawName, rec.fam, rec.fam, rec.bold, rec.italic); !okCheck {
+			if !ooxValidatePDFEmbeddedFontWithVert(single, rec.font.Name, toUniMap, rec.runeToGID, vertToUniMap, rec.vertRuneToGID, rec.rawName, rec.fam, rec.bold, rec.italic) {
 				markDropped(collectKey)
 				continue
 			}
@@ -4122,6 +4286,43 @@ func (c *ooxPDFDirectCache) recordInternalTarget(localPage int, topPt float64, h
 	c.internalTargetMu.Unlock()
 }
 
+// programDigestCached 按只读切片首地址与长度在有界512项缓存内复用SHA-256摘要，消除同字体程序跨页重复哈希
+// 入参: program 原始字体程序字节
+// 返回: [32]byte SHA-256内容摘要
+func (c *ooxPDFDirectCache) programDigestCached(program []byte) [32]byte {
+	if len(program) == 0 {
+		return [32]byte{}
+	}
+	if c == nil {
+		return sha256.Sum256(program)
+	}
+	pk := ooxFontPtrKey{ptr: unsafe.SliceData(program), size: len(program)}
+	c.progDigestMu.Lock()
+	if sum, hit := c.progDigests[pk]; hit {
+		c.progDigestMu.Unlock()
+		return sum
+	}
+	c.progDigestMu.Unlock()
+	sum := sha256.Sum256(program)
+	c.progDigestMu.Lock()
+	if c.progDigests == nil {
+		c.progDigests = make(map[ooxFontPtrKey][32]byte, 32)
+	}
+	if _, exists := c.progDigests[pk]; !exists {
+		const maxProgDigests = 512
+		if len(c.progDigestOrder) >= maxProgDigests {
+			clear(c.progDigests)
+			c.progDigestOrder = c.progDigestOrder[:0]
+			c.progDigestKeep = c.progDigestKeep[:0]
+		}
+		c.progDigests[pk] = sum
+		c.progDigestOrder = append(c.progDigestOrder, pk)
+		c.progDigestKeep = append(c.progDigestKeep, program)
+	}
+	c.progDigestMu.Unlock()
+	return sum
+}
+
 // resolveSingleFaceSFNT 将TTF/OTF或TTC字体程序解析为独立单字面SFNT字节并按单字面计算SHA-256哈希
 // 入参: program 原始PDF字体程序字节, names 候选字体名称列表, bold 是否粗体, italic 是否斜体
 // 返回: []byte 单字面SFNT字节, [32]byte 单字面内容哈希, bool 是否为合法可嵌入SFNT
@@ -4132,7 +4333,7 @@ func (c *ooxPDFDirectCache) resolveSingleFaceSFNT(program []byte, names []string
 	}
 	tag := string(program[:4])
 	if tag == "\x00\x01\x00\x00" || tag == "OTTO" || tag == "true" {
-		return program, sha256.Sum256(program), true
+		return program, c.programDigestCached(program), true
 	}
 	if tag != "ttcf" {
 		return nil, zero, false
@@ -4153,7 +4354,7 @@ func (c *ooxPDFDirectCache) resolveSingleFaceSFNT(program []byte, names []string
 		addName(norm)
 	}
 	faceIdx := basefont.CollectionIndex(program, candNames, bold, italic)
-	ttcSum := sha256.Sum256(program)
+	ttcSum := c.programDigestCached(program)
 	ck := ooxPDFTTCFaceCacheKey{ttcSum: ttcSum, faceIdx: faceIdx}
 	if c != nil {
 		c.ttcFacesMu.Lock()
@@ -4448,12 +4649,12 @@ func (c *ooxPDFDirectCache) mergePageFontsContext(ctx context.Context, ep *ooxEx
 				trialAgg.sfnt = sfnt
 				trialAgg.numGlyphs = numGlyphs
 				trialAgg.hasValidCmap = hasValidCmap
-				cleanData, okClean := ooxSanitizePDFEmbeddedFontDataWithVert(program, pf.fontName, trialToUni, trialUsed, trialVertToUni, trialVertUsed, pf.rawName, pf.fam, assignedFam, pf.bold, pf.italic)
-				if (!okClean || len(cleanData) < 12) && (len(trialAgg.deferredFonts) > 0 || len(trialAgg.deferredVertFonts) > 0) {
+				okClean := ooxValidatePDFEmbeddedFontWithVert(program, pf.fontName, trialToUni, trialUsed, trialVertToUni, trialVertUsed, pf.rawName, pf.fam, pf.bold, pf.italic)
+				if !okClean && (len(trialAgg.deferredFonts) > 0 || len(trialAgg.deferredVertFonts) > 0) {
 					c.hydrateDeferredToUni(ctx, trialAgg, trialToUni, trialVertToUni)
-					cleanData, okClean = ooxSanitizePDFEmbeddedFontDataWithVert(program, pf.fontName, trialToUni, trialUsed, trialVertToUni, trialVertUsed, pf.rawName, pf.fam, assignedFam, pf.bold, pf.italic)
+					okClean = ooxValidatePDFEmbeddedFontWithVert(program, pf.fontName, trialToUni, trialUsed, trialVertToUni, trialVertUsed, pf.rawName, pf.fam, pf.bold, pf.italic)
 				}
-				if !okClean || len(cleanData) < 12 {
+				if !okClean {
 					revokePageFont(origRawSum, faceSum, pf.style)
 					continue
 				}
@@ -4461,14 +4662,14 @@ func (c *ooxPDFDirectCache) mergePageFontsContext(ctx context.Context, ep *ooxEx
 				c.embedRawAgg[faceSum] = trialAgg
 				c.embedSlotOwner[ooxPDFEmbedSlotKey{family: assignedFam, style: pf.style}] = faceSum
 				rec = &ooxPDFEmbedSlotRec{
-					rawSum:       faceSum,
-					origFam:      pf.fam,
-					assignedFam:  assignedFam,
-					style:        pf.style,
-					bold:         pf.bold,
-					italic:       pf.italic,
-					rawName:      pf.rawName,
-					verifiedData: cleanData,
+					rawSum:      faceSum,
+					origFam:     pf.fam,
+					assignedFam: assignedFam,
+					style:       pf.style,
+					bold:        pf.bold,
+					italic:      pf.italic,
+					rawName:     pf.rawName,
+					verified:    true,
 				}
 				if origRawSum != faceSum {
 					rec.origRawSums = [][32]byte{origRawSum}
@@ -4476,7 +4677,7 @@ func (c *ooxPDFDirectCache) mergePageFontsContext(ctx context.Context, ep *ooxEx
 				c.embedSlotByRaw[rk] = rec
 				c.embedSlotOrder = append(c.embedSlotOrder, rec)
 			} else {
-				fastNative := rec != nil && len(rec.verifiedData) >= 12 && agg.nativeCmapOK && checkNativeOK(agg.sfnt, agg.numGlyphs, agg.hasValidCmap, pf.usedRuneToGID, pf.vertUsedRuneToGID)
+				fastNative := rec != nil && (rec.verified || len(rec.verifiedData) >= 12) && agg.nativeCmapOK && checkNativeOK(agg.sfnt, agg.numGlyphs, agg.hasValidCmap, pf.usedRuneToGID, pf.vertUsedRuneToGID)
 				if fastNative {
 					mergeIntoMap(agg.toUniMap, pf.toUniMap, false)
 					mergeIntoMap(agg.usedRuneToGID, pf.usedRuneToGID, true)
@@ -4534,9 +4735,9 @@ func (c *ooxPDFDirectCache) mergePageFontsContext(ctx context.Context, ep *ooxEx
 						bold = rec.bold
 						italic = rec.italic
 					}
-					if isNewRec || changed || len(rec.verifiedData) < 12 {
-						cleanData, okClean := ooxSanitizePDFEmbeddedFontDataWithVert(agg.program, agg.fontName, trialToUni, trialUsed, trialVertToUni, trialVertUsed, rawName, origFam, assignedFam, bold, italic)
-						if (!okClean || len(cleanData) < 12) && (len(trialDeferred) > 0 || len(trialVertDeferred) > 0) {
+					if isNewRec || changed || (!rec.verified && len(rec.verifiedData) < 12) {
+						okClean := ooxValidatePDFEmbeddedFontWithVert(agg.program, agg.fontName, trialToUni, trialUsed, trialVertToUni, trialVertUsed, rawName, origFam, bold, italic)
+						if !okClean && (len(trialDeferred) > 0 || len(trialVertDeferred) > 0) {
 							tmpAgg := &ooxPDFEmbedRawAgg{
 								program:           agg.program,
 								parsedBasic:       agg.parsedBasic,
@@ -4549,29 +4750,9 @@ func (c *ooxPDFDirectCache) mergePageFontsContext(ctx context.Context, ep *ooxEx
 							c.hydrateDeferredToUni(ctx, tmpAgg, trialToUni, trialVertToUni)
 							trialDeferred = nil
 							trialVertDeferred = nil
-							cleanData, okClean = ooxSanitizePDFEmbeddedFontDataWithVert(agg.program, agg.fontName, trialToUni, trialUsed, trialVertToUni, trialVertUsed, rawName, origFam, assignedFam, bold, italic)
+							okClean = ooxValidatePDFEmbeddedFontWithVert(agg.program, agg.fontName, trialToUni, trialUsed, trialVertToUni, trialVertUsed, rawName, origFam, bold, italic)
 						}
-						if !okClean || len(cleanData) < 12 {
-							revokePageFont(origRawSum, faceSum, pf.style)
-							continue
-						}
-						var siblingUpdates map[*ooxPDFEmbedSlotRec][]byte
-						siblingOK := true
-						for _, other := range c.embedSlotOrder {
-							if other.rawSum != faceSum || other == rec {
-								continue
-							}
-							sData, sOK := ooxSanitizePDFEmbeddedFontDataWithVert(agg.program, agg.fontName, trialToUni, trialUsed, trialVertToUni, trialVertUsed, other.rawName, other.origFam, other.assignedFam, other.bold, other.italic)
-							if !sOK || len(sData) < 12 {
-								siblingOK = false
-								break
-							}
-							if siblingUpdates == nil {
-								siblingUpdates = make(map[*ooxPDFEmbedSlotRec][]byte, 2)
-							}
-							siblingUpdates[other] = sData
-						}
-						if !siblingOK {
+						if !okClean {
 							revokePageFont(origRawSum, faceSum, pf.style)
 							continue
 						}
@@ -4582,25 +4763,28 @@ func (c *ooxPDFDirectCache) mergePageFontsContext(ctx context.Context, ep *ooxEx
 						agg.deferredFonts = trialDeferred
 						agg.deferredVertFonts = trialVertDeferred
 						agg.nativeCmapOK = checkNativeOK(agg.sfnt, agg.numGlyphs, agg.hasValidCmap, trialUsed, trialVertUsed)
-						for other, sData := range siblingUpdates {
-							other.verifiedData = sData
-						}
 						if isNewRec {
 							c.embedSlotOwner[ooxPDFEmbedSlotKey{family: assignedFam, style: pf.style}] = faceSum
 							rec = &ooxPDFEmbedSlotRec{
-								rawSum:       faceSum,
-								origFam:      pf.fam,
-								assignedFam:  assignedFam,
-								style:        pf.style,
-								bold:         pf.bold,
-								italic:       pf.italic,
-								rawName:      pf.rawName,
-								verifiedData: cleanData,
+								rawSum:      faceSum,
+								origFam:     pf.fam,
+								assignedFam: assignedFam,
+								style:       pf.style,
+								bold:        pf.bold,
+								italic:      pf.italic,
+								rawName:     pf.rawName,
+								verified:    true,
 							}
 							c.embedSlotByRaw[rk] = rec
 							c.embedSlotOrder = append(c.embedSlotOrder, rec)
 						} else {
-							rec.verifiedData = cleanData
+							rec.verified = true
+							rec.verifiedData = nil
+						}
+						for _, other := range c.embedSlotOrder {
+							if other.rawSum == faceSum && other != rec {
+								other.verifiedData = nil
+							}
 						}
 					}
 					if origRawSum != faceSum && !slices.Contains(rec.origRawSums, origRawSum) {
@@ -4673,7 +4857,7 @@ func (c *ooxPDFDirectCache) mergePageFontsContext(ctx context.Context, ep *ooxEx
 	if c.streamEmbedMode && ep != nil {
 		validKeys := make(map[ooxPDFEmbedRawStyleKey]bool, len(c.embedSlotOrder)*2)
 		for _, rec := range c.embedSlotOrder {
-			if len(rec.verifiedData) < 12 {
+			if !rec.verified && len(rec.verifiedData) < 12 {
 				continue
 			}
 			validKeys[ooxPDFEmbedRawStyleKey{rawSum: rec.rawSum, style: rec.style}] = true

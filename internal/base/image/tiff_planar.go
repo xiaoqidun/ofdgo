@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -550,42 +550,49 @@ func restoreTIFFPrediction(ctx context.Context, pixels image.Image, stride, widt
 	}
 	block64 := int64(width) * int64(stride)
 	block := int(min(block64, int64(columns)))
-	for y := range h {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		row := data[y*pitch : y*pitch+columns*step]
-		for start := 0; start < columns; {
-			end := start + min(block, columns-start)
-			for x := start + stride; x < end; {
+	hasCancel := ctx.Done() != nil
+	return parallelScanlineStrips(ctx, h, columns, func(y0, y1 int) error {
+		for y := y0; y < y1; y++ {
+			if hasCancel && (y&31) == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				limit := x + min(4096, end-x)
-				for ; x < limit; x++ {
-					at, previous := x*step, (x-stride)*step
-					if packed != 0 {
-						var current, prior uint16
-						for bit := range step {
-							current = current<<1 | uint16(row[at+bit]>>7)
-							prior = prior<<1 | uint16(row[previous+bit]>>7)
+			}
+			row := data[y*pitch : y*pitch+columns*step]
+			for start := 0; start < columns; {
+				end := start + min(block, columns-start)
+				for x := start + stride; x < end; {
+					if hasCancel {
+						if err := ctx.Err(); err != nil {
+							return err
 						}
-						value := current + prior
-						for bit := range step {
-							row[at+bit] = byte(value>>uint(step-1-bit)&1) * 255
+					}
+					limit := x + min(4096, end-x)
+					for ; x < limit; x++ {
+						at, previous := x*step, (x-stride)*step
+						if packed != 0 {
+							var current, prior uint16
+							for bit := range step {
+								current = current<<1 | uint16(row[at+bit]>>7)
+								prior = prior<<1 | uint16(row[previous+bit]>>7)
+							}
+							value := current + prior
+							for bit := range step {
+								row[at+bit] = byte(value>>uint(step-1-bit)&1) * 255
+							}
+						} else if step == 2 {
+							value := binary.BigEndian.Uint16(row[at:]) + binary.BigEndian.Uint16(row[previous:])
+							binary.BigEndian.PutUint16(row[at:], value)
+						} else {
+							row[at] += row[previous]
 						}
-					} else if step == 2 {
-						value := binary.BigEndian.Uint16(row[at:]) + binary.BigEndian.Uint16(row[previous:])
-						binary.BigEndian.PutUint16(row[at:], value)
-					} else {
-						row[at] += row[previous]
 					}
 				}
+				start = end
 			}
-			start = end
 		}
-	}
-	return ctx.Err()
+		return nil
+	})
 }
 
 // tiffPlaneValue 读取SHORT或LONG数组中的一项，校验完整数组范围

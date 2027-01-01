@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,6 +25,7 @@ import (
 	"io"
 	"math"
 	"strings"
+	"sync"
 )
 
 // IPP 2.0协议分组标签、值类型标签、操作码与状态码常量
@@ -111,6 +112,13 @@ var standardMedia = []struct {
 	{keyword: "na_legal_8.5x14in", width: 21590, height: 35560},
 }
 
+// ippWriterPool 池化IPP响应报文写入器以降低轮询分配
+var ippWriterPool = sync.Pool{
+	New: func() any {
+		return &ippWriter{}
+	},
+}
+
 // ippAttribute 保存解析后的单条IPP属性
 type ippAttribute struct {
 	group        byte
@@ -132,6 +140,23 @@ type ippMessage struct {
 // ippWriter 构造符合RFC 8010的IPP二进制报文
 type ippWriter struct {
 	buf bytes.Buffer
+}
+
+// acquireIPPWriter 从对象池获取已重置的IPP报文写入器
+// 返回: *ippWriter 报文写入器
+func acquireIPPWriter() *ippWriter {
+	w := ippWriterPool.Get().(*ippWriter)
+	w.buf.Reset()
+	return w
+}
+
+// releaseIPPWriter 归还不超过64KiB容量的IPP报文写入器
+// 入参: w 待归还报文写入器
+func releaseIPPWriter(w *ippWriter) {
+	if w != nil && w.buf.Cap() <= 64<<10 {
+		w.buf.Reset()
+		ippWriterPool.Put(w)
+	}
 }
 
 // isValidIPPDelimiterTag 校验字节是否为RFC 8010合法属性分组标签（拒绝保留字节0x00与未定义分组）
@@ -370,220 +395,9 @@ func readIPPMessage(br *bufio.Reader) (*ippMessage, error) {
 	}
 }
 
-// stringValue 读取首个同名顶层字符串属性的正文值，自动剥离带语言字符串的语言前缀
-// 入参: name 属性名
-// 返回: string 属性正文值
-func (m *ippMessage) stringValue(name string) string {
-	for _, a := range m.attrs {
-		if a.inCollection || a.name != name || !isIPPStringTag(a.tag) {
-			continue
-		}
-		if a.tag == tagTextWithLang || a.tag == tagNameWithLang {
-			if text, ok := decodeIPPStringWithLang(a.raw); ok {
-				return text
-			}
-			continue
-		}
-		return string(a.raw)
-	}
-	return ""
-}
-
-// intAttr 读取首个同名顶层整型或枚举属性的值及其存在标记
-// 入参: name 属性名
-// 返回: int32 属性值, bool 是否存在有效整型或枚举属性
-func (m *ippMessage) intAttr(name string) (int32, bool) {
-	for _, a := range m.attrs {
-		if a.inCollection || a.name != name || (a.tag != tagInteger && a.tag != tagEnum) || len(a.raw) != 4 {
-			continue
-		}
-		return int32(binary.BigEndian.Uint32(a.raw)), true
-	}
-	return 0, false
-}
-
-// intValue 读取首个同名顶层整型或枚举属性的值
-// 入参: name 属性名
-// 返回: int32 属性值
-func (m *ippMessage) intValue(name string) int32 {
-	v, _ := m.intAttr(name)
-	return v
-}
-
-// boolValue 读取首个同名顶层布尔属性的值，缺省时返回fallback
-// 入参: name 属性名, fallback 缺省值
-// 返回: bool 属性值
-func (m *ippMessage) boolValue(name string, fallback bool) bool {
-	for _, a := range m.attrs {
-		if a.inCollection || a.name != name || a.tag != tagBoolean || len(a.raw) != 1 {
-			continue
-		}
-		return a.raw[0] != 0
-	}
-	return fallback
-}
-
-// writeHeader 写入IPP版本号、状态码与请求标识
-// 入参: major 主版本, minor 次版本, status 状态码, reqID 请求标识
-func (w *ippWriter) writeHeader(major, minor byte, status uint16, reqID int32) {
-	w.buf.WriteByte(major)
-	w.buf.WriteByte(minor)
-	_ = binary.Write(&w.buf, binary.BigEndian, status)
-	_ = binary.Write(&w.buf, binary.BigEndian, reqID)
-}
-
-// writeBase 写入标准响应头与必选操作属性组
-// 入参: major 主版本, minor 次版本, status 状态码, reqID 请求标识
-func (w *ippWriter) writeBase(major, minor byte, status uint16, reqID int32) {
-	w.writeHeader(major, minor, status, reqID)
-	w.buf.WriteByte(tagOperationAttributes)
-	w.writeString(tagCharset, "attributes-charset", "utf-8")
-	w.writeString(tagNaturalLanguage, "attributes-natural-language", "en-us")
-}
-
-// writeTag 写入属性分组或结束标签
-// 入参: tag 标签字节
-func (w *ippWriter) writeTag(tag byte) {
-	w.buf.WriteByte(tag)
-}
-
-// writeRaw 写入单条原始值IPP属性
-// 入参: tag 值类型标签, name 属性名, val 原始值字节
-func (w *ippWriter) writeRaw(tag byte, name string, val []byte) {
-	if len(name) > math.MaxUint16 {
-		name = name[:math.MaxUint16]
-	}
-	if len(val) > math.MaxUint16 {
-		val = val[:math.MaxUint16]
-	}
-	w.buf.WriteByte(tag)
-	_ = binary.Write(&w.buf, binary.BigEndian, uint16(len(name)))
-	w.buf.WriteString(name)
-	_ = binary.Write(&w.buf, binary.BigEndian, uint16(len(val)))
-	w.buf.Write(val)
-}
-
-// writeString 写入单个字符串类属性
-// 入参: tag 值类型标签, name 属性名, val 字符串值
-func (w *ippWriter) writeString(tag byte, name, val string) {
-	w.writeRaw(tag, name, []byte(val))
-}
-
-// writeStrings 写入多值字符串类属性
-// 入参: tag 值类型标签, name 属性名, vals 值列表
-func (w *ippWriter) writeStrings(tag byte, name string, vals ...string) {
-	for i, v := range vals {
-		k := name
-		if i > 0 {
-			k = ""
-		}
-		w.writeString(tag, k, v)
-	}
-}
-
-// writeInt 写入单个32位整型或枚举属性
-// 入参: tag 值类型标签, name 属性名, v 数值
-func (w *ippWriter) writeInt(tag byte, name string, v int32) {
-	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], uint32(v))
-	w.writeRaw(tag, name, b[:])
-}
-
-// writeInts 写入多值32位整型或枚举属性
-// 入参: tag 值类型标签, name 属性名, vals 数值列表
-func (w *ippWriter) writeInts(tag byte, name string, vals ...int32) {
-	for i, v := range vals {
-		k := name
-		if i > 0 {
-			k = ""
-		}
-		w.writeInt(tag, k, v)
-	}
-}
-
-// writeBool 写入布尔属性
-// 入参: name 属性名, v 布尔值
-func (w *ippWriter) writeBool(name string, v bool) {
-	b := byte(0)
-	if v {
-		b = 1
-	}
-	w.writeRaw(tagBoolean, name, []byte{b})
-}
-
-// writeRange 写入整数区间属性
-// 入参: name 属性名, lo 下界, hi 上界
-func (w *ippWriter) writeRange(name string, lo, hi int32) {
-	var b [8]byte
-	binary.BigEndian.PutUint32(b[0:4], uint32(lo))
-	binary.BigEndian.PutUint32(b[4:8], uint32(hi))
-	w.writeRaw(tagRangeOfInteger, name, b[:])
-}
-
-// writeResolutions 写入多值DPI分辨率属性
-// 入参: name 属性名, dpis DPI值列表
-func (w *ippWriter) writeResolutions(name string, dpis ...int32) {
-	for i, dpi := range dpis {
-		var b [9]byte
-		binary.BigEndian.PutUint32(b[0:4], uint32(dpi))
-		binary.BigEndian.PutUint32(b[4:8], uint32(dpi))
-		b[8] = 3
-		k := name
-		if i > 0 {
-			k = ""
-		}
-		w.writeRaw(tagResolution, k, b[:])
-	}
-}
-
-// writeMediaSize 写入固定纸张尺寸集合属性
-// 入参: name 属性名, width 宽度(1/100mm), height 高度(1/100mm)
-func (w *ippWriter) writeMediaSize(name string, width, height int32) {
-	w.writeRaw(tagBegCollection, name, nil)
-	w.writeString(tagMemberAttrName, "", "x-dimension")
-	w.writeInt(tagInteger, "", width)
-	w.writeString(tagMemberAttrName, "", "y-dimension")
-	w.writeInt(tagInteger, "", height)
-	w.writeRaw(tagEndCollection, "", nil)
-}
-
-// writeMediaCol 写入零边距纸张配置集合属性
-// 入参: name 属性名, width 宽度(1/100mm), height 高度(1/100mm)
-func (w *ippWriter) writeMediaCol(name string, width, height int32) {
-	w.writeRaw(tagBegCollection, name, nil)
-	w.writeString(tagMemberAttrName, "", "media-size")
-	w.writeMediaSize("", width, height)
-	w.writeString(tagMemberAttrName, "", "media-bottom-margin")
-	w.writeInt(tagInteger, "", 0)
-	w.writeString(tagMemberAttrName, "", "media-left-margin")
-	w.writeInt(tagInteger, "", 0)
-	w.writeString(tagMemberAttrName, "", "media-right-margin")
-	w.writeInt(tagInteger, "", 0)
-	w.writeString(tagMemberAttrName, "", "media-top-margin")
-	w.writeInt(tagInteger, "", 0)
-	w.writeString(tagMemberAttrName, "", "media-source")
-	w.writeString(tagKeyword, "", "auto")
-	w.writeString(tagMemberAttrName, "", "media-type")
-	w.writeString(tagKeyword, "", "stationery")
-	w.writeRaw(tagEndCollection, "", nil)
-}
-
-// writePrinterAttributes 写入符合IPP 2.0与IPP Everywhere的打印机能力属性组
-// 入参: w 报文写入器, printerURI 动态打印机URI
-func (s *Server) writePrinterAttributes(w *ippWriter, printerURI string) {
-	w.writeTag(tagPrinterAttributes)
-	w.writeString(tagURI, "printer-uri-supported", printerURI)
-	w.writeString(tagKeyword, "uri-security-supported", "none")
-	w.writeString(tagKeyword, "uri-authentication-supported", "none")
-	w.writeString(tagNameWithoutLang, "printer-name", s.options.Name)
-	w.writeString(tagTextWithoutLang, "printer-info", s.options.Name)
-	w.writeString(tagTextWithoutLang, "printer-make-and-model", s.options.Name)
-	w.writeString(tagURI, "printer-uuid", s.uuid)
-	w.writeInt(tagEnum, "printer-state", 3)
-	w.writeString(tagKeyword, "printer-state-reasons", "none")
-	w.writeBool("printer-is-accepting-jobs", true)
-	w.writeInt(tagInteger, "queued-job-count", s.queuedJobCount())
-	w.writeInt(tagInteger, "printer-up-time", s.uptimeSeconds())
+// writeStaticPrinterAttrsSuffix 写入完全静态不变的IPP 2.0与IPP Everywhere能力后缀属性
+// 入参: w 报文写入器
+func writeStaticPrinterAttrsSuffix(w *ippWriter) {
 	w.writeStrings(tagKeyword, "ipp-versions-supported", "1.1", "2.0")
 	w.writeString(tagKeyword, "ipp-features-supported", "ipp-everywhere")
 	w.writeInts(tagEnum, "operations-supported", opPrintJob, opValidateJob, opCreateJob, opSendDocument, opCancelJob, opGetJobAttributes, opGetJobs, opGetPrinterAttributes)
@@ -662,6 +476,270 @@ func (s *Server) writePrinterAttributes(w *ippWriter, printerURI string) {
 	w.writeResolutions("pwg-raster-document-resolution-supported", 300)
 	w.writeString(tagKeyword, "pwg-raster-document-sheet-back", "normal")
 	w.writeStrings(tagKeyword, "pwg-raster-document-type-supported", "srgb_8", "sgray_8")
+}
+
+// stringValue 读取首个同名顶层字符串属性的正文值，自动剥离带语言字符串的语言前缀
+// 入参: name 属性名
+// 返回: string 属性正文值
+func (m *ippMessage) stringValue(name string) string {
+	for _, a := range m.attrs {
+		if a.inCollection || a.name != name || !isIPPStringTag(a.tag) {
+			continue
+		}
+		if a.tag == tagTextWithLang || a.tag == tagNameWithLang {
+			if text, ok := decodeIPPStringWithLang(a.raw); ok {
+				return text
+			}
+			continue
+		}
+		return string(a.raw)
+	}
+	return ""
+}
+
+// intAttr 读取首个同名顶层整型或枚举属性的值及其存在标记
+// 入参: name 属性名
+// 返回: int32 属性值, bool 是否存在有效整型或枚举属性
+func (m *ippMessage) intAttr(name string) (int32, bool) {
+	for _, a := range m.attrs {
+		if a.inCollection || a.name != name || (a.tag != tagInteger && a.tag != tagEnum) || len(a.raw) != 4 {
+			continue
+		}
+		return int32(binary.BigEndian.Uint32(a.raw)), true
+	}
+	return 0, false
+}
+
+// intValue 读取首个同名顶层整型或枚举属性的值
+// 入参: name 属性名
+// 返回: int32 属性值
+func (m *ippMessage) intValue(name string) int32 {
+	v, _ := m.intAttr(name)
+	return v
+}
+
+// boolValue 读取首个同名顶层布尔属性的值，缺省时返回fallback
+// 入参: name 属性名, fallback 缺省值
+// 返回: bool 属性值
+func (m *ippMessage) boolValue(name string, fallback bool) bool {
+	for _, a := range m.attrs {
+		if a.inCollection || a.name != name || a.tag != tagBoolean || len(a.raw) != 1 {
+			continue
+		}
+		return a.raw[0] != 0
+	}
+	return fallback
+}
+
+// writeHeader 写入IPP版本号、状态码与请求标识
+// 入参: major 主版本, minor 次版本, status 状态码, reqID 请求标识
+func (w *ippWriter) writeHeader(major, minor byte, status uint16, reqID int32) {
+	var b [8]byte
+	b[0] = major
+	b[1] = minor
+	binary.BigEndian.PutUint16(b[2:4], status)
+	binary.BigEndian.PutUint32(b[4:8], uint32(reqID))
+	w.buf.Write(b[:])
+}
+
+// writeBase 写入标准响应头与必选操作属性组
+// 入参: major 主版本, minor 次版本, status 状态码, reqID 请求标识
+func (w *ippWriter) writeBase(major, minor byte, status uint16, reqID int32) {
+	w.writeHeader(major, minor, status, reqID)
+	w.buf.WriteByte(tagOperationAttributes)
+	w.writeString(tagCharset, "attributes-charset", "utf-8")
+	w.writeString(tagNaturalLanguage, "attributes-natural-language", "en-us")
+}
+
+// writeTag 写入属性分组或结束标签
+// 入参: tag 标签字节
+func (w *ippWriter) writeTag(tag byte) {
+	w.buf.WriteByte(tag)
+}
+
+// writeRaw 写入单条原始值IPP属性
+// 入参: tag 值类型标签, name 属性名, val 原始值字节
+func (w *ippWriter) writeRaw(tag byte, name string, val []byte) {
+	if len(name) > math.MaxUint16 {
+		name = name[:math.MaxUint16]
+	}
+	if len(val) > math.MaxUint16 {
+		val = val[:math.MaxUint16]
+	}
+	var head [3]byte
+	head[0] = tag
+	binary.BigEndian.PutUint16(head[1:3], uint16(len(name)))
+	w.buf.Write(head[:])
+	w.buf.WriteString(name)
+	var vlen [2]byte
+	binary.BigEndian.PutUint16(vlen[:], uint16(len(val)))
+	w.buf.Write(vlen[:])
+	w.buf.Write(val)
+}
+
+// writeString 写入单个字符串类属性
+// 入参: tag 值类型标签, name 属性名, val 字符串值
+func (w *ippWriter) writeString(tag byte, name, val string) {
+	if len(name) > math.MaxUint16 {
+		name = name[:math.MaxUint16]
+	}
+	if len(val) > math.MaxUint16 {
+		val = val[:math.MaxUint16]
+	}
+	var head [3]byte
+	head[0] = tag
+	binary.BigEndian.PutUint16(head[1:3], uint16(len(name)))
+	w.buf.Write(head[:])
+	w.buf.WriteString(name)
+	var vlen [2]byte
+	binary.BigEndian.PutUint16(vlen[:], uint16(len(val)))
+	w.buf.Write(vlen[:])
+	w.buf.WriteString(val)
+}
+
+// writeStrings 写入多值字符串类属性
+// 入参: tag 值类型标签, name 属性名, vals 值列表
+func (w *ippWriter) writeStrings(tag byte, name string, vals ...string) {
+	for i, v := range vals {
+		k := name
+		if i > 0 {
+			k = ""
+		}
+		w.writeString(tag, k, v)
+	}
+}
+
+// writeInt 写入单个32位整型或枚举属性
+// 入参: tag 值类型标签, name 属性名, v 数值
+func (w *ippWriter) writeInt(tag byte, name string, v int32) {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], uint32(v))
+	w.writeRaw(tag, name, b[:])
+}
+
+// writeInts 写入多值32位整型或枚举属性
+// 入参: tag 值类型标签, name 属性名, vals 数值列表
+func (w *ippWriter) writeInts(tag byte, name string, vals ...int32) {
+	for i, v := range vals {
+		k := name
+		if i > 0 {
+			k = ""
+		}
+		w.writeInt(tag, k, v)
+	}
+}
+
+// writeBool 写入布尔属性
+// 入参: name 属性名, v 布尔值
+func (w *ippWriter) writeBool(name string, v bool) {
+	var b [1]byte
+	if v {
+		b[0] = 1
+	}
+	w.writeRaw(tagBoolean, name, b[:])
+}
+
+// writeRange 写入整数区间属性
+// 入参: name 属性名, lo 下界, hi 上界
+func (w *ippWriter) writeRange(name string, lo, hi int32) {
+	var b [8]byte
+	binary.BigEndian.PutUint32(b[0:4], uint32(lo))
+	binary.BigEndian.PutUint32(b[4:8], uint32(hi))
+	w.writeRaw(tagRangeOfInteger, name, b[:])
+}
+
+// writeResolutions 写入多值DPI分辨率属性
+// 入参: name 属性名, dpis DPI值列表
+func (w *ippWriter) writeResolutions(name string, dpis ...int32) {
+	for i, dpi := range dpis {
+		var b [9]byte
+		binary.BigEndian.PutUint32(b[0:4], uint32(dpi))
+		binary.BigEndian.PutUint32(b[4:8], uint32(dpi))
+		b[8] = 3
+		k := name
+		if i > 0 {
+			k = ""
+		}
+		w.writeRaw(tagResolution, k, b[:])
+	}
+}
+
+// writeMediaSize 写入固定纸张尺寸集合属性
+// 入参: name 属性名, width 宽度(1/100mm), height 高度(1/100mm)
+func (w *ippWriter) writeMediaSize(name string, width, height int32) {
+	w.writeRaw(tagBegCollection, name, nil)
+	w.writeString(tagMemberAttrName, "", "x-dimension")
+	w.writeInt(tagInteger, "", width)
+	w.writeString(tagMemberAttrName, "", "y-dimension")
+	w.writeInt(tagInteger, "", height)
+	w.writeRaw(tagEndCollection, "", nil)
+}
+
+// writeMediaCol 写入零边距纸张配置集合属性
+// 入参: name 属性名, width 宽度(1/100mm), height 高度(1/100mm)
+func (w *ippWriter) writeMediaCol(name string, width, height int32) {
+	w.writeRaw(tagBegCollection, name, nil)
+	w.writeString(tagMemberAttrName, "", "media-size")
+	w.writeMediaSize("", width, height)
+	w.writeString(tagMemberAttrName, "", "media-bottom-margin")
+	w.writeInt(tagInteger, "", 0)
+	w.writeString(tagMemberAttrName, "", "media-left-margin")
+	w.writeInt(tagInteger, "", 0)
+	w.writeString(tagMemberAttrName, "", "media-right-margin")
+	w.writeInt(tagInteger, "", 0)
+	w.writeString(tagMemberAttrName, "", "media-top-margin")
+	w.writeInt(tagInteger, "", 0)
+	w.writeString(tagMemberAttrName, "", "media-source")
+	w.writeString(tagKeyword, "", "auto")
+	w.writeString(tagMemberAttrName, "", "media-type")
+	w.writeString(tagKeyword, "", "stationery")
+	w.writeRaw(tagEndCollection, "", nil)
+}
+
+// initPrinterAttrCache 预编码打印机静态属性段与静态后缀以加速高频IPP状态轮询
+func (s *Server) initPrinterAttrCache() {
+	var mid ippWriter
+	s.writeStaticPrinterAttrsMid(&mid)
+	s.printerAttrsMid = bytes.Clone(mid.buf.Bytes())
+	var suffix ippWriter
+	writeStaticPrinterAttrsSuffix(&suffix)
+	s.printerAttrsSuffix = bytes.Clone(suffix.buf.Bytes())
+}
+
+// writeStaticPrinterAttrsMid 写入仅依赖服务实例静态配置的打印机属性中段
+// 入参: w 报文写入器
+func (s *Server) writeStaticPrinterAttrsMid(w *ippWriter) {
+	w.writeString(tagKeyword, "uri-security-supported", "none")
+	w.writeString(tagKeyword, "uri-authentication-supported", "none")
+	w.writeString(tagNameWithoutLang, "printer-name", s.options.Name)
+	w.writeString(tagTextWithoutLang, "printer-info", s.options.Name)
+	w.writeString(tagTextWithoutLang, "printer-make-and-model", s.options.Name)
+	w.writeString(tagURI, "printer-uuid", s.uuid)
+	w.writeInt(tagEnum, "printer-state", 3)
+	w.writeString(tagKeyword, "printer-state-reasons", "none")
+	w.writeBool("printer-is-accepting-jobs", true)
+}
+
+// writePrinterAttributes 写入符合IPP 2.0与IPP Everywhere的打印机能力属性组
+// 入参: w 报文写入器, printerURI 动态打印机URI
+func (s *Server) writePrinterAttributes(w *ippWriter, printerURI string) {
+	if len(s.printerAttrsMid) > 0 && len(s.printerAttrsSuffix) > 0 {
+		w.buf.Grow(len(s.printerAttrsMid) + len(s.printerAttrsSuffix) + len(printerURI) + 96)
+	}
+	w.writeTag(tagPrinterAttributes)
+	w.writeString(tagURI, "printer-uri-supported", printerURI)
+	if len(s.printerAttrsMid) > 0 {
+		w.buf.Write(s.printerAttrsMid)
+	} else {
+		s.writeStaticPrinterAttrsMid(w)
+	}
+	w.writeInt(tagInteger, "queued-job-count", s.queuedJobCount())
+	w.writeInt(tagInteger, "printer-up-time", s.uptimeSeconds())
+	if len(s.printerAttrsSuffix) > 0 {
+		w.buf.Write(s.printerAttrsSuffix)
+	} else {
+		writeStaticPrinterAttrsSuffix(w)
+	}
 }
 
 // writeJobAttributes 写入单个作业的标准IPP属性组

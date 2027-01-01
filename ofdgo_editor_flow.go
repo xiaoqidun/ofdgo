@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,19 +16,18 @@ package ofdgo
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"image"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
-
-// errFlowTOCDryRun 标识前置自动目录多遍试排的内部无损回滚哨兵错误
-var errFlowTOCDryRun = errors.New("flow toc dry run")
 
 // flowTextReplacer 规整流式文本中的回车换行与制表符
 var flowTextReplacer = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\t", "  ")
@@ -64,6 +63,48 @@ type flowListItem struct {
 	insetX float64
 }
 
+// flowRichCacheKey 标识单次流式排版调用内段落富文本测算的只读缓存键
+type flowRichCacheKey struct {
+	digest    [32]byte
+	widthBits uint64
+}
+
+// flowRichCacheVal 缓存单次流式排版调用内可复用的富文本排版结果与高度
+type flowRichCacheVal struct {
+	layout richLayout
+	h      float64
+}
+
+// flowImageSizeKey 标识单次流式排版调用内图片像素尺寸解码的只读缓存键
+type flowImageSizeKey struct {
+	resID   string
+	dataLen int
+	digest  [32]byte
+}
+
+// flowSVGCacheVal 缓存单次流式排版调用内已解析的SVG只读语法树与自然尺寸
+type flowSVGCacheVal struct {
+	root    *svgNode
+	viewBox Box
+	natW    float64
+	natH    float64
+}
+
+// flowTableCacheKey 标识单次流式排版调用内表格测高缓存的索引键
+type flowTableCacheKey struct {
+	table     *FlowTable
+	widthBits uint64
+	fontKey   string
+}
+
+// flowMeasureCache 仅在单次AppendFlowContent多遍试排与最终写入之间共享只读测量结果
+type flowMeasureCache struct {
+	rich   map[flowRichCacheKey]flowRichCacheVal
+	images map[flowImageSizeKey]image.Point
+	svgs   map[string]flowSVGCacheVal
+	tables map[flowTableCacheKey]*tableMeasureCache
+}
+
 // flowLayoutState 维护单次流式排版事务中的游标位置、页面尺寸、字体缓存与待提交标引
 type flowLayoutState struct {
 	ctx                context.Context
@@ -81,6 +122,7 @@ type flowLayoutState struct {
 	resolvedFonts      map[string]string
 	curPage            int
 	addedPages         int
+	virtualPages       []Box
 	contentX           float64
 	contentW           float64
 	topY               float64
@@ -95,6 +137,7 @@ type flowLayoutState struct {
 	pendingLinks       []flowPendingLink
 	autoTOCEntries     []FlowTOCEntry
 	dryRun             bool
+	measureCache       *flowMeasureCache
 	sections           []flowSectionRecord
 	curSectionStart    int
 	curSectionRule     *HeaderFooterRule
@@ -139,6 +182,108 @@ type flowMeasuredCode struct {
 	sa      float64
 	pad     float64
 	accentW float64
+}
+
+// newFlowMeasureCache 创建单次流式排版周期内的局部测量缓存
+// 返回: *flowMeasureCache 局部测量缓存
+func newFlowMeasureCache() *flowMeasureCache {
+	return &flowMeasureCache{
+		rich:   make(map[flowRichCacheKey]flowRichCacheVal, 32),
+		images: make(map[flowImageSizeKey]image.Point, 8),
+		svgs:   make(map[string]flowSVGCacheVal, 4),
+		tables: make(map[flowTableCacheKey]*tableMeasureCache, 4),
+	}
+}
+
+// flowRichDigest 计算富文本内容与排版选项的确定性哈希，用于单次流式排版跨轮只读复用
+// 入参: rt 富文本模型
+// 返回: [32]byte 摘要值
+func flowRichDigest(rt RichText) [32]byte {
+	h := sha256.New()
+	var buf [8]byte
+	writeBool := func(v bool) {
+		if v {
+			buf[0] = 1
+		} else {
+			buf[0] = 0
+		}
+		h.Write(buf[:1])
+	}
+	writeFloat := func(v float64) {
+		binary.LittleEndian.PutUint64(buf[:], math.Float64bits(v))
+		h.Write(buf[:])
+	}
+	writeStr := func(s string) {
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(s)))
+		h.Write(buf[:])
+		h.Write([]byte(s))
+	}
+	writeOptFloat := func(p *float64) {
+		writeBool(p != nil)
+		if p != nil {
+			writeFloat(*p)
+		}
+	}
+	writeBool(rt.AutoWidth)
+	writeStr(rt.Layout.Align)
+	writeBool(rt.Layout.Wrap)
+	writeBool(rt.Layout.Shape)
+	writeBool(rt.Layout.AutoBidi)
+	writeBool(rt.Layout.AutoSpace)
+	writeBool(rt.Layout.CompressPunct)
+	writeBool(rt.Layout.SyntheticBoldAdvance)
+	writeFloat(rt.Layout.LineHeight)
+	writeFloat(rt.Layout.LetterSpacing)
+	writeFloat(rt.Layout.WordSpacing)
+	writeFloat(rt.Layout.LeftIndent)
+	writeFloat(rt.Layout.RightIndent)
+	writeFloat(rt.Layout.FirstLineIndent)
+	writeBool(rt.Layout.Shaping.Bidi)
+	writeStr(rt.Layout.Shaping.Direction)
+	writeStr(rt.Layout.Shaping.Script)
+	writeStr(rt.Layout.Shaping.Language)
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(rt.Paragraphs)))
+	h.Write(buf[:])
+	for _, p := range rt.Paragraphs {
+		writeStr(p.Align)
+		writeOptFloat(p.LineHeight)
+		writeOptFloat(p.LetterSpacing)
+		writeOptFloat(p.LeftIndent)
+		writeOptFloat(p.RightIndent)
+		writeOptFloat(p.FirstLineIndent)
+	}
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(rt.Runs)))
+	h.Write(buf[:])
+	for _, r := range rt.Runs {
+		writeStr(r.Text)
+		writeStr(r.Format.Font)
+		writeFloat(r.Format.Size)
+		writeStr(r.Format.Color)
+		writeBool(r.Format.Bold)
+		writeBool(r.Format.Italic)
+		writeBool(r.Format.Underline)
+		writeBool(r.Format.Strikeout)
+		writeBool(r.Format.Shadow)
+		writeStr(r.Format.Background)
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// cloneRichLayout 复制富文本排版结果的图元对象与锚点切片，防止落盘偏移修改共享缓存
+// 入参: src 原排版结果
+// 返回: richLayout 独立可写副本
+func cloneRichLayout(src richLayout) richLayout {
+	out := src
+	if len(src.objects) != 0 {
+		out.objects = make([]GraphicObject, len(src.objects))
+		for i := range src.objects {
+			out.objects[i] = copyEditorGraphicObject(src.objects[i])
+		}
+	}
+	out.anchors = slices.Clone(src.anchors)
+	return out
 }
 
 // hasLeadingAutoTOC 判断块序列中是否存在位于后续标题之前的自动目录块
@@ -576,45 +721,39 @@ func (e *Editor) AppendFlowContent(ctx context.Context, startPage int, startY fl
 	if err := spec.Validate(); err != nil {
 		return FlowResult{}, err
 	}
-	var prefillTOC []FlowTOCEntry
-	if hasLeadingAutoTOC(spec.Blocks) {
-		existingOutlines, err := e.Outlines()
-		if err != nil {
-			return FlowResult{}, err
-		}
-		baseEntries := flattenOutlinesToTOC(existingOutlines, 1)
-		for range 3 {
-			var trialHeadings []FlowHeading
-			dryErr := e.Transaction(func(e *Editor) error {
-				st, _, err := e.newFlowLayoutState(ctx, startPage, startY, spec)
+	var result FlowResult
+	err := e.Transaction(func(e *Editor) error {
+		cache := newFlowMeasureCache()
+		var prefillTOC []FlowTOCEntry
+		var sharedFonts map[string]string
+		if hasLeadingAutoTOC(spec.Blocks) {
+			existingOutlines, err := e.Outlines()
+			if err != nil {
+				return err
+			}
+			baseEntries := flattenOutlinesToTOC(existingOutlines, 1)
+			for range 3 {
+				st, _, err := e.newFlowLayoutState(ctx, startPage, startY, spec, true, cache, sharedFonts)
 				if err != nil {
 					return err
 				}
-				st.dryRun = true
+				sharedFonts = st.resolvedFonts
 				st.autoTOCEntries = prefillTOC
 				if err := st.appendBlocks(spec.Blocks); err != nil {
 					return err
 				}
-				trialHeadings = st.headings
-				return errFlowTOCDryRun
-			})
-			if !errors.Is(dryErr, errFlowTOCDryRun) {
-				return FlowResult{}, dryErr
-			}
-			nextEntries := mergeAutoTOCEntries(baseEntries, trialHeadings)
-			if len(prefillTOC) > 0 && tocEntriesConverged(prefillTOC, nextEntries) {
+				nextEntries := mergeAutoTOCEntries(baseEntries, st.headings)
+				if len(prefillTOC) > 0 && tocEntriesConverged(prefillTOC, nextEntries) {
+					prefillTOC = nextEntries
+					break
+				}
 				prefillTOC = nextEntries
-				break
-			}
-			prefillTOC = nextEntries
-			if len(nextEntries) == 0 {
-				break
+				if len(nextEntries) == 0 {
+					break
+				}
 			}
 		}
-	}
-	var result FlowResult
-	err := e.Transaction(func(e *Editor) error {
-		st, resolvedStartPage, err := e.newFlowLayoutState(ctx, startPage, startY, spec)
+		st, resolvedStartPage, err := e.newFlowLayoutState(ctx, startPage, startY, spec, false, cache, sharedFonts)
 		if err != nil {
 			return err
 		}
@@ -810,11 +949,13 @@ func (s *flowLayoutState) collectLayoutLinks(page int, baseX, baseY float64, lay
 }
 
 // newFlowLayoutState 初始化流式排版上下文、首页尺寸、边距、默认字体与起始游标
-// 入参: ctx 取消Context, startPage 起始页码, startY 起始纵坐标, spec 流式规范
+// 入参: ctx 取消Context, startPage 起始页码, startY 起始纵坐标, spec 流式规范, dryRun 是否纯几何测量模式, cache 局部测量缓存, sharedFonts 可复用的已解析字体映射
 // 返回: *flowLayoutState 排版状态, int 实际起始零基页码, error 初始化错误
-func (e *Editor) newFlowLayoutState(ctx context.Context, startPage int, startY float64, spec FlowDocument) (*flowLayoutState, int, error) {
+func (e *Editor) newFlowLayoutState(ctx context.Context, startPage int, startY float64, spec FlowDocument, dryRun bool, cache *flowMeasureCache, sharedFonts map[string]string) (*flowLayoutState, int, error) {
 	pageW, pageH := spec.PageWidth, spec.PageHeight
 	addedPages := 0
+	var virtualPages []Box
+	var phys Box
 	if len(e.pages) == 0 {
 		if pageW <= 0 {
 			pageW = defaultFlowPageWidth
@@ -822,8 +963,18 @@ func (e *Editor) newFlowLayoutState(ctx context.Context, startPage int, startY f
 		if pageH <= 0 {
 			pageH = defaultFlowPageHeight
 		}
-		if _, err := e.AddPage(pageW, pageH); err != nil {
-			return nil, 0, err
+		if dryRun {
+			virtualPages = append(virtualPages, Box{W: pageW, H: pageH})
+			phys = Box{W: pageW, H: pageH}
+		} else {
+			if _, err := e.AddPage(pageW, pageH); err != nil {
+				return nil, 0, err
+			}
+			var err error
+			phys, err = e.pageAreaBox(0)
+			if err != nil {
+				return nil, 0, err
+			}
 		}
 		addedPages++
 		startPage = 0
@@ -834,10 +985,11 @@ func (e *Editor) newFlowLayoutState(ctx context.Context, startPage int, startY f
 		if startPage >= len(e.pages) {
 			return nil, 0, fmt.Errorf("page index %d out of range", startPage)
 		}
-	}
-	phys, err := e.pageAreaBox(startPage)
-	if err != nil {
-		return nil, 0, err
+		var err error
+		phys, err = e.pageAreaBox(startPage)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 	if pageW <= 0 {
 		pageW = phys.W
@@ -845,9 +997,28 @@ func (e *Editor) newFlowLayoutState(ctx context.Context, startPage int, startY f
 	if pageH <= 0 {
 		pageH = phys.H
 	}
-	defaultFontID, _, err := e.resolveHeaderFooterBandFont(ctx, spec.Font, true)
-	if err != nil {
-		return nil, 0, fmt.Errorf("flow layout requires an available font: %w", err)
+	fontKey := strings.TrimSpace(spec.Font)
+	var defaultFontID string
+	if sharedFonts != nil {
+		defaultFontID = sharedFonts[fontKey]
+	}
+	if defaultFontID == "" {
+		var err error
+		defaultFontID, _, err = e.resolveHeaderFooterBandFont(ctx, spec.Font, true)
+		if err != nil {
+			return nil, 0, fmt.Errorf("flow layout requires an available font: %w", err)
+		}
+	}
+	if sharedFonts == nil {
+		sharedFonts = map[string]string{
+			"":            defaultFontID,
+			fontKey:       defaultFontID,
+			defaultFontID: defaultFontID,
+		}
+	} else {
+		sharedFonts[""] = defaultFontID
+		sharedFonts[fontKey] = defaultFontID
+		sharedFonts[defaultFontID] = defaultFontID
 	}
 	marginVal := func(v float64) float64 {
 		if v > 0 {
@@ -860,26 +1031,25 @@ func (e *Editor) newFlowLayoutState(ctx context.Context, startPage int, startY f
 		docSize = defaultFlowFontSize
 	}
 	st := &flowLayoutState{
-		ctx:           ctx,
-		editor:        e,
-		spec:          spec,
-		pageW:         pageW,
-		pageH:         pageH,
-		marginTop:     marginVal(spec.MarginTop),
-		marginBottom:  marginVal(spec.MarginBottom),
-		marginLeft:    marginVal(spec.MarginLeft),
-		marginRight:   marginVal(spec.MarginRight),
-		docColor:      normalizeFlowColor(spec.Color, defaultFlowTextColor),
-		docSize:       docSize,
-		defaultFontID: defaultFontID,
-		resolvedFonts: map[string]string{
-			"":                           defaultFontID,
-			strings.TrimSpace(spec.Font): defaultFontID,
-			defaultFontID:                defaultFontID,
-		},
+		ctx:             ctx,
+		editor:          e,
+		spec:            spec,
+		pageW:           pageW,
+		pageH:           pageH,
+		marginTop:       marginVal(spec.MarginTop),
+		marginBottom:    marginVal(spec.MarginBottom),
+		marginLeft:      marginVal(spec.MarginLeft),
+		marginRight:     marginVal(spec.MarginRight),
+		docColor:        normalizeFlowColor(spec.Color, defaultFlowTextColor),
+		docSize:         docSize,
+		defaultFontID:   defaultFontID,
+		resolvedFonts:   sharedFonts,
 		curPage:         startPage,
 		addedPages:      addedPages,
+		virtualPages:    virtualPages,
 		objectIDs:       []string{},
+		dryRun:          dryRun,
+		measureCache:    cache,
 		curSectionStart: startPage,
 		curSectionRule:  spec.HeaderFooter,
 	}
@@ -890,6 +1060,20 @@ func (e *Editor) newFlowLayoutState(ctx context.Context, startPage int, startY f
 	}
 	st.atPageTop = st.cursorY <= st.topY+0.01
 	return st, startPage, nil
+}
+
+// pageBox 读取指定物理页或dryRun虚拟页的区域尺寸
+// 入参: pageIdx 零基页码
+// 返回: Box 页面物理尺寸, error 读取错误
+func (s *flowLayoutState) pageBox(pageIdx int) (Box, error) {
+	if pageIdx < len(s.editor.pages) {
+		return s.editor.pageAreaBox(pageIdx)
+	}
+	vIdx := pageIdx - len(s.editor.pages)
+	if vIdx >= 0 && vIdx < len(s.virtualPages) {
+		return s.virtualPages[vIdx], nil
+	}
+	return Box{W: s.pageW, H: s.pageH}, nil
 }
 
 // applyPageMetrics 根据当前页面物理框计算正文可用水平与纵向边界
@@ -924,6 +1108,24 @@ func (s *flowLayoutState) resolveFont(fontID string) (string, error) {
 // nextPage 切换至下一页或在末页自动新增页面并重置游标到顶边距
 // 返回: error 增页或页框读取错误
 func (s *flowLayoutState) nextPage() error {
+	if s.dryRun {
+		total := len(s.editor.pages) + len(s.virtualPages)
+		if s.curPage+1 < total {
+			s.curPage++
+		} else {
+			s.virtualPages = append(s.virtualPages, Box{W: s.pageW, H: s.pageH})
+			s.addedPages++
+			s.curPage = len(s.editor.pages) + len(s.virtualPages) - 1
+		}
+		box, err := s.pageBox(s.curPage)
+		if err != nil {
+			return err
+		}
+		s.applyPageMetrics(box)
+		s.cursorY = s.topY
+		s.atPageTop = true
+		return nil
+	}
 	if s.curPage+1 < len(s.editor.pages) {
 		s.curPage++
 	} else {
@@ -947,14 +1149,33 @@ func (s *flowLayoutState) nextPage() error {
 // 入参: rt 富文本模型, width 排版可用宽度毫米
 // 返回: richLayout 排版结果, float64 总高度毫米, error 排版错误
 func (s *flowLayoutState) layoutRich(rt RichText, width float64) (richLayout, float64, error) {
+	w := max(10.0, width)
 	unbind := s.editor.bindPageIndex(s.curPage)
-	layoutRes, err := s.editor.layoutRichText(rt, max(10.0, width))
+	canCache := s.measureCache != nil && len(s.editor.pageScope) == 0
+	var key flowRichCacheKey
+	if canCache {
+		key = flowRichCacheKey{digest: flowRichDigest(rt), widthBits: math.Float64bits(w)}
+		if cached, ok := s.measureCache.rich[key]; ok {
+			unbind()
+			if s.dryRun {
+				return cached.layout, cached.h, nil
+			}
+			return cloneRichLayout(cached.layout), cached.h, nil
+		}
+	}
+	layoutRes, err := s.editor.layoutRichText(rt, w)
 	unbind()
 	if err != nil {
 		return richLayout{}, 0, err
 	}
 	frameH := layoutRes.bounds.Y + layoutRes.bounds.H
 	h := frameH - min(0, layoutRes.bounds.Y)
+	if canCache {
+		s.measureCache.rich[key] = flowRichCacheVal{layout: layoutRes, h: h}
+		if !s.dryRun {
+			return cloneRichLayout(layoutRes), h, nil
+		}
+	}
 	return layoutRes, h, nil
 }
 
@@ -962,6 +1183,16 @@ func (s *flowLayoutState) layoutRich(rt RichText, width float64) (richLayout, fl
 // 入参: x 横坐标毫米, y 纵坐标毫米, rt 富文本模型, layoutRes 已计算排版结果
 // 返回: float64 实际占用高度毫米, error 提交错误
 func (s *flowLayoutState) commitRichLayout(x, y float64, rt RichText, layoutRes richLayout) (float64, error) {
+	if s.dryRun {
+		boxW, boxH := layoutRes.width, layoutRes.bounds.Y+layoutRes.bounds.H
+		padX, padY := -min(0, layoutRes.bounds.X), -min(0, layoutRes.bounds.Y)
+		extentW := max(boxW, layoutRes.bounds.X+layoutRes.bounds.W) + padX
+		extentH := boxH + padY
+		if !finite(extentW) || !finite(extentH) || extentW <= 0 || extentH <= 0 {
+			return 0, fmt.Errorf("rich text extent exceeds finite range")
+		}
+		return max(boxH, extentH), nil
+	}
 	unbind := s.editor.bindPageIndex(s.curPage)
 	obj, meta, err := s.editor.prepareRichTextFromLayout(Box{X: x, Y: y}, rt, layoutRes)
 	unbind()
@@ -1474,30 +1705,32 @@ func (s *flowLayoutState) appendDivider(blk FlowBlock) error {
 			return err
 		}
 	}
-	stroke, fill := true, false
-	color := normalizeFlowColor(blk.Color, defaultFlowDividerColor)
-	box := Box{X: s.contentX, Y: s.cursorY, W: s.contentW, H: boxH}
-	midY := box.H / 2
-	id, err := s.editor.AddObject(s.curPage, GraphicObject{
-		Type: "PathObject",
-		PathObject: &PathObject{
-			Boundary:        editorBoxString(box),
-			LineWidth:       lw,
-			LineWidthSet:    true,
-			Stroke:          &stroke,
-			Fill:            &fill,
-			StrokeColor:     strokeColorFromString(color),
-			AbbreviatedData: fmt.Sprintf("M 0 %s L %s %s", ofdNumber(midY), ofdNumber(box.W), ofdNumber(midY)),
-		},
-	})
-	if err != nil {
-		return err
+	if !s.dryRun {
+		stroke, fill := true, false
+		color := normalizeFlowColor(blk.Color, defaultFlowDividerColor)
+		box := Box{X: s.contentX, Y: s.cursorY, W: s.contentW, H: boxH}
+		midY := box.H / 2
+		id, err := s.editor.AddObject(s.curPage, GraphicObject{
+			Type: "PathObject",
+			PathObject: &PathObject{
+				Boundary:        editorBoxString(box),
+				LineWidth:       lw,
+				LineWidthSet:    true,
+				Stroke:          &stroke,
+				Fill:            &fill,
+				StrokeColor:     strokeColorFromString(color),
+				AbbreviatedData: fmt.Sprintf("M 0 %s L %s %s", ofdNumber(midY), ofdNumber(box.W), ofdNumber(midY)),
+			},
+		})
+		if err != nil {
+			return err
+		}
+		s.objectIDs = append(s.objectIDs, id)
 	}
-	s.objectIDs = append(s.objectIDs, id)
 	if s.suppressSpaceAfter {
 		sa = 0
 	}
-	s.cursorY += box.H + sa
+	s.cursorY += boxH + sa
 	s.atPageTop = false
 	return nil
 }
@@ -2213,20 +2446,22 @@ func (s *flowLayoutState) appendCalloutBlock(blk FlowBlock) error {
 		}
 		sliceH := pad*2 + usedBodyH
 		startY := s.cursorY
-		bgObj, err := s.flowFillRectangle(Box{X: s.contentX, Y: startY, W: s.contentW, H: sliceH}, bgColor, c.Gradient)
-		if err != nil {
-			return err
+		if !s.dryRun {
+			bgObj, err := s.flowFillRectangle(Box{X: s.contentX, Y: startY, W: s.contentW, H: sliceH}, bgColor, c.Gradient)
+			if err != nil {
+				return err
+			}
+			bgID, err := s.editor.AddObject(s.curPage, bgObj)
+			if err != nil {
+				return err
+			}
+			s.objectIDs = append(s.objectIDs, bgID)
+			barID, err := s.editor.AddObject(s.curPage, richRectangle(Box{X: s.contentX, Y: startY, W: accentW, H: sliceH}, borderColor))
+			if err != nil {
+				return err
+			}
+			s.objectIDs = append(s.objectIDs, barID)
 		}
-		bgID, err := s.editor.AddObject(s.curPage, bgObj)
-		if err != nil {
-			return err
-		}
-		s.objectIDs = append(s.objectIDs, bgID)
-		barID, err := s.editor.AddObject(s.curPage, richRectangle(Box{X: s.contentX, Y: startY, W: accentW, H: sliceH}, borderColor))
-		if err != nil {
-			return err
-		}
-		s.objectIDs = append(s.objectIDs, barID)
 		textX := s.contentX + accentW + pad
 		curY := startY + pad
 		for i := idx; i < end; i++ {
@@ -2477,20 +2712,22 @@ func (s *flowLayoutState) appendCodeBlock(blk FlowBlock) error {
 		}
 		boxH := measured.pad*2 + headerH + usedBodyH
 		startY := s.cursorY
-		bgObj, err := s.flowFillRectangle(Box{X: s.contentX, Y: startY, W: s.contentW, H: boxH}, bgColor, c.Gradient)
-		if err != nil {
-			return err
+		if !s.dryRun {
+			bgObj, err := s.flowFillRectangle(Box{X: s.contentX, Y: startY, W: s.contentW, H: boxH}, bgColor, c.Gradient)
+			if err != nil {
+				return err
+			}
+			bgID, err := s.editor.AddObject(s.curPage, bgObj)
+			if err != nil {
+				return err
+			}
+			s.objectIDs = append(s.objectIDs, bgID)
+			barID, err := s.editor.AddObject(s.curPage, richRectangle(Box{X: s.contentX, Y: startY, W: measured.accentW, H: boxH}, borderColor))
+			if err != nil {
+				return err
+			}
+			s.objectIDs = append(s.objectIDs, barID)
 		}
-		bgID, err := s.editor.AddObject(s.curPage, bgObj)
-		if err != nil {
-			return err
-		}
-		s.objectIDs = append(s.objectIDs, bgID)
-		barID, err := s.editor.AddObject(s.curPage, richRectangle(Box{X: s.contentX, Y: startY, W: measured.accentW, H: boxH}, borderColor))
-		if err != nil {
-			return err
-		}
-		s.objectIDs = append(s.objectIDs, barID)
 		textX := s.contentX + measured.accentW + measured.pad
 		curY := startY + measured.pad
 		if firstSlice && measured.header != nil {
@@ -2703,7 +2940,7 @@ func (s *flowLayoutState) appendTOCBlock(blk FlowBlock) error {
 			if _, err := s.commitRichLayout(s.contentX+s.contentW-pageBoxW, pageY, pageRT, pageLayout); err != nil {
 				return err
 			}
-			if leader != "none" {
+			if !s.dryRun && leader != "none" {
 				runes := []rune(label)
 				lastStart := 0
 				if len(titleLayout.lines) > 1 {
@@ -3049,14 +3286,27 @@ func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
 	firstAvailH := max(10.0, s.limitY-s.cursorY)
 	nextAvailH := max(10.0, s.limitY-s.topY)
 	repeatHeader := tSpec.RepeatHeader == nil || *tSpec.RepeatHeader
+	var cachedTbl *tableMeasureCache
+	var tblKey flowTableCacheKey
+	if s.measureCache != nil {
+		tblKey = flowTableCacheKey{table: tSpec, widthBits: math.Float64bits(s.contentW), fontKey: fontID}
+		cachedTbl = s.measureCache.tables[tblKey]
+	}
 	placements, err := s.editor.addTableFlowBoxes(s.ctx, s.curPage, tbl, tableFlowOptions{
 		firstBox:     Box{X: s.contentX, Y: s.cursorY, W: s.contentW, H: firstAvailH},
 		nextBox:      Box{X: s.contentX, Y: s.topY, W: s.contentW, H: nextAvailH},
 		nextPageW:    s.pageW,
 		nextPageH:    s.pageH,
 		repeatHeader: repeatHeader,
+		dryRun:       s.dryRun,
+		measuredIn:   cachedTbl,
+		onMeasured: func(m *tableMeasureCache) {
+			if s.measureCache != nil {
+				s.measureCache.tables[tblKey] = m
+			}
+		},
 		pageBoxFn: func(pIdx int) (Box, error) {
-			pBox, err := s.editor.pageAreaBox(pIdx)
+			pBox, err := s.pageBox(pIdx)
 			if err != nil {
 				return Box{}, err
 			}
@@ -3075,18 +3325,26 @@ func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
 	if err != nil {
 		return err
 	}
-	if delta := len(s.editor.pages) - pagesBefore; delta > 0 {
-		s.addedPages += delta
-	}
-	for _, pl := range placements {
-		if pl.ID != "" {
-			s.objectIDs = append(s.objectIDs, pl.ID)
+	if !s.dryRun {
+		if delta := len(s.editor.pages) - pagesBefore; delta > 0 {
+			s.addedPages += delta
+		}
+		for _, pl := range placements {
+			if pl.ID != "" {
+				s.objectIDs = append(s.objectIDs, pl.ID)
+			}
 		}
 	}
 	if len(placements) > 0 {
 		last := placements[len(placements)-1]
 		s.curPage = last.Page
-		box, err := s.editor.pageAreaBox(s.curPage)
+		if s.dryRun {
+			for len(s.editor.pages)+len(s.virtualPages) <= s.curPage {
+				s.virtualPages = append(s.virtualPages, Box{W: s.pageW, H: s.pageH})
+				s.addedPages++
+			}
+		}
+		box, err := s.pageBox(s.curPage)
 		if err != nil {
 			return err
 		}
@@ -3106,18 +3364,34 @@ func (s *flowLayoutState) measureImage(blk FlowBlock, width float64) (flowMeasur
 		return flowMeasuredImage{}, nil
 	}
 	var pixSize image.Point
-	if resID := strings.TrimSpace(im.ResourceID); resID != "" {
-		sz, err := s.editor.ImageSize(resID)
-		if err != nil {
-			return flowMeasuredImage{}, err
+	resID := strings.TrimSpace(im.ResourceID)
+	var imgKey flowImageSizeKey
+	cacheHit := false
+	if s.measureCache != nil {
+		if resID != "" {
+			imgKey = flowImageSizeKey{resID: resID}
+		} else {
+			imgKey = flowImageSizeKey{dataLen: len(im.Data), digest: sha256.Sum256(im.Data)}
 		}
-		pixSize = sz
-	} else {
-		cfg, _, err := baseimage.DecodeConfigDataContext(s.ctx, im.Data)
-		if err != nil {
-			return flowMeasuredImage{}, err
+		pixSize, cacheHit = s.measureCache.images[imgKey]
+	}
+	if !cacheHit {
+		if resID != "" {
+			sz, err := s.editor.ImageSize(resID)
+			if err != nil {
+				return flowMeasuredImage{}, err
+			}
+			pixSize = sz
+		} else {
+			cfg, _, err := baseimage.DecodeConfigDataContext(s.ctx, im.Data)
+			if err != nil {
+				return flowMeasuredImage{}, err
+			}
+			pixSize = image.Pt(cfg.Width, cfg.Height)
 		}
-		pixSize = image.Pt(cfg.Width, cfg.Height)
+		if s.measureCache != nil {
+			s.measureCache.images[imgKey] = pixSize
+		}
 	}
 	if pixSize.X <= 0 || pixSize.Y <= 0 {
 		return flowMeasuredImage{}, fmt.Errorf("invalid image dimensions")
@@ -3154,7 +3428,7 @@ func (s *flowLayoutState) measureImage(blk FlowBlock, width float64) (flowMeasur
 		if err != nil {
 			return flowMeasuredImage{}, err
 		}
-		capMeasured = &flowMeasuredRich{rt: rt, layout: lRes}
+		capMeasured = &flowMeasuredRich{rt: rt, layout: lRes, h: h}
 		capReserve = defaultFlowImageCaptionGap + h
 	}
 	aspect := float64(pixSize.Y) / float64(pixSize.X)
@@ -3196,19 +3470,22 @@ func (s *flowLayoutState) appendImageBlock(blk FlowBlock) error {
 	if err != nil {
 		return err
 	}
-	resID := strings.TrimSpace(im.ResourceID)
-	if resID == "" {
-		addedID, err := s.editor.AddImageContext(s.ctx, im.Data)
-		if err != nil {
-			return err
+	var resID string
+	if !s.dryRun {
+		resID = strings.TrimSpace(im.ResourceID)
+		if resID == "" {
+			addedID, err := s.editor.AddImageContext(s.ctx, im.Data)
+			if err != nil {
+				return err
+			}
+			resID = addedID
+		} else {
+			sharedID, err := s.editor.ensureSharedImageResource(s.ctx, resID)
+			if err != nil {
+				return err
+			}
+			resID = sharedID
 		}
-		resID = addedID
-	} else {
-		sharedID, err := s.editor.ensureSharedImageResource(s.ctx, resID)
-		if err != nil {
-			return err
-		}
-		resID = sharedID
 	}
 	totalH := measured.h + measured.capReserve
 	if !s.atPageTop {
@@ -3225,34 +3502,40 @@ func (s *flowLayoutState) appendImageBlock(blk FlowBlock) error {
 			}
 		}
 	}
-	align := strings.ToLower(strings.TrimSpace(im.Align))
-	imgX := s.contentX
-	switch align {
-	case "right":
-		imgX = s.contentX + max(0, s.contentW-measured.w)
-	case "", "center":
-		imgX = s.contentX + max(0, (s.contentW-measured.w)/2)
-	}
-	box := Box{X: imgX, Y: s.cursorY, W: measured.w, H: measured.h}
-	id, err := s.editor.AddObject(s.curPage, GraphicObject{
-		Type: "ImageObject",
-		ImageObject: &ImageObject{
-			ResourceID: resID,
-			Boundary:   editorBoxString(box),
-		},
-	})
-	if err != nil {
-		return err
-	}
-	s.objectIDs = append(s.objectIDs, id)
-	s.cursorY += measured.h
-	if measured.caption != nil {
-		s.cursorY += defaultFlowImageCaptionGap
-		usedH, err := s.commitRichLayout(s.contentX, s.cursorY, measured.caption.rt, measured.caption.layout)
+	if !s.dryRun {
+		align := strings.ToLower(strings.TrimSpace(im.Align))
+		imgX := s.contentX
+		switch align {
+		case "right":
+			imgX = s.contentX + max(0, s.contentW-measured.w)
+		case "", "center":
+			imgX = s.contentX + max(0, (s.contentW-measured.w)/2)
+		}
+		box := Box{X: imgX, Y: s.cursorY, W: measured.w, H: measured.h}
+		id, err := s.editor.AddObject(s.curPage, GraphicObject{
+			Type: "ImageObject",
+			ImageObject: &ImageObject{
+				ResourceID: resID,
+				Boundary:   editorBoxString(box),
+			},
+		})
 		if err != nil {
 			return err
 		}
-		s.cursorY += usedH
+		s.objectIDs = append(s.objectIDs, id)
+	}
+	s.cursorY += measured.h
+	if measured.caption != nil {
+		s.cursorY += defaultFlowImageCaptionGap
+		if s.dryRun {
+			s.cursorY += measured.caption.h
+		} else {
+			usedH, err := s.commitRichLayout(s.contentX, s.cursorY, measured.caption.rt, measured.caption.layout)
+			if err != nil {
+				return err
+			}
+			s.cursorY += usedH
+		}
 	}
 	sa := measured.sa
 	if s.suppressSpaceAfter {
@@ -3271,9 +3554,23 @@ func (s *flowLayoutState) measureSVG(blk FlowBlock, width float64) (flowMeasured
 	if sv == nil {
 		return flowMeasuredImage{}, nil
 	}
-	root, viewBox, natW, natH, err := parseSVGDocument([]byte(sv.SVG))
-	if err != nil {
-		return flowMeasuredImage{}, err
+	var root *svgNode
+	var viewBox Box
+	var natW, natH float64
+	if s.measureCache != nil {
+		if cached, ok := s.measureCache.svgs[sv.SVG]; ok {
+			root, viewBox, natW, natH = cached.root, cached.viewBox, cached.natW, cached.natH
+		}
+	}
+	if root == nil {
+		var err error
+		root, viewBox, natW, natH, err = parseSVGDocument([]byte(sv.SVG))
+		if err != nil {
+			return flowMeasuredImage{}, err
+		}
+		if s.measureCache != nil {
+			s.measureCache.svgs[sv.SVG] = flowSVGCacheVal{root: root, viewBox: viewBox, natW: natW, natH: natH}
+		}
 	}
 	sb := blk.SpaceBefore
 	if sb <= 0 {
@@ -3484,7 +3781,7 @@ func (s *flowLayoutState) appendColumnsBlock(blk FlowBlock) error {
 	s.noBreak = true
 	for i, col := range blk.Columns {
 		pad, hasCard := columnCardPadding(col, widths[i])
-		if hasCard {
+		if hasCard && !s.dryRun {
 			cardBox := Box{X: colX, Y: startY, W: widths[i], H: maxH}
 			if col.Background != "" || col.Gradient != nil {
 				bgObj, err := s.flowFillRectangle(cardBox, normalizeFlowColor(col.Background, defaultFlowCalloutBackground), col.Gradient)

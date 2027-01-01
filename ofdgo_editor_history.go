@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -109,15 +109,17 @@ type editorPageCOW struct {
 
 // editorPageRefTracker 维护单个编辑器的按页资源引用增量缓存与总计数表
 type editorPageRefTracker struct {
-	mu           sync.Mutex
-	valid        bool
-	fullInvalid  bool
-	lastRevision uint64
-	pageIDs      []string
-	pageUnloaded []bool
-	pageRefs     [][]string
-	pageCounts   map[string]int
-	dirtyPages   map[int]bool
+	mu                 sync.Mutex
+	valid              bool
+	fullInvalid        bool
+	lastRevision       uint64
+	pageStructureEpoch uint64
+	loadedPageEpoch    uint64
+	pageIDs            []string
+	pageUnloaded       []bool
+	pageRefs           [][]string
+	pageCounts         map[string]int
+	dirtyPages         map[int]bool
 }
 
 // copyEditorPage 复制页面容器，共享经校验且按替换方式更新的对象数据
@@ -147,6 +149,13 @@ func moveEditorItem[T any](items []T, from, to int) {
 // 入参: page 页面内容
 // 返回: bool 是否为未加载原始页面
 func isUnloadedSourcePage(page PageContent) bool {
+	return isUnloadedSourcePagePtr(&page)
+}
+
+// isUnloadedSourcePagePtr 按指针零拷贝判断页面是否为尚未惰性解析的原文档空壳占位
+// 入参: page 页面内容指针
+// 返回: bool 是否为未加载原始页面
+func isUnloadedSourcePagePtr(page *PageContent) bool {
 	return page.ID != "" && page.XMLName.Local == "" && page.Area == (PageArea{}) && len(page.Content.Layer) == 0 && len(page.Actions) == 0 && len(page.Template) == 0 && len(page.PageRes) == 0 && len(page.pageResources) == 0
 }
 
@@ -284,7 +293,7 @@ func cloneStructureRemaps(src map[string][]map[string]string) map[string][]map[s
 	return dst
 }
 
-// cloneEditorSourceFields 复制文档来源的共享可变字段，零拷贝共享不可变页面底表并按需隔离稀疏覆盖表与增量对象缓存
+// cloneEditorSourceFields 复制文档来源的共享可变字段，零拷贝共享写时复制元数据映射与不可变底表
 // 入参: src 文档来源, clonePages 是否克隆稀疏覆盖表、已加载页面与对象缓存
 // 返回: *editorSource 隔离后的来源副本
 func cloneEditorSourceFields(src *editorSource, clonePages bool) *editorSource {
@@ -293,18 +302,6 @@ func cloneEditorSourceFields(src *editorSource, clonePages bool) *editorSource {
 	}
 	source := *src
 	source.info = cloneEditorData(src.info)
-	source.pageResList = slices.Clone(src.pageResList)
-	source.annotationStates = cloneNestedMap(src.annotationStates)
-	source.templateStates = cloneNestedMap(src.templateStates)
-	source.annotationPages = maps.Clone(src.annotationPages)
-	source.retiredAttachments = maps.Clone(src.retiredAttachments)
-	source.removedAttachments = maps.Clone(src.removedAttachments)
-	source.retiredTemplates = maps.Clone(src.retiredTemplates)
-	source.structureObjects = cloneNestedMap(src.structureObjects)
-	source.structureStarts = cloneNestedMap(src.structureStarts)
-	source.attachmentIDs = maps.Clone(src.attachmentIDs)
-	source.initialFiles = maps.Clone(src.initialFiles)
-	source.appendOnlyFiles = maps.Clone(src.appendOnlyFiles)
 	if clonePages {
 		source.pageOverrides = maps.Clone(src.pageOverrides)
 		source.loadedPages = maps.Clone(src.loadedPages)
@@ -535,6 +532,7 @@ func pruneEditorStateResources(state *Editor, dead map[string]bool) {
 	state.resources = kept
 	if removedFont {
 		state.fontRenderer = nil
+		state.resetRichTextCaches()
 	}
 	for k, id := range state.resourceID {
 		if dead[editorResourceID(id)] {
@@ -567,6 +565,18 @@ func clonePrecollectedFontUsage(src map[string]*editorFontUsage) map[string]*edi
 	return dst
 }
 
+// ensureMutableOrigins 在写入e.origins前按写时复制策略按需克隆共享映射并推进版本号
+func (e *Editor) ensureMutableOrigins() {
+	if e.originsShared {
+		e.origins = maps.Clone(e.origins)
+		e.originsShared = false
+		e.originsVer++
+	}
+	if e.origins == nil {
+		e.origins = make(map[string]*editorObjectOrigin)
+	}
+}
+
 // Changes 获取最近一次有效修改的独立刷新范围
 // 返回: EditorChanges 变化范围；未发生修改时为空
 func (e *Editor) Changes() EditorChanges {
@@ -585,6 +595,9 @@ func (e *Editor) Changes() EditorChanges {
 // 返回: error 修改错误
 func (e *Editor) Transaction(edit func(*Editor) error) error {
 	e.ensurePageCOW()
+	if len(e.origins) != 0 {
+		e.originsShared = true
+	}
 	before := *e
 	before.Info = cloneEditorData(e.Info)
 	before.pages = nil
@@ -654,13 +667,16 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	}
 	if !e.sameDocument(&before) || fontConfigChanged {
 		e.fontRenderer, e.fontMetrics = nil, make(map[string]FontMetrics)
+		e.resetRichTextCaches()
 	} else if !e.sameFontCacheView(&before) {
 		e.fontRenderer = nil
 		if changes.FontsChanged || !sameEditorSourceFonts(before.source, e.source) || !sameEditorFontResources(before.resources, e.resources) || !maps.Equal(before.fonts, e.fonts) || e.fontMetrics == nil {
 			e.fontMetrics = make(map[string]FontMetrics)
+			e.resetRichTextCaches()
 		}
 	} else if e.fontMetrics == nil {
 		e.fontMetrics = make(map[string]FontMetrics)
+		e.resetRichTextCaches()
 	}
 	if e.xmlRefCache == nil {
 		e.xmlRefCache = before.xmlRefCache
@@ -831,7 +847,10 @@ func (e *Editor) transactionState() Editor {
 	next.resources = slices.Clone(e.resources)
 	next.fonts, next.images, next.resourceID, next.promoted = maps.Clone(e.fonts), maps.Clone(e.images), maps.Clone(e.resourceID), maps.Clone(e.promoted)
 	next.optimizedImages = maps.Clone(e.optimizedImages)
-	next.origins = maps.Clone(e.origins)
+	if len(e.origins) != 0 {
+		e.originsShared = true
+		next.originsShared = true
+	}
 	next.removedPages = maps.Clone(e.removedPages)
 	next.structureRemaps = cloneStructureRemaps(e.structureRemaps)
 	next.outlines = slices.Clone(e.outlines)
@@ -848,6 +867,7 @@ func (e *Editor) transactionState() Editor {
 	next.fontRenderer = nil
 	next.xmlRefCache = nil
 	next.resetFontByID()
+	next.resetCompositeByID()
 	next.clearPrecollectedFontUsage()
 	next.source = cloneEditorSourceFields(e.source, true)
 	return next
@@ -870,7 +890,10 @@ func (e *Editor) transactionStateSharedSource() Editor {
 	next.resources = slices.Clone(e.resources)
 	next.fonts, next.images, next.resourceID, next.promoted = maps.Clone(e.fonts), maps.Clone(e.images), maps.Clone(e.resourceID), maps.Clone(e.promoted)
 	next.optimizedImages = maps.Clone(e.optimizedImages)
-	next.origins = maps.Clone(e.origins)
+	if len(e.origins) != 0 {
+		e.originsShared = true
+		next.originsShared = true
+	}
 	next.removedPages = maps.Clone(e.removedPages)
 	next.structureRemaps = cloneStructureRemaps(e.structureRemaps)
 	next.outlines = slices.Clone(e.outlines)
@@ -886,6 +909,7 @@ func (e *Editor) transactionStateSharedSource() Editor {
 	next.barcodeIndex = nil
 	next.fontRenderer = nil
 	next.resetFontByID()
+	next.resetCompositeByID()
 	if e.precollectedFontValid && e.precollectedFontRevision == e.revision {
 		next.precollectedFontUsage = clonePrecollectedFontUsage(e.precollectedFontUsage)
 		next.precollectedFontMapped = maps.Clone(e.precollectedFontMapped)
@@ -919,6 +943,7 @@ func (e *Editor) restoreTransactionState(state Editor) {
 	state.retainDocumentResources(e)
 	if !e.sameFontCacheView(&state) {
 		state.fontRenderer, state.fontMetrics = nil, make(map[string]FontMetrics)
+		state.resetRichTextCaches()
 	}
 	if state.identityCounter == nil {
 		state.identityCounter = e.identityCounter
@@ -1415,6 +1440,7 @@ func (e *Editor) retainDocumentResources(source *Editor) {
 		} else {
 			e.fontMetrics = maps.Clone(source.fontMetrics)
 		}
+		e.resetRichTextCaches()
 		return
 	}
 	baseMaxID := e.maxID
@@ -1527,7 +1553,7 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 			beforePages, afterPages := make([]PageContent, len(indexes)), make([]PageContent, len(indexes))
 			for i, index := range indexes {
 				page := before.cowPageAt(index, e.pages)
-				if isUnloadedSourcePage(page) && e.source != nil {
+				if isUnloadedSourcePagePtr(&page) && e.source != nil {
 					if src := e.source.page(page.ID); src != nil && src.original != nil {
 						page = editorSourceInitialPage(src)
 					}
@@ -1535,7 +1561,10 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 				beforePages[i], afterPages[i] = page, e.pages[index]
 			}
 			before.pageCOW.release()
-			beforeOrigins, afterOrigins := diffEditorOrigins(before.origins, e.origins)
+			var beforeOrigins, afterOrigins []editorOriginChange
+			if before.originsVer != e.originsVer || len(before.origins) != len(e.origins) {
+				beforeOrigins, afterOrigins = diffEditorOrigins(before.origins, e.origins)
+			}
 			beforeMatSeq, afterMatSeq := before.pendingMatSeq, e.pendingMatSeq
 			change.undo = func(e *Editor) {
 				e.applyPageDelta(indexes, beforePages, beforeOrigins, beforeMatSeq)
@@ -1550,7 +1579,7 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 			beforePages, afterPages := make([]PageContent, len(indexes)), make([]PageContent, len(indexes))
 			for i, index := range indexes {
 				page := before.cowPageAt(index, e.pages)
-				if isUnloadedSourcePage(page) && e.source != nil {
+				if isUnloadedSourcePagePtr(&page) && e.source != nil {
 					if src := e.source.page(page.ID); src != nil && src.original != nil {
 						page = editorSourceInitialPage(src)
 					}
@@ -1565,6 +1594,7 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 			before.objectIndices, before.nameCache, before.richIndex, before.tableIndex, before.barcodeIndex, before.fontRenderer = nil, nil, nil, nil, nil, nil
 			after.objectIndices, after.nameCache, after.richIndex, after.tableIndex, after.barcodeIndex, after.fontRenderer = nil, nil, nil, nil, nil, nil
 			before.resetFontByID()
+			before.resetCompositeByID()
 			before.clearPrecollectedFontUsage()
 			after.clearPrecollectedFontUsage()
 			beforeState, afterState := &before, &after
@@ -1591,6 +1621,7 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 		before.objectIndices, before.nameCache, before.richIndex, before.tableIndex, before.barcodeIndex, before.fontRenderer = nil, nil, nil, nil, nil, nil
 		after.objectIndices, after.nameCache, after.richIndex, after.tableIndex, after.barcodeIndex, after.fontRenderer = nil, nil, nil, nil, nil, nil
 		before.resetFontByID()
+		before.resetCompositeByID()
 		before.clearPrecollectedFontUsage()
 		after.clearPrecollectedFontUsage()
 		beforeState, afterState := &before, &after
@@ -1669,21 +1700,23 @@ func (e *Editor) applyPageDelta(indexes []int, pages []PageContent, origins []ed
 				page = copyEditorPage(initPage)
 			}
 		}
-		if isUnloadedSourcePage(page) && e.source != nil {
+		if isUnloadedSourcePagePtr(&page) && e.source != nil {
 			if src := e.source.page(page.ID); src != nil && src.original != nil {
 				page = editorSourceInitialPage(src)
 			}
 		}
+		wasUnloaded := isUnloadedSourcePagePtr(&e.pages[index])
 		e.cowPreparePage(index)
 		e.pages[index] = page
+		if wasUnloaded != isUnloadedSourcePagePtr(&e.pages[index]) {
+			e.markPageLoadedDirty(index)
+		}
 	}
 	if ps != nil {
 		e.pendingMatSeq = ps.seq
 	}
 	if len(origins) != 0 {
-		if e.origins == nil {
-			e.origins = make(map[string]*editorObjectOrigin, len(origins))
-		}
+		e.ensureMutableOrigins()
 		for _, item := range origins {
 			if item.existed {
 				e.origins[item.id] = item.value
@@ -1711,9 +1744,10 @@ func (e *Editor) rollbackLoadedSourcePages() {
 				}
 			}
 		}
-		if idx < 0 || !isUnloadedSourcePage(e.pages[idx]) {
+		if idx < 0 || !isUnloadedSourcePagePtr(&e.pages[idx]) {
 			continue
 		}
+		e.markPageLoadedDirty(idx)
 		src := e.source.page(pageID)
 		if src == nil || src.original == nil {
 			delete(e.source.loadedPages, pageID)
@@ -1759,9 +1793,10 @@ func (e *Editor) syncLoadedSourcePages() {
 				}
 			}
 		}
-		if idx >= 0 && isUnloadedSourcePage(e.pages[idx]) {
+		if idx >= 0 && isUnloadedSourcePagePtr(&e.pages[idx]) {
 			e.cowPreparePage(idx)
 			e.pages[idx] = editorSourceInitialPage(src)
+			e.markPageLoadedDirty(idx)
 		}
 	}
 }
@@ -1788,15 +1823,17 @@ func (e *Editor) transactionFontDiff(before *Editor, scope EditorChanges) (chang
 			}
 		}
 	}
-	checkPageRes := func(bp, ep PageContent) bool {
-		if isUnloadedSourcePage(bp) && e.source != nil {
+	checkPageRes := func(bp, ep *PageContent) bool {
+		if isUnloadedSourcePagePtr(bp) && e.source != nil {
 			if src := e.source.page(bp.ID); src != nil && src.original != nil {
-				bp = editorSourceInitialPage(src)
+				v := editorSourceInitialPage(src)
+				bp = &v
 			}
 		}
-		if isUnloadedSourcePage(ep) && before.source != nil {
+		if isUnloadedSourcePagePtr(ep) && before.source != nil {
 			if src := before.source.page(ep.ID); src != nil && src.original != nil {
-				ep = editorSourceInitialPage(src)
+				v := editorSourceInitialPage(src)
+				ep = &v
 			}
 		}
 		return !slices.Equal(bp.PageRes, ep.PageRes) || !slices.Equal(bp.pageResources, ep.pageResources)
@@ -1807,7 +1844,11 @@ func (e *Editor) transactionFontDiff(before *Editor, scope EditorChanges) (chang
 			return true, true
 		}
 		for _, index := range scope.Pages {
-			if index < 0 || index >= len(e.pages) || checkPageRes(before.cowPageAt(index, e.pages), e.pages[index]) {
+			if index < 0 || index >= len(e.pages) {
+				return true, true
+			}
+			bp := before.cowPageAt(index, e.pages)
+			if checkPageRes(&bp, &e.pages[index]) {
 				return true, true
 			}
 		}
@@ -1821,7 +1862,7 @@ func (e *Editor) transactionFontDiff(before *Editor, scope EditorChanges) (chang
 				sameOrder = false
 				break
 			}
-			if checkPageRes(bp, e.pages[i]) {
+			if checkPageRes(&bp, &e.pages[i]) {
 				return true, true
 			}
 		}
@@ -1841,7 +1882,7 @@ func (e *Editor) transactionFontDiff(before *Editor, scope EditorChanges) (chang
 			if !before.pageContentNoLocalRes(p) {
 				return true, true
 			}
-		} else if checkPageRes(p, np) {
+		} else if checkPageRes(&p, &np) {
 			return true, true
 		}
 	}
@@ -1992,8 +2033,8 @@ func (e *Editor) consumePendingFonts(scope EditorChanges) []string {
 		if index < 0 || index >= len(e.pages) || len(e.pendingFonts) == 0 {
 			return
 		}
-		page := e.pages[index]
-		if isUnloadedSourcePage(page) {
+		page := &e.pages[index]
+		if isUnloadedSourcePagePtr(page) {
 			return
 		}
 		for _, layer := range page.Content.Layer {
@@ -2153,12 +2194,36 @@ func (e *Editor) invalidatePageRefCache(scope EditorChanges, revision uint64) {
 	tracker.lastRevision = revision
 }
 
+// markPageLoadedDirty 推进页面加载态纪元并在增量资源追踪器中精准登记受影响单页
+// 入参: index 加载态发生变化的零基页码
+func (e *Editor) markPageLoadedDirty(index int) {
+	prevEpoch := e.loadedPageEpoch
+	e.loadedPageEpoch++
+	tracker := e.pageRefTracker(false)
+	if tracker == nil {
+		return
+	}
+	tracker.mu.Lock()
+	if tracker.valid && !tracker.fullInvalid {
+		if index >= 0 && index < len(tracker.pageIDs) {
+			if tracker.dirtyPages == nil {
+				tracker.dirtyPages = make(map[int]bool, 4)
+			}
+			tracker.dirtyPages[index] = true
+			if tracker.loadedPageEpoch == prevEpoch {
+				tracker.loadedPageEpoch = e.loadedPageEpoch
+			}
+		}
+	}
+	tracker.mu.Unlock()
+}
+
 // collectPageResourceRefs 扫描单页直接引用的资源规范化去重标识列表
 // 入参: index 零基页码
 // 返回: []string 规范化去重资源标识切片
 func (e *Editor) collectPageResourceRefs(index int) []string {
-	page := e.pages[index]
-	if isUnloadedSourcePage(page) {
+	page := &e.pages[index]
+	if isUnloadedSourcePagePtr(page) {
 		return nil
 	}
 	used := make(map[string]bool)
@@ -2195,7 +2260,7 @@ func (e *Editor) rebuildPageRefTracker(tracker *editorPageRefTracker) {
 	counts := make(map[string]int)
 	for i := range n {
 		pageIDs[i] = e.pages[i].ID
-		pageUnloaded[i] = isUnloadedSourcePage(e.pages[i])
+		pageUnloaded[i] = isUnloadedSourcePagePtr(&e.pages[i])
 		if pageUnloaded[i] {
 			continue
 		}
@@ -2208,6 +2273,8 @@ func (e *Editor) rebuildPageRefTracker(tracker *editorPageRefTracker) {
 	tracker.valid = true
 	tracker.fullInvalid = false
 	tracker.lastRevision = e.revision
+	tracker.pageStructureEpoch = e.pageStructureEpoch
+	tracker.loadedPageEpoch = e.loadedPageEpoch
 	tracker.pageIDs = pageIDs
 	tracker.pageUnloaded = pageUnloaded
 	tracker.pageRefs = pageRefs
@@ -2218,7 +2285,7 @@ func (e *Editor) rebuildPageRefTracker(tracker *editorPageRefTracker) {
 // updatePageRefTracker 按脏页集合增量更新按页资源引用与总计数表，结构失配时自动回退全量重建
 // 入参: tracker 目标追踪器, scope 本次变更范围, prevRev 变更前修订标识, incremental 是否允许基于prevRev走增量路径
 func (e *Editor) updatePageRefTracker(tracker *editorPageRefTracker, scope EditorChanges, prevRev uint64, incremental bool) {
-	if !incremental || !tracker.valid || tracker.fullInvalid || scope.All || len(e.pages) != len(tracker.pageIDs) || tracker.lastRevision != prevRev {
+	if !incremental || !tracker.valid || tracker.fullInvalid || scope.All || len(e.pages) != len(tracker.pageIDs) || tracker.lastRevision != prevRev || tracker.pageStructureEpoch != e.pageStructureEpoch {
 		e.rebuildPageRefTracker(tracker)
 		return
 	}
@@ -2237,16 +2304,23 @@ func (e *Editor) updatePageRefTracker(tracker *editorPageRefTracker, scope Edito
 		}
 		dirty[idx] = true
 	}
-	for i := range e.pages {
-		if e.pages[i].ID != tracker.pageIDs[i] {
+	if tracker.loadedPageEpoch != e.loadedPageEpoch {
+		for i := range e.pages {
+			if e.pages[i].ID != tracker.pageIDs[i] {
+				e.rebuildPageRefTracker(tracker)
+				return
+			}
+			if isUnloadedSourcePagePtr(&e.pages[i]) != tracker.pageUnloaded[i] {
+				dirty[i] = true
+			}
+		}
+		tracker.loadedPageEpoch = e.loadedPageEpoch
+	}
+	for idx := range dirty {
+		if e.pages[idx].ID != tracker.pageIDs[idx] {
 			e.rebuildPageRefTracker(tracker)
 			return
 		}
-		if isUnloadedSourcePage(e.pages[i]) != tracker.pageUnloaded[i] {
-			dirty[i] = true
-		}
-	}
-	for idx := range dirty {
 		for _, oldKey := range tracker.pageRefs[idx] {
 			if c := tracker.pageCounts[oldKey] - 1; c <= 0 {
 				delete(tracker.pageCounts, oldKey)
@@ -2254,7 +2328,7 @@ func (e *Editor) updatePageRefTracker(tracker *editorPageRefTracker, scope Edito
 				tracker.pageCounts[oldKey] = c
 			}
 		}
-		unloaded := isUnloadedSourcePage(e.pages[idx])
+		unloaded := isUnloadedSourcePagePtr(&e.pages[idx])
 		tracker.pageUnloaded[idx] = unloaded
 		var newRefs []string
 		if !unloaded {
@@ -2334,8 +2408,8 @@ func (e *Editor) referencedEditorResources() []string {
 	}
 	used := make(map[string]bool)
 	for i := range e.pages {
-		page := e.pages[i]
-		if isUnloadedSourcePage(page) {
+		page := &e.pages[i]
+		if isUnloadedSourcePagePtr(page) {
 			continue
 		}
 		for _, layer := range page.Content.Layer {
@@ -2629,6 +2703,7 @@ func (e *Editor) cowPrepareAppend() {
 
 // cowFinishAppend 在向pages末尾追加单页后增量扩展叶块与分支目录
 func (e *Editor) cowFinishAppend() {
+	e.pageStructureEpoch++
 	if len(e.pageCOW.branches) == 0 {
 		return
 	}
@@ -2668,6 +2743,7 @@ func (e *Editor) cowFinishAppend() {
 // cowFreezeRange 在[lo, hi]区间页面原地重排前隔离并冻结区间内所有共享叶块
 // 入参: lo 起始页码, hi 结束页码(含)
 func (e *Editor) cowFreezeRange(lo, hi int) {
+	e.pageStructureEpoch++
 	if len(e.pageCOW.branches) == 0 || e.pageCOW.count != len(e.pages) || lo > hi {
 		return
 	}
@@ -2687,6 +2763,7 @@ func (e *Editor) cowFreezeRange(lo, hi int) {
 // cowFreezeFrom 在从start起发生结构增删位移前冻结受影响后缀内所有共享叶块
 // 入参: start 受影响起始页码
 func (e *Editor) cowFreezeFrom(start int) {
+	e.pageStructureEpoch++
 	if len(e.pageCOW.branches) == 0 || e.pageCOW.count != len(e.pages) {
 		return
 	}
@@ -2708,6 +2785,7 @@ func (e *Editor) cowFreezeFrom(start int) {
 
 // cowFreezeAll 在整表替换pages前冻结所有仍被外部快照引用的未冻结叶块
 func (e *Editor) cowFreezeAll() {
+	e.pageStructureEpoch++
 	if len(e.pageCOW.branches) == 0 || e.pageCOW.count != len(e.pages) {
 		return
 	}

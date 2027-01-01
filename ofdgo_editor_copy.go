@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -61,34 +61,51 @@ func editorXMLRemapOnlyIDs(data []byte, root *editorXML, ids map[string]string) 
 // 入参: data 独立片段, root 根节点, ids 原标识与新标识映射, includeRefs 是否同时重写引用属性和文本节点
 // 返回: []byte 修改后的片段, error 编码错误
 func remapEditorXMLIDs(data []byte, root *editorXML, ids map[string]string, includeRefs bool) ([]byte, error) {
+	if len(ids) == 0 {
+		return data, nil
+	}
 	var patches []editorXMLPatch
 	var visit func(*editorXML) error
 	visit = func(node *editorXML) error {
 		if classifyOFDNamespace(node.name.Space) != ofdXMLUnknown {
-			decoder := xml.NewDecoder(bytes.NewReader(data[node.start:node.open]))
-			token, err := decoder.RawToken()
-			if err != nil {
-				return err
-			}
-			start := token.(xml.StartElement)
-			changed := false
-			for i := range start.Attr {
-				attr := &start.Attr[i]
+			needAttr := false
+			for _, attr := range node.attrs {
 				if attr.Name.Space != "" {
 					continue
 				}
 				if attr.Name.Local == "ID" || includeRefs && editorObjectReference(attr.Name.Local) {
-					if value := ids[editorResourceID(attr.Value)]; value != "" {
-						attr.Value, changed = value, true
+					if ids[editorResourceID(attr.Value)] != "" {
+						needAttr = true
+						break
 					}
 				}
 			}
-			if changed {
-				value, err := encodeStartElementToken(start, node.open == node.end)
+			if needAttr {
+				decoder := xml.NewDecoder(bytes.NewReader(data[node.start:node.open]))
+				token, err := decoder.RawToken()
 				if err != nil {
 					return err
 				}
-				patches = append(patches, editorXMLPatch{node.start, node.open, value})
+				start := token.(xml.StartElement)
+				changed := false
+				for i := range start.Attr {
+					attr := &start.Attr[i]
+					if attr.Name.Space != "" {
+						continue
+					}
+					if attr.Name.Local == "ID" || includeRefs && editorObjectReference(attr.Name.Local) {
+						if value := ids[editorResourceID(attr.Value)]; value != "" {
+							attr.Value, changed = value, true
+						}
+					}
+				}
+				if changed {
+					value, err := encodeStartElementToken(start, node.open == node.end)
+					if err != nil {
+						return err
+					}
+					patches = append(patches, editorXMLPatch{node.start, node.open, value})
+				}
 			}
 			if includeRefs && (node.name.Local == "Font" || node.name.Local == "Substitution" || node.name.Local == "Thumbnail") {
 				if value := ids[editorResourceID(editorImportText(data, node))]; value != "" {
@@ -105,6 +122,9 @@ func remapEditorXMLIDs(data []byte, root *editorXML, ids map[string]string, incl
 	}
 	if err := visit(root); err != nil {
 		return nil, err
+	}
+	if len(patches) == 0 {
+		return data, nil
 	}
 	return editorPatchXML(data, patches), nil
 }

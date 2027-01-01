@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -405,22 +405,29 @@ func DecodeBMPContext(ctx context.Context, data []byte) (image.Image, error) {
 			srcY = height - 1 - y
 		}
 		row := data[offset+srcY*rowStride:]
-		for x := 0; x < width; x++ {
-			switch bpp {
-			case 16, 32:
-				var value uint32
-				if bpp == 16 {
-					value = uint32(binary.LittleEndian.Uint16(row[x*2:]))
-				} else {
-					value = binary.LittleEndian.Uint32(row[x*4:])
-				}
-				p := y*img.Stride + x*4
+		dstRow := img.Pix[y*img.Stride : y*img.Stride+width*4]
+		switch bpp {
+		case 16:
+			for x := 0; x < width; x++ {
+				value := uint32(binary.LittleEndian.Uint16(row[x*2:]))
+				p := x * 4
 				for i, mask := range masks {
-					img.Pix[p+i] = mask.sample(value)
+					dstRow[p+i] = mask.sample(value)
 				}
-			case 24:
+			}
+		case 32:
+			for x := 0; x < width; x++ {
+				value := binary.LittleEndian.Uint32(row[x*4:])
+				p := x * 4
+				for i, mask := range masks {
+					dstRow[p+i] = mask.sample(value)
+				}
+			}
+		case 24:
+			for x := 0; x < width; x++ {
 				p := x * 3
-				img.SetNRGBA(x, y, color.NRGBA{R: row[p+2], G: row[p+1], B: row[p], A: 255})
+				d := x * 4
+				dstRow[d], dstRow[d+1], dstRow[d+2], dstRow[d+3] = row[p+2], row[p+1], row[p], 255
 			}
 		}
 	}
@@ -631,11 +638,29 @@ func NRGBAAt(img image.Image, x, y int) color.NRGBA {
 		i := src.PixOffset(x, y)
 		s := src.Pix[i : i+8 : i+8]
 		return color.NRGBA{R: s[0], G: s[2], B: s[4], A: s[6]}
+	case *colorImage:
+		if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+			return color.NRGBA{}
+		}
+		i := src.PixOffset(x, y)
+		s := src.Pix[i : i+8 : i+8]
+		return color.NRGBA{R: s[0], G: s[2], B: s[4], A: s[6]}
 	case *image.Gray16:
 		if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
 			return color.NRGBA{A: 255}
 		}
 		v := src.Pix[src.PixOffset(x, y)]
+		return color.NRGBA{R: v, G: v, B: v, A: 255}
+	case *image.CMYK:
+		if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+			return color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+		}
+		i := src.PixOffset(x, y)
+		s := src.Pix[i : i+4 : i+4]
+		r, g, b := color.CMYKToRGB(s[0], s[1], s[2], s[3])
+		return color.NRGBA{R: r, G: g, B: b, A: 255}
+	case *tiffFaxImage:
+		v := src.GrayAt(x, y).Y
 		return color.NRGBA{R: v, G: v, B: v, A: 255}
 	case *image.Alpha:
 		if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
@@ -663,7 +688,7 @@ func NRGBAAt(img image.Image, x, y int) color.NRGBA {
 	case interface{ NRGBA64At(int, int) color.NRGBA64 }:
 		c := src.NRGBA64At(x, y)
 		return color.NRGBA{R: uint8(c.R >> 8), G: uint8(c.G >> 8), B: uint8(c.B >> 8), A: uint8(c.A >> 8)}
-	case *image.RGBA64, *image.Alpha16, *image.CMYK, *image.NYCbCrA:
+	case *image.RGBA64, *image.Alpha16, *image.NYCbCrA:
 		c := src.(image.RGBA64Image).RGBA64At(x, y)
 		if c.A == 0 {
 			return color.NRGBA{}
@@ -693,6 +718,13 @@ func CopyToNRGBA(ctx context.Context, dst *image.NRGBA, src image.Image) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if enc, ok := src.(*EncodedImage); ok {
+		pixels, err := enc.ImageContext(ctx)
+		if err != nil {
+			return err
+		}
+		src = pixels
+	}
 	if te, ok := src.(*transparentEdgeImage); ok {
 		return te.CopyToNRGBA(ctx, dst)
 	}
@@ -710,32 +742,36 @@ func CopyToNRGBA(ctx context.Context, dst *image.NRGBA, src image.Image) error {
 	if pal, ok := src.(*image.Paletted); ok {
 		var lut [256]color.NRGBA
 		fillPaletteNRGBALUT(&lut, pal.Palette)
-		for y := range h {
+		return parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+			for y := y0; y < y1; y++ {
+				if hasCancel && y&31 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				sOff := pal.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+				sRow := pal.Pix[sOff : sOff+w]
+				dRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+				for x := range w {
+					c := lut[sRow[x]]
+					di := x * 4
+					dRow[di], dRow[di+1], dRow[di+2], dRow[di+3] = c.R, c.G, c.B, c.A
+				}
+			}
+			return nil
+		})
+	}
+	return parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+		for y := y0; y < y1; y++ {
 			if hasCancel && y&31 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
 			}
-			sOff := pal.PixOffset(bounds.Min.X, bounds.Min.Y+y)
-			sRow := pal.Pix[sOff : sOff+w]
-			dRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
-			for x := range w {
-				c := lut[sRow[x]]
-				di := x * 4
-				dRow[di], dRow[di+1], dRow[di+2], dRow[di+3] = c.R, c.G, c.B, c.A
-			}
+			CopyRowToNRGBA(dst.Pix[y*dst.Stride:y*dst.Stride+w*4], src, y)
 		}
-		return ctx.Err()
-	}
-	for y := range h {
-		if hasCancel && y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		CopyRowToNRGBA(dst.Pix[y*dst.Stride:y*dst.Stride+w*4], src, y)
-	}
-	return ctx.Err()
+		return nil
+	})
 }
 
 // CopyPackedBitmapRowToNRGBA 将JBIG2压缩位图的单行像素展开为8位NRGBA字节行
@@ -807,6 +843,103 @@ func CopyRowToNRGBA(dst []byte, src image.Image, y int) {
 			v := sRow[x]
 			di := x * 4
 			dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+		}
+	case *image.Gray16:
+		off := s.PixOffset(bounds.Min.X, sy)
+		sRow := s.Pix[off : off+w*2]
+		for x := range w {
+			v := sRow[x*2]
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+		}
+	case *image.NRGBA64:
+		off := s.PixOffset(bounds.Min.X, sy)
+		sRow := s.Pix[off : off+w*8]
+		for x := range w {
+			si, di := x*8, x*4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = sRow[si], sRow[si+2], sRow[si+4], sRow[si+6]
+		}
+	case *colorImage:
+		off := s.PixOffset(bounds.Min.X, sy)
+		sRow := s.Pix[off : off+w*8]
+		for x := range w {
+			si, di := x*8, x*4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = sRow[si], sRow[si+2], sRow[si+4], sRow[si+6]
+		}
+	case *image.CMYK:
+		off := s.PixOffset(bounds.Min.X, sy)
+		sRow := s.Pix[off : off+w*4]
+		for i := 0; i < w*4; i += 4 {
+			r, g, b := color.CMYKToRGB(sRow[i], sRow[i+1], sRow[i+2], sRow[i+3])
+			dst[i], dst[i+1], dst[i+2], dst[i+3] = r, g, b, 255
+		}
+	case *tiffFaxImage:
+		s.copyRowToNRGBA(dst[:w*4], bounds.Min.X, sy, w)
+	case *image.Alpha:
+		off := s.PixOffset(bounds.Min.X, sy)
+		sRow := s.Pix[off : off+w]
+		for x := range w {
+			a := sRow[x]
+			di := x * 4
+			if a == 0 {
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, 0
+			} else {
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = 255, 255, 255, a
+			}
+		}
+	case *image.RGBA64:
+		off := s.PixOffset(bounds.Min.X, sy)
+		sRow := s.Pix[off : off+w*8]
+		for x := range w {
+			si, di := x*8, x*4
+			a := uint32(sRow[si+6])<<8 | uint32(sRow[si+7])
+			if a == 0xffff {
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = sRow[si], sRow[si+2], sRow[si+4], 255
+			} else if a == 0 {
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, 0
+			} else {
+				r := uint32(sRow[si])<<8 | uint32(sRow[si+1])
+				g := uint32(sRow[si+2])<<8 | uint32(sRow[si+3])
+				b := uint32(sRow[si+4])<<8 | uint32(sRow[si+5])
+				dst[di] = uint8((min(r, a) * 0xffff / a) >> 8)
+				dst[di+1] = uint8((min(g, a) * 0xffff / a) >> 8)
+				dst[di+2] = uint8((min(b, a) * 0xffff / a) >> 8)
+				dst[di+3] = uint8(a >> 8)
+			}
+		}
+	case *image.NYCbCrA:
+		yOff := s.YOffset(bounds.Min.X, sy)
+		aOff := s.AOffset(bounds.Min.X, sy)
+		yRow := s.Y[yOff : yOff+w]
+		aRow := s.A[aOff : aOff+w]
+		sub := s.SubsampleRatio
+		if sub == image.YCbCrSubsampleRatio444 || sub == image.YCbCrSubsampleRatio440 {
+			cOff := s.COffset(bounds.Min.X, sy)
+			cbRow := s.Cb[cOff : cOff+w]
+			crRow := s.Cr[cOff : cOff+w]
+			for x := range w {
+				r, g, b := ycbcrToRGBExact(yRow[x], cbRow[x], crRow[x])
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = r, g, b, aRow[x]
+			}
+		} else if (sub == image.YCbCrSubsampleRatio422 || sub == image.YCbCrSubsampleRatio420) && (bounds.Min.X&1) == 0 {
+			cOff := s.COffset(bounds.Min.X, sy)
+			cw := (w + 1) >> 1
+			cbRow := s.Cb[cOff : cOff+cw]
+			crRow := s.Cr[cOff : cOff+cw]
+			for x := range w {
+				cx := x >> 1
+				r, g, b := ycbcrToRGBExact(yRow[x], cbRow[cx], crRow[cx])
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = r, g, b, aRow[x]
+			}
+		} else {
+			for x := range w {
+				ci := s.COffset(bounds.Min.X+x, sy)
+				r, g, b := ycbcrToRGBExact(yRow[x], s.Cb[ci], s.Cr[ci])
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = r, g, b, aRow[x]
+			}
 		}
 	case *jbig2.PackedBitmap:
 		CopyPackedBitmapRowToNRGBA(dst, s, bounds, sy, w)
@@ -1818,13 +1951,19 @@ func (s *transparentEdgeImage) CopyToNRGBA(ctx context.Context, dst *image.NRGBA
 		return ctx.Err()
 	}
 	rowBytes := w * 4
-	for y := 1; y < h-1; y++ {
-		if hasCancel && y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
+	err := parallelScanlineStrips(ctx, h-2, w, func(y0, y1 int) error {
+		for y := y0 + 1; y < y1+1; y++ {
+			if hasCancel && y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 			}
+			s.CopyRowToNRGBA(dst.Pix[y*dst.Stride:y*dst.Stride+rowBytes], y)
 		}
-		s.CopyRowToNRGBA(dst.Pix[y*dst.Stride:y*dst.Stride+rowBytes], y)
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	row0 := dst.Pix[:rowBytes]
 	copy(row0, dst.Pix[dst.Stride:dst.Stride+rowBytes])

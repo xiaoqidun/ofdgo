@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -91,6 +91,8 @@ type Editor struct {
 	sharedGlyphOutlines      *shardedGlyphOutlineCache
 	sharedFontPreparations   *renderCache[preparedFontCacheKey, PreparedFont]
 	fontMetrics              map[string]FontMetrics
+	richGlyphBounds          *richGlyphBoundsCache
+	richBidiFaces            *richBidiFaceCache
 	backends                 RenderBackends
 	backendsSet              bool
 	images                   map[string]image.Point
@@ -98,6 +100,8 @@ type Editor struct {
 	resourceID               map[editorResourceKey]string
 	promoted                 map[string]string
 	maxID                    uint64
+	sharedIDAlloc            *atomic.Uint64
+	tempIDPrefix             string
 	history                  []editorChange
 	historyIndex             int
 	historyLimit             int
@@ -108,6 +112,10 @@ type Editor struct {
 	source                   *editorSource
 	sourceFile               os.FileInfo
 	origins                  map[string]*editorObjectOrigin
+	originsShared            bool
+	originsVer               uint64
+	pageStructureEpoch       uint64
+	loadedPageEpoch          uint64
 	removedPages             map[string]bool
 	structureRemaps          map[string][]map[string]string
 	outlines                 []byte
@@ -151,6 +159,11 @@ type Editor struct {
 	fontByIDLen              int
 	fontByIDFirstID          string
 	fontByIDLastID           string
+	compositeByID            map[string]int
+	compositeByIDBase        *editorResource
+	compositeByIDLen         int
+	compositeByIDFirstID     string
+	compositeByIDLastID      string
 	precollectedFontUsage    map[string]*editorFontUsage
 	precollectedFontMapped   map[string]bool
 	precollectedFontRevision uint64
@@ -190,23 +203,27 @@ type editorXMLRefEntry struct {
 
 // editorResource 文档内嵌资源
 type editorResource struct {
-	name           string
-	data           []byte
-	font           *Font
-	image          *MultiMedia
-	space          *ColorSpace
-	composite      string
-	vectorKey      [32]byte
-	vectorStates   map[string]editorCompositeState
-	objectIDs      map[string]string
-	references     []string
-	usage          *editorVectorUsage
-	subset         *editorFontSubset
-	states         map[string]editorCompositeState
-	draw           *DrawParam
-	drawSource     string
-	upgradedSource bool
-	pinned         bool
+	name             string
+	data             []byte
+	font             *Font
+	image            *MultiMedia
+	space            *ColorSpace
+	composite        string
+	vectorKey        [32]byte
+	vectorStates     map[string]editorCompositeState
+	objectIDs        map[string]string
+	references       []string
+	usage            *editorVectorUsage
+	subset           *editorFontSubset
+	states           map[string]editorCompositeState
+	draw             *DrawParam
+	drawSource       string
+	upgradedSource   bool
+	pinned           bool
+	ownedValidated   bool
+	ownedFontRev     uint64
+	ownedSourceEpoch uint64
+	ownedDocID       editorDocumentIdentity
 }
 
 // editorResourceKey 资源内容和字体集合索引
@@ -763,6 +780,7 @@ func (e *Editor) Close() error {
 	e.objectIndices = nil
 	e.fontRenderer = nil
 	e.fontMetrics = nil
+	e.resetRichTextCaches()
 	e.fontSourcesCache = nil
 	e.sharedFontMetrics = nil
 	e.sharedGlyphOutlines = nil
@@ -782,6 +800,7 @@ func (e *Editor) Close() error {
 	e.verTokens = nil
 	e.saveTarget = nil
 	e.resetFontByID()
+	e.resetCompositeByID()
 	e.clearPrecollectedFontUsage()
 	return err
 }
@@ -797,6 +816,7 @@ func (e *Editor) SetFontDirs(dirs ...string) {
 	e.fontSourcesCache = nil
 	e.sharedFontPreparations = nil
 	e.fontMetrics = make(map[string]FontMetrics)
+	e.resetRichTextCaches()
 }
 
 // SetFontFS 设置编辑与几何度量使用的外部字体来源，不嵌入或替换文档字体
@@ -810,6 +830,7 @@ func (e *Editor) SetFontFS(fsys ...fs.FS) {
 	e.fontSourcesCache = nil
 	e.sharedFontPreparations = nil
 	e.fontMetrics = make(map[string]FontMetrics)
+	e.resetRichTextCaches()
 }
 
 // SetPageCompiler 设置编辑对象度量使用的页面编译器，不改变文档或撤销历史
@@ -846,10 +867,12 @@ func (e *Editor) SetRenderBackends(backends RenderBackends) {
 	e.fontRenderer = nil
 	if fontsChanged {
 		e.fontMetrics = make(map[string]FontMetrics)
+		e.resetRichTextCaches()
 		e.sharedFontMetrics = nil
 		e.sharedFontPreparations = nil
 		e.sharedGlyphOutlines = nil
 	} else if geomChanged {
+		e.resetRichTextCaches()
 		e.sharedGlyphOutlines = nil
 	}
 }
@@ -886,6 +909,7 @@ func (e *Editor) SetRuntime(runtime *Runtime) {
 		e.snapshotArchive = nil
 	}
 	e.fontRenderer = nil
+	e.resetRichTextCaches()
 	e.fontSourcesCache = newFontSourceCache(runtime)
 	e.sharedFontMetrics = nil
 	e.sharedGlyphOutlines = nil
@@ -1078,7 +1102,7 @@ func (e *Editor) AddPage(width, height float64) (int, error) {
 	if err := e.prepareSourceIDs(); err != nil {
 		return 0, err
 	}
-	if e.maxID > maxUnitID-2 {
+	if e.currentMaxID() > maxUnitID-2 {
 		return 0, fmt.Errorf("MaxUnitID exceeds uint32 range")
 	}
 	pageID, err := e.nextID()
@@ -2148,14 +2172,77 @@ func (e *Editor) reorderPages(order []int) {
 	}
 }
 
+// currentMaxID 返回当前文档已分配的最大单元标识，兼容共享原子分配器
+// 返回: uint64 最大单元标识
+func (e *Editor) currentMaxID() uint64 {
+	if e.sharedIDAlloc != nil {
+		return max(e.maxID, e.sharedIDAlloc.Load())
+	}
+	return e.maxID
+}
+
+// observeUnitID 同步记录外部预分配单元标识的高水位，防止后续分配撞号
+// 入参: id 外部预分配标识文本
+func (e *Editor) observeUnitID(id string) {
+	num, err := strconv.ParseUint(id, 10, 64)
+	if err != nil {
+		return
+	}
+	if num > e.maxID {
+		e.maxID = num
+	}
+	if e.sharedIDAlloc != nil {
+		for {
+			cur := e.sharedIDAlloc.Load()
+			if cur >= num || e.sharedIDAlloc.CompareAndSwap(cur, num) {
+				break
+			}
+		}
+	}
+}
+
+// allocIDRange 原子连续预留n个单元标识并返回起始基址，达到ST_ID上限时返回错误防止溢出
+// 入参: n 需分配的标识数量
+// 返回: uint64 分配前基址，有效区间为base+1至base+n, error 标识耗尽错误
+func (e *Editor) allocIDRange(n uint64) (uint64, error) {
+	if n == 0 {
+		return e.currentMaxID(), nil
+	}
+	if e.sharedIDAlloc != nil {
+		for {
+			cur := e.sharedIDAlloc.Load()
+			if n > maxUnitID || cur > maxUnitID-n {
+				return 0, fmt.Errorf("MaxUnitID exceeds uint32 range")
+			}
+			next := cur + n
+			if e.sharedIDAlloc.CompareAndSwap(cur, next) {
+				if next > e.maxID {
+					e.maxID = next
+				}
+				return cur, nil
+			}
+		}
+	}
+	if n > maxUnitID || e.maxID > maxUnitID-n {
+		return 0, fmt.Errorf("MaxUnitID exceeds uint32 range")
+	}
+	base := e.maxID
+	e.maxID += n
+	return base, nil
+}
+
 // nextID 分配文档内唯一标识，达到ST_ID上限时返回错误防止溢出
 // 返回: string 对象标识, error 标识耗尽错误
 func (e *Editor) nextID() (string, error) {
-	if e.maxID >= maxUnitID {
-		return "", fmt.Errorf("MaxUnitID exceeds uint32 range")
+	base, err := e.allocIDRange(1)
+	if err != nil {
+		return "", err
 	}
-	e.maxID++
-	return formatUnitID(e.maxID), nil
+	id := formatUnitID(base + 1)
+	if e.tempIDPrefix != "" {
+		return e.tempIDPrefix + id, nil
+	}
+	return id, nil
 }
 
 // findObject 查找页面各图层中的对象
@@ -2206,6 +2293,81 @@ func (e *Editor) resetFontByID() {
 	e.fontByIDLen = 0
 	e.fontByIDFirstID = ""
 	e.fontByIDLastID = ""
+}
+
+// resetCompositeByID 清空复合资源索引映射及其同步哨兵字段
+func (e *Editor) resetCompositeByID() {
+	e.compositeByID = nil
+	e.compositeByIDBase = nil
+	e.compositeByIDLen = 0
+	e.compositeByIDFirstID = ""
+	e.compositeByIDLastID = ""
+}
+
+// lookupCompositeResourceEntry 按资源标识O(1)查询已注册复合矢量资源条目，底层切片变更时自动增量或全量同步
+// 入参: id 复合资源标识
+// 返回: *editorResource 复合资源指针, bool 是否命中
+func (e *Editor) lookupCompositeResourceEntry(id string) (*editorResource, bool) {
+	n := len(e.resources)
+	if n == 0 {
+		if len(e.compositeByID) != 0 {
+			clear(e.compositeByID)
+		}
+		e.compositeByIDBase = nil
+		e.compositeByIDLen = 0
+		e.compositeByIDFirstID = ""
+		e.compositeByIDLastID = ""
+		return nil, false
+	}
+	base := &e.resources[0]
+	firstID := e.resources[0].id()
+	lastID := e.resources[n-1].id()
+	if e.compositeByID == nil || e.compositeByIDBase != base || e.compositeByIDFirstID != firstID || e.compositeByIDLen > n {
+		idxMap := make(map[string]int, n)
+		for i := range e.resources {
+			if cid := e.resources[i].composite; cid != "" {
+				key := editorResourceID(cid)
+				if key == "" {
+					key = cid
+				}
+				if _, exists := idxMap[key]; !exists {
+					idxMap[key] = i
+				}
+			}
+		}
+		e.compositeByID = idxMap
+		e.compositeByIDBase = base
+		e.compositeByIDLen = n
+		e.compositeByIDFirstID = firstID
+		e.compositeByIDLastID = lastID
+	} else if e.compositeByIDLen < n || e.compositeByIDLastID != lastID {
+		start := e.compositeByIDLen
+		if start > 0 && e.resources[start-1].id() != e.compositeByIDLastID {
+			clear(e.compositeByID)
+			start = 0
+		}
+		for i := start; i < n; i++ {
+			if cid := e.resources[i].composite; cid != "" {
+				key := editorResourceID(cid)
+				if key == "" {
+					key = cid
+				}
+				if _, exists := e.compositeByID[key]; !exists {
+					e.compositeByID[key] = i
+				}
+			}
+		}
+		e.compositeByIDLen = n
+		e.compositeByIDLastID = lastID
+	}
+	key := editorResourceID(id)
+	if key == "" {
+		key = id
+	}
+	if idx, ok := e.compositeByID[key]; ok && idx >= 0 && idx < n && sameResourceID(e.resources[idx].composite, id) {
+		return &e.resources[idx], true
+	}
+	return nil, false
 }
 
 // clearPrecollectedFontUsage 清空并失效字体用字预收集状态
@@ -3168,34 +3330,37 @@ func (v *editorValidation) appendValidatedObjects(ctx context.Context, page int,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if e.maxID+uint64(len(objects))+1 > maxUnitID {
-		return fmt.Errorf("MaxUnitID %d exceeds uint32 range", e.maxID+uint64(len(objects)))
-	}
-	baseID := e.maxID
-	for i := range objects {
-		id := formatUnitID(baseID + uint64(i) + 1)
-		switch objects[i].Type {
-		case "TextObject":
-			objects[i].TextObject.ID = id
-		case "PathObject":
-			objects[i].PathObject.ID = id
-		case "ImageObject":
-			objects[i].ImageObject.ID = id
-		case "CompositeObject":
-			objects[i].CompositeObject.ID = id
-		}
-	}
 	prevRev := e.revision
 	canKeepPrecollect := e.precollectedFontValid && e.precollectedFontRevision == prevRev && !e.materializingPending && e.source == nil && len(e.origins) == 0
 	if e.historyLimit == 0 && !e.originalPage(page) {
 		e.cowPreparePage(page)
 		layers := e.pages[page].Content.Layer
-		e.maxID += uint64(len(objects))
-		if len(layers) == 0 || layers[len(layers)-1].DrawParam != "" {
-			layerID, err := e.nextID()
-			if err != nil {
-				e.maxID -= uint64(len(objects))
-				return err
+		needLayer := len(layers) == 0 || layers[len(layers)-1].DrawParam != ""
+		need := uint64(len(objects))
+		if needLayer {
+			need++
+		}
+		baseID, err := e.allocIDRange(need)
+		if err != nil {
+			return err
+		}
+		for i := range objects {
+			id := formatUnitID(baseID + uint64(i) + 1)
+			switch objects[i].Type {
+			case "TextObject":
+				objects[i].TextObject.ID = id
+			case "PathObject":
+				objects[i].PathObject.ID = id
+			case "ImageObject":
+				objects[i].ImageObject.ID = id
+			case "CompositeObject":
+				objects[i].CompositeObject.ID = id
+			}
+		}
+		if needLayer {
+			layerID := formatUnitID(baseID + uint64(len(objects)) + 1)
+			if e.tempIDPrefix != "" {
+				layerID = e.tempIDPrefix + layerID
 			}
 			layers = append(layers, Layer{ID: layerID, Type: "Body"})
 			e.pages[page].Content.Layer = layers
@@ -3216,12 +3381,32 @@ func (v *editorValidation) appendValidatedObjects(ctx context.Context, page int,
 		if target < len(layers) {
 			target = len(layers) - 1
 		}
-		e.maxID += uint64(len(objects))
-		if target == len(layers) || layers[target].DrawParam != "" {
-			layerID, err := e.nextID()
-			if err != nil {
-				e.maxID -= uint64(len(objects))
-				return err
+		needLayer := target == len(layers) || layers[target].DrawParam != ""
+		need := uint64(len(objects))
+		if needLayer {
+			need++
+		}
+		baseID, err := e.allocIDRange(need)
+		if err != nil {
+			return err
+		}
+		for i := range objects {
+			id := formatUnitID(baseID + uint64(i) + 1)
+			switch objects[i].Type {
+			case "TextObject":
+				objects[i].TextObject.ID = id
+			case "PathObject":
+				objects[i].PathObject.ID = id
+			case "ImageObject":
+				objects[i].ImageObject.ID = id
+			case "CompositeObject":
+				objects[i].CompositeObject.ID = id
+			}
+		}
+		if needLayer {
+			layerID := formatUnitID(baseID + uint64(len(objects)) + 1)
+			if e.tempIDPrefix != "" {
+				layerID = e.tempIDPrefix + layerID
 			}
 			layers = append(layers, Layer{ID: layerID, Type: "Body"})
 			target = len(layers) - 1

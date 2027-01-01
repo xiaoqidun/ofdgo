@@ -94,8 +94,9 @@
 	let mode = root.dataset.themeMode || "";
 	let material = root.dataset.windowChoice || "solid";
 	let hostDark = typeof window.__OFDGO_HOST_DARK__ === "boolean" ? window.__OFDGO_HOST_DARK__ : null;
-	let host = null, report = null, pending = Promise.resolve(), revision = 0, committed = null, unsubscribeTheme = null;
+	let host = null, report = null, pending = Promise.resolve(), revision = 0, committed = null, unsubscribeTheme = null, initialized = false;
 	const boundMaterialButtons = new WeakSet();
+	let themeMeta = null;
 	function applyInitialCompactLayout() {
 		if (!matchMedia("(max-width: 900px)").matches) return;
 		const hideDrawers = () => {
@@ -151,16 +152,19 @@
 		root.dataset.themeMode = mode;
 		const dark = mode === "system" ? (hostDark !== null ? hostDark : preference.matches) : mode === "dark";
 		const nextTheme = dark ? "dark" : "light";
-		const switched = Boolean(root.dataset.theme && root.dataset.theme !== nextTheme);
+		const switched = initialized && document.readyState !== "loading" && Boolean(root.dataset.theme && root.dataset.theme !== nextTheme);
 		if (switched) root.setAttribute("data-theme-switching", "");
 		root.dataset.theme = nextTheme;
-		document.querySelector('meta[name="theme-color"]').content = dark ? "#222528" : "#fbfcfd";
+		themeMeta ||= document.querySelector('meta[name="theme-color"]');
+		const nextColor = dark ? "#222528" : "#fbfcfd";
+		if (themeMeta && themeMeta.content !== nextColor) themeMeta.content = nextColor;
 		for (const button of document.querySelectorAll("[data-theme-choice]")) button.dataset.pressed = String(button.dataset.themeChoice === mode);
 		for (const button of document.querySelectorAll("[data-material-choice]")) button.dataset.pressed = String(button.dataset.materialChoice === material);
 		if (switched) {
 			void root.offsetHeight;
 			root.removeAttribute("data-theme-switching");
 		}
+		initialized = true;
 	}
 	function sync() {
 		if (!host) return;

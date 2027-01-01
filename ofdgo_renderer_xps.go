@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -44,6 +44,105 @@ const xpsMaxImagePixels uint64 = uint64(math.MaxInt) / 8
 
 // xpsStreamShardCount 指定XPS会话字体与图像哈希分片数量
 const xpsStreamShardCount = 16
+
+// xpsSourceImageShardMax 限制每个编码前源图去重分片的最大缓存条目数
+const xpsSourceImageShardMax = 32
+
+// xpsGoImageShardMax 限制每个内存像素图编码前去重分片的最大缓存条目数
+const xpsGoImageShardMax = 16
+
+// xpsBitmapStampMaxEntries 限制单次XPS会话缓存的位图印章条目上限
+const xpsBitmapStampMaxEntries = 128
+
+// xpsTemplateMaxEntries 限制单次XPS会话注册为远程资源字典的模板页条目上限
+const xpsTemplateMaxEntries = 64
+
+// xpsSourceImageKey 按原始图像摘要、目标编码尺寸及压缩参数标识解码编码前可复用的图像资源
+type xpsSourceImageKey struct {
+	digest     [32]byte
+	size       int
+	targetW    int
+	targetH    int
+	mode       CompressionMode
+	quality    int
+	needsColor bool
+}
+
+// xpsSourceImageShard 隔离单个分片的编码前源图去重表与在途singleflight调用
+type xpsSourceImageShard struct {
+	mu       sync.Mutex
+	entries  map[xpsSourceImageKey]xpsExportImage
+	inflight map[xpsSourceImageKey]*xpsImageCall
+}
+
+// xpsGoImageKey 按像素内容128位指纹、像素类型、尺寸及压缩参数标识编码前可复用的内存图像
+type xpsGoImageKey struct {
+	hash    [16]byte
+	kind    uint8
+	w       int
+	h       int
+	mode    CompressionMode
+	quality int
+}
+
+// xpsGoImageShard 隔离单个分片的内存图像编码前去重表与在途singleflight调用
+type xpsGoImageShard struct {
+	mu       sync.Mutex
+	entries  map[xpsGoImageKey]xpsExportImage
+	inflight map[xpsGoImageKey]*xpsImageCall
+}
+
+// xpsBitmapStampKey 按位图印章字节128位指纹、长度、透明背景与压缩策略标识跨页复用的位图印章
+type xpsBitmapStampKey struct {
+	hash             [16]byte
+	size             int
+	transparentWhite bool
+	alpha            uint8
+	mode             CompressionMode
+	dpi              int
+	quality          int
+}
+
+// xpsCachedBitmapStamp 保存已完成解码兼容处理与流式写出的位图印章URI与像素尺寸
+type xpsCachedBitmapStamp struct {
+	img    xpsExportImage
+	pixelW int
+	pixelH int
+}
+
+// xpsBitmapStampCall 合并并发页对同一位图印章的解码与写出请求
+type xpsBitmapStampCall struct {
+	done  chan struct{}
+	entry xpsCachedBitmapStamp
+	err   error
+}
+
+// xpsTemplateKey 按模板内容指针、页面尺寸、视口偏移与渲染策略标识可复用的XPS远程资源字典模板页
+type xpsTemplateKey struct {
+	template      *PageContent
+	widthMM       float64
+	heightMM      float64
+	offsetX       float64
+	offsetY       float64
+	printing      bool
+	printContents string
+	compat        CompatibilityOptions
+}
+
+// xpsCachedTemplate 保存已落盘的共享远程资源字典URI、模板内点击动作与是否为空模板标记
+type xpsCachedTemplate struct {
+	dictURI       string
+	actionSources []actionSource
+	empty         bool
+	unsupported   bool
+}
+
+// xpsTemplateCall 合并并发页对同一模板页的首次录制与资源字典落盘请求
+type xpsTemplateCall struct {
+	done  chan struct{}
+	entry *xpsCachedTemplate
+	err   error
+}
 
 // xpsFontCall 合并同一字体摘要的并发解析与延迟注册请求
 type xpsFontCall struct {
@@ -105,23 +204,32 @@ type xpsOFDStampCall struct {
 
 // xpsStreamSession 管理单次XPS或OpenXPS流式写出期间共享的字体、图像、锚点与嵌套印章去重缓存
 type xpsStreamSession struct {
-	ctx              context.Context
-	writer           *xpsgo.StreamWriter
-	renderer         *Renderer
-	compression      CompressionOptions
-	mu               sync.Mutex
-	anchorMu         sync.Mutex
-	fontShards       [xpsStreamShardCount]xpsFontShard
-	imageShards      [xpsStreamShardCount]xpsImageShard
-	ofdStampMu       sync.Mutex
-	ofdStamps        map[xpsOFDStampKey]*xpsCachedOFDStamp
-	ofdStampInflight map[xpsOFDStampKey]*xpsOFDStampCall
-	pngEncoder       *gfxgo.PNGEncoder
-	pageWorkers      int
-	pageAnchors      map[int][]xpsPageAnchor
-	anchorSeen       map[string]bool
-	sealedPages      []bool
-	errVal           atomic.Pointer[error]
+	ctx                 context.Context
+	writer              *xpsgo.StreamWriter
+	renderer            *Renderer
+	compression         CompressionOptions
+	mu                  sync.Mutex
+	anchorMu            sync.Mutex
+	fontShards          [xpsStreamShardCount]xpsFontShard
+	imageShards         [xpsStreamShardCount]xpsImageShard
+	sourceImgShards     [xpsStreamShardCount]xpsSourceImageShard
+	goImgShards         [xpsStreamShardCount]xpsGoImageShard
+	ofdStampMu          sync.Mutex
+	ofdStamps           map[xpsOFDStampKey]*xpsCachedOFDStamp
+	ofdStampInflight    map[xpsOFDStampKey]*xpsOFDStampCall
+	bitmapStampMu       sync.Mutex
+	bitmapStamps        map[xpsBitmapStampKey]xpsCachedBitmapStamp
+	bitmapStampInflight map[xpsBitmapStampKey]*xpsBitmapStampCall
+	tplMu               sync.Mutex
+	tplEntries          map[xpsTemplateKey]*xpsCachedTemplate
+	tplInflight         map[xpsTemplateKey]*xpsTemplateCall
+	pngEncoder          *gfxgo.PNGEncoder
+	pageWorkers         int
+	totalPages          int
+	pageAnchors         map[int][]xpsPageAnchor
+	anchorSeen          map[string]bool
+	sealedPages         []bool
+	errVal              atomic.Pointer[error]
 }
 
 // xpsCompiledPage 保存单页XPS页面预备结果与错误
@@ -165,10 +273,11 @@ type xpsPageAnchor struct {
 	y    float64
 }
 
-// xpsExportFont 缓存延迟子集化注册后的字体URI、解析模型与惰性反向cmap表
+// xpsExportFont 缓存延迟子集化注册后的字体URI、字形度量与惰性反向cmap表
 type xpsExportFont struct {
 	uri         string
-	resource    *xpsgo.FontResource
+	unitsPerEm  uint16
+	metrics     FontMetrics
 	reverseOnce sync.Once
 	reverseCmap map[uint16]rune
 }
@@ -308,6 +417,34 @@ func newXPSStreamSession(ctx context.Context, writer *xpsgo.StreamWriter, render
 		compression: compression,
 		pngEncoder:  gfxgo.NewPNGEncoder(),
 	}
+}
+
+// xpsGoImageFingerprint 计算常见内存切片像素图像的128位指纹与像素类型编码，仅在零分配切片快路上生效
+// 入参: img 像素图像
+// 返回: [16]byte 像素内容指纹, uint8 像素类型编码, bool 是否命中快路
+func xpsGoImageFingerprint(img image.Image) ([16]byte, uint8, bool) {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 || int64(w)*int64(h) > 16<<20 {
+		return [16]byte{}, 0, false
+	}
+	var pix []byte
+	var stride, rowBytes int
+	var kind uint8
+	switch t := img.(type) {
+	case *image.NRGBA:
+		pix, stride, rowBytes, kind = t.Pix, t.Stride, w*4, 1
+	case *image.RGBA:
+		pix, stride, rowBytes, kind = t.Pix, t.Stride, w*4, 2
+	case *image.Gray:
+		pix, stride, rowBytes, kind = t.Pix, t.Stride, w, 3
+	default:
+		return [16]byte{}, 0, false
+	}
+	if stride == rowBytes && len(pix) >= h*rowBytes {
+		return pdfFastHash128(pix[:h*rowBytes]), kind, true
+	}
+	return [16]byte{}, 0, false
 }
 
 // xpsAnnotationsGotoDests 轻量扫描页面批注外观图元中的CLICK事件Goto跳转目标，不含复合图元时避免整页反序列化
@@ -1270,6 +1407,7 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 		}
 	}
 	s.pageWorkers = workers
+	s.totalPages = len(pages)
 	if r.reader != nil {
 		if r.renderAnnotations {
 			if _, docErr := r.reader.docStructureContext(ctx); docErr == nil {
@@ -1365,15 +1503,16 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 		}
 		defer builder.Close()
 		pr := &xpsPageRenderer{
-			ctx:         pageCtx,
-			session:     s,
-			renderer:    pageRenderer,
-			geometry:    pageGeom,
-			builder:     builder,
-			scratch:     scratch,
-			widthMM:     pageCopy.Box.W,
-			heightMM:    pageCopy.Box.H,
-			glyphBounds: scratch.glyphBounds,
+			ctx:          pageCtx,
+			session:      s,
+			renderer:     pageRenderer,
+			geometry:     pageGeom,
+			builder:      builder,
+			scratch:      scratch,
+			widthMM:      pageCopy.Box.W,
+			heightMM:     pageCopy.Box.H,
+			glyphBounds:  scratch.glyphBounds,
+			collectLinks: !pageRenderer.printing,
 		}
 		if err := pr.renderPage(content, !pageRenderer.transparentBackground); err != nil {
 			return xpsCompiledPage{err: fmt.Errorf("failed to render XPS page %d: %w", idx+1, err)}
@@ -1382,9 +1521,13 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 			return xpsCompiledPage{err: fmt.Errorf("failed to render XPS page %d: %w", idx+1, sessErr)}
 		}
 		if !pageRenderer.printing {
-			links, linkErr := pageRenderer.PageLinksContext(pageCtx, content)
-			if linkErr != nil {
-				return xpsCompiledPage{err: fmt.Errorf("failed to read page %d links: %w", idx+1, linkErr)}
+			var links []PageLink
+			if len(pr.actionSources) > 0 {
+				var linkErr error
+				links, linkErr = pageRenderer.sourceLinks(pr.actionSources, "CLICK")
+				if linkErr != nil {
+					return xpsCompiledPage{err: fmt.Errorf("failed to read page %d links: %w", idx+1, linkErr)}
+				}
 			}
 			var linkAnchors []string
 			if len(links) > 0 {
@@ -1937,41 +2080,244 @@ func (s *xpsStreamSession) writeMetadata(ctx context.Context, r *Renderer) error
 	return s.writer.SetCoreProperties(ctx, props)
 }
 
-// addImage 优先对符合规范且无色彩空间或方向转换的原生PNG/JPEG原字节直通写入流式写出器，否则解码并按压缩配置编码去重写入
+// addImage 优先对符合规范且无色彩空间或方向转换的原生PNG/JPEG原字节直通写入流式写出器，否则解码前按摘要与尺寸单飞去重后编码写入
 // 入参: ctx 取消上下文, img 源图像, placed 像素到OFD页面毫米矩阵
 // 返回: xpsExportImage 已写入图像信息, error 编码或写入错误
 func (s *xpsStreamSession) addImage(ctx context.Context, img image.Image, placed Matrix) (xpsExportImage, error) {
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
-	if encoded, ok := img.(*EncodedImage); ok && s.compression.Mode != CompressionLossy && encoded.inner != nil && !encoded.inner.NeedsColorTransform() {
+	targetW, targetH := w, h
+	if s.compression.Mode == CompressionLossy && s.compression.ImageDPI() > 0 {
+		widthMM := math.Hypot(placed.a, placed.b) * float64(w)
+		heightMM := math.Hypot(placed.c, placed.d) * float64(h)
+		tw := int(math.Round(widthMM * float64(s.compression.ImageDPI()) / 25.4))
+		th := int(math.Round(heightMM * float64(s.compression.ImageDPI()) / 25.4))
+		if tw > 0 && th > 0 && (tw < w || th < h) {
+			targetW, targetH = min(w, tw), min(h, th)
+		}
+	}
+	if encoded, ok := img.(*EncodedImage); ok && encoded.inner != nil {
 		raw := encoded.Bytes()
-		if vbW, vbH, direct := xpsRawImageViewbox(raw, w, h); direct {
-			digest, _ := encoded.ContentMeta()
-			if expImg, rawErr := s.addRawImageWithDigest(ctx, raw, digest, vbW, vbH); rawErr == nil {
-				return expImg, nil
-			} else if ctx.Err() != nil {
-				return xpsExportImage{}, ctx.Err()
+		needsColor := encoded.inner.NeedsColorTransform()
+		digest, _ := encoded.ContentMeta()
+		if s.compression.Mode != CompressionLossy && !needsColor {
+			if vbW, vbH, direct := xpsRawImageViewbox(raw, w, h); direct {
+				if expImg, rawErr := s.addRawImageWithDigest(ctx, raw, digest, vbW, vbH); rawErr == nil {
+					return expImg, nil
+				} else if ctx.Err() != nil {
+					return xpsExportImage{}, ctx.Err()
+				}
 			}
+		}
+		if len(raw) > 0 {
+			if digest == ([32]byte{}) {
+				digest = sha256.Sum256(raw)
+			}
+			quality := 0
+			if s.compression.Mode == CompressionLossy {
+				quality = s.compression.ImageQuality()
+				if quality <= 0 {
+					quality = 85
+				}
+			}
+			srcKey := xpsSourceImageKey{
+				digest:     digest,
+				size:       len(raw),
+				targetW:    targetW,
+				targetH:    targetH,
+				mode:       s.compression.Mode,
+				quality:    quality,
+				needsColor: needsColor,
+			}
+			return s.getOrEncodeSourceImage(ctx, srcKey, func() (xpsExportImage, error) {
+				pixels, err := baseimage.PixelDataContext(ctx, img)
+				if err != nil {
+					return xpsExportImage{}, err
+				}
+				if targetW != w || targetH != h {
+					resized, rErr := gfxgo.ResizeImageContext(ctx, pixels, targetW, targetH, gfxgo.FilterBicubic)
+					if rErr != nil {
+						return xpsExportImage{}, rErr
+					}
+					pixels = resized
+				}
+				return s.encodeAndAddGoImage(ctx, pixels)
+			})
 		}
 	}
 	pixels, err := baseimage.PixelDataContext(ctx, img)
 	if err != nil {
 		return xpsExportImage{}, err
 	}
-	if s.compression.Mode == CompressionLossy && s.compression.ImageDPI() > 0 {
-		widthMM := math.Hypot(placed.a, placed.b) * float64(w)
-		heightMM := math.Hypot(placed.c, placed.d) * float64(h)
-		targetW := int(math.Round(widthMM * float64(s.compression.ImageDPI()) / 25.4))
-		targetH := int(math.Round(heightMM * float64(s.compression.ImageDPI()) / 25.4))
-		if targetW > 0 && targetH > 0 && (targetW < w || targetH < h) {
-			resized, rErr := gfxgo.ResizeImageContext(ctx, pixels, min(w, targetW), min(h, targetH), gfxgo.FilterBicubic)
-			if rErr != nil {
-				return xpsExportImage{}, rErr
-			}
-			pixels = resized
+	if targetW != w || targetH != h {
+		resized, rErr := gfxgo.ResizeImageContext(ctx, pixels, targetW, targetH, gfxgo.FilterBicubic)
+		if rErr != nil {
+			return xpsExportImage{}, rErr
 		}
+		pixels = resized
 	}
 	return s.addGoImage(ctx, pixels)
+}
+
+// getOrEncodeSourceImage 按源图摘要与目标尺寸执行有界分片singleflight去重，避免重复解码缩放与编码
+// 入参: ctx 取消上下文, key 源图去重键, build 首次编码回调
+// 返回: xpsExportImage 图像信息, error 编码或写入错误
+func (s *xpsStreamSession) getOrEncodeSourceImage(ctx context.Context, key xpsSourceImageKey, build func() (xpsExportImage, error)) (xpsExportImage, error) {
+	shard := &s.sourceImgShards[key.digest[0]&(xpsStreamShardCount-1)]
+	for {
+		shard.mu.Lock()
+		if existing, ok := shard.entries[key]; ok {
+			shard.mu.Unlock()
+			return existing, nil
+		}
+		if call, ok := shard.inflight[key]; ok {
+			shard.mu.Unlock()
+			select {
+			case <-call.done:
+			case <-ctx.Done():
+				return xpsExportImage{}, ctx.Err()
+			}
+			if call.err == nil {
+				return call.entry, nil
+			}
+			if errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded) {
+				if err := ctx.Err(); err != nil {
+					return xpsExportImage{}, err
+				}
+				continue
+			}
+			return xpsExportImage{}, call.err
+		}
+		call := &xpsImageCall{done: make(chan struct{})}
+		if shard.inflight == nil {
+			shard.inflight = make(map[xpsSourceImageKey]*xpsImageCall)
+		}
+		shard.inflight[key] = call
+		shard.mu.Unlock()
+		var entry xpsExportImage
+		var err error
+		func() {
+			defer func() {
+				call.entry, call.err = entry, err
+				shard.mu.Lock()
+				if err == nil && entry.uri != "" {
+					if shard.entries == nil {
+						shard.entries = make(map[xpsSourceImageKey]xpsExportImage)
+					}
+					if len(shard.entries) >= xpsSourceImageShardMax {
+						clear(shard.entries)
+					}
+					shard.entries[key] = entry
+				}
+				if shard.inflight[key] == call {
+					delete(shard.inflight, key)
+				}
+				shard.mu.Unlock()
+				close(call.done)
+			}()
+			entry, err = build()
+		}()
+		return entry, err
+	}
+}
+
+// getOrEncodeBitmapStamp 按位图印章指纹与兼容策略跨页单飞复用已解码写出的位图印章资源
+// 入参: ctx 取消上下文, data 原始印章图像字节, transparentWhite 是否白色透明化, alpha 印章不透明度
+// 返回: xpsCachedBitmapStamp 缓存位图印章信息, error 解码或写出错误
+func (s *xpsStreamSession) getOrEncodeBitmapStamp(ctx context.Context, data []byte, transparentWhite bool, alpha uint8) (xpsCachedBitmapStamp, error) {
+	quality := 0
+	if s.compression.Mode == CompressionLossy {
+		quality = s.compression.ImageQuality()
+		if quality <= 0 {
+			quality = 85
+		}
+	}
+	key := xpsBitmapStampKey{
+		hash:             pdfFastHash128(data),
+		size:             len(data),
+		transparentWhite: transparentWhite,
+		alpha:            alpha,
+		mode:             s.compression.Mode,
+		dpi:              s.compression.ImageDPI(),
+		quality:          quality,
+	}
+	for {
+		s.bitmapStampMu.Lock()
+		if existing, ok := s.bitmapStamps[key]; ok {
+			s.bitmapStampMu.Unlock()
+			return existing, nil
+		}
+		if call, ok := s.bitmapStampInflight[key]; ok {
+			s.bitmapStampMu.Unlock()
+			select {
+			case <-call.done:
+			case <-ctx.Done():
+				return xpsCachedBitmapStamp{}, ctx.Err()
+			}
+			if call.err == nil {
+				return call.entry, nil
+			}
+			if errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded) {
+				if err := ctx.Err(); err != nil {
+					return xpsCachedBitmapStamp{}, err
+				}
+				continue
+			}
+			return xpsCachedBitmapStamp{}, call.err
+		}
+		call := &xpsBitmapStampCall{done: make(chan struct{})}
+		if s.bitmapStampInflight == nil {
+			s.bitmapStampInflight = make(map[xpsBitmapStampKey]*xpsBitmapStampCall)
+		}
+		s.bitmapStampInflight[key] = call
+		s.bitmapStampMu.Unlock()
+		var entry xpsCachedBitmapStamp
+		var err error
+		func() {
+			defer func() {
+				call.entry, call.err = entry, err
+				s.bitmapStampMu.Lock()
+				if err == nil && entry.img.uri != "" {
+					if s.bitmapStamps == nil {
+						s.bitmapStamps = make(map[xpsBitmapStampKey]xpsCachedBitmapStamp)
+					}
+					if len(s.bitmapStamps) >= xpsBitmapStampMaxEntries {
+						clear(s.bitmapStamps)
+					}
+					s.bitmapStamps[key] = entry
+				}
+				if s.bitmapStampInflight[key] == call {
+					delete(s.bitmapStampInflight, key)
+				}
+				s.bitmapStampMu.Unlock()
+				close(call.done)
+			}()
+			img, _, dErr := baseimage.DecodeContext(ctx, data)
+			if dErr != nil {
+				err = dErr
+				return
+			}
+			if transparentWhite || alpha < 255 {
+				img, dErr = baseimage.ApplyStampCompatibility(ctx, img, transparentWhite, alpha)
+				if dErr != nil {
+					err = dErr
+					return
+				}
+			}
+			img = wrapEncodedImage(img)
+			bounds := img.Bounds()
+			if bounds.Empty() {
+				return
+			}
+			expImg, aErr := s.addImage(ctx, img, IdentityMatrix())
+			if aErr != nil {
+				err = aErr
+				return
+			}
+			entry = xpsCachedBitmapStamp{img: expImg, pixelW: bounds.Dx(), pixelH: bounds.Dy()}
+		}()
+		return entry, err
+	}
 }
 
 // addRawImage 按摘要去重写入原始PNG或JPEG字节流
@@ -2047,10 +2393,84 @@ func (s *xpsStreamSession) addRawImageWithDigest(ctx context.Context, raw []byte
 	}
 }
 
-// addGoImage 按压缩选项将Go图像编码为PNG或JPEG并去重写入流式写出器
+// addGoImage 在编码前按像素指纹单飞去重，未命中时按压缩选项编码为PNG或JPEG写入流式写出器
 // 入参: ctx 取消上下文, img 像素图像
 // 返回: xpsExportImage 图像信息, error 编码或写入错误
 func (s *xpsStreamSession) addGoImage(ctx context.Context, img image.Image) (xpsExportImage, error) {
+	if hash, kind, ok := xpsGoImageFingerprint(img); ok {
+		b := img.Bounds()
+		quality := 0
+		if s.compression.Mode == CompressionLossy {
+			quality = s.compression.ImageQuality()
+			if quality <= 0 {
+				quality = 85
+			}
+		}
+		key := xpsGoImageKey{hash: hash, kind: kind, w: b.Dx(), h: b.Dy(), mode: s.compression.Mode, quality: quality}
+		shard := &s.goImgShards[hash[0]&(xpsStreamShardCount-1)]
+		for {
+			shard.mu.Lock()
+			if existing, hit := shard.entries[key]; hit {
+				shard.mu.Unlock()
+				return existing, nil
+			}
+			if call, hit := shard.inflight[key]; hit {
+				shard.mu.Unlock()
+				select {
+				case <-call.done:
+				case <-ctx.Done():
+					return xpsExportImage{}, ctx.Err()
+				}
+				if call.err == nil {
+					return call.entry, nil
+				}
+				if errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded) {
+					if err := ctx.Err(); err != nil {
+						return xpsExportImage{}, err
+					}
+					continue
+				}
+				return xpsExportImage{}, call.err
+			}
+			call := &xpsImageCall{done: make(chan struct{})}
+			if shard.inflight == nil {
+				shard.inflight = make(map[xpsGoImageKey]*xpsImageCall)
+			}
+			shard.inflight[key] = call
+			shard.mu.Unlock()
+			var entry xpsExportImage
+			var err error
+			func() {
+				defer func() {
+					call.entry, call.err = entry, err
+					shard.mu.Lock()
+					if err == nil && entry.uri != "" {
+						if shard.entries == nil {
+							shard.entries = make(map[xpsGoImageKey]xpsExportImage)
+						}
+						if len(shard.entries) >= xpsGoImageShardMax {
+							clear(shard.entries)
+						}
+						shard.entries[key] = entry
+					}
+					if shard.inflight[key] == call {
+						delete(shard.inflight, key)
+					}
+					shard.mu.Unlock()
+					close(call.done)
+				}()
+				entry, err = s.encodeAndAddGoImage(ctx, img)
+			}()
+			return entry, err
+		}
+	}
+	return s.encodeAndAddGoImage(ctx, img)
+}
+
+// encodeAndAddGoImage 将像素图像编码为PNG或JPEG并按编码摘要去重写入流式写出器
+// 入参: ctx 取消上下文, img 像素图像
+// 返回: xpsExportImage 图像信息, error 编码或写入错误
+func (s *xpsStreamSession) encodeAndAddGoImage(ctx context.Context, img image.Image) (xpsExportImage, error) {
 	b := img.Bounds()
 	fw, fh := float64(b.Dx()), float64(b.Dy())
 	var buf bytes.Buffer
@@ -2069,10 +2489,12 @@ func (s *xpsStreamSession) addGoImage(ctx context.Context, img image.Image) (xps
 	if s.compression.Mode == CompressionLossless {
 		level = 6
 	}
-	totalWorkers := conversionWorkers(ctx)
-	pngWorkers := max(1, totalWorkers/max(1, s.pageWorkers))
-	if pngWorkers == 1 && b.Dx()*b.Dy() >= 512*512 {
-		pngWorkers = min(4, totalWorkers)
+	pngWorkers := 1
+	if s.pageWorkers < 2 {
+		totalWorkers := conversionWorkers(ctx)
+		if b.Dx()*b.Dy() >= 512*512 {
+			pngWorkers = min(4, totalWorkers)
+		}
 	}
 	maxProbe := int64(0)
 	if !stats.gray && stats.manyColors {
@@ -2094,6 +2516,20 @@ func (r *xpsPageRenderer) emitImage(img image.Image, placed Matrix, clip *Geomet
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	if w <= 0 || h <= 0 {
+		return nil
+	}
+	info, err := r.session.addImage(r.ctx, img, placed)
+	if err != nil {
+		return err
+	}
+	return r.emitExportedImage(info, w, h, placed, clip)
+}
+
+// emitExportedImage 使用已登记的XPS图像资源输出精确定位的ImageBrush Path元素
+// 入参: info 已写入图像信息, w 逻辑像素宽度, h 逻辑像素高度, placed 像素到OFD页面毫米矩阵, clip 可选页面裁剪路径
+// 返回: error 构建错误
+func (r *xpsPageRenderer) emitExportedImage(info xpsExportImage, w, h int, placed Matrix, clip *GeometryPath) error {
+	if info.uri == "" || w <= 0 || h <= 0 {
 		return nil
 	}
 	fw, fh := float64(w), float64(h)
@@ -2126,10 +2562,6 @@ func (r *xpsPageRenderer) emitImage(img image.Image, placed Matrix, clip *Geomet
 				return nil
 			}
 		}
-	}
-	info, err := r.session.addImage(r.ctx, img, placed)
-	if err != nil {
-		return err
 	}
 	u := codecxps.UnitPerMM
 	xpsMat := xpsgo.Matrix{

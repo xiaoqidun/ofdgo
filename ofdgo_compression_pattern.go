@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -198,6 +198,8 @@ func (e *Editor) compressPatternPaints() error {
 	}
 	paints := make(map[[32]byte]*compressionPatternPaint)
 	var uses []compressionPatternUse
+	hash := sha256.New()
+	var sumBuf [32]byte
 	for pi, page := range e.pages {
 		if len(page.pageResources) > 0 {
 			continue
@@ -232,7 +234,7 @@ func (e *Editor) compressPatternPaints() error {
 				if fill == nil && stroke == nil {
 					continue
 				}
-				hash := sha256.New()
+				hash.Reset()
 				var size int64
 				x := newOFDXML(convertWriter{writer: hash, count: &size, ctx: e.output.ctx})
 				x.ctx = e.output.ctx
@@ -244,7 +246,8 @@ func (e *Editor) compressPatternPaints() error {
 				if size < compressionPatternMinimum {
 					continue
 				}
-				key := [32]byte(hash.Sum(nil))
+				hash.Sum(sumBuf[:0])
+				key := sumBuf
 				paint := paints[key]
 				if paint == nil {
 					if len(paints) == compressionPatternLimit {

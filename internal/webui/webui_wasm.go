@@ -1,4 +1,4 @@
-// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+// Copyright 2025-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -151,6 +151,11 @@ type wasmFrameBlob struct {
 	target map[string]any
 }
 
+// init 在WASM构建下注册支持Promise背压等待与安全取消的拼拆单文件流式回调分派器
+func init() {
+	toolOnFileInvoker = invokeToolOnFileWASM
+}
+
 // RunWASM 注册浏览器WASM接口并阻塞运行
 func RunWASM() {
 	runtime, err := ofdgo.NewRuntime(ofdgo.RuntimeOptions{Parallelism: 1, MemoryLimit: 64 << 20, CacheBytes: 48 << 20, SnapshotBytes: 32 << 20})
@@ -164,6 +169,152 @@ func RunWASM() {
 	registerCallback("ofdgoEngineClose", engines.close)
 	registerMemoryCallback("ofdgoEngineMemory")
 	select {}
+}
+
+// invokeToolOnFileWASM 在WASM下将单文件载荷交给JS的onFile回调，支持同步函数与Promise背压等待及上下文取消
+// 入参: ctx 取消上下文, fn 浏览器onFile回调, name 文件名, ext 扩展名, mime 媒体类型, data 文件字节, index 零基序号, total 总数
+// 返回: error 回调或取消错误
+func invokeToolOnFileWASM(ctx context.Context, fn js.Value, name, ext, mime string, data []byte, index, total int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g := jsGlobals()
+	obj := g.object.New()
+	obj.Set("name", name)
+	obj.Set("extension", ext)
+	obj.Set("mime", mime)
+	obj.Set("bytes", bytesToJS(data))
+	obj.Set("size", len(data))
+	obj.Set("index", index)
+	obj.Set("total", total)
+	res, err := invokePlatform(fn, obj)
+	if err != nil {
+		return err
+	}
+	if isNilValue(res) || (res.Type() != js.TypeObject && res.Type() != js.TypeFunction) {
+		return nil
+	}
+	thenVal := res.Get("then")
+	if isNilValue(thenVal) || thenVal.Type() != js.TypeFunction {
+		return nil
+	}
+	done := make(chan error, 1)
+	var stateMu sync.Mutex
+	var inFlight bool
+	var doneWaiting bool
+	var released bool
+	var graceTimer *time.Timer
+	var onResolve js.Func
+	var onReject js.Func
+	releaseLocked := func() {
+		if released || !doneWaiting || inFlight {
+			return
+		}
+		released = true
+		if graceTimer != nil {
+			graceTimer.Stop()
+			graceTimer = nil
+		}
+		onResolve.Release()
+		onReject.Release()
+	}
+	var once sync.Once
+	finish := func(cbErr error) {
+		once.Do(func() { done <- cbErr })
+	}
+	onResolve = js.FuncOf(func(this js.Value, args []js.Value) any {
+		stateMu.Lock()
+		if released {
+			stateMu.Unlock()
+			return nil
+		}
+		inFlight = false
+		releaseLocked()
+		stateMu.Unlock()
+		finish(nil)
+		return nil
+	})
+	onReject = js.FuncOf(func(this js.Value, args []js.Value) any {
+		stateMu.Lock()
+		if released {
+			stateMu.Unlock()
+			return nil
+		}
+		stateMu.Unlock()
+		var rejErr error
+		if len(args) > 0 && !isNilValue(args[0]) {
+			if args[0].Type() == js.TypeObject {
+				name := ""
+				if nameVal := args[0].Get("name"); nameVal.Type() == js.TypeString {
+					name = nameVal.String()
+				}
+				msg := ""
+				if msgVal := args[0].Get("message"); msgVal.Type() == js.TypeString {
+					msg = msgVal.String()
+				}
+				if name == "AbortError" || msg == "canceled" {
+					rejErr = context.Canceled
+				} else if msg != "" {
+					rejErr = fmt.Errorf("%s", msg)
+				}
+			} else if args[0].Type() == js.TypeString && args[0].String() != "" {
+				if args[0].String() == "canceled" {
+					rejErr = context.Canceled
+				} else {
+					rejErr = fmt.Errorf("%s", args[0].String())
+				}
+			}
+		}
+		if rejErr == nil {
+			rejErr = fmt.Errorf("流式写入回调失败")
+		}
+		stateMu.Lock()
+		inFlight = false
+		releaseLocked()
+		stateMu.Unlock()
+		finish(rejErr)
+		return nil
+	})
+	stateMu.Lock()
+	inFlight = true
+	stateMu.Unlock()
+	if _, thenErr := invokePlatform(thenVal.Call("bind", res), onResolve, onReject); thenErr != nil {
+		stateMu.Lock()
+		inFlight = false
+		doneWaiting = true
+		releaseLocked()
+		stateMu.Unlock()
+		return thenErr
+	}
+	select {
+	case cbErr := <-done:
+		stateMu.Lock()
+		doneWaiting = true
+		releaseLocked()
+		stateMu.Unlock()
+		return cbErr
+	case <-ctx.Done():
+		stateMu.Lock()
+		doneWaiting = true
+		releaseLocked()
+		if !released {
+			graceTimer = time.AfterFunc(wasmCallbackReleaseGrace, func() {
+				stateMu.Lock()
+				if !released {
+					released = true
+					graceTimer = nil
+					onResolve.Release()
+					onReject.Release()
+				}
+				stateMu.Unlock()
+			})
+		}
+		stateMu.Unlock()
+		return ctx.Err()
+	}
 }
 
 // awaitExport 等待浏览器处理导出检查点，支持Context取消与异常恢复并安全延迟释放js.Func
