@@ -17075,39 +17075,39 @@ func (e *businessEngine) documentNavigation(args []platformValue) (any, error) {
 	}
 }
 
-// actionList 获取编辑对象的动作序列，返回独立数据，不触发动作
+// actionList 获取对象的动作序列，支持编辑态与只读态查询并返回独立数据，不触发动作
 // 入参: args 归属、页码、图元标识和目录路径
 // 返回: any 动作列表, error 归属或读取错误
 func (e *businessEngine) actionList(args []platformValue) (any, error) {
-	if err := e.requireActiveEditor(); err != nil {
-		return nil, err
-	}
 	if len(args) != 4 {
 		return nil, fmt.Errorf("invalid action selection")
 	}
 	var actions []ofdgo.Action
-	var err error
-	switch args[0].String() {
-	case "document":
-		actions = e.currentEditor.DocumentActions()
-	case "page":
-		actions, err = e.currentEditor.PageActions(args[1].Int())
-	case "object":
-		objectID := args[2].String()
-		if strings.HasPrefix(objectID, "template:") || strings.Contains(objectID, "/") {
-			path, pathErr := e.compositePath(objectID)
-			if pathErr != nil {
-				return nil, pathErr
+	err := e.withReadOnlyEditor(e.operationContext(), func(editor *ofdgo.Editor) error {
+		var listErr error
+		switch args[0].String() {
+		case "document":
+			actions = editor.DocumentActions()
+		case "page":
+			actions, listErr = editor.PageActions(args[1].Int())
+		case "object":
+			objectID := args[2].String()
+			if strings.HasPrefix(objectID, "template:") || strings.Contains(objectID, "/") {
+				path, pathErr := e.compositePath(objectID)
+				if pathErr != nil {
+					return pathErr
+				}
+				actions, listErr = editor.CompositeObjectActions(args[1].Int(), path)
+			} else {
+				actions, listErr = editor.ObjectActions(args[1].Int(), objectID)
 			}
-			actions, err = e.currentEditor.CompositeObjectActions(args[1].Int(), path)
-		} else {
-			actions, err = e.currentEditor.ObjectActions(args[1].Int(), objectID)
+		case "outline":
+			actions, listErr = editor.OutlineActions(e.indexesFromJS(args[3]))
+		default:
+			return fmt.Errorf("invalid action scope")
 		}
-	case "outline":
-		actions, err = e.currentEditor.OutlineActions(e.indexesFromJS(args[3]))
-	default:
-		return nil, fmt.Errorf("invalid action scope")
-	}
+		return listErr
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -20429,6 +20429,13 @@ func (e *businessEngine) operationContext() context.Context {
 // 入参: page 页面索引
 // 返回: ofdgo.Box 页面物理区域, error 错误信息
 func (e *businessEngine) editorPageBox(page int) (ofdgo.Box, error) {
+	return e.editorPageBoxFor(e.currentEditor, page)
+}
+
+// editorPageBoxFor 读取指定编辑器视图下目标页的页面矩形范围，优先命中会话页框缓存
+// 入参: editor 目标编辑器, page 零基页面索引
+// 返回: ofdgo.Box 页面矩形范围, error 错误信息
+func (e *businessEngine) editorPageBoxFor(editor *ofdgo.Editor, page int) (ofdgo.Box, error) {
 	if e.currentSession != nil && page >= 0 {
 		e.currentSession.rlockPageMeta()
 		inBoxCache := page < len(e.currentSession.boxCache)
@@ -20437,8 +20444,8 @@ func (e *businessEngine) editorPageBox(page int) (ofdgo.Box, error) {
 			return e.currentSession.pageBox(page, nil)
 		}
 	}
-	if e.currentEditor != nil && e.currentSession != nil {
-		content, err := e.currentEditor.PageContext(e.operationContext(), page)
+	if editor != nil && e.currentSession != nil {
+		content, err := editor.PageContext(e.operationContext(), page)
 		if err != nil {
 			return ofdgo.Box{}, err
 		}

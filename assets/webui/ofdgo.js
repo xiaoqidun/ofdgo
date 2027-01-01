@@ -4525,7 +4525,58 @@ async function closeApplicationWindow() {
 function createDocumentTab(value = createDocumentState()) {
 	return { id: ++workspace.nextID, state: value, resources: createResourceManager(), settings: createSettings(),
 		invoice: createInvoicePanel(), stamp: createStampDraft(), worker: null, promise: null, closed: false, localFonts: [], matchedUserFonts: null, fontDataCache: new Map(), fontDataBytes: 0, view: null, status: STATUS.ready,
-		busy: false, busyStartedAt: 0, exportingSelection: false, lightEditTask: false, lightEditPromise: null, lightEditQueue: null, editPreparing: false, editSwitching: false, editSwitchingSilent: false, editSwitchingSilentPromise: null, progress: null, opening: null, importLoadingSeq: 0, loadingSeq: 0, pendingAutoFonts: false, touched: Date.now() };
+		busy: false, busyStartedAt: 0, exportingSelection: false, lightEditTask: false, lightEditPromise: null, lightEditQueue: null, editPreparing: false, editSwitching: false, editSwitchingSilent: false, editSwitchingSilentPromise: null, progress: null, opening: null, importLoadingSeq: 0, loadingSeq: 0, pendingAutoFonts: false, externalReads: null, touched: Date.now() };
+}
+
+function abortTabExternalReads(tab, reason = "目标标签已关闭") {
+	if (!tab?.externalReads?.size) return;
+	const list = [...tab.externalReads];
+	tab.externalReads.clear();
+	for (const ctrl of list) {
+		try { ctrl.abort(reason); } catch {}
+	}
+}
+
+function watchTabReadSignal(tab, expectedOpenSeq = null) {
+	const ctrl = new AbortController();
+	if (!tab || tab.closed || tab.releasing) {
+		ctrl.abort("目标标签已关闭");
+		return { signal: ctrl.signal, release: () => {} };
+	}
+	if (expectedOpenSeq !== null && tab.state?.openSeq !== expectedOpenSeq) {
+		ctrl.abort("目标标签文档已变更");
+		return { signal: ctrl.signal, release: () => {} };
+	}
+	if (!tab.externalReads) tab.externalReads = new Set();
+	tab.externalReads.add(ctrl);
+	return {
+		signal: ctrl.signal,
+		release: () => { tab.externalReads?.delete(ctrl); },
+	};
+}
+
+function listOpenDocumentTabs() {
+	const items = [];
+	for (const tab of workspace.tabs) {
+		if (!tab || tab.closed || tab.releasing || !tab.state?.doc) continue;
+		const st = tab.state;
+		items.push({
+			id: tab.id,
+			name: st.fileName || st.doc.title || "未命名.ofd",
+			format: String(st.sourceFormat || st.doc.format || "ofd").toUpperCase(),
+			pages: Number(st.doc.pageCount) || 0,
+			editing: Boolean(st.editing),
+			active: tab === workspace.active,
+			openSeq: st.openSeq,
+		});
+	}
+	return items;
+}
+
+function getOpenDocumentTabById(tabId) {
+	const id = Number(tabId);
+	if (!Number.isInteger(id) || id < 1) return null;
+	return workspace.tabs.find(t => t && !t.closed && !t.releasing && t.id === id) || null;
 }
 
 async function waitSilentEditSwitch(tab = documentTab()) {
@@ -4573,6 +4624,7 @@ function readTabFontData(tab, font) {
 }
 
 function advanceDocumentSequence(keepSession = false) {
+	if (!keepSession) abortTabExternalReads(documentTab(), "目标标签文档已变更");
 	state.openSeq = workspace.sequence = Math.max(workspace.sequence, state.openSeq) + 1;
 	if (!keepSession) state.sessionSeq = state.openSeq;
 	return state.openSeq;
@@ -5205,6 +5257,7 @@ async function mountDocumentTab(tab) {
 async function releaseDocumentTab(tab) {
 	if (tab.closed || tab.releasing) return;
 	tab.releasing = true;
+	abortTabExternalReads(tab, "目标标签已关闭");
 	clearBackgroundTabShrink(tab);
 	if (workspace.pendingViewDetach?.tab === tab) workspace.pendingViewDetach.discard = true;
 	clearBusyVisualTimer(tab);
@@ -5686,6 +5739,7 @@ async function switchReadingVersion(id) {
 		const doc = await callTabWASM(tab, "ofdgoSelectVersion", id);
 		if (tab.closed || tab.state !== state || state.doc !== originalDocument || openSeq !== state.openSeq && view === tab.view) return;
 		openSeq = state.openSeq = state.sessionSeq = workspace.sequence = Math.max(workspace.sequence, state.openSeq) + 1;
+		abortTabExternalReads(tab, "目标标签文档已变更");
 		state.objectClipboardToken = state.styleClipboard = null;
 		delete state.textDefaults.fontChoice;
 		if (state.editorInfo) state.editorSyncPending = true;
@@ -5941,6 +5995,7 @@ async function switchDocument(index) {
 		const doc = await callTabWASM(tab, "ofdgoSelectDocument", index, state.editing);
 		if (tab.closed || tab.state !== state || state.doc !== originalDocument) return;
 		openSeq = state.openSeq = state.sessionSeq = workspace.sequence = Math.max(workspace.sequence, state.openSeq) + 1;
+		abortTabExternalReads(tab, "目标标签文档已变更");
 		if (!state.editing) state.editorViews.clear();
 		state.recoveredFonts?.clear();
 		state.recoveringFonts?.clear();
@@ -18308,16 +18363,25 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	const fromExportPanel = value !== "ofd" && !overrideOptions && Boolean(el.exportPanel?.open);
 	let explicitOutputPassword = encodeOptionalPassword(overrideOptions?.outputPassword);
 	try {
-	const tab = documentTab();
+	const tab = overrideOptions?.tab || documentTab();
 	const state = tab.state;
-	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
 	const active = () => isForegroundDocument(tab);
-	if (!active()) return exportResult(false, false, "当前文档未处于前台标签");
+	const backgroundTarget = Boolean(copyOnly && overrideOptions?.tab && !active());
+	const exportSignal = overrideOptions?.signal || null;
+	const callWASM = (name, ...args) => {
+		if (backgroundTarget || exportSignal) {
+			return callTabWASM(tab, name, ...args, wasmCallOptions({ silent: backgroundTarget, background: backgroundTarget, signal: exportSignal }));
+		}
+		return callTabWASM(tab, name, ...args);
+	};
+	if (exportSignal?.aborted) return exportResult(false, true);
+	if (!backgroundTarget && !active()) return exportResult(false, false, "当前文档未处于前台标签");
 	if (tab.editSwitchingSilent) {
 		await waitSilentEditSwitch(tab);
-		if (!active() || tab.closed) return exportResult(false, false, "文档状态已变更，无法导出");
+		if (exportSignal?.aborted) return exportResult(false, true);
+		if ((!backgroundTarget && !active()) || tab.closed || tab.releasing) return exportResult(false, false, "文档状态已变更，无法导出");
 	}
-	if (!state.doc || state.saving || state.exporting || tab.editSwitchingSilent || tab.exportPreparing || document.body.hasAttribute("data-busy")) {
+	if (!state.doc || state.saving || state.exporting || tab.editSwitchingSilent || tab.exportPreparing || tab.busy || tab.opening || (!backgroundTarget && document.body.hasAttribute("data-busy"))) {
 		return exportResult(false, false, "当前文档正在处理其他操作，无法导出");
 	}
 	const initialSaving = value === "ofd";
@@ -18337,21 +18401,23 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	const wasmSeq = state.wasmSeq;
 	const sessionSeq = state.sessionSeq;
 	const content = documentContentKey(state);
-	const valid = () => active() && !tab.closed && tab.state === state
+	const valid = () => (backgroundTarget || active()) && !tab.closed && !tab.releasing && !exportSignal?.aborted && tab.state === state
 		&& wasmSeq === state.wasmSeq && sessionSeq === state.sessionSeq && content === documentContentKey(state);
 	tab.exportPreparing = true;
 	try {
-		const flushed = flushEditorInputs();
-		if (flushed && (await flushed === false || !valid() || document.body.hasAttribute("data-busy"))) return exportResult(false, false, "文档状态已变更，无法导出");
-		if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return exportResult(false, false, "提交未保存编辑失败");
-		if (!valid() || !state.doc || state.saving || state.exporting || document.body.hasAttribute("data-busy")) return exportResult(false, false, "文档状态已变更，无法导出");
+		if (active()) {
+			const flushed = flushEditorInputs();
+			if (flushed && (await flushed === false || !valid() || (!backgroundTarget && document.body.hasAttribute("data-busy")))) return exportResult(false, false, "文档状态已变更，无法导出");
+			if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return exportResult(false, false, "提交未保存编辑失败");
+		}
+		if (!valid() || !state.doc || state.saving || state.exporting || (!backgroundTarget && document.body.hasAttribute("data-busy"))) return exportResult(false, false, "文档状态已变更，无法导出");
 		const lockedOFDSave = initialSaving && (copyOnly || (!saveAs && Boolean(state.saveHandle)) || !(nativeHost || window.showSaveFilePicker));
 		const needsPlainConfirm = (!initialSaving || lockedOFDSave) && !explicitOutputPassword && overrideOptions?.keepPassword !== false && state.doc.encryption?.encrypted && !canKeepPasswordExport(state.doc, format.value, contentMode) && (!initialSaving || contentMode !== "vector" || !state.doc.encryption.policyRequired);
 		if (needsPlainConfirm) {
 			if (overrideOptions?.keepPassword === true) return exportResult(false, false, "当前文档加密方式无法在导出此格式时保留原加密，请指定输出口令或关闭保留加密以明文导出");
 			if (!await requestConfirmation("此格式将输出明文，是否继续？")) return exportResult(false, true);
 		}
-		if (!valid() || !state.doc || state.saving || state.exporting || document.body.hasAttribute("data-busy")) return exportResult(false, false, "文档状态已变更，无法导出");
+		if (!valid() || !state.doc || state.saving || state.exporting || (!backgroundTarget && document.body.hasAttribute("data-busy"))) return exportResult(false, false, "文档状态已变更，无法导出");
 	} finally {
 		tab.exportPreparing = false;
 	}
@@ -18366,12 +18432,13 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	const label = archive ? "ZIP" : format.label;
 	const extension = archive ? "zip" : format.extension;
 	const mime = archive ? "application/zip" : format.mime;
+	const sourceBase = baseFileName(state.fileName || state.doc?.title || "未命名");
 	const keepCurrentOFDName = saving && indices === null && !copyOnly && /\.ofd$/i.test(state.fileName || "");
 	const fileName = saving && indices !== null
-		? `${baseFileName()}_选页.ofd`
+		? `${sourceBase}_选页.ofd`
 		: whole
-			? (keepCurrentOFDName ? sanitizeFileName(state.fileName, `${baseFileName()}.ofd`) : `${baseFileName()}.${extension}`)
-			: pageFileName(extension);
+			? (keepCurrentOFDName ? sanitizeFileName(state.fileName, `${sourceBase}.ofd`) : `${sourceBase}.${extension}`)
+			: pageFileName(extension, state);
 	const pageIndex = state.pageIndex;
 	const overrideDPI = Number.isFinite(Number(overrideOptions?.dpi)) && Number(overrideOptions.dpi) > 0 ? Number(overrideOptions.dpi) : 0;
 	let dpi = exportFormatUsesDPI(format.value) ? (overrideDPI || currentExportDPI()) : 0;
@@ -18394,8 +18461,10 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	if (saveCompletion) tab.saveCompletion = saveCompletion;
 	state.exporting = true;
 	state.saving = mutatesSaveTarget();
-	updateControls();
-	setBusy(true, "正在生成文件", null, status, tab);
+	if (!backgroundTarget) {
+		updateControls();
+		setBusy(true, "正在生成文件", null, status, tab);
+	}
 	let file = null;
 	let previousHandle = null;
 	try {
@@ -18663,7 +18732,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			if (!background) {
 				state.exporting = false;
 				state.exportRequestID = 0;
-				if (wasmSeq === state.wasmSeq) setBusy(false, "", 0, "", tab);
+				if (!backgroundTarget && wasmSeq === state.wasmSeq) setBusy(false, "", 0, "", tab);
 			}
 			if (active()) {
 				el.cancelExportButton.hidden = !state.exportRequestID && !state.exportCancel;
@@ -24362,9 +24431,9 @@ function baseFileName(sourceName = state.fileName || state.doc?.title || "未命
 	return sanitizeFileName(stripDocumentExtensions(sourceName), fallback);
 }
 
-function pageFileName(extension) {
-	const page = String(state.pageIndex + 1).padStart(String(state.doc?.pageCount || 1).length, "0");
-	return `${baseFileName()}_${page}.${extension}`;
+function pageFileName(extension, targetState = state) {
+	const page = String((targetState?.pageIndex || 0) + 1).padStart(String(targetState?.doc?.pageCount || 1).length, "0");
+	return `${baseFileName(targetState?.fileName || targetState?.doc?.title || "未命名")}_${page}.${extension}`;
 }
 
 function exportFormatInfo(value) {
@@ -25430,17 +25499,20 @@ async function getTabDocumentFile(targetTab = documentTab(), options = null) {
 	}
 	const modifiedOrMissing = Boolean(targetState.dirty || targetState.editing || targetState.encryptionDirty || targetState.fontDirty || !targetState.ofdBytes);
 	const needSnapshot = preserveEncrypted ? modifiedOrMissing : Boolean(isEncrypted || modifiedOrMissing);
+	const saveSignal = options?.signal || null;
+	if (saveSignal?.aborted) throw new DOMException("已取消", "AbortError");
 	if (needSnapshot) {
 		if (isForegroundDocument(targetTab) && canvasEditor?.input) {
 			await commitPendingEdit(targetTab).catch(() => {});
 		}
+		if (saveSignal?.aborted) throw new DOMException("已取消", "AbortError");
 		if (targetTab.closed || !targetTab.state?.doc) return null;
 		const docName = targetState.fileName || targetState.doc?.title || "未命名";
 		const outName = `${baseFileName(docName)}.ofd`;
 		if (isEncrypted) {
 			if (preserveEncrypted) {
 				try {
-					const saved = await callTabWASM(targetTab, "ofdgoSaveDocument", null, { mode: 0, keepPassword: true }, null, wasmCallOptions({ silent: true, background: true, priority: 6 }));
+					const saved = await callTabWASM(targetTab, "ofdgoSaveDocument", null, { mode: 0, keepPassword: true }, null, wasmCallOptions({ silent: true, background: true, priority: 6, signal: saveSignal }));
 					const blob = saved?.blob || saved?.bytes;
 					if (blob) return new File([blob], outName, { type: "application/ofd" });
 				} catch (err) {
@@ -25455,7 +25527,7 @@ async function getTabDocumentFile(targetTab = documentTab(), options = null) {
 			}
 		}
 		const saveOpts = isEncrypted ? { mode: 0, keepPassword: false } : { mode: 0 };
-		const saved = await callTabWASM(targetTab, "ofdgoSaveDocument", null, saveOpts, null, wasmCallOptions({ silent: true, background: true, priority: 6 }));
+		const saved = await callTabWASM(targetTab, "ofdgoSaveDocument", null, saveOpts, null, wasmCallOptions({ silent: true, background: true, priority: 6, signal: saveSignal }));
 		const blob = saved?.blob || saved?.bytes;
 		if (!blob) return null;
 		return new File([blob], outName, { type: "application/ofd" });
@@ -25474,20 +25546,21 @@ async function getTabDocumentFile(targetTab = documentTab(), options = null) {
 async function getAllOpenDocumentFiles(options = null) {
 	const items = [];
 	const snapshot = workspace.tabs.slice();
-	const filterSet = Array.isArray(options?.tabIndices) && options.tabIndices.length
-		? new Set(options.tabIndices.map(v => Number(v)).filter(v => Number.isInteger(v) && v >= 1))
+	const idSet = Array.isArray(options?.tabIds) && options.tabIds.length
+		? new Set(options.tabIds.map(v => Number(v)).filter(v => Number.isInteger(v) && v >= 1))
 		: null;
 	for (let i = 0; i < snapshot.length; i++) {
-		if (filterSet && !filterSet.has(i + 1)) continue;
 		const tab = snapshot[i];
-		if (!tab || tab.closed) continue;
+		if (!tab || tab.closed || tab.releasing) continue;
+		if (idSet && !idSet.has(tab.id)) continue;
 		if (tab.opening || tab.busy || tab.editSwitching || tab.editSwitchingSilent || tab.lightEditTask || tab.lightEditQueue) {
 			await waitTabIdleForTool(tab);
 		}
-		if (tab.closed || !tab.state?.doc) continue;
+		if (tab.closed || tab.releasing || !tab.state?.doc) continue;
 		const file = await getTabDocumentFile(tab, options);
 		if (!file) continue;
 		items.push({
+			id: tab.id,
 			index: i + 1,
 			active: tab === workspace.active,
 			name: tab.state.fileName || file.name || "未命名.ofd",
@@ -25542,13 +25615,15 @@ function mountAssistantFeature(createAssistantFeatureFn) {
 			updateWorkspaceDirty();
 		},
 		syncControls: updateControls,
+		listOpenTabs: listOpenDocumentTabs,
+		getTabById: getOpenDocumentTabById,
+		watchTabReadSignal,
 		exportDocument: async (t, format, indices = null, options = null) => {
 			const target = t || documentTab();
-			if (!target || target.closed || !target.state.doc) throw new Error("未打开文档");
-			if (!isForegroundDocument(target)) throw new Error("请先切换到目标文档标签后再导出");
+			if (!target || target.closed || target.releasing || !target.state.doc) throw new Error("未打开文档");
 			if (target.aiBatch?.active) await flushAIBatch(target, false);
 			if (!workspace.exportFormats.length) await loadExportFormats(target).catch(() => {});
-			return exportFile(true, indices, format, true, { ...options, copyOnly: true });
+			return exportFile(true, indices, format, true, { ...options, copyOnly: true, tab: target });
 		},
 		callTool: async (name, args, options) => {
 			const feature = await ensureToolFeature();

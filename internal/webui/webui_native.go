@@ -379,7 +379,8 @@ func nativeConcurrentEditorQuery(name string) bool {
 		"ofdgoCompositeObjects", "ofdgoActionList", "ofdgoListHeaderFooter", "ofdgoStructureObjects",
 		"ofdgoResourceTargets", "ofdgoEditorInfo", "ofdgoPackageDocuments", "ofdgoGetRichText",
 		"ofdgoRichTextFonts", "ofdgoReadAnnotation", "ofdgoDetectParagraph", "ofdgoDetectParagraphs",
-		"ofdgoTextSelection", "ofdgoEditorFont", "ofdgoDistributionAxes", "ofdgoValidateActionTargets":
+		"ofdgoTextSelection", "ofdgoEditorFont", "ofdgoDistributionAxes", "ofdgoValidateActionTargets",
+		"ofdgoExportSelection":
 		return true
 	}
 	return false
@@ -404,7 +405,8 @@ func nativeEditorQueryPageIndex(name string, values []platformValue) (int, bool)
 	case "ofdgoPageObjects", "ofdgoListPageObjects", "ofdgoObjectDetail", "ofdgoInspectImage", "ofdgoCompositeObjects",
 		"ofdgoStructureObjects", "ofdgoResourceTargets", "ofdgoReadAnnotation",
 		"ofdgoDetectParagraph", "ofdgoDetectParagraphs", "ofdgoTextSelection",
-		"ofdgoGetRichText", "ofdgoRichTextFonts", "ofdgoDistributionAxes":
+		"ofdgoGetRichText", "ofdgoRichTextFonts", "ofdgoDistributionAxes",
+		"ofdgoExportSelection":
 		if len(values) > 0 && values[0].Type() == platformTypeNumber {
 			if idx := values[0].Int(); idx >= 0 {
 				return idx, true
@@ -4105,7 +4107,9 @@ func (e *NativeEngine) tryDispatchConcurrentEditorQuery(ctx context.Context, nam
 			return true, nativeFailure(err)
 		}
 	}
-	allowReadOnly := name == "ofdgoPageObjects" || name == "ofdgoListPageObjects" || name == "ofdgoInspectImage" || name == "ofdgoImages"
+	allowReadOnly := name == "ofdgoPageObjects" || name == "ofdgoListPageObjects" || name == "ofdgoInspectImage" || name == "ofdgoImages" ||
+		name == "ofdgoExportSelection" || name == "ofdgoDetectParagraphs" || name == "ofdgoListHeaderFooter" ||
+		name == "ofdgoObjectDetail" || name == "ofdgoGetRichText" || name == "ofdgoActionList"
 	var current, reused *session
 	var editor *ofdgo.Editor
 	var syncGen uint64

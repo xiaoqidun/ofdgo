@@ -75,7 +75,7 @@ const PURE_JSON_OPERATIONS = new Set([
 ]);
 const HEAVY_READ_OPERATIONS = new Set([
 	"ofdgoRenderPage", "ofdgoLoadSource", "ofdgoExportDocument", "ofdgoExportPage", "ofdgoExportImages",
-	"ofdgoExportAttachment", "ofdgoExportMedia", "ofdgoExportResource", "ofdgoExportVersion",
+	"ofdgoExportAttachment", "ofdgoExportMedia", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
 	"ofdgoPrintPDF", "ofdgoPrintHTML", "ofdgoPrintSide", "ofdgoPrintSideImage",
 	"ofdgoToolProbe", "ofdgoToolThumb", "ofdgoToolMerge", "ofdgoToolSplit", "ofdgoToolStitch", "ofdgoToolExtract",
 ]);

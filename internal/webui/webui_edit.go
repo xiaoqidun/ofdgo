@@ -4321,19 +4321,21 @@ func (e *businessEngine) parseTargetObjectIDs(value platformValue) []string {
 	return ids
 }
 
-// objectDetail 仅对指定的1至N个对象按需执行单对象精算，返回完整编辑能力、轮廓、样式与外观
+// objectDetail 仅对指定的1至N个对象按需执行单对象精算，支持编辑态与只读态查询
 // 入参: args 页面索引与目标对象ID或ID数组
 // 返回: any 完整对象详情列表, error 提取或取消错误
 func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
-	if err := e.requireActiveEditor(); err != nil {
-		return nil, err
-	}
 	if len(args) < 2 || args[0].Type() != platformTypeNumber {
 		return nil, fmt.Errorf("missing object detail arguments")
 	}
 	index := args[0].Int()
 	ids := e.parseTargetObjectIDs(args[1])
-	details, err := e.objectDetailList(index, ids)
+	var details []any
+	err := e.withReadOnlyEditorEngine(e.operationContext(), func(ro *businessEngine) error {
+		var detailErr error
+		details, detailErr = ro.objectDetailListWithEditor(index, ids)
+		return detailErr
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -4346,6 +4348,16 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 func (e *businessEngine) objectDetailList(index int, ids []string) ([]any, error) {
 	if err := e.requireActiveEditor(); err != nil {
 		return nil, err
+	}
+	return e.objectDetailListWithEditor(index, ids)
+}
+
+// objectDetailListWithEditor 基于当前引擎绑定的编辑器对给定页面和对象ID列表执行单对象精算
+// 入参: index 零基页面索引, ids 去重保序的对象ID列表
+// 返回: []any 完整对象详情列表, error 提取或取消错误
+func (e *businessEngine) objectDetailListWithEditor(index int, ids []string) ([]any, error) {
+	if e.currentEditor == nil || e.currentSession == nil {
+		return nil, fmt.Errorf("no document is being edited")
 	}
 	ctx := e.operationContext()
 	if err := ctx.Err(); err != nil {
@@ -6600,49 +6612,54 @@ func (e *businessEngine) detectParagraph(args []platformValue) (any, error) {
 	return successResult(result), nil
 }
 
-// detectParagraphs 批量探测当前页面全部顶层可编辑逻辑段落并返回视口坐标信息
+// detectParagraphs 批量探测当前页面全部顶层可编辑逻辑段落并返回视口坐标信息，支持编辑态与只读态查询
 // 入参: args 零基页面索引
 // 返回: any 逻辑段落数组, error 探测错误
 func (e *businessEngine) detectParagraphs(args []platformValue) (any, error) {
-	if err := e.requireActiveEditor(); err != nil {
-		return nil, err
-	}
 	if len(args) == 0 {
 		return nil, fmt.Errorf("missing page index")
 	}
 	pageIndex := args[0].Int()
-	paragraphs, err := e.currentEditor.DetectTextParagraphsContext(e.operationContext(), pageIndex)
-	if err != nil {
-		return nil, err
-	}
-	pageBox, err := e.editorPageBox(pageIndex)
-	if err != nil {
-		return nil, err
-	}
-	items := make([]map[string]any, 0, len(paragraphs))
-	for _, paragraph := range paragraphs {
-		bounds := paragraph.Bounds
-		bounds.X -= pageBox.X
-		bounds.Y -= pageBox.Y
-		ids := slices.Clone(paragraph.IDs)
-		if len(ids) == 0 {
-			ids = slices.Clone(paragraph.Selection.IDs)
+	ctx := e.operationContext()
+	var items []map[string]any
+	err := e.withReadOnlyEditor(ctx, func(editor *ofdgo.Editor) error {
+		paragraphs, err := editor.DetectTextParagraphsContext(ctx, pageIndex)
+		if err != nil {
+			return err
 		}
-		items = append(items, map[string]any{
-			"ids":             ids,
-			"lineCount":       paragraph.LineCount,
-			"lineHeight":      paragraph.LineHeight,
-			"firstLineIndent": paragraph.FirstLineIndent,
-			"align":           paragraph.Align,
-			"reflow":          paragraph.Reflow,
-			"model":           e.browserRichText(paragraph.RichText),
-			"frame": map[string]any{
-				"width":  bounds.W,
-				"height": bounds.H,
-				"matrix": e.editorMatrix(ofdgo.TranslationMatrix(bounds.X, bounds.Y)),
-			},
-			"bounds": e.editorBox(bounds),
-		})
+		pageBox, err := e.editorPageBoxFor(editor, pageIndex)
+		if err != nil {
+			return err
+		}
+		items = make([]map[string]any, 0, len(paragraphs))
+		for _, paragraph := range paragraphs {
+			bounds := paragraph.Bounds
+			bounds.X -= pageBox.X
+			bounds.Y -= pageBox.Y
+			ids := slices.Clone(paragraph.IDs)
+			if len(ids) == 0 {
+				ids = slices.Clone(paragraph.Selection.IDs)
+			}
+			items = append(items, map[string]any{
+				"ids":             ids,
+				"lineCount":       paragraph.LineCount,
+				"lineHeight":      paragraph.LineHeight,
+				"firstLineIndent": paragraph.FirstLineIndent,
+				"align":           paragraph.Align,
+				"reflow":          paragraph.Reflow,
+				"model":           e.browserRichText(paragraph.RichText),
+				"frame": map[string]any{
+					"width":  bounds.W,
+					"height": bounds.H,
+					"matrix": e.editorMatrix(ofdgo.TranslationMatrix(bounds.X, bounds.Y)),
+				},
+				"bounds": e.editorBox(bounds),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return items, nil
 }
@@ -7714,38 +7731,48 @@ func (e *businessEngine) editorRichTextScoped(item map[string]any, object ofdgo.
 	}
 }
 
-// getRichText 读取文字分段与段落选项，颜色转换为浏览器RGB格式
+// getRichText 读取文字分段与段落选项，支持编辑态与只读态查询且颜色转换为浏览器RGB格式
 // 入参: args 页码、对象标识和可选显式重排标记
 // 返回: any 富文本快照及可选编辑框，无法提升时返回unsupported, error 读取或排版错误
 func (e *businessEngine) getRichText(args []platformValue) (any, error) {
-	if err := e.requireActiveEditor(); err != nil {
-		return nil, err
-	}
 	path, err := e.compositePath(args[1].String())
 	if err != nil {
 		return nil, err
 	}
-	value, frame, matrix, err := e.currentEditor.PrepareRichText(args[0].Int(), path, len(args) > 2 && args[2].Bool())
-	var editError *ofdgo.EditError
-	if len(args) > 2 && (errors.Is(err, ofdgo.ErrNotRichText) || errors.As(err, &editError) && editError.Code == ofdgo.EditLayoutRequired) {
-		return map[string]any{"unsupported": true}, nil
-	}
+	page := args[0].Int()
+	withFrame := len(args) > 2
+	needReflow := withFrame && args[2].Bool()
+	var result any
+	err = e.withReadOnlyEditor(e.operationContext(), func(editor *ofdgo.Editor) error {
+		value, frame, matrix, prepErr := editor.PrepareRichText(page, path, needReflow)
+		var editError *ofdgo.EditError
+		if withFrame && (errors.Is(prepErr, ofdgo.ErrNotRichText) || errors.As(prepErr, &editError) && editError.Code == ofdgo.EditLayoutRequired) {
+			result = map[string]any{"unsupported": true}
+			return nil
+		}
+		if prepErr != nil {
+			return prepErr
+		}
+		if withFrame {
+			pageBox, boxErr := e.editorPageBoxFor(editor, page)
+			if boxErr != nil {
+				return boxErr
+			}
+			if pageBox.X != 0 || pageBox.Y != 0 {
+				matrix = ofdgo.TranslationMatrix(-pageBox.X, -pageBox.Y).Multiply(matrix)
+			}
+			result = map[string]any{"model": e.browserRichText(value), "frame": map[string]any{
+				"width": frame.W, "height": frame.H, "matrix": e.editorMatrix(matrix),
+			}}
+			return nil
+		}
+		result = e.browserRichText(value)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if len(args) > 2 {
-		pageBox, err := e.editorPageBox(args[0].Int())
-		if err != nil {
-			return nil, err
-		}
-		if pageBox.X != 0 || pageBox.Y != 0 {
-			matrix = ofdgo.TranslationMatrix(-pageBox.X, -pageBox.Y).Multiply(matrix)
-		}
-		return map[string]any{"model": e.browserRichText(value), "frame": map[string]any{
-			"width": frame.W, "height": frame.H, "matrix": e.editorMatrix(matrix),
-		}}, nil
-	}
-	return e.browserRichText(value), nil
+	return result, nil
 }
 
 // richTextFonts 提供跨文档文字复制所需的独立字体数据，支持按页面与对象路径读取局部作用域字体
@@ -8622,21 +8649,23 @@ func (e *businessEngine) discardObjects(args []platformValue) (any, error) {
 	return successResult(nil), nil
 }
 
-// exportSelection 将当前页选中的对象直接导出为独立单页OFD字节，不污染剪贴板或文档历史
+// exportSelection 将当前页选中的对象直接导出为独立单页OFD字节，支持编辑态与只读态且不污染剪贴板或文档历史
 // 入参: args 页面索引、对象路径数组及可选明文允许开关
 // 返回: any 单页OFD字节数据, error 路径或写入错误
 func (e *businessEngine) exportSelection(args []platformValue) (any, error) {
-	if err := e.requireActiveEditor(); err != nil {
-		return nil, err
-	}
 	page := args[0].Int()
 	paths, err := e.editorTargetPaths(e.stringsFromJS(args[1]))
 	if err != nil {
 		return nil, err
 	}
 	allowDecrypted := len(args) > 2 && optionalBool(args[2])
+	ctx := e.operationContext()
 	var out bytes.Buffer
-	if _, err := e.currentEditor.WriteTargetsTo(e.operationContext(), &out, page, paths, allowDecrypted); err != nil {
+	err = e.withReadOnlyEditor(ctx, func(editor *ofdgo.Editor) error {
+		_, writeErr := editor.WriteTargetsTo(ctx, &out, page, paths, allowDecrypted)
+		return writeErr
+	})
+	if err != nil {
 		return nil, err
 	}
 	return successResult(map[string]any{"bytes": bytesToJS(out.Bytes())}), nil
@@ -10732,6 +10761,46 @@ func (e *businessEngine) requireActiveEditor() error {
 		return fmt.Errorf("editor target does not match current document or version")
 	}
 	return nil
+}
+
+// withReadOnlyEditorEngine 在编辑态复用当前引擎或在只读态基于当前阅读器派生隔离只读引擎执行查询
+// 入参: ctx 操作Context, fn 使用只读引擎的回调函数
+// 返回: error 初始化或执行错误
+func (e *businessEngine) withReadOnlyEditorEngine(ctx context.Context, fn func(*businessEngine) error) error {
+	if e.currentSession == nil || e.currentSession.Reader == nil {
+		return fmt.Errorf("ofd document is not opened")
+	}
+	if e.currentEditor != nil && e.currentSession.editing {
+		if err := e.requireActiveEditor(); err != nil {
+			return err
+		}
+		return fn(e)
+	}
+	editor, err := e.currentSession.Reader.EditorContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = editor.Close()
+	}()
+	temp := &businessEngine{
+		runtime:        e.runtime,
+		currentSession: e.currentSession,
+		currentEditor:  editor,
+		ctx:            ctx,
+		resolveInput:   e.resolveInput,
+		conversionPool: e.conversionPool,
+	}
+	return fn(temp)
+}
+
+// withReadOnlyEditor 在编辑态复用活动编辑器或在只读态基于当前阅读器派生临时只读编辑器执行查询，不修改会话状态
+// 入参: ctx 操作Context, fn 使用只读编辑器的回调函数
+// 返回: error 初始化或执行错误
+func (e *businessEngine) withReadOnlyEditor(ctx context.Context, fn func(*ofdgo.Editor) error) error {
+	return e.withReadOnlyEditorEngine(ctx, func(ro *businessEngine) error {
+		return fn(ro.currentEditor)
+	})
 }
 
 // alignEditorTarget 将指定编辑器原子对齐到当前会话视图的文档与版本
@@ -13210,10 +13279,11 @@ func (e *businessEngine) serializeHeaderFooterRule(rule ofdgo.HeaderFooterRule) 
 	return rule
 }
 
-// serializedHeaderFooterState 单次读取当前编辑器全部页眉页脚规则与受管对象映射并转换为浏览器颜色格式
+// serializedHeaderFooterState 单次读取指定编辑器全部页眉页脚规则与受管对象映射并转换为浏览器颜色格式
+// 入参: editor 目标编辑器实例
 // 返回: []ofdgo.HeaderFooterRule 规则列表, map[string]map[string][]string 规则ID到页码再到对象ID列表映射, error 读取错误
-func (e *businessEngine) serializedHeaderFooterState() ([]ofdgo.HeaderFooterRule, map[string]map[string][]string, error) {
-	rules, rawManaged, err := e.currentEditor.HeaderFooterSnapshot()
+func (e *businessEngine) serializedHeaderFooterState(editor *ofdgo.Editor) ([]ofdgo.HeaderFooterRule, map[string]map[string][]string, error) {
+	rules, rawManaged, err := editor.HeaderFooterSnapshot()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -13255,7 +13325,7 @@ func (e *businessEngine) runWithHeaderFooterRefresh(ctx context.Context, editor 
 // 入参: result 编辑结果摘要, applied 应用统计（移除场景为零值）
 // 返回: any 页眉页脚动作响应, error 读取错误
 func (e *businessEngine) headerFooterActionResult(result any, applied ofdgo.HeaderFooterResult) (any, error) {
-	rules, managed, err := e.serializedHeaderFooterState()
+	rules, managed, err := e.serializedHeaderFooterState(e.currentEditor)
 	if err != nil {
 		return nil, err
 	}
@@ -13269,22 +13339,27 @@ func (e *businessEngine) headerFooterActionResult(result any, applied ofdgo.Head
 	}, nil
 }
 
-// listHeaderFooter 以只读方式返回当前文档托管的页眉页脚规则与对象映射，不触发写屏障
+// listHeaderFooter 以只读方式返回当前文档托管的页眉页脚规则与对象映射，支持编辑态与只读态且不触发写屏障
 // 入参: args 无必需参数
 // 返回: any 规则列表与对象映射, error 读取错误
 func (e *businessEngine) listHeaderFooter(args []platformValue) (any, error) {
-	if err := e.requireActiveEditor(); err != nil {
-		return nil, err
-	}
-	rules, managed, err := e.serializedHeaderFooterState()
+	var result map[string]any
+	err := e.withReadOnlyEditor(e.operationContext(), func(editor *ofdgo.Editor) error {
+		rules, managed, err := e.serializedHeaderFooterState(editor)
+		if err != nil {
+			return err
+		}
+		result = map[string]any{
+			"rules":          rules,
+			"managedObjects": managed,
+			"title":          strings.TrimSpace(editor.Info.Title),
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
-		"rules":          rules,
-		"managedObjects": managed,
-		"title":          strings.TrimSpace(e.currentEditor.Info.Title),
-	}, nil
+	return result, nil
 }
 
 // headerFooterAction 处理页眉页脚与贝茨编号的查询、应用与移除请求
@@ -13304,7 +13379,7 @@ func (e *businessEngine) headerFooterAction(args []platformValue) (any, error) {
 	}
 	switch action {
 	case "list":
-		rules, managed, err := e.serializedHeaderFooterState()
+		rules, managed, err := e.serializedHeaderFooterState(e.currentEditor)
 		if err != nil {
 			return nil, err
 		}
