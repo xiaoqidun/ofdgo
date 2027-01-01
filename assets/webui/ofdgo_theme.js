@@ -98,9 +98,14 @@
 	const boundMaterialButtons = new WeakSet();
 	let themeMeta = null;
 	function applyInitialCompactLayout() {
-		if (!matchMedia("(max-width: 900px)").matches) return;
+		const isCompact = () => matchMedia("(min-width: 1px) and (max-width: 900px)").matches;
+		if (!isCompact()) return;
+		let done = false;
 		const hideDrawers = () => {
+			if (done || root.dataset.sidebarReady === "1") return true;
 			if (!document.body) return false;
+			done = true;
+			if (!isCompact()) return true;
 			document.body.setAttribute("data-hide-pages", "");
 			document.body.setAttribute("data-hide-meta", "");
 			return true;

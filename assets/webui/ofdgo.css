@@ -5583,44 +5583,44 @@ body[data-hide-meta] .meta-panel {
 }
 
 @supports selector(::-webkit-scrollbar) {
-	:is(.viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar {
+	:is(.scrollbar-probe, .viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar {
 		width: 6px;
 		height: 6px;
 	}
 
-	:is(.viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar-button {
+	:is(.scrollbar-probe, .viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar-button {
 		display: none;
 		width: 0;
 		height: 0;
 	}
 
-	:is(.viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar-track,
-	:is(.viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar-corner {
+	:is(.scrollbar-probe, .viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar-track,
+	:is(.scrollbar-probe, .viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar-corner {
 		background: transparent;
 	}
 
-	:is(.viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar-thumb {
+	:is(.scrollbar-probe, .viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar-thumb {
 		background: color-mix(in srgb, var(--text) 16%, transparent);
 		border-radius: 999px;
 	}
 
-	:is(.viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea):hover::-webkit-scrollbar-thumb,
-	:is(.viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar-thumb:hover {
+	:is(.scrollbar-probe, .viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea):hover::-webkit-scrollbar-thumb,
+	:is(.scrollbar-probe, .viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar-thumb:hover {
 		background: color-mix(in srgb, var(--text) 30%, transparent);
 	}
 
-	:is(.viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar-thumb:active {
+	:is(.scrollbar-probe, .viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea)::-webkit-scrollbar-thumb:active {
 		background: color-mix(in srgb, var(--text) 42%, transparent);
 	}
 }
 
 @supports not selector(::-webkit-scrollbar) {
-	:is(.viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea) {
+	:is(.scrollbar-probe, .viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea) {
 		scrollbar-width: thin;
 		scrollbar-color: color-mix(in srgb, var(--text) 16%, transparent) transparent;
 	}
 
-	:is(.viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea):hover {
+	:is(.scrollbar-probe, .viewer-panel, .navigation-content, .meta-content, .search-results, .outline-virtual, .annotation-summary-list, .editor-toolbar, .font-listbox, .size-listbox, .dropdown-list, .form-dialog, .settings-body, .print-settings, .convert-body, .convert-head, .convert-messages, .object-picker-list, .create-image-list, .resource-heading, .resource-list-body, .resource-viewer, .document-list, .panel-tabs, .info-rows, .appearance-navigation, .appearance-content, .ai-session-pane, .ai-table-wrap, .ai-text pre, .ai-think-body, .assistant-model-menu, .splice-options, .splice-grid-scroll, .splice-stitch-layout, .splice-stitch-list, .splice-table-wrap, .invoice-table-scroll, .invoice-dialog #settingsStatus, .document-actions > .form-status, .resource-actions > .form-status, .gradient-stop-head, #gradientStops, textarea):hover {
 		scrollbar-color: color-mix(in srgb, var(--text) 30%, transparent) transparent;
 	}
 }
@@ -7165,8 +7165,6 @@ button.outline-toggle:not(:disabled):hover {
 .svg-host.virtual-pages > .page-shell {
 	top: 0;
 	left: 0;
-	contain: strict;
-	content-visibility: auto;
 }
 
 .page-list.virtual-pages > .page-list-item {
@@ -7546,17 +7544,20 @@ button.outline-toggle:not(:disabled):hover {
 }
 
 .page-frame {
-	display: grid;
-	align-items: safe center;
+	display: flex;
+	flex-direction: column;
+	justify-content: safe center;
+	width: max-content;
 	min-width: 100%;
 	min-height: 100%;
 	padding: var(--page-space);
 	padding-block: var(--fit-space, var(--page-space));
+	overflow-x: clip;
 }
 
 .page-frame.continuous {
 	--page-space: 0px;
-	align-items: start;
+	justify-content: flex-start;
 }
 
 .svg-host {
@@ -7573,7 +7574,7 @@ button.outline-toggle:not(:disabled):hover {
 
 .page-shell {
 	position: relative;
-	overflow: hidden;
+	overflow: clip;
 	contain: layout style paint;
 	border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
 	background: var(--page);
@@ -7738,7 +7739,6 @@ button.outline-toggle:not(:disabled):hover {
 .editing .svg-host.virtual-pages > .page-shell.editing-active,
 .editing .page-shell.editing-active {
 	contain: layout style;
-	content-visibility: visible;
 }
 
 .editing .page-shell.editing-active .page-surface > .ofd-svg {

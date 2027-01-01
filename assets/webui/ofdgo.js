@@ -88,7 +88,7 @@ let missingGlyphMessage = (diagnostic, action = "请更换字体") => {
 	return `字体缺字（${sample}${characters.length > 8 ? `等${characters.length}字` : ""}），${action}`;
 };
 
-const COMPACT_LAYOUT = window.matchMedia("(max-width: 900px)");
+const COMPACT_LAYOUT = window.matchMedia("(min-width: 1px) and (max-width: 900px)");
 const DEFAULT_IMAGE_DPI = 300;
 const BUSY_VISUAL_DELAY_MS = 120;
 const PAGE_SELECT_LIMIT = 1000;
@@ -123,7 +123,7 @@ const OFFICE_PPT_EXT_RE = /\.(pptx|pptm|potx|potm|ppsx|ppsm)$/i;
 const OFFICE_ALL_EXT_RE = /\.(docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm)$/i;
 const DOCUMENT_FILE_EXT_RE = /\.(ofd|pdf|xps|oxps|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm)$/i;
 const EXTERNAL_FONT_EXT_RE = /\.(pdf|xps|oxps|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm)$/i;
-const COMPACT_CONVERT_LAYOUT = window.matchMedia("(max-width: 700px)");
+const COMPACT_CONVERT_LAYOUT = window.matchMedia("(min-width: 1px) and (max-width: 700px)");
 const STATUS = {
 	ready: "选择文件",
 	opening: "正在打开文档",
@@ -10906,6 +10906,7 @@ function toggleSidebar(side) {
 }
 
 function updateSidebarState() {
+	document.documentElement.dataset.sidebarReady = "1";
 	const openingPages = state.showPages && el.pageListPanel.inert;
 	const closingPages = !state.showPages && !el.pageListPanel.inert;
 	document.body.toggleAttribute("data-hide-pages", !state.showPages);
