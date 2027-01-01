@@ -76,10 +76,10 @@ type resampledImageMask struct {
 // ImageInfo 描述文档内的原始图片资源，独立蒙版保留为独立资源
 // 不包含对象裁剪、旋转、透明度及显示尺寸，不代表页面合成后的外观
 type ImageInfo struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Format   string `json:"format"`
-	Location string `json:"-"`
+	ID       string
+	Name     string
+	Format   string
+	Location string
 }
 
 // imageDedupKey 按规范化资源标识与包内文件路径对图片清单去重

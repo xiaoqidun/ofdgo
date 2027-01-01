@@ -51,10 +51,10 @@ var (
 // FontsOverwritten表示已有字体声明、字体文件或局部字体资源被覆写、替换或移除，纯新增字体为false
 // 返回值只覆盖最近一次操作，调用方应在每次操作后读取
 type EditorChanges struct {
-	All              bool  `json:"all"`
-	Pages            []int `json:"pages,omitempty"`
-	FontsChanged     bool  `json:"fontsChanged,omitempty"`
-	FontsOverwritten bool  `json:"fontsOverwritten,omitempty"`
+	All              bool
+	Pages            []int
+	FontsChanged     bool
+	FontsOverwritten bool
 }
 
 // editorChange 页面或对象操作及其修订标识

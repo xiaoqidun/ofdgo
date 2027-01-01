@@ -48,11 +48,11 @@ type FontMode uint8
 
 // FontChange 返回单个字体的处理结果，DocumentIndex为零基文档索引，Reason非空表示保持原样
 type FontChange struct {
-	DocumentIndex int    `json:"documentIndex"`
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Changed       bool   `json:"changed"`
-	Reason        string `json:"reason,omitempty"`
+	DocumentIndex int
+	ID            string
+	Name          string
+	Changed       bool
+	Reason        string
 }
 
 // FontProcessOptions 设置全包字体处理方式及进度回调

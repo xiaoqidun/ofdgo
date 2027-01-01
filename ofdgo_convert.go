@@ -83,12 +83,12 @@ var convertBufioWriterPool sync.Pool
 
 // OutputFormat 描述文档输出格式，Paged表示逐页文件，Raster表示受DPI控制的位图
 type OutputFormat struct {
-	Value     string `json:"value"`
-	Label     string `json:"label"`
-	Extension string `json:"extension"`
-	MIME      string `json:"mime"`
-	Paged     bool   `json:"paged,omitempty"`
-	Raster    bool   `json:"raster,omitempty"`
+	Value     string
+	Label     string
+	Extension string
+	MIME      string
+	Paged     bool
+	Raster    bool
 }
 
 // ContentMode 选择固定版式文档导出的内容形态
@@ -96,9 +96,9 @@ type ContentMode uint8
 
 // ConvertProgress 回报open、pages、convert、fonts、fonts.*、prepare、write、write.*及export阶段，Total为0表示总量未知
 type ConvertProgress struct {
-	Stage     string `json:"stage"`
-	Completed int    `json:"completed"`
-	Total     int    `json:"total"`
+	Stage     string
+	Completed int
+	Total     int
 }
 
 // ConvertOptions 设置文档转换格式、页码、阅读和渲染选项
@@ -164,14 +164,14 @@ type ConvertOptions struct {
 // ConvertReport 汇总源格式、输出格式、页数、字节数、转换警告、字体变更及导入数字签名结果
 // Unchanged表示无需转换或原样交付源文件，Bytes仅统计实际输出，不包含调用方额外封装
 type ConvertReport struct {
-	InputFormat  string              `json:"inputFormat"`
-	OutputFormat OutputFormat        `json:"outputFormat"`
-	Pages        int                 `json:"pages"`
-	Bytes        int64               `json:"bytes"`
-	Unchanged    bool                `json:"unchanged,omitempty"`
-	Warnings     []Diagnostic        `json:"warnings,omitempty"`
-	FontChanges  []FontChange        `json:"fontChanges,omitempty"`
-	Signatures   []ImportedSignature `json:"signatures,omitempty"`
+	InputFormat  string
+	OutputFormat OutputFormat
+	Pages        int
+	Bytes        int64
+	Unchanged    bool
+	Warnings     []Diagnostic
+	FontChanges  []FontChange
+	Signatures   []ImportedSignature
 }
 
 // ConversionPoolOptions 设置共享转换并行度及图像工作集预算

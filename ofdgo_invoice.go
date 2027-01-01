@@ -36,95 +36,95 @@ import (
 // 不同载荷中的记录保持独立，未识别格式及局部错误通过Issues报告
 // UnassignedFacts保留无法归属已知发票上下文的XBRL事实，不跨主体合并
 type InvoiceReport struct {
-	DocumentIndex   int            `json:"documentIndex"`
-	Version         string         `json:"version,omitempty"`
-	Invoices        []Invoice      `json:"invoices,omitempty"`
-	UnassignedFacts []InvoiceFact  `json:"unassignedFacts,omitempty"`
-	Issues          []InvoiceIssue `json:"issues,omitempty"`
+	DocumentIndex   int
+	Version         string
+	Invoices        []Invoice
+	UnassignedFacts []InvoiceFact
+	Issues          []InvoiceIssue
 }
 
 // Invoice 保存业务规范明确映射的发票字段，空字符串表示未提供或无法唯一确定
 // 金额、数量、税率保留十进制原文，号码和税号不转换为数字；Facts保留原始业务事实
 type Invoice struct {
-	Kind        string          `json:"kind"`
-	Standard    string          `json:"standard"`
-	Version     string          `json:"version"`
-	Number      string          `json:"number,omitempty"`
-	Code        string          `json:"code,omitempty"`
-	Date        string          `json:"date,omitempty"`
-	Currency    string          `json:"currency,omitempty"`
-	Status      string          `json:"status,omitempty"`
-	Amount      string          `json:"amount,omitempty"`
-	TaxAmount   string          `json:"taxAmount,omitempty"`
-	TotalAmount string          `json:"totalAmount,omitempty"`
-	Remarks     string          `json:"remarks,omitempty"`
-	Buyer       InvoiceParty    `json:"buyer"`
-	Seller      InvoiceParty    `json:"seller"`
-	Items       []InvoiceItem   `json:"items,omitempty"`
-	Sources     []InvoiceSource `json:"sources"`
-	Facts       []InvoiceFact   `json:"facts,omitempty"`
+	Kind        string
+	Standard    string
+	Version     string
+	Number      string
+	Code        string
+	Date        string
+	Currency    string
+	Status      string
+	Amount      string
+	TaxAmount   string
+	TotalAmount string
+	Remarks     string
+	Buyer       InvoiceParty
+	Seller      InvoiceParty
+	Items       []InvoiceItem
+	Sources     []InvoiceSource
+	Facts       []InvoiceFact
 }
 
 // InvoiceParty 保存购销双方信息
 type InvoiceParty struct {
-	Name    string `json:"name,omitempty"`
-	TaxID   string `json:"taxId,omitempty"`
-	Address string `json:"address,omitempty"`
-	Phone   string `json:"phone,omitempty"`
-	Bank    string `json:"bank,omitempty"`
-	Account string `json:"account,omitempty"`
+	Name    string
+	TaxID   string
+	Address string
+	Phone   string
+	Bank    string
+	Account string
 }
 
 // InvoiceItem 保存明细公共字段，航段、旅客及其他票种特有字段通过Fields保留
 type InvoiceItem struct {
-	Name          string        `json:"name,omitempty"`
-	Specification string        `json:"specification,omitempty"`
-	Unit          string        `json:"unit,omitempty"`
-	Quantity      string        `json:"quantity,omitempty"`
-	UnitPrice     string        `json:"unitPrice,omitempty"`
-	Amount        string        `json:"amount,omitempty"`
-	TaxRate       string        `json:"taxRate,omitempty"`
-	TaxAmount     string        `json:"taxAmount,omitempty"`
-	Fields        []InvoiceFact `json:"fields,omitempty"`
+	Name          string
+	Specification string
+	Unit          string
+	Quantity      string
+	UnitPrice     string
+	Amount        string
+	TaxRate       string
+	TaxAmount     string
+	Fields        []InvoiceFact
 }
 
 // InvoiceSource 标识包内来源，Kind为tag、extension或attachment，NodePath为XML节点路径
 type InvoiceSource struct {
-	Kind     string `json:"kind"`
-	ID       string `json:"id,omitempty"`
-	FileLoc  string `json:"fileLoc"`
-	NodePath string `json:"nodePath,omitempty"`
+	Kind     string
+	ID       string
+	FileLoc  string
+	NodePath string
 }
 
 // InvoiceIssue 保存来源明确的解析诊断，Code为机器可读类别
 type InvoiceIssue struct {
-	Code    string        `json:"code"`
-	Message string        `json:"message"`
-	Source  InvoiceSource `json:"source"`
-	Field   string        `json:"field,omitempty"`
+	Code    string
+	Message string
+	Source  InvoiceSource
+	Field   string
 }
 
 // InvoiceFact 保存命名空间限定的业务事实、原始数值及精度属性，Nil与空文本分别表达
 // References保留对象引用标引的原始页标识和有序图元标识
 type InvoiceFact struct {
-	Name       string               `json:"name"`
-	Namespace  string               `json:"namespace,omitempty"`
-	Value      string               `json:"value"`
-	Context    string               `json:"context,omitempty"`
-	Unit       string               `json:"unit,omitempty"`
-	Decimals   string               `json:"decimals,omitempty"`
-	Precision  string               `json:"precision,omitempty"`
-	Nil        bool                 `json:"nil,omitempty"`
-	Source     InvoiceSource        `json:"source"`
-	Dimensions []InvoiceDimension   `json:"dimensions,omitempty"`
-	References []StructureReference `json:"references,omitempty"`
+	Name       string
+	Namespace  string
+	Value      string
+	Context    string
+	Unit       string
+	Decimals   string
+	Precision  string
+	Nil        bool
+	Source     InvoiceSource
+	Dimensions []InvoiceDimension
+	References []StructureReference
 }
 
 // InvoiceDimension 保存上下文维度，名称和成员的命名空间不依赖XML前缀
 type InvoiceDimension struct {
-	Name      string `json:"name"`
-	Namespace string `json:"namespace,omitempty"`
-	Value     string `json:"value"`
+	Name      string
+	Namespace string
+	Value     string
 }
 
 // invoiceSourceConflicts 报告同票种、代码和号码的跨来源字段差异，不合并独立记录

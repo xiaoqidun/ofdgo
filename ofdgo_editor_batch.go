@@ -42,21 +42,21 @@ type ObjectInfo struct {
 
 // PageHitObject 描述页面图元的轻量拾取摘要，零深拷贝提取边界、变换与基础属性
 type PageHitObject struct {
-	ID         string  `json:"id"`
-	Type       string  `json:"type"`
-	Layer      int     `json:"layer"`
-	LayerID    string  `json:"layerId,omitempty"`
-	LayerType  string  `json:"layerType,omitempty"`
-	Order      int     `json:"order"`
-	Boundary   Box     `json:"boundary"`
-	CTM        Matrix  `json:"ctm"`
-	HasCTM     bool    `json:"hasCtm,omitempty"`
-	Visible    bool    `json:"visible"`
-	Alpha      int     `json:"alpha"`
-	Font       string  `json:"font,omitempty"`
-	Size       float64 `json:"size,omitempty"`
-	Text       string  `json:"text,omitempty"`
-	ResourceID string  `json:"resourceId,omitempty"`
+	ID         string
+	Type       string
+	Layer      int
+	LayerID    string
+	LayerType  string
+	Order      int
+	Boundary   Box
+	CTM        Matrix
+	HasCTM     bool
+	Visible    bool
+	Alpha      int
+	Font       string
+	Size       float64
+	Text       string
+	ResourceID string
 }
 
 // editorObjectPosition 对象所属图层及层内索引

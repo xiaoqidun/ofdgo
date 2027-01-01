@@ -41,9 +41,9 @@ type PDFDestinationTarget struct {
 
 // PDFDestinationView 描述视口左上位置和缩放率，位置使用未缩放的页面坐标
 type PDFDestinationView struct {
-	Left float64 `json:"left"`
-	Top  float64 `json:"top"`
-	Zoom float64 `json:"zoom"`
+	Left float64
+	Top  float64
+	Zoom float64
 }
 
 // PDFDestinationViewport 描述PDF定位目标计算所需的窗口尺寸、当前视图和页面范围

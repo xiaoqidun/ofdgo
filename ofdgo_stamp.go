@@ -38,16 +38,16 @@ var (
 
 // VisualSealOptions 描述纯Go高清透明可视印章生成参数
 type VisualSealOptions struct {
-	Style    string  `json:"style"`
-	Title    string  `json:"title"`
-	SubTitle string  `json:"subTitle"`
-	Code     string  `json:"code"`
-	Color    string  `json:"color"`
-	WidthMM  float64 `json:"widthMM"`
-	HeightMM float64 `json:"heightMM"`
-	DPI      float64 `json:"dpi"`
-	Inverted bool    `json:"inverted"`
-	FontData []byte  `json:"-"`
+	Style    string
+	Title    string
+	SubTitle string
+	Code     string
+	Color    string
+	WidthMM  float64
+	HeightMM float64
+	DPI      float64
+	Inverted bool
+	FontData []byte
 }
 
 // whiteBgEntry 保存单个最小通道亮度值对应的去白底查找表项

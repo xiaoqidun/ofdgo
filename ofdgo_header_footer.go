@@ -191,9 +191,9 @@ type HeaderFooterRule struct {
 
 // HeaderFooterResult 应用页眉页脚规则后的结果汇总
 type HeaderFooterResult struct {
-	RuleID       string `json:"ruleID"`
-	AppliedPages int    `json:"appliedPages"`
-	NextBates    int    `json:"nextBates,omitempty"`
+	RuleID       string
+	AppliedPages int
+	NextBates    int
 }
 
 // headerFooterShrinkState 记录单页避让缩容变换参数与原模板映射

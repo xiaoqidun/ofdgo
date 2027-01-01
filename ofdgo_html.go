@@ -75,15 +75,15 @@ type HTMLMode uint8
 // HTMLOptions 配置HTML导出的版面模式、语言、交互与嵌入选项
 // TextAsPath仅在OOX源文档直出HTML的SVG内联阶段将文字转为矢量路径，原生OFD导出忽略该项
 type HTMLOptions struct {
-	Title                 string   `json:"title,omitempty"`
-	Lang                  string   `json:"lang,omitempty"`
-	Mode                  HTMLMode `json:"mode,omitempty"`
-	IncludeOutline        *bool    `json:"includeOutline,omitempty"`
-	IncludeNotes          bool     `json:"includeNotes,omitempty"`
-	InteractiveAnimations *bool    `json:"interactiveAnimations,omitempty"`
-	AutoPlayMs            int      `json:"autoPlayMs,omitempty"`
-	TextAsPath            bool     `json:"textAsPath,omitempty"`
-	Embed                 bool     `json:"embed,omitempty"`
+	Title                 string
+	Lang                  string
+	Mode                  HTMLMode
+	IncludeOutline        *bool
+	IncludeNotes          bool
+	InteractiveAnimations *bool
+	AutoPlayMs            int
+	TextAsPath            bool
+	Embed                 bool
 }
 
 // htmlL10n 保存单文件HTML导出按语言自适应的界面提示文案集合

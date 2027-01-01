@@ -36,15 +36,15 @@ type ObjectSelection struct {
 
 // TextFontStyle 标识文字引用的字体资源及显式粗斜体样式
 type TextFontStyle struct {
-	Font   string `json:"font"`
-	Bold   bool   `json:"bold"`
-	Italic bool   `json:"italic"`
+	Font   string
+	Bold   bool
+	Italic bool
 }
 
 // TextFontChange 描述一种原字体款式到目标字体款式的替换
 type TextFontChange struct {
-	From TextFontStyle `json:"from"`
-	To   TextFontStyle `json:"to"`
+	From TextFontStyle
+	To   TextFontStyle
 }
 
 // editorSelectionPart 保存按绘制顺序排列的顶层、内部对象或签章外观快照

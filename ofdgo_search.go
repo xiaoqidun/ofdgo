@@ -87,55 +87,55 @@ type TextSearchIndex struct {
 // PageText 页面文字，按绘制顺序保留文本对象，不包含图像和签名外观
 // 搜索缓存假定Runs内容为只读快照，原地修改内部切片元素坐标时应新建PageText
 type PageText struct {
-	Runs  []TextRun `json:"runs"`
+	Runs  []TextRun
 	cache unsafe.Pointer
 }
 
 // TextRun 文本对象原文及逐字符区域，坐标以页面左上角为原点，单位为毫米
 // Boxes与Text的Unicode字符一一对应，缺少字体时使用文本对象区域，缺省区域不影响文字搜索
 type TextRun struct {
-	ID    string     `json:"id"`
-	Text  string     `json:"text"`
-	Boxes []Box      `json:"boxes"`
-	Spans []TextSpan `json:"spans"`
+	ID    string
+	Text  string
+	Boxes []Box
+	Spans []TextSpan
 }
 
 // TextSpan 可选文字区间，Start和End为Unicode字符偏移
 // Matrix依次为a、b、c、d、e、f，将单位矩形映射到页面左上角为原点的毫米坐标
 type TextSpan struct {
-	Start  int        `json:"start"`
-	End    int        `json:"end"`
-	Matrix [6]float64 `json:"matrix"`
+	Start  int
+	End    int
+	Matrix [6]float64
 }
 
 // TextMatch 文字匹配结果，ID和Run定位首个对象，Start和End为该对象内的Unicode字符区间
 // 跨对象匹配通过Parts保留各对象区间，Text和Boxes包含完整命中
 type TextMatch struct {
-	ID     string          `json:"id"`
-	Run    int             `json:"run"`
-	Start  int             `json:"start"`
-	End    int             `json:"end"`
-	Before string          `json:"before"`
-	Text   string          `json:"text"`
-	After  string          `json:"after"`
-	Boxes  []Box           `json:"boxes"`
-	Parts  []TextMatchPart `json:"parts,omitempty"`
+	ID     string
+	Run    int
+	Start  int
+	End    int
+	Before string
+	Text   string
+	After  string
+	Boxes  []Box
+	Parts  []TextMatchPart
 }
 
 // TextMatchPart 跨对象匹配中的原文区间，Start和End为对象内Unicode字符偏移
 type TextMatchPart struct {
-	ID    string `json:"id"`
-	Run   int    `json:"run"`
-	Start int    `json:"start"`
-	End   int    `json:"end"`
+	ID    string
+	Run   int
+	Start int
+	End   int
 }
 
 // SearchOptions 指定文本搜索的匹配模式
 type SearchOptions struct {
-	CaseSensitive bool `json:"caseSensitive,omitempty"`
-	WholeWord     bool `json:"wholeWord,omitempty"`
-	Regex         bool `json:"regex,omitempty"`
-	CrossLine     bool `json:"crossLine,omitempty"`
+	CaseSensitive bool
+	WholeWord     bool
+	Regex         bool
+	CrossLine     bool
 }
 
 // compiledSearchQuery 保存预编译的搜索条件以复用在多页和多分组匹配中

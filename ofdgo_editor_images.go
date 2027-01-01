@@ -56,10 +56,10 @@ type ImagePageOptions struct {
 
 // ImagePreviewInfo 保存预览原图的物理尺寸（毫米）与方向校正后的原始像素尺寸
 type ImagePreviewInfo struct {
-	Width       float64 `json:"width"`
-	Height      float64 `json:"height"`
-	PixelWidth  int     `json:"pixelWidth,omitempty"`
-	PixelHeight int     `json:"pixelHeight,omitempty"`
+	Width       float64
+	Height      float64
+	PixelWidth  int
+	PixelHeight int
 }
 
 // editorImagePageInfo 保存同批次已校验图片的建页信息与可选压缩载荷

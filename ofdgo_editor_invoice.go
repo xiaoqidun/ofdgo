@@ -34,32 +34,32 @@ const invoiceNamespace = "https://ofdgo.aite.me/ns/invoice/1"
 
 // InvoiceCreateOptions 指定结构化附件名称和可选票面，未指定票面时不新增页面
 type InvoiceCreateOptions struct {
-	Name     string                  `json:"name,omitempty"`
-	Layout   *InvoiceLayout          `json:"layout,omitempty"`
-	Encoding *InvoiceEncodingOptions `json:"encoding,omitempty"`
+	Name     string
+	Layout   *InvoiceLayout
+	Encoding *InvoiceEncodingOptions
 }
 
 // InvoiceUpdateResult 保存写入后的来源、摘要及票面同步诊断，不代表发票真伪或签名验证结论
 type InvoiceUpdateResult struct {
-	Source       InvoiceSource  `json:"source"`
-	Digest       string         `json:"digest"`
-	Synchronized bool           `json:"synchronized"`
-	Synced       int            `json:"synced"`
-	Unbound      int            `json:"unbound,omitempty"`
-	Issues       []InvoiceIssue `json:"issues,omitempty"`
+	Source       InvoiceSource
+	Digest       string
+	Synchronized bool
+	Synced       int
+	Unbound      int
+	Issues       []InvoiceIssue
 }
 
 // InvoiceCapabilities 发票操作能力
 // Create表示同格式创建能力，Delete表示整源删除，Reasons按操作小写名称索引
 type InvoiceCapabilities struct {
-	Create   bool              `json:"create"`
-	Edit     bool              `json:"edit"`
-	Items    bool              `json:"items"`
-	Bind     bool              `json:"bind"`
-	Generate bool              `json:"generate"`
-	Sync     bool              `json:"sync"`
-	Delete   bool              `json:"delete"`
-	Reasons  map[string]string `json:"reasons"`
+	Create   bool
+	Edit     bool
+	Items    bool
+	Bind     bool
+	Generate bool
+	Sync     bool
+	Delete   bool
+	Reasons  map[string]string
 }
 
 // invoiceBindingRecord 保存当前文档内的来源选择器，资源路径变化时仍以入口和摘要核对载荷

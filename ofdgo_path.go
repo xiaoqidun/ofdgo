@@ -47,9 +47,9 @@ type ShapeKind string
 
 // InkPoint 手写采样点，X和Y为毫米，Pressure为0到1的压力
 type InkPoint struct {
-	X        float64 `json:"x"`
-	Y        float64 `json:"y"`
-	Pressure float64 `json:"pressure"`
+	X        float64
+	Y        float64
+	Pressure float64
 }
 
 // initStarUnitPoints 计算顶点正朝上的单位五角星十顶点坐标

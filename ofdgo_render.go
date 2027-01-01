@@ -34,8 +34,8 @@ const (
 
 // ObjectContour 页面坐标中的填充轮廓，Path为SVG路径，EvenOdd表示奇偶填充
 type ObjectContour struct {
-	Path    string `json:"path"`
-	EvenOdd bool   `json:"evenOdd,omitempty"`
+	Path    string
+	EvenOdd bool
 }
 
 // annotationMeasurement 按注解绘制顺序收集对象范围和轮廓

@@ -40,15 +40,15 @@ type SignatureStampCapability struct {
 
 // SignatureStampDetail 描述页面中单个签章外观的详细元数据与几何边界
 type SignatureStampDetail struct {
-	ID          string     `json:"id"`
-	SignatureID string     `json:"signatureID"`
-	Path        ObjectPath `json:"path"`
-	SealName    string     `json:"sealName,omitempty"`
-	SealType    string     `json:"sealType,omitempty"`
-	Bounds      Box        `json:"bounds"`
-	Clip        Box        `json:"clip"`
-	HasClip     bool       `json:"hasClip"`
-	ImageBounds Box        `json:"imageBounds"`
+	ID          string
+	SignatureID string
+	Path        ObjectPath
+	SealName    string
+	SealType    string
+	Bounds      Box
+	Clip        Box
+	HasClip     bool
+	ImageBounds Box
 }
 
 // signatureStampEdit 保存同一签名描述中的外观修改，原签名值及扩展原样保留

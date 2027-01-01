@@ -248,42 +248,42 @@ type OutlineElem struct {
 
 // OutlineInfo 目录节点信息，Page从1开始，0表示没有有效的文档内目标页
 type OutlineInfo struct {
-	Title       string        `json:"title"`
-	Expanded    bool          `json:"expanded"`
-	Page        int           `json:"page,omitempty"`
-	ActionCount int           `json:"actionCount,omitempty"`
-	Children    []OutlineInfo `json:"children,omitempty"`
+	Title       string
+	Expanded    bool
+	Page        int
+	ActionCount int
+	Children    []OutlineInfo
 }
 
 // VPreferences 文档视图首选项
 type VPreferences struct {
-	PageMode     string   `xml:"PageMode,omitempty" json:"pageMode,omitempty"`
-	PageLayout   string   `xml:"PageLayout,omitempty" json:"pageLayout,omitempty"`
-	TabDisplay   string   `xml:"TabDisplay,omitempty" json:"tabDisplay,omitempty"`
-	HideToolbar  *bool    `xml:"HideToolbar,omitempty" json:"hideToolbar,omitempty"`
-	HideMenubar  *bool    `xml:"HideMenubar,omitempty" json:"hideMenubar,omitempty"`
-	HideWindowUI *bool    `xml:"HideWindowUI,omitempty" json:"hideWindowUI,omitempty"`
-	ZoomMode     string   `xml:"ZoomMode,omitempty" json:"zoomMode,omitempty"`
-	Zoom         *float64 `xml:"Zoom,omitempty" json:"zoom,omitempty"`
+	PageMode     string   `xml:"PageMode,omitempty"`
+	PageLayout   string   `xml:"PageLayout,omitempty"`
+	TabDisplay   string   `xml:"TabDisplay,omitempty"`
+	HideToolbar  *bool    `xml:"HideToolbar,omitempty"`
+	HideMenubar  *bool    `xml:"HideMenubar,omitempty"`
+	HideWindowUI *bool    `xml:"HideWindowUI,omitempty"`
+	ZoomMode     string   `xml:"ZoomMode,omitempty"`
+	Zoom         *float64 `xml:"Zoom,omitempty"`
 }
 
 // Permissions 权限声明
 type Permissions struct {
-	Edit        bool         `xml:"Edit" json:"edit"`
-	Annot       bool         `xml:"Annot" json:"annot"`
-	Export      bool         `xml:"Export" json:"export"`
-	Signature   bool         `xml:"Signature" json:"signature"`
-	Watermark   bool         `xml:"Watermark" json:"watermark"`
-	PrintScreen bool         `xml:"PrintScreen" json:"printScreen"`
-	Print       bool         `xml:"-" json:"print"`
-	Copies      int          `xml:"-" json:"copies"`
-	ValidPeriod *ValidPeriod `xml:"ValidPeriod" json:"validPeriod,omitempty"`
+	Edit        bool         `xml:"Edit"`
+	Annot       bool         `xml:"Annot"`
+	Export      bool         `xml:"Export"`
+	Signature   bool         `xml:"Signature"`
+	Watermark   bool         `xml:"Watermark"`
+	PrintScreen bool         `xml:"PrintScreen"`
+	Print       bool         `xml:"-"`
+	Copies      int          `xml:"-"`
+	ValidPeriod *ValidPeriod `xml:"ValidPeriod"`
 }
 
 // ValidPeriod 文档访问有效期
 type ValidPeriod struct {
-	StartDate string `xml:"StartDate,attr" json:"startDate,omitempty"`
-	EndDate   string `xml:"EndDate,attr" json:"endDate,omitempty"`
+	StartDate string `xml:"StartDate,attr"`
+	EndDate   string `xml:"EndDate,attr"`
 }
 
 // print 打印权限节点

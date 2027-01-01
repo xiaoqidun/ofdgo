@@ -32,15 +32,15 @@ import (
 
 // GradientStop 定义渐变色标偏移与颜色（支持#RGB/#RGBA/#RRGGBB/#RRGGBBAA或OFD RGB/RGBA）
 type GradientStop struct {
-	Offset float64 `json:"offset"`
-	Color  string  `json:"color"`
+	Offset float64
+	Color  string
 }
 
 // Gradient 定义线性或径向标准OFD矢量渐变填充，支持角度与色标透明度
 type Gradient struct {
-	Type  string         `json:"type,omitempty"`
-	Angle float64        `json:"angle,omitempty"`
-	Stops []GradientStop `json:"stops"`
+	Type  string
+	Angle float64
+	Stops []GradientStop
 }
 
 // PatternStyle 图案尺寸、步进和变换增量，nil字段保持原值，单位为毫米

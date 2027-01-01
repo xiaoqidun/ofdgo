@@ -86,8 +86,6 @@ var (
 		New: func() any {
 			jb := &noEscapeJSONBuffer{}
 			jb.buf.Grow(4096)
-			jb.enc = json.NewEncoder(&jb.buf)
-			jb.enc.SetEscapeHTML(false)
 			return jb
 		},
 	}
@@ -393,10 +391,9 @@ type staticAssetMeta struct {
 	contentType string
 }
 
-// noEscapeJSONBuffer 绑定池化字节缓冲与关闭HTML转义的JSON编码器
+// noEscapeJSONBuffer 绑定池化字节缓冲供无HTML转义JSON编码复用
 type noEscapeJSONBuffer struct {
 	buf bytes.Buffer
-	enc *json.Encoder
 }
 
 // fontIndexEntry 缓存单个系统字体文件大小、修改时间与解析后的字面列表
@@ -949,7 +946,7 @@ func extractPayloadField(value any, fallback string) ([]byte, string, int) {
 		}
 		return nil, trimmed, len(trimmed)
 	default:
-		encoded, err := json.Marshal(value)
+		encoded, err := webui.MarshalJSON(value)
 		if err != nil || len(encoded) == 0 {
 			return nil, fallback, len(fallback)
 		}
@@ -1803,31 +1800,23 @@ func putNoEscapeJSONBuffer(jb *noEscapeJSONBuffer) {
 	}
 }
 
-// marshalNoEscape 以不转义HTML字符的方式将值序列化为紧凑JSON字节切片，遇非有限浮点自动规整后重试
+// marshalNoEscape 以不转义HTML字符的方式将值序列化为紧凑JSON字节切片并自动规整非有限浮点
 // 入参: value 待编码值
 // 返回: []byte JSON字节切片, error 编码错误
 func marshalNoEscape(value any) ([]byte, error) {
 	jb := noEscapeJSONPool.Get().(*noEscapeJSONBuffer)
 	defer putNoEscapeJSONBuffer(jb)
 	jb.buf.Reset()
-	if err := jb.enc.Encode(value); err != nil {
-		jb.buf.Reset()
-		jb.enc = json.NewEncoder(&jb.buf)
-		jb.enc.SetEscapeHTML(false)
-		if retryErr := jb.enc.Encode(webui.SanitizeJSONFloats(value)); retryErr != nil {
-			return nil, retryErr
-		}
+	if err := webui.AppendNoEscapeJSON(&jb.buf, value); err != nil {
+		return nil, err
 	}
 	raw := jb.buf.Bytes()
-	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
-		raw = raw[:len(raw)-1]
-	}
 	out := make([]byte, len(raw))
 	copy(out, raw)
 	return out, nil
 }
 
-// marshalNoEscapeFrameParts 以零拷贝多段切片拼装4字节小端长度前缀、无转义元数据JSON与尾部原始字节，遇非有限浮点自动规整后重试
+// marshalNoEscapeFrameParts 以零拷贝多段切片拼装4字节小端长度前缀、无转义元数据JSON与尾部原始字节
 // 入参: meta 元数据值, tail 尾部原始字节切片
 // 返回: [][]byte 多段帧切片, func() 写完后归还缓冲池的释放回调, error 编码错误
 func marshalNoEscapeFrameParts(meta any, tail []byte) ([][]byte, func(), error) {
@@ -1837,27 +1826,18 @@ func marshalNoEscapeFrameParts(meta any, tail []byte) ([][]byte, func(), error) 
 	return marshalNoEscapeFrameMultiParts(meta, nil)
 }
 
-// marshalNoEscapeFrameMultiParts 以零拷贝多段切片拼装4字节小端长度前缀、无转义元数据JSON与多块尾部原始字节，遇非有限浮点自动规整后重试
+// marshalNoEscapeFrameMultiParts 以零拷贝多段切片拼装4字节小端长度前缀、无转义元数据JSON与多块尾部原始字节
 // 入参: meta 元数据值, tails 尾部多块原始字节切片列表
 // 返回: [][]byte 多段帧切片, func() 写完后归还缓冲池的释放回调, error 编码错误
 func marshalNoEscapeFrameMultiParts(meta any, tails [][]byte) ([][]byte, func(), error) {
 	jb := noEscapeJSONPool.Get().(*noEscapeJSONBuffer)
 	jb.buf.Reset()
 	jb.buf.Write([]byte{0, 0, 0, 0})
-	if err := jb.enc.Encode(meta); err != nil {
-		jb.buf.Reset()
-		jb.buf.Write([]byte{0, 0, 0, 0})
-		jb.enc = json.NewEncoder(&jb.buf)
-		jb.enc.SetEscapeHTML(false)
-		if retryErr := jb.enc.Encode(webui.SanitizeJSONFloats(meta)); retryErr != nil {
-			putNoEscapeJSONBuffer(jb)
-			return nil, nil, retryErr
-		}
+	if err := webui.AppendNoEscapeJSON(&jb.buf, meta); err != nil {
+		putNoEscapeJSONBuffer(jb)
+		return nil, nil, err
 	}
 	raw := jb.buf.Bytes()
-	if len(raw) > 4 && raw[len(raw)-1] == '\n' {
-		raw = raw[:len(raw)-1]
-	}
 	metaLen := len(raw) - 4
 	if metaLen > math.MaxUint32 {
 		putNoEscapeJSONBuffer(jb)
@@ -1886,19 +1866,11 @@ func marshalNoEscapeFrameMultiParts(meta any, tails [][]byte) ([][]byte, func(),
 func marshalCallRawJSON(value any) (guigo.Result, error) {
 	jb := noEscapeJSONPool.Get().(*noEscapeJSONBuffer)
 	jb.buf.Reset()
-	if err := jb.enc.Encode(value); err != nil {
-		jb.buf.Reset()
-		jb.enc = json.NewEncoder(&jb.buf)
-		jb.enc.SetEscapeHTML(false)
-		if retryErr := jb.enc.Encode(webui.SanitizeJSONFloats(value)); retryErr != nil {
-			putNoEscapeJSONBuffer(jb)
-			return guigo.Result{}, retryErr
-		}
+	if err := webui.AppendNoEscapeJSON(&jb.buf, value); err != nil {
+		putNoEscapeJSONBuffer(jb)
+		return guigo.Result{}, err
 	}
 	raw := jb.buf.Bytes()
-	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
-		raw = raw[:len(raw)-1]
-	}
 	var releaseOnce sync.Once
 	discard := func() {
 		releaseOnce.Do(func() {

@@ -77,23 +77,23 @@ type AnnotationParameter struct {
 
 // AnnotationInfo 注释信息，Page从1开始，位置和尺寸使用页面毫米坐标
 type AnnotationInfo struct {
-	ID          string  `json:"id"`
-	Page        int     `json:"page"`
-	PageID      string  `json:"pageId"`
-	Type        string  `json:"type"`
-	Subtype     string  `json:"subtype,omitempty"`
-	Creator     string  `json:"creator,omitempty"`
-	LastModDate string  `json:"lastModDate,omitempty"`
-	Remark      string  `json:"remark,omitempty"`
-	Visible     bool    `json:"visible"`
-	Print       bool    `json:"print"`
-	NoZoom      bool    `json:"noZoom,omitempty"`
-	NoRotate    bool    `json:"noRotate,omitempty"`
-	ReadOnly    bool    `json:"readOnly"`
-	X           float64 `json:"x"`
-	Y           float64 `json:"y"`
-	Width       float64 `json:"width"`
-	Height      float64 `json:"height"`
+	ID          string
+	Page        int
+	PageID      string
+	Type        string
+	Subtype     string
+	Creator     string
+	LastModDate string
+	Remark      string
+	Visible     bool
+	Print       bool
+	NoZoom      bool
+	NoRotate    bool
+	ReadOnly    bool
+	X           float64
+	Y           float64
+	Width       float64
+	Height      float64
 }
 
 // Appearance 注释外观

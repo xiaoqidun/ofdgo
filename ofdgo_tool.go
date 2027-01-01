@@ -301,30 +301,30 @@ type ProbeOptions struct {
 
 // OutlineNode 描述源文档探测到的扁平或树形目录节点
 type OutlineNode struct {
-	Title    string        `json:"title"`
-	Page     int           `json:"page"`
-	Level    int           `json:"level"`
-	Children []OutlineNode `json:"children,omitempty"`
+	Title    string
+	Page     int
+	Level    int
+	Children []OutlineNode
 }
 
 // PageSizeInfo 描述单个页面的物理宽高（毫米）与可选像素尺寸
 type PageSizeInfo struct {
-	WidthMM     float64 `json:"widthMM"`
-	HeightMM    float64 `json:"heightMM"`
-	PixelWidth  int     `json:"pixelWidth,omitempty"`
-	PixelHeight int     `json:"pixelHeight,omitempty"`
+	WidthMM     float64
+	HeightMM    float64
+	PixelWidth  int
+	PixelHeight int
 }
 
 // SourceInfo 汇总拼拆源文件的格式、总页数、子文档数、字节大小、目录树与逐页尺寸
 type SourceInfo struct {
-	Format        string         `json:"format"`
-	IsImage       bool           `json:"isImage"`
-	Pages         int            `json:"pages"`
-	DocumentCount int            `json:"documentCount"`
-	Bytes         int64          `json:"bytes"`
-	Encrypted     bool           `json:"encrypted"`
-	PageSizes     []PageSizeInfo `json:"pageSizes,omitempty"`
-	Outlines      []OutlineNode  `json:"outlines,omitempty"`
+	Format        string
+	IsImage       bool
+	Pages         int
+	DocumentCount int
+	Bytes         int64
+	Encrypted     bool
+	PageSizes     []PageSizeInfo
+	Outlines      []OutlineNode
 }
 
 // ThumbnailOptions 配置按需缩略图渲染的最大边长（像素，默认200）与源文档读取参数
@@ -411,12 +411,12 @@ type MergeOptions struct {
 
 // MergeReport 汇总拼拆合并后的格式、总页数、总文档数、写出字节数、警告及字体变更
 type MergeReport struct {
-	OutputFormat string       `json:"outputFormat"`
-	Pages        int          `json:"pages"`
-	Documents    int          `json:"documents"`
-	Bytes        int64        `json:"bytes"`
-	Warnings     []Diagnostic `json:"warnings,omitempty"`
-	FontChanges  []FontChange `json:"fontChanges,omitempty"`
+	OutputFormat string
+	Pages        int
+	Documents    int
+	Bytes        int64
+	Warnings     []Diagnostic
+	FontChanges  []FontChange
 }
 
 // preparedMergeSource 缓存合并阶段已归一化的单个输入来源（图像帧或OFD中间字节快照）
@@ -436,29 +436,29 @@ type preparedMergeSource struct {
 
 // SplitPlan 描述预算阶段生成的单个输出分卷计划
 type SplitPlan struct {
-	Index          int    `json:"index"`
-	Name           string `json:"name"`
-	Title          string `json:"title,omitempty"`
-	Pages          []int  `json:"pages,omitempty"`
-	RangeText      string `json:"rangeText,omitempty"`
-	DocumentIndex  int    `json:"documentIndex,omitempty"`
-	EstimatedBytes int64  `json:"estimatedBytes"`
-	TileRow        int    `json:"tileRow,omitempty"`
-	TileCol        int    `json:"tileCol,omitempty"`
-	TileRows       int    `json:"tileRows,omitempty"`
-	TileCols       int    `json:"tileCols,omitempty"`
+	Index          int
+	Name           string
+	Title          string
+	Pages          []int
+	RangeText      string
+	DocumentIndex  int
+	EstimatedBytes int64
+	TileRow        int
+	TileCol        int
+	TileRows       int
+	TileCols       int
 }
 
 // SplitPartInfo 描述实际写出回调交付的单个分卷元信息
 type SplitPartInfo struct {
-	Index     int    `json:"index"`
-	Name      string `json:"name"`
-	Title     string `json:"title,omitempty"`
-	Extension string `json:"extension"`
-	MIME      string `json:"mime"`
-	Pages     []int  `json:"pages,omitempty"`
-	RangeText string `json:"rangeText,omitempty"`
-	Bytes     int64  `json:"bytes"`
+	Index     int
+	Name      string
+	Title     string
+	Extension string
+	MIME      string
+	Pages     []int
+	RangeText string
+	Bytes     int64
 }
 
 // SplitOptions 配置文档与图像8模式拆分的策略、命名模板、压缩与输出方式；PartOutput非nil时须将Split的output传nil，DPI默认150
@@ -499,11 +499,11 @@ type SplitOptions struct {
 
 // SplitReport 汇总拆分后的总分卷数、总字节数、分卷清单与诊断提示
 type SplitReport struct {
-	InputFormat  string          `json:"inputFormat"`
-	OutputFormat string          `json:"outputFormat"`
-	Parts        []SplitPartInfo `json:"parts,omitempty"`
-	TotalBytes   int64           `json:"totalBytes"`
-	Warnings     []Diagnostic    `json:"warnings,omitempty"`
+	InputFormat  string
+	OutputFormat string
+	Parts        []SplitPartInfo
+	TotalBytes   int64
+	Warnings     []Diagnostic
 }
 
 // splitOutlineAnchor 保存目录拆章时解析出的零基起始页与章节标题
@@ -527,13 +527,13 @@ type StitchItem struct {
 
 // StitchPartInfo 描述多段拼图输出时的单段文件信息
 type StitchPartInfo struct {
-	Index     int    `json:"index"`
-	Name      string `json:"name"`
-	Extension string `json:"extension"`
-	MIME      string `json:"mime"`
-	Width     int    `json:"width"`
-	Height    int    `json:"height"`
-	Bytes     int64  `json:"bytes"`
+	Index     int
+	Name      string
+	Extension string
+	MIME      string
+	Width     int
+	Height    int
+	Bytes     int64
 }
 
 // StitchOptions 配置长图拼接与多页合一宫格拼版的几何、纸张与输出选项；Gap/Margin/LongTargetPx/MaxSegmentPx单位为像素，Paper.Margin单位为毫米，DPI默认300，PartOutput非nil时须将Stitch的output传nil
@@ -571,12 +571,12 @@ type StitchOptions struct {
 
 // StitchReport 汇总拼图或拼版生成的格式、页数、输出尺寸与字节数
 type StitchReport struct {
-	OutputFormat string           `json:"outputFormat"`
-	Pages        int              `json:"pages"`
-	Width        int              `json:"width"`
-	Height       int              `json:"height"`
-	Bytes        int64            `json:"bytes"`
-	Parts        []StitchPartInfo `json:"parts,omitempty"`
+	OutputFormat string
+	Pages        int
+	Width        int
+	Height       int
+	Bytes        int64
+	Parts        []StitchPartInfo
 }
 
 // ImageInspectOptions 配置扫描文档内嵌原始图像资源的去重、最小像素宽高过滤与预览缩略图选项（ThumbMaxSide单位像素）
@@ -599,31 +599,31 @@ type ImageInspectOptions struct {
 
 // EmbeddedImageInfo 描述从文档中扫描到的单个内嵌原始图像资源详情
 type EmbeddedImageInfo struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	Format       string `json:"format"`
-	MIME         string `json:"mime"`
-	Extension    string `json:"extension"`
-	Width        int    `json:"width"`
-	Height       int    `json:"height"`
-	Bytes        int64  `json:"bytes"`
-	SHA256       string `json:"sha256"`
-	Pages        []int  `json:"pages,omitempty"`
-	Occurrences  int    `json:"occurrences"`
-	ThumbnailPNG []byte `json:"thumbnailPNG,omitempty"`
+	ID           string
+	Name         string
+	Format       string
+	MIME         string
+	Extension    string
+	Width        int
+	Height       int
+	Bytes        int64
+	SHA256       string
+	Pages        []int
+	Occurrences  int
+	ThumbnailPNG []byte
 }
 
 // ExtractedImageInfo 描述实际写出回调交付的单张图像信息
 type ExtractedImageInfo struct {
-	Index     int    `json:"index"`
-	ID        string `json:"id,omitempty"`
-	Name      string `json:"name"`
-	Format    string `json:"format"`
-	Extension string `json:"extension"`
-	MIME      string `json:"mime"`
-	Width     int    `json:"width"`
-	Height    int    `json:"height"`
-	Bytes     int64  `json:"bytes"`
+	Index     int
+	ID        string
+	Name      string
+	Format    string
+	Extension string
+	MIME      string
+	Width     int
+	Height    int
+	Bytes     int64
 }
 
 // ImageExtractOptions 配置无损原图提取或页面出图/图像转码参数；MinWidth/MinHeight单位像素，DPI默认300，ImageOutput非nil时须将ExtractImages的output传nil
@@ -658,11 +658,11 @@ type ImageExtractOptions struct {
 
 // ImageExtractReport 汇总提取或出图的总张数、总字节数与各图像清单
 type ImageExtractReport struct {
-	Mode         ImageExtractMode     `json:"mode"`
-	InputFormat  string               `json:"inputFormat"`
-	OutputFormat string               `json:"outputFormat"`
-	Images       []ExtractedImageInfo `json:"images,omitempty"`
-	TotalBytes   int64                `json:"totalBytes"`
+	Mode         ImageExtractMode
+	InputFormat  string
+	OutputFormat string
+	Images       []ExtractedImageInfo
+	TotalBytes   int64
 }
 
 // embeddedImageEntry 在内部收集原始图像字节及元信息用于资产检视或写出

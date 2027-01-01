@@ -173,61 +173,61 @@ type TableCell struct {
 
 // TableCellRange 单元格矩形选区（零基闭区间）
 type TableCellRange struct {
-	StartRow int `json:"startRow"`
-	StartCol int `json:"startCol"`
-	EndRow   int `json:"endRow"`
-	EndCol   int `json:"endCol"`
+	StartRow int
+	StartCol int
+	EndRow   int
+	EndCol   int
 }
 
 // TableBorderSides 选区各方位独立边框配置，nil表示保持该边不变
 type TableBorderSides struct {
-	Top    *TableBorder `json:"top,omitempty"`
-	Right  *TableBorder `json:"right,omitempty"`
-	Bottom *TableBorder `json:"bottom,omitempty"`
-	Left   *TableBorder `json:"left,omitempty"`
-	InnerH *TableBorder `json:"innerH,omitempty"`
-	InnerV *TableBorder `json:"innerV,omitempty"`
+	Top    *TableBorder
+	Right  *TableBorder
+	Bottom *TableBorder
+	Left   *TableBorder
+	InnerH *TableBorder
+	InnerV *TableBorder
 }
 
 // TableCellStyleUpdate 单元格批量样式更新项，非nil字段生效
 type TableCellStyleUpdate struct {
-	Background  *string             `json:"background,omitempty"`
-	VAlign      *TableVerticalAlign `json:"valign,omitempty"`
-	Padding     *TablePadding       `json:"padding,omitempty"`
-	Border      *TableBorder        `json:"border,omitempty"`
-	BorderScope TableBorderScope    `json:"borderScope,omitempty"`
-	Borders     *TableBorderSides   `json:"borders,omitempty"`
+	Background  *string
+	VAlign      *TableVerticalAlign
+	Padding     *TablePadding
+	Border      *TableBorder
+	BorderScope TableBorderScope
+	Borders     *TableBorderSides
 }
 
 // TablePlacement 跨页续表在单页中的落地位置及覆盖行范围
 type TablePlacement struct {
-	Page     int    `json:"page"`
-	ID       string `json:"id"`
-	StartRow int    `json:"startRow"`
-	EndRow   int    `json:"endRow"`
-	Frame    Box    `json:"frame"`
+	Page     int
+	ID       string
+	StartRow int
+	EndRow   int
+	Frame    Box
 }
 
 // TableCellLayout 主单元格排版后的精确几何（相对表格逻辑原点，单位毫米）
 type TableCellLayout struct {
-	Row           int     `json:"row"`
-	Col           int     `json:"col"`
-	RowSpan       int     `json:"rowSpan"`
-	ColSpan       int     `json:"colSpan"`
-	Box           Box     `json:"box"`
-	ContentBox    Box     `json:"contentBox"`
-	ContentHeight float64 `json:"contentHeight"`
+	Row           int
+	Col           int
+	RowSpan       int
+	ColSpan       int
+	Box           Box
+	ContentBox    Box
+	ContentHeight float64
 }
 
 // TableLayout 表格排版后的完整网格几何测量结果
 type TableLayout struct {
-	Width      float64           `json:"width"`
-	Height     float64           `json:"height"`
-	ColOffsets []float64         `json:"colOffsets"`
-	ColWidths  []float64         `json:"colWidths"`
-	RowOffsets []float64         `json:"rowOffsets"`
-	RowHeights []float64         `json:"rowHeights"`
-	Cells      []TableCellLayout `json:"cells"`
+	Width      float64
+	Height     float64
+	ColOffsets []float64
+	ColWidths  []float64
+	RowOffsets []float64
+	RowHeights []float64
+	Cells      []TableCellLayout
 }
 
 // Table 结构化表格模型，长度单位为毫米

@@ -477,7 +477,7 @@ func (e *businessEngine) planPrint(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := json.Marshal(layout)
+	data, err := MarshalJSON(layout)
 	if err != nil {
 		return nil, err
 	}
@@ -588,7 +588,7 @@ func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 	}
 	e.printDocument = document
 	e.printExcelOpts = appliedExcelOpts
-	data, err := json.Marshal(document.Layout())
+	data, err := MarshalJSON(document.Layout())
 	if err != nil {
 		return nil, err
 	}
@@ -624,7 +624,7 @@ func (e *businessEngine) layoutPrint(args []platformValue) (any, error) {
 	}
 	_ = e.printDocument.Close()
 	e.printDocument = next
-	data, err := json.Marshal(next.Layout())
+	data, err := MarshalJSON(next.Layout())
 	if err != nil {
 		return nil, err
 	}

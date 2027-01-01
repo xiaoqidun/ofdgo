@@ -33,11 +33,11 @@ import (
 // Signature非空时ID定位该签名的StampAnnot，不包含内部成员
 // 路径不依赖资源标识，几何变换、资源隔离及撤销重做不改变路径；成员增删或排序后需重新枚举
 type ObjectPath struct {
-	ID         string `json:"id"`
-	Template   string `json:"template,omitempty"`
-	Annotation string `json:"annotation,omitempty"`
-	Signature  string `json:"signature,omitempty"`
-	Children   []int  `json:"children,omitempty"`
+	ID         string
+	Template   string
+	Annotation string
+	Signature  string
+	Children   []int
 }
 
 // CompositeMember 复合对象的直接成员快照，Object包含有效样式，不用于整体替换原对象

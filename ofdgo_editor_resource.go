@@ -29,10 +29,10 @@ import (
 
 // ResourceTarget 描述当前页可绑定资源动作的图元，Bound表示已有该资源的点击动作
 type ResourceTarget struct {
-	ID    string `json:"id"`
-	Type  string `json:"type"`
-	Text  string `json:"text,omitempty"`
-	Bound bool   `json:"bound"`
+	ID    string
+	Type  string
+	Text  string
+	Bound bool
 }
 
 // editorResourcePreview 记录失效传播节点及修改片段，不保留原始XML解析树

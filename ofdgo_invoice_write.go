@@ -143,71 +143,71 @@ var invoiceFactLabels = map[string]string{
 
 // InvoiceFormat 描述已适配格式，校验不代表完整XSD验证或发票验真
 type InvoiceFormat struct {
-	Kind     string `json:"kind"`
-	Standard string `json:"standard"`
-	Version  string `json:"version"`
-	Read     bool   `json:"read"`
-	Create   bool   `json:"create"`
-	Edit     bool   `json:"edit"`
-	Items    bool   `json:"items"`
+	Kind     string
+	Standard string
+	Version  string
+	Read     bool
+	Create   bool
+	Edit     bool
+	Items    bool
 }
 
 // InvoiceFieldDescriptor 发票字段描述
 // Item为从0开始的明细索引，非明细字段为-1
 // Type为text、decimal、date或datetime，Editable表示字段支持编辑，提交时仍需校验
 type InvoiceFieldDescriptor struct {
-	Field    string `json:"field"`
-	Label    string `json:"label"`
-	Code     string `json:"code,omitempty"`
-	Group    string `json:"group"`
-	Type     string `json:"type"`
-	Item     int    `json:"item"`
-	Value    string `json:"value"`
-	Editable bool   `json:"editable"`
-	Bindable bool   `json:"bindable"`
+	Field    string
+	Label    string
+	Code     string
+	Group    string
+	Type     string
+	Item     int
+	Value    string
+	Editable bool
+	Bindable bool
 }
 
 // InvoiceFieldChange 修改已有叶节点，Revision为源XML的SHA256十六进制摘要
 // 未提供Revision时必须提供ExpectedValue，ExpectedNil缺省表示原节点非空值
 // Font和FontData仅用于图元引用字段的票面字体替换，FontData优先，不改变字号
 type InvoiceFieldChange struct {
-	Source        InvoiceSource `json:"source"`
-	Value         string        `json:"value"`
-	Font          string        `json:"font,omitempty"`
-	FontData      []byte        `json:"fontData,omitempty"`
-	Nil           bool          `json:"nil,omitempty"`
-	Delete        bool          `json:"delete,omitempty"`
-	Revision      string        `json:"revision,omitempty"`
-	ExpectedValue *string       `json:"expectedValue,omitempty"`
-	ExpectedNil   *bool         `json:"expectedNil,omitempty"`
+	Source        InvoiceSource
+	Value         string
+	Font          string
+	FontData      []byte
+	Nil           bool
+	Delete        bool
+	Revision      string
+	ExpectedValue *string
+	ExpectedNil   *bool
 }
 
 // InvoiceContext 保存调用方指定的单主体、无维度XBRL上下文
 type InvoiceContext struct {
-	ID         string `json:"id"`
-	Identifier string `json:"identifier"`
-	Scheme     string `json:"scheme"`
-	Instant    string `json:"instant,omitempty"`
-	StartDate  string `json:"startDate,omitempty"`
-	EndDate    string `json:"endDate,omitempty"`
+	ID         string
+	Identifier string
+	Scheme     string
+	Instant    string
+	StartDate  string
+	EndDate    string
 }
 
 // InvoiceUnit 保存单一度量的XBRL单位
 type InvoiceUnit struct {
-	ID        string `json:"id"`
-	Namespace string `json:"namespace"`
-	Name      string `json:"name"`
+	ID        string
+	Namespace string
+	Name      string
 }
 
 // InvoiceEncodingOptions 指定XBRL定义或官方XML片段，不加载外部资源或生成税务签名
 type InvoiceEncodingOptions struct {
-	SchemaRef               string         `json:"schemaRef"`
-	Context                 InvoiceContext `json:"context"`
-	Units                   []InvoiceUnit  `json:"units"`
-	HeaderXML               []byte         `json:"headerXML,omitempty"`
-	SellerAuthenticationXML []byte         `json:"sellerAuthenticationXML,omitempty"`
-	TaxSupervisionXML       []byte         `json:"taxSupervisionXML,omitempty"`
-	TaxBureauSignatureXML   []byte         `json:"taxBureauSignatureXML,omitempty"`
+	SchemaRef               string
+	Context                 InvoiceContext
+	Units                   []InvoiceUnit
+	HeaderXML               []byte
+	SellerAuthenticationXML []byte
+	TaxSupervisionXML       []byte
+	TaxBureauSignatureXML   []byte
 }
 
 // invoiceWriteField 保存按规范排列的字段与值

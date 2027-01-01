@@ -149,9 +149,6 @@ var svgBufferPool = sync.Pool{
 	},
 }
 
-// typeHasFloatCache 缓存反射类型树是否包含浮点字段，供sanitizeJSONFloats零反射跳过纯整型与字符串结构
-var typeHasFloatCache sync.Map
-
 // pendingImportSigMu与pendingImportSigs暂存已完成导入器的外部数字签名摘要，供会话接管后立即释放
 var (
 	pendingImportSigMu sync.Mutex
@@ -1266,13 +1263,6 @@ func outputFileNameWithExt(name, ext string) string {
 	return trimmed + suffix
 }
 
-// SanitizeJSONFloats 将值内部非有限浮点规整为零，供JSON编码回退时避免NaN或Inf触发整对象失败
-// 入参: value 任意Go值
-// 返回: any 规整后的Go值
-func SanitizeJSONFloats(value any) any {
-	return sanitizeJSONFloats(value)
-}
-
 // isNilValue 判断平台参数是否为null或undefined
 // 入参: v 平台参数值
 // 返回: bool 是否为空或未定义
@@ -1421,348 +1411,6 @@ func probeEncodedImageDimensions(data []byte, mime string) (int, int) {
 	return 0, 0
 }
 
-// typeMayContainFloat 按类型缓存判定强类型树是否可能包含浮点或动态接口字段
-// 入参: t 待检反射类型
-// 返回: bool 是否需要递归检查浮点
-func typeMayContainFloat(t reflect.Type) bool {
-	if cached, ok := typeHasFloatCache.Load(t); ok {
-		return cached.(bool)
-	}
-	res := checkTypeMayContainFloat(t, make(map[reflect.Type]bool))
-	stored, _ := typeHasFloatCache.LoadOrStore(t, res)
-	return stored.(bool)
-}
-
-// checkTypeMayContainFloat 递归核查类型树是否包含Float32、Float64或接口字段
-// 入参: t 待检反射类型, visiting 递归防重集合
-// 返回: bool 是否可能含浮点
-func checkTypeMayContainFloat(t reflect.Type, visiting map[reflect.Type]bool) bool {
-	if t == nil || visiting[t] {
-		return false
-	}
-	switch t.Kind() {
-	case reflect.Float32, reflect.Float64, reflect.Interface:
-		return true
-	case reflect.Pointer, reflect.Slice, reflect.Array:
-		if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 {
-			return false
-		}
-		visiting[t] = true
-		defer delete(visiting, t)
-		return checkTypeMayContainFloat(t.Elem(), visiting)
-	case reflect.Map:
-		visiting[t] = true
-		defer delete(visiting, t)
-		return checkTypeMayContainFloat(t.Key(), visiting) || checkTypeMayContainFloat(t.Elem(), visiting)
-	case reflect.Struct:
-		visiting[t] = true
-		defer delete(visiting, t)
-		for i := range t.NumField() {
-			if checkTypeMayContainFloat(t.Field(i).Type, visiting) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// sanitizeJSONFloats 将值内部非有限浮点规整为零，对基础标量、无浮点容器及强类型结构提供零反射快速通道
-// 入参: value 任意Go值
-// 返回: any 规整后的Go值
-func sanitizeJSONFloats(value any) any {
-	switch v := value.(type) {
-	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr,
-		[]byte, json.RawMessage, []string, []int, []bool, map[string]string, map[string]int, map[string]bool:
-		return value
-	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return 0.0
-		}
-		return value
-	case float32:
-		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			return float32(0)
-		}
-		return value
-	case []float64:
-		var out []float64
-		for i, f := range v {
-			if math.IsNaN(f) || math.IsInf(f, 0) {
-				if out == nil {
-					out = slices.Clone(v)
-				}
-				out[i] = 0
-			}
-		}
-		if out != nil {
-			return out
-		}
-		return value
-	case map[string]any:
-		var out map[string]any
-		for k, item := range v {
-			sanitized, changed := sanitizeJSONFloatFast(item)
-			if changed {
-				if out == nil {
-					out = make(map[string]any, len(v))
-					for ck, cv := range v {
-						out[ck] = cv
-					}
-				}
-				out[k] = sanitized
-			}
-		}
-		if out != nil {
-			return out
-		}
-		return value
-	case []any:
-		var out []any
-		for i, item := range v {
-			sanitized, changed := sanitizeJSONFloatFast(item)
-			if changed {
-				if out == nil {
-					out = slices.Clone(v)
-				}
-				out[i] = sanitized
-			}
-		}
-		if out != nil {
-			return out
-		}
-		return value
-	}
-	rv := reflect.ValueOf(value)
-	if !typeMayContainFloat(rv.Type()) {
-		return value
-	}
-	v, changed := sanitizeJSONFloatValue(rv, make(map[uintptr]bool))
-	if !changed || !v.IsValid() {
-		return value
-	}
-	return v.Interface()
-}
-
-// sanitizeJSONFloatFast 零反射优先递归规整常见动态容器中的非有限浮点并返回是否变更
-// 入参: value 节点值
-// 返回: any 规整后值, bool 是否发生替换
-func sanitizeJSONFloatFast(value any) (any, bool) {
-	switch v := value.(type) {
-	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr,
-		[]byte, json.RawMessage, []string, []int, []bool, map[string]string, map[string]int, map[string]bool:
-		return value, false
-	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return 0.0, true
-		}
-		return value, false
-	case float32:
-		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			return float32(0), true
-		}
-		return value, false
-	case []float64:
-		var out []float64
-		for i, f := range v {
-			if math.IsNaN(f) || math.IsInf(f, 0) {
-				if out == nil {
-					out = slices.Clone(v)
-				}
-				out[i] = 0
-			}
-		}
-		if out != nil {
-			return out, true
-		}
-		return value, false
-	case map[string]any:
-		var out map[string]any
-		for k, item := range v {
-			sanitized, changed := sanitizeJSONFloatFast(item)
-			if changed {
-				if out == nil {
-					out = make(map[string]any, len(v))
-					for ck, cv := range v {
-						out[ck] = cv
-					}
-				}
-				out[k] = sanitized
-			}
-		}
-		if out != nil {
-			return out, true
-		}
-		return value, false
-	case []any:
-		var out []any
-		for i, item := range v {
-			sanitized, changed := sanitizeJSONFloatFast(item)
-			if changed {
-				if out == nil {
-					out = slices.Clone(v)
-				}
-				out[i] = sanitized
-			}
-		}
-		if out != nil {
-			return out, true
-		}
-		return value, false
-	}
-	rv := reflect.ValueOf(value)
-	if !typeMayContainFloat(rv.Type()) {
-		return value, false
-	}
-	out, changed := sanitizeJSONFloatValue(rv, make(map[uintptr]bool))
-	if !changed || !out.IsValid() {
-		return value, false
-	}
-	return out.Interface(), true
-}
-
-// sanitizeJSONFloatValue 递归检查并替换反射值中的非有限浮点数
-// 入参: v 反射值, seen 已访问指针集合
-// 返回: reflect.Value 规整后的值, bool 是否发生替换
-func sanitizeJSONFloatValue(v reflect.Value, seen map[uintptr]bool) (reflect.Value, bool) {
-	if !v.IsValid() {
-		return v, false
-	}
-	switch v.Kind() {
-	case reflect.Float32, reflect.Float64:
-		if f := v.Float(); math.IsNaN(f) || math.IsInf(f, 0) {
-			return reflect.Zero(v.Type()), true
-		}
-		return v, false
-	case reflect.Interface:
-		if v.IsNil() {
-			return v, false
-		}
-		elem, changed := sanitizeJSONFloatValue(v.Elem(), seen)
-		if !changed {
-			return v, false
-		}
-		out := reflect.New(v.Type()).Elem()
-		out.Set(elem)
-		return out, true
-	case reflect.Pointer:
-		if v.IsNil() {
-			return v, false
-		}
-		ptr := v.Pointer()
-		if seen[ptr] {
-			return v, false
-		}
-		seen[ptr] = true
-		defer delete(seen, ptr)
-		elem, changed := sanitizeJSONFloatValue(v.Elem(), seen)
-		if !changed {
-			return v, false
-		}
-		out := reflect.New(v.Type().Elem())
-		out.Elem().Set(elem)
-		return out, true
-	case reflect.Struct:
-		out := reflect.New(v.Type()).Elem()
-		out.Set(v)
-		if sanitizeStructInPlace(out, seen) {
-			return out, true
-		}
-		return v, false
-	case reflect.Slice:
-		if v.IsNil() || v.Type().Elem().Kind() == reflect.Uint8 {
-			return v, false
-		}
-		var out reflect.Value
-		changed := false
-		for i := 0; i < v.Len(); i++ {
-			elem, elemChanged := sanitizeJSONFloatValue(v.Index(i), seen)
-			if elemChanged {
-				if !changed {
-					out = reflect.MakeSlice(v.Type(), v.Len(), v.Len())
-					reflect.Copy(out, v)
-					changed = true
-				}
-				out.Index(i).Set(elem)
-			}
-		}
-		if !changed {
-			return v, false
-		}
-		return out, true
-	case reflect.Array:
-		var out reflect.Value
-		changed := false
-		for i := 0; i < v.Len(); i++ {
-			elem, elemChanged := sanitizeJSONFloatValue(v.Index(i), seen)
-			if elemChanged {
-				if !changed {
-					out = reflect.New(v.Type()).Elem()
-					out.Set(v)
-					changed = true
-				}
-				out.Index(i).Set(elem)
-			}
-		}
-		if !changed {
-			return v, false
-		}
-		return out, true
-	case reflect.Map:
-		if v.IsNil() {
-			return v, false
-		}
-		var out reflect.Value
-		changed := false
-		iter := v.MapRange()
-		for iter.Next() {
-			elem, elemChanged := sanitizeJSONFloatValue(iter.Value(), seen)
-			if elemChanged {
-				if !changed {
-					out = reflect.MakeMapWithSize(v.Type(), v.Len())
-					copyIter := v.MapRange()
-					for copyIter.Next() {
-						out.SetMapIndex(copyIter.Key(), copyIter.Value())
-					}
-					changed = true
-				}
-				out.SetMapIndex(iter.Key(), elem)
-			}
-		}
-		if !changed {
-			return v, false
-		}
-		return out, true
-	default:
-		return v, false
-	}
-}
-
-// sanitizeStructInPlace 原地清洗可寻址结构体中全部导出字段与匿名嵌入结构体内的非有限浮点数
-// 入参: dst 可寻址结构体反射值, seen 已访问指针集合
-// 返回: bool 是否发生替换
-func sanitizeStructInPlace(dst reflect.Value, seen map[uintptr]bool) bool {
-	changed := false
-	t := dst.Type()
-	for i := 0; i < t.NumField(); i++ {
-		sf := t.Field(i)
-		field := dst.Field(i)
-		if !sf.IsExported() {
-			if sf.Anonymous && field.Kind() == reflect.Struct {
-				if sanitizeStructInPlace(field, seen) {
-					changed = true
-				}
-			}
-			continue
-		}
-		elem, elemChanged := sanitizeJSONFloatValue(field, seen)
-		if elemChanged && field.CanSet() {
-			field.Set(elem)
-			changed = true
-		}
-	}
-	return changed
-}
-
 // storePendingImportSignatures 暂存外部导入报告中的数字签名摘要
 // 入参: importer 已完成的渐进导入器, sigs 导入签名摘要切片
 func storePendingImportSignatures(importer *ofdgo.Importer, sigs []ofdgo.ImportedSignature) {
@@ -1807,7 +1455,7 @@ func finishPendingImport(ctx context.Context, importer *ofdgo.Importer) (*ofdgo.
 	if err != nil {
 		return nil, nil, err
 	}
-	warnings, err := json.Marshal(report.Warnings)
+	warnings, err := MarshalJSON(report.Warnings)
 	if err != nil {
 		_ = editor.Close()
 		return nil, nil, err
@@ -2711,7 +2359,7 @@ func marshalPageTextPayload(text *ofdgo.PageText) ([]byte, error) {
 			payload.Runs[i] = pageTextRun{ID: run.ID, Text: run.Text, Spans: run.Spans}
 		}
 	}
-	return json.Marshal(payload)
+	return MarshalJSON(payload)
 }
 
 // svgPathMergeModeFromValue 将布尔、数字或字符串转换为SVG路径合并模式
@@ -6564,9 +6212,9 @@ func readMemoryStats() memoryStats {
 // 入参: result 返回结果
 // 返回: []byte JSON字节
 func encodeResultBytes(result apiResult) []byte {
-	data, err := json.Marshal(result)
+	data, err := MarshalJSON(result)
 	if err != nil {
-		fallback, _ := json.Marshal(apiResult{OK: false, Error: err.Error()})
+		fallback, _ := MarshalJSON(apiResult{OK: false, Error: err.Error()})
 		return fallback
 	}
 	return data
@@ -13690,7 +13338,7 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 				}
 			}
 		}
-		reportData, mErr := json.Marshal(report)
+		reportData, mErr := MarshalJSON(report)
 		if mErr != nil {
 			return nil, mErr
 		}
@@ -15544,7 +15192,7 @@ func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPage
 		if page.Annotations == nil {
 			annotations = []byte("[]")
 		} else {
-			annotations, err = json.Marshal(page.Annotations)
+			annotations, err = MarshalJSON(page.Annotations)
 			if err != nil {
 				return DirectRenderPageResult{}, err
 			}
@@ -15722,7 +15370,7 @@ func (e *businessEngine) pageTextResult(args []platformValue) (any, error) {
 	if annotations == nil {
 		annotations = []annotationPreview{}
 	}
-	annotData, err := json.Marshal(annotations)
+	annotData, err := MarshalJSON(annotations)
 	if err != nil {
 		return nil, err
 	}
@@ -15781,7 +15429,7 @@ func (e *businessEngine) pageInteractions(args []platformValue) (any, error) {
 		if annotations == nil {
 			annotations = []annotationPreview{}
 		}
-		annotData, marshalErr := json.Marshal(annotations)
+		annotData, marshalErr := MarshalJSON(annotations)
 		if marshalErr != nil {
 			return nil, marshalErr
 		}
@@ -19386,7 +19034,7 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 			res.Report.Bytes = out.reencBytes
 			res.Report.Unchanged = false
 		}
-		reportData, err := json.Marshal(res.Report)
+		reportData, err := MarshalJSON(res.Report)
 		if err != nil {
 			return nil, err
 		}

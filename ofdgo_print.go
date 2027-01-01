@@ -162,92 +162,92 @@ type PrintContents string
 // Raster将纸面光栅化，Grayscale以光栅方式输出灰度；DPI默认300，上限2400
 // Borders绘制单元边框，CropMarks绘制裁切标记，TileOnlyLarge仅分块超大页面
 type PrintOptions struct {
-	Pages         []int          `json:"pages,omitempty"`
-	PageRange     string         `json:"pageRange,omitempty"`
-	Mode          PrintMode      `json:"mode,omitempty"`
-	Scaling       PrintScaling   `json:"scaling,omitempty"`
-	PaperWidth    float64        `json:"paperWidth,omitempty"`
-	PaperHeight   float64        `json:"paperHeight,omitempty"`
-	Margins       PrintMargins   `json:"margins"`
-	PrintableArea *Box           `json:"printableArea,omitempty"`
-	Duplex        PrintDuplex    `json:"duplex,omitempty"`
-	BackRotate    bool           `json:"backRotate,omitempty"`
-	Copies        int            `json:"copies,omitempty"`
-	Collate       *bool          `json:"collate,omitempty"`
-	SheetFrom     int            `json:"sheetFrom,omitempty"`
-	SheetTo       int            `json:"sheetTo,omitempty"`
-	Scale         float64        `json:"scale,omitempty"`
-	Rotate        bool           `json:"rotate,omitempty"`
-	Reverse       bool           `json:"reverse,omitempty"`
-	Parity        PrintParity    `json:"parity,omitempty"`
-	Sides         PrintSides     `json:"sides,omitempty"`
-	Rows          int            `json:"rows,omitempty"`
-	Columns       int            `json:"columns,omitempty"`
-	PageOrder     PrintPageOrder `json:"pageOrder,omitempty"`
-	Gap           float64        `json:"gap,omitempty"`
-	Overlap       float64        `json:"overlap,omitempty"`
-	BookletSheets int            `json:"bookletSheets,omitempty"`
-	Binding       PrintBinding   `json:"binding,omitempty"`
-	Contents      PrintContents  `json:"contents,omitempty"`
-	Raster        bool           `json:"raster,omitempty"`
-	DPI           float64        `json:"dpi,omitempty"`
-	Grayscale     bool           `json:"grayscale,omitempty"`
-	Borders       bool           `json:"borders,omitempty"`
-	CropMarks     bool           `json:"cropMarks,omitempty"`
-	TileOnlyLarge bool           `json:"tileOnlyLarge,omitempty"`
-	Labels        bool           `json:"labels,omitempty"`
+	Pages         []int
+	PageRange     string
+	Mode          PrintMode
+	Scaling       PrintScaling
+	PaperWidth    float64
+	PaperHeight   float64
+	Margins       PrintMargins
+	PrintableArea *Box
+	Duplex        PrintDuplex
+	BackRotate    bool
+	Copies        int
+	Collate       *bool
+	SheetFrom     int
+	SheetTo       int
+	Scale         float64
+	Rotate        bool
+	Reverse       bool
+	Parity        PrintParity
+	Sides         PrintSides
+	Rows          int
+	Columns       int
+	PageOrder     PrintPageOrder
+	Gap           float64
+	Overlap       float64
+	BookletSheets int
+	Binding       PrintBinding
+	Contents      PrintContents
+	Raster        bool
+	DPI           float64
+	Grayscale     bool
+	Borders       bool
+	CropMarks     bool
+	TileOnlyLarge bool
+	Labels        bool
 }
 
 // PrintMargins 保存纸面四边的非负页边距
 type PrintMargins struct {
-	Top    float64 `json:"top"`
-	Right  float64 `json:"right"`
-	Bottom float64 `json:"bottom"`
-	Left   float64 `json:"left"`
+	Top    float64
+	Right  float64
+	Bottom float64
+	Left   float64
 }
 
 // PrintPlacement 将归一化源页面坐标映射到纸面，Transform按a、b、c、d、e、f排列
 // Clip为纸面坐标裁剪；PageIndex从零开始，同一页面可以多次放置
 // Width和Height为归一化源页尺寸；Clipped表示变换后的内容超出裁剪区域
 type PrintPlacement struct {
-	PageIndex int        `json:"pageIndex"`
-	Width     float64    `json:"width"`
-	Height    float64    `json:"height"`
-	Transform [6]float64 `json:"transform"`
-	Clip      Box        `json:"clip"`
-	Clipped   bool       `json:"clipped"`
+	PageIndex int
+	Width     float64
+	Height    float64
+	Transform [6]float64
+	Clip      Box
+	Clipped   bool
 }
 
 // PrintSide 保存一个输出纸面，Number是过滤前的一基纸面序号，Sheet为一基纸张编号
 // Back仅在双面作业中表示背面，TileRow/TileColumn为海报的一基拼接位置
 type PrintSide struct {
-	Number      int              `json:"number"`
-	Sheet       int              `json:"sheet"`
-	Back        bool             `json:"back"`
-	Width       float64          `json:"width"`
-	Height      float64          `json:"height"`
-	Placements  []PrintPlacement `json:"placements"`
-	TileRow     int              `json:"tileRow,omitempty"`
-	TileColumn  int              `json:"tileColumn,omitempty"`
-	TileRows    int              `json:"tileRows,omitempty"`
-	TileColumns int              `json:"tileColumns,omitempty"`
-	Label       string           `json:"label,omitempty"`
-	LabelX      float64          `json:"labelX,omitempty"`
-	LabelY      float64          `json:"labelY,omitempty"`
+	Number      int
+	Sheet       int
+	Back        bool
+	Width       float64
+	Height      float64
+	Placements  []PrintPlacement
+	TileRow     int
+	TileColumn  int
+	TileRows    int
+	TileColumns int
+	Label       string
+	LabelX      float64
+	LabelY      float64
 }
 
 // PrintLayout 保存独立排版结果，SourcePages为选中源页数，CopiesLimit为文档声明的份数上限
 // CopiesLimit为-1时无限制；纯布局计算不绑定文档，默认同样为-1
 // Sheets为筛选后的纸张数；BackContent表示正背面筛选前存在含页面内容的背面
 type PrintLayout struct {
-	SourcePages int         `json:"sourcePages"`
-	CopiesLimit int         `json:"copiesLimit"`
-	Copies      int         `json:"copies"`
-	Collate     bool        `json:"collate"`
-	Duplex      PrintDuplex `json:"duplex"`
-	Sheets      int         `json:"sheets"`
-	BackContent bool        `json:"backContent"`
-	Sides       []PrintSide `json:"sides"`
+	SourcePages int
+	CopiesLimit int
+	Copies      int
+	Collate     bool
+	Duplex      PrintDuplex
+	Sheets      int
+	BackContent bool
+	Sides       []PrintSide
 }
 
 // PrintDocument 固定排版和渲染配置，内部以共享只读基座与Renderer.Fork并发池支持多核并行输出，Close后不可再渲染

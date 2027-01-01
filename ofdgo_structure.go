@@ -42,49 +42,49 @@ const structureNamespaceEInvoice2016 = "http://www.edrm.org.cn/schema/e-invoice/
 // Internal标记本库内部编辑标引，不删除或重排入口；界面跳过此项时必须保留原始数组索引
 // 此标记不限制通用低级编辑接口，也不表示内部元数据内容已通过有效性校验
 type Structure struct {
-	TypeID    string         `json:"typeId,omitempty"`
-	Namespace string         `json:"namespace,omitempty"`
-	FileLoc   string         `json:"fileLoc"`
-	CanBind   bool           `json:"canBind,omitempty"`
-	Internal  bool           `json:"internal,omitempty"`
-	Root      *StructureNode `json:"root,omitempty"`
-	Error     string         `json:"error,omitempty"`
+	TypeID    string
+	Namespace string
+	FileLoc   string
+	CanBind   bool
+	Internal  bool
+	Root      *StructureNode
+	Error     string
 }
 
 // StructureNode 保存标引节点的名称、属性、直接文本和有序子节点，不改变原始XML
 // Text按文档顺序汇总直接文本并保留空白，不包含子节点文本
 // References仅解释已识别标引中的ObjectRef；未知扩展保留结构，不推定其引用语义
 type StructureNode struct {
-	Name       string               `json:"name"`
-	Namespace  string               `json:"namespace,omitempty"`
-	Text       string               `json:"text,omitempty"`
-	Attributes []StructureAttribute `json:"attributes,omitempty"`
-	Children   []StructureNode      `json:"children,omitempty"`
-	References []StructureReference `json:"references,omitempty"`
+	Name       string
+	Namespace  string
+	Text       string
+	Attributes []StructureAttribute
+	Children   []StructureNode
+	References []StructureReference
 }
 
 // StructureAttribute 保存展开命名空间后的标引属性，不包含命名空间声明
 type StructureAttribute struct {
-	Name      string `json:"name"`
-	Namespace string `json:"namespace,omitempty"`
-	Value     string `json:"value"`
+	Name      string
+	Namespace string
+	Value     string
 }
 
 // StructureReference 记录同一页上按标引顺序排列的图元标识，不将页面标识当作页码
 type StructureReference struct {
-	PageID    string   `json:"pageId"`
-	ObjectIDs []string `json:"objectIds"`
+	PageID    string
+	ObjectIDs []string
 }
 
 // StructureTarget 保存单个标引图元的原文和可见范围，Page从1开始，Bounds单位为毫米
 // Error说明引用无法定位的原因；空Bounds表示图元存在但没有可见范围
 type StructureTarget struct {
-	Page   int    `json:"page"`
-	PageID string `json:"pageId"`
-	ID     string `json:"id"`
-	Text   string `json:"text,omitempty"`
-	Bounds Box    `json:"bounds"`
-	Error  string `json:"error,omitempty"`
+	Page   int
+	PageID string
+	ID     string
+	Text   string
+	Bounds Box
+	Error  string
 }
 
 // structureVisitor 按引用收集图元及复合图元成员的原文和页面范围

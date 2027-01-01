@@ -141,14 +141,14 @@ type RenderBackends struct {
 
 // BackendInfo 描述各项能力实际使用的后端，空标识表示未配置
 type BackendInfo struct {
-	FontResources string `json:"fontResources"`
-	Fonts         string `json:"fonts"`
-	Geometry      string `json:"geometry"`
-	Compiler      string `json:"compiler"`
-	Raster        string `json:"raster"`
-	SVG           string `json:"svg"`
-	PDF           string `json:"pdf"`
-	XPS           string `json:"xps"`
+	FontResources string
+	Fonts         string
+	Geometry      string
+	Compiler      string
+	Raster        string
+	SVG           string
+	PDF           string
+	XPS           string
 }
 
 // NewRenderBackends 创建已注册后端组合，各项能力通过Info报告实际提供者

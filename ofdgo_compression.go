@@ -113,10 +113,10 @@ type CompressionLevel uint8
 // MaxDPI为图片降采样目标1至9600，0按Level使用不限、150或96，不改变页面尺寸或整页导出精度
 // 无损表示不引入额外损失，不保证跨格式转换可逆；有损不光栅化文字和矢量
 type CompressionOptions struct {
-	Mode    CompressionMode  `json:"mode"`
-	Level   CompressionLevel `json:"level,omitempty"`
-	Quality int              `json:"quality,omitempty"`
-	MaxDPI  int              `json:"maxDPI,omitempty"`
+	Mode    CompressionMode
+	Level   CompressionLevel
+	Quality int
+	MaxDPI  int
 }
 
 // WriteOptions 配置文档输出副本的版式格式、压缩策略、Office/HTML导出选项、输出加密口令与脱密许可，Format为空默认OFD，不修改编辑资源和撤销记录

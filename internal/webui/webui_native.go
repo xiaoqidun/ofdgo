@@ -1172,12 +1172,9 @@ func nativePlain(value any) any {
 			}
 			return result
 		}
-		data, err := json.Marshal(value)
+		data, err := MarshalJSON(value)
 		if err != nil {
-			data, err = json.Marshal(sanitizeJSONFloats(value))
-			if err != nil {
-				return nil
-			}
+			return nil
 		}
 		var result any
 		if err := json.Unmarshal(data, &result); err != nil {
@@ -1224,8 +1221,8 @@ func fillNativeStructFallback(v reflect.Value, fields map[string]any) {
 		if !field.Anonymous {
 			continue
 		}
-		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
-		if name != "" {
+		name, _, _, skip := webuiResolveStructField(t, field)
+		if skip || name != "" {
 			continue
 		}
 		fv := v.Field(i)
@@ -1238,11 +1235,11 @@ func fillNativeStructFallback(v reflect.Value, fields map[string]any) {
 		if !field.IsExported() {
 			continue
 		}
-		name, options, _ := strings.Cut(field.Tag.Get("json"), ",")
-		if name == "-" || (field.Anonymous && name == "") {
+		name, _, _, skip := webuiResolveStructField(t, field)
+		if skip || (field.Anonymous && name == "") {
 			continue
 		}
-		if strings.Contains(options, "string") {
+		if _, options, _ := strings.Cut(field.Tag.Get("json"), ","); strings.Contains(options, "string") {
 			continue
 		}
 		if name == "" {
@@ -1297,10 +1294,11 @@ func buildNativeStructFields(value reflect.Type, visiting map[reflect.Type]bool)
 			for i := 0; i < t.NumField(); i++ {
 				sf := t.Field(i)
 				tag := sf.Tag.Get("json")
-				if tag == "-" {
+				name, omitEmpty, tagged, skip := webuiResolveStructField(t, sf)
+				if skip {
 					continue
 				}
-				name, options, _ := strings.Cut(tag, ",")
+				_, options, _ := strings.Cut(tag, ",")
 				if sf.Anonymous && name == "" {
 					if sf.Type.Kind() != reflect.Struct || hasCustomMarshaler(sf.Type) {
 						return nil
@@ -1318,18 +1316,17 @@ func buildNativeStructFields(value reflect.Type, visiting map[reflect.Type]bool)
 				if !sf.IsExported() {
 					continue
 				}
-				tagged := name != ""
 				if name == "" {
 					name = sf.Name
 				}
-				if name == "-" || (options != "" && options != "omitempty") || !validNativeFieldName(name) || !nativePlainType(sf.Type, visiting) {
+				if name == "-" || (tag != "" && options != "" && options != "omitempty") || !validNativeFieldName(name) || !nativePlainType(sf.Type, visiting) {
 					return nil
 				}
 				idx := make([]int, len(item.index)+1)
 				copy(idx, item.index)
 				idx[len(item.index)] = i
 				cand := &fieldCandidate{
-					field:  nativeField{name: name, index: idx, omitEmpty: options == "omitempty"},
+					field:  nativeField{name: name, index: idx, omitEmpty: omitEmpty},
 					depth:  depth,
 					tagged: tagged,
 					order:  seq,
@@ -1508,7 +1505,7 @@ func platformJSON(v platformValue) string {
 	if v.IsUndefined() {
 		return "null"
 	}
-	data, err := json.Marshal(v.value)
+	data, err := MarshalJSON(v.value)
 	if err != nil {
 		panic(err)
 	}
@@ -1837,17 +1834,19 @@ func directRenderFailure(err error) DirectRenderPageResult {
 	}
 }
 
-// MarshalJSON 直接序列化内部强类型值，遇非有限浮点时自动回退规整副本
+// MarshalJSON 直接序列化内部强类型值并自动规整非有限浮点
 // 返回: []byte JSON字节, error 编码错误
 func (p PureJSON) MarshalJSON() ([]byte, error) {
 	if p.Value == nil {
 		return []byte("null"), nil
 	}
-	data, err := json.Marshal(p.Value)
-	if err == nil {
-		return data, nil
-	}
-	return json.Marshal(sanitizeJSONFloats(p.Value))
+	return MarshalJSON(p.Value)
+}
+
+// rawJSONTarget 返回PureJSON包装的目标值供边界编码器零二次编码直写
+// 返回: any 目标值
+func (p PureJSON) rawJSONTarget() any {
+	return p.Value
 }
 
 // SetFontDirs 设置原生引擎的系统字体扫描目录并同步到当前会话与编辑器

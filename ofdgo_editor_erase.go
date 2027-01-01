@@ -46,17 +46,17 @@ type RedactionOptions struct {
 
 // RedactionRegion 表示待永久脱敏的单页页面毫米区域
 type RedactionRegion struct {
-	Page int `json:"page"`
-	Box  Box `json:"box"`
+	Page int
+	Box  Box
 }
 
 // RedactionReport 返回永久密文脱敏执行的物理销毁统计
 type RedactionReport struct {
-	Pages              []int `json:"pages,omitempty"`
-	RemovedText        int   `json:"removedText"`
-	MaskedImages       int   `json:"maskedImages"`
-	MaskedPaths        int   `json:"maskedPaths"`
-	RemovedAnnotations int   `json:"removedAnnotations"`
+	Pages              []int
+	RemovedText        int
+	MaskedImages       int
+	MaskedPaths        int
+	RemovedAnnotations int
 }
 
 // pathRedactionState 保存路径脱敏几何相交判定的中间几何结果，供差集切除复用

@@ -25,12 +25,12 @@ import (
 
 // Diagnostic 记录文档导入或转换过程中可恢复的问题或语义诊断，Document与Page从1开始，未知时为0
 type Diagnostic struct {
-	Document int    `json:"document,omitempty"`
-	Page     int    `json:"page,omitempty"`
-	Offset   int64  `json:"offset,omitempty"`
-	Part     string `json:"part,omitempty"`
-	Element  string `json:"element,omitempty"`
-	Message  string `json:"message"`
+	Document int
+	Page     int
+	Offset   int64
+	Part     string
+	Element  string
+	Message  string
 }
 
 // ImportOptions 配置外部文档导入的源格式、文档范围、解码凭据、运行时预算、渲染后端、严格模式、局部光栅精度、压缩、Office分页、延后导航与进度回调
@@ -64,15 +64,15 @@ type ImportOptions struct {
 
 // ImportReport 汇总外部文档导入的源格式、文档数、页数、对象数、链接数及诊断警告
 type ImportReport struct {
-	InputFormat  string              `json:"inputFormat,omitempty"`
-	Documents    int                 `json:"documents,omitempty"`
-	Pages        int                 `json:"pages,omitempty"`
-	TextObjects  int                 `json:"textObjects,omitempty"`
-	PathObjects  int                 `json:"pathObjects,omitempty"`
-	ImageObjects int                 `json:"imageObjects,omitempty"`
-	Links        int                 `json:"links,omitempty"`
-	Signatures   []ImportedSignature `json:"signatures,omitempty"`
-	Warnings     []Diagnostic        `json:"warnings,omitempty"`
+	InputFormat  string
+	Documents    int
+	Pages        int
+	TextObjects  int
+	PathObjects  int
+	ImageObjects int
+	Links        int
+	Signatures   []ImportedSignature
+	Warnings     []Diagnostic
 }
 
 // importSession 定义具体格式渐进导入实现的内部行为

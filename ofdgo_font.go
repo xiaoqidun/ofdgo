@@ -47,17 +47,17 @@ var (
 // Family和Style保留排版族，MenuFamily和MenuStyle提供兼容四款式的菜单名称
 // FamilyKey用于同来源内的族关联，Bold和Italic表示字体固有样式
 type FontFace struct {
-	Index          int      `json:"index"`
-	FullName       string   `json:"fullName"`
-	Family         string   `json:"family"`
-	Style          string   `json:"style"`
-	PostScriptName string   `json:"postscriptName"`
-	Names          []string `json:"names"`
-	MenuFamily     string   `json:"menuFamily"`
-	MenuStyle      string   `json:"menuStyle"`
-	FamilyKey      string   `json:"familyKey"`
-	Bold           bool     `json:"bold"`
-	Italic         bool     `json:"italic"`
+	Index          int
+	FullName       string
+	Family         string
+	Style          string
+	PostScriptName string
+	Names          []string
+	MenuFamily     string
+	MenuStyle      string
+	FamilyKey      string
+	Bold           bool
+	Italic         bool
 }
 
 // FontFile 内存字体文件

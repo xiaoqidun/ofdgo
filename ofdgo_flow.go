@@ -111,215 +111,215 @@ type FlowListStyle string
 
 // FlowDocument 定义流式自动分页排版文档规范，全部长度与行高单位均为毫米
 type FlowDocument struct {
-	PageWidth    float64           `json:"pageWidth,omitempty"`
-	PageHeight   float64           `json:"pageHeight,omitempty"`
-	MarginTop    float64           `json:"marginTop,omitempty"`
-	MarginBottom float64           `json:"marginBottom,omitempty"`
-	MarginLeft   float64           `json:"marginLeft,omitempty"`
-	MarginRight  float64           `json:"marginRight,omitempty"`
-	Font         string            `json:"font,omitempty"`
-	FontSize     float64           `json:"fontSize,omitempty"`
-	Color        string            `json:"color,omitempty"`
-	LineHeight   float64           `json:"lineHeight,omitempty"`
-	AutoOutline  bool              `json:"autoOutline,omitempty"`
-	HeaderFooter *HeaderFooterRule `json:"headerFooter,omitempty"`
-	Blocks       []FlowBlock       `json:"blocks"`
+	PageWidth    float64
+	PageHeight   float64
+	MarginTop    float64
+	MarginBottom float64
+	MarginLeft   float64
+	MarginRight  float64
+	Font         string
+	FontSize     float64
+	Color        string
+	LineHeight   float64
+	AutoOutline  bool
+	HeaderFooter *HeaderFooterRule
+	Blocks       []FlowBlock
 }
 
 // FlowLink 定义流式行内或目录跳转目标，URI与1基页码二选一
 type FlowLink struct {
-	URI  string  `json:"uri,omitempty"`
-	Page int     `json:"page,omitempty"`
-	Top  float64 `json:"top,omitempty"`
+	URI  string
+	Page int
+	Top  float64
 }
 
 // FlowRun 定义段内局部富文本片段，未显式设置的样式自动继承所属排版块
 type FlowRun struct {
-	Text       string    `json:"text"`
-	Font       string    `json:"font,omitempty"`
-	FontSize   float64   `json:"fontSize,omitempty"`
-	Color      string    `json:"color,omitempty"`
-	Background string    `json:"background,omitempty"`
-	Bold       *bool     `json:"bold,omitempty"`
-	Italic     *bool     `json:"italic,omitempty"`
-	Underline  *bool     `json:"underline,omitempty"`
-	Strikeout  *bool     `json:"strikeout,omitempty"`
-	Link       *FlowLink `json:"link,omitempty"`
+	Text       string
+	Font       string
+	FontSize   float64
+	Color      string
+	Background string
+	Bold       *bool
+	Italic     *bool
+	Underline  *bool
+	Strikeout  *bool
+	Link       *FlowLink
 }
 
 // FlowListNode 定义支持多级嵌套的流式列表树节点
 type FlowListNode struct {
-	Text      string         `json:"text,omitempty"`
-	Runs      []FlowRun      `json:"runs,omitempty"`
-	ListStyle FlowListStyle  `json:"listStyle,omitempty"`
-	ListStart int            `json:"listStart,omitempty"`
-	Children  []FlowListNode `json:"children,omitempty"`
+	Text      string
+	Runs      []FlowRun
+	ListStyle FlowListStyle
+	ListStart int
+	Children  []FlowListNode
 }
 
 // FlowSection 定义流式分节后的页面尺寸、四周边距与独立页眉页脚规则
 type FlowSection struct {
-	PageWidth    float64           `json:"pageWidth,omitempty"`
-	PageHeight   float64           `json:"pageHeight,omitempty"`
-	MarginTop    float64           `json:"marginTop,omitempty"`
-	MarginBottom float64           `json:"marginBottom,omitempty"`
-	MarginLeft   float64           `json:"marginLeft,omitempty"`
-	MarginRight  float64           `json:"marginRight,omitempty"`
-	HeaderFooter *HeaderFooterRule `json:"headerFooter,omitempty"`
-	ClearHeader  bool              `json:"clearHeader,omitempty"`
+	PageWidth    float64
+	PageHeight   float64
+	MarginTop    float64
+	MarginBottom float64
+	MarginLeft   float64
+	MarginRight  float64
+	HeaderFooter *HeaderFooterRule
+	ClearHeader  bool
 }
 
 // FlowTableMerge 定义流式表格单元格合并区间（零基行列，含表头第0行）
 type FlowTableMerge struct {
-	Row     int `json:"row"`
-	Col     int `json:"col"`
-	RowSpan int `json:"rowSpan"`
-	ColSpan int `json:"colSpan"`
+	Row     int
+	Col     int
+	RowSpan int
+	ColSpan int
 }
 
 // FlowTable 定义自动分页流式表格的数据、列宽、对齐、多级表头、预设风格与合并规则
 type FlowTable struct {
-	Headers          []string         `json:"headers,omitempty"`
-	RichHeaders      [][]FlowRun      `json:"richHeaders,omitempty"`
-	Rows             [][]string       `json:"rows,omitempty"`
-	RichRows         [][][]FlowRun    `json:"richRows,omitempty"`
-	HeaderRows       int              `json:"headerRows,omitempty"`
-	RepeatHeader     *bool            `json:"repeatHeader,omitempty"`
-	AutoColWidths    *bool            `json:"autoColWidths,omitempty"`
-	ColWidths        []float64        `json:"colWidths,omitempty"`
-	ColAligns        []string         `json:"colAligns,omitempty"`
-	Preset           TablePreset      `json:"preset,omitempty"`
-	HeaderBackground string           `json:"headerBackground,omitempty"`
-	Merges           []FlowTableMerge `json:"merges,omitempty"`
+	Headers          []string
+	RichHeaders      [][]FlowRun
+	Rows             [][]string
+	RichRows         [][][]FlowRun
+	HeaderRows       int
+	RepeatHeader     *bool
+	AutoColWidths    *bool
+	ColWidths        []float64
+	ColAligns        []string
+	Preset           TablePreset
+	HeaderBackground string
+	Merges           []FlowTableMerge
 }
 
 // FlowImage 定义流式配图的数据源、目标毫米尺寸、对齐方式与可选图注
 type FlowImage struct {
-	Data         []byte  `json:"data,omitempty"`
-	ResourceID   string  `json:"resourceID,omitempty"`
-	Width        float64 `json:"width,omitempty"`
-	Height       float64 `json:"height,omitempty"`
-	Align        string  `json:"align,omitempty"`
-	Caption      string  `json:"caption,omitempty"`
-	CaptionSize  float64 `json:"captionSize,omitempty"`
-	CaptionColor string  `json:"captionColor,omitempty"`
+	Data         []byte
+	ResourceID   string
+	Width        float64
+	Height       float64
+	Align        string
+	Caption      string
+	CaptionSize  float64
+	CaptionColor string
 }
 
 // FlowSVG 定义流式原生SVG矢量图源码、目标毫米尺寸、对齐方式与可选图注
 type FlowSVG struct {
-	SVG          string  `json:"svg"`
-	Width        float64 `json:"width,omitempty"`
-	Height       float64 `json:"height,omitempty"`
-	Align        string  `json:"align,omitempty"`
-	Caption      string  `json:"caption,omitempty"`
-	CaptionSize  float64 `json:"captionSize,omitempty"`
-	CaptionColor string  `json:"captionColor,omitempty"`
+	SVG          string
+	Width        float64
+	Height       float64
+	Align        string
+	Caption      string
+	CaptionSize  float64
+	CaptionColor string
 }
 
 // FlowCallout 定义带左侧强调色条与浅底纹或渐变的提示或引用框排版模型
 type FlowCallout struct {
-	Title       string    `json:"title,omitempty"`
-	Text        string    `json:"text,omitempty"`
-	Runs        []FlowRun `json:"runs,omitempty"`
-	BorderColor string    `json:"borderColor,omitempty"`
-	Background  string    `json:"background,omitempty"`
-	Gradient    *Gradient `json:"gradient,omitempty"`
-	AccentWidth float64   `json:"accentWidth,omitempty"`
-	Padding     float64   `json:"padding,omitempty"`
+	Title       string
+	Text        string
+	Runs        []FlowRun
+	BorderColor string
+	Background  string
+	Gradient    *Gradient
+	AccentWidth float64
+	Padding     float64
 }
 
 // FlowCode 定义带可选语言标签、左强调色条与浅底纹或渐变的流式代码块
 type FlowCode struct {
-	Language    string    `json:"language,omitempty"`
-	Code        string    `json:"code"`
-	BorderColor string    `json:"borderColor,omitempty"`
-	Background  string    `json:"background,omitempty"`
-	Gradient    *Gradient `json:"gradient,omitempty"`
-	AccentWidth float64   `json:"accentWidth,omitempty"`
-	Padding     float64   `json:"padding,omitempty"`
+	Language    string
+	Code        string
+	BorderColor string
+	Background  string
+	Gradient    *Gradient
+	AccentWidth float64
+	Padding     float64
 }
 
 // FlowTOCEntry 定义正文目录块中的单条目录项，Level从1开始，Page为从1开始的页码（0表示不显示页码）
 type FlowTOCEntry struct {
-	Level int     `json:"level,omitempty"`
-	Title string  `json:"title"`
-	Page  int     `json:"page"`
-	Top   float64 `json:"top,omitempty"`
+	Level int
+	Title string
+	Page  int
+	Top   float64
 }
 
 // FlowTOC 定义流式正文目录块的标题、引导点线风格、层级缩进、可点击开关与条目序列，Entries为空时自动从正文或文档大纲生成
 type FlowTOC struct {
-	Title     string         `json:"title,omitempty"`
-	Leader    string         `json:"leader,omitempty"`
-	Indent    float64        `json:"indent,omitempty"`
-	Clickable *bool          `json:"clickable,omitempty"`
-	Entries   []FlowTOCEntry `json:"entries,omitempty"`
+	Title     string
+	Leader    string
+	Indent    float64
+	Clickable *bool
+	Entries   []FlowTOCEntry
 }
 
 // FlowHeading 记录流式排版中单个标题块的层级（从1开始）、纯文本标题、零基落位页码及纵坐标毫米
 type FlowHeading struct {
-	Level int     `json:"level"`
-	Title string  `json:"title"`
-	Page  int     `json:"page"`
-	Y     float64 `json:"y,omitempty"`
+	Level int
+	Title string
+	Page  int
+	Y     float64
 }
 
 // FlowColumn 定义并排多栏容器中的单栏宽度权重、可选卡片样式或渐变与子排版块序列
 type FlowColumn struct {
-	Width       float64     `json:"width,omitempty"`
-	Background  string      `json:"background,omitempty"`
-	Gradient    *Gradient   `json:"gradient,omitempty"`
-	BorderColor string      `json:"borderColor,omitempty"`
-	BorderWidth float64     `json:"borderWidth,omitempty"`
-	Padding     float64     `json:"padding,omitempty"`
-	Blocks      []FlowBlock `json:"blocks"`
+	Width       float64
+	Background  string
+	Gradient    *Gradient
+	BorderColor string
+	BorderWidth float64
+	Padding     float64
+	Blocks      []FlowBlock
 }
 
 // FlowBlock 定义单个流式排版块，支持文本混排、嵌套列表、提示框、代码块、目录、分隔线、续表、配图、多栏、留白、分页与分节符
 type FlowBlock struct {
-	Type         FlowBlockKind  `json:"type"`
-	Text         string         `json:"text,omitempty"`
-	Runs         []FlowRun      `json:"runs,omitempty"`
-	Items        []string       `json:"items,omitempty"`
-	RichItems    [][]FlowRun    `json:"richItems,omitempty"`
-	Nodes        []FlowListNode `json:"nodes,omitempty"`
-	Ordered      bool           `json:"ordered,omitempty"`
-	ListStyle    FlowListStyle  `json:"listStyle,omitempty"`
-	ListStart    int            `json:"listStart,omitempty"`
-	Level        int            `json:"level,omitempty"`
-	Font         string         `json:"font,omitempty"`
-	FontSize     float64        `json:"fontSize,omitempty"`
-	Bold         bool           `json:"bold,omitempty"`
-	Italic       bool           `json:"italic,omitempty"`
-	Underline    bool           `json:"underline,omitempty"`
-	Strikeout    bool           `json:"strikeout,omitempty"`
-	Color        string         `json:"color,omitempty"`
-	Align        string         `json:"align,omitempty"`
-	Indent       float64        `json:"indent,omitempty"`
-	LineHeight   float64        `json:"lineHeight,omitempty"`
-	SpaceBefore  float64        `json:"spaceBefore,omitempty"`
-	SpaceAfter   float64        `json:"spaceAfter,omitempty"`
-	KeepWithNext *bool          `json:"keepWithNext,omitempty"`
-	LineWidth    float64        `json:"lineWidth,omitempty"`
-	Height       float64        `json:"height,omitempty"`
-	Table        *FlowTable     `json:"table,omitempty"`
-	Image        *FlowImage     `json:"image,omitempty"`
-	SVG          *FlowSVG       `json:"svg,omitempty"`
-	Callout      *FlowCallout   `json:"callout,omitempty"`
-	Code         *FlowCode      `json:"code,omitempty"`
-	TOC          *FlowTOC       `json:"toc,omitempty"`
-	Section      *FlowSection   `json:"section,omitempty"`
-	Columns      []FlowColumn   `json:"columns,omitempty"`
-	ColumnGap    float64        `json:"columnGap,omitempty"`
+	Type         FlowBlockKind
+	Text         string
+	Runs         []FlowRun
+	Items        []string
+	RichItems    [][]FlowRun
+	Nodes        []FlowListNode
+	Ordered      bool
+	ListStyle    FlowListStyle
+	ListStart    int
+	Level        int
+	Font         string
+	FontSize     float64
+	Bold         bool
+	Italic       bool
+	Underline    bool
+	Strikeout    bool
+	Color        string
+	Align        string
+	Indent       float64
+	LineHeight   float64
+	SpaceBefore  float64
+	SpaceAfter   float64
+	KeepWithNext *bool
+	LineWidth    float64
+	Height       float64
+	Table        *FlowTable
+	Image        *FlowImage
+	SVG          *FlowSVG
+	Callout      *FlowCallout
+	Code         *FlowCode
+	TOC          *FlowTOC
+	Section      *FlowSection
+	Columns      []FlowColumn
+	ColumnGap    float64
 }
 
 // FlowResult 返回流式排版的起止零基页码、新增页数、创建对象标识、标题落位记录及最终纵坐标
 type FlowResult struct {
-	StartPage  int           `json:"startPage"`
-	EndPage    int           `json:"endPage"`
-	AddedPages int           `json:"addedPages"`
-	ObjectIDs  []string      `json:"objectIDs"`
-	Headings   []FlowHeading `json:"headings,omitempty"`
-	CursorY    float64       `json:"cursorY"`
+	StartPage  int
+	EndPage    int
+	AddedPages int
+	ObjectIDs  []string
+	Headings   []FlowHeading
+	CursorY    float64
 }
 
 // validFlowAlign 判断对齐关键字是否受流式排版支持

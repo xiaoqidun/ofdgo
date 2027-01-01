@@ -13,7 +13,7 @@ require (
 	github.com/xiaoqidun/jxlgo v1.0.10
 	github.com/xiaoqidun/jxrgo v1.0.13
 	github.com/xiaoqidun/ooxgo v1.1.9
-	github.com/xiaoqidun/pdfgo v1.1.23
+	github.com/xiaoqidun/pdfgo v1.1.24
 	github.com/xiaoqidun/xpsgo v1.0.18
 	golang.org/x/image v0.49.0
 	golang.org/x/sys v0.51.0

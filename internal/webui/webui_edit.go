@@ -5346,6 +5346,7 @@ func (e *businessEngine) generateVisualSeal(args []platformValue) (any, error) {
 	if err := json.Unmarshal([]byte(args[0].String()), &options); err != nil {
 		return nil, err
 	}
+	options.FontData = nil
 	options.Color = colorHexToRGB(options.Color)
 	if len(args) > 1 && !isNilValue(args[1]) {
 		fontData, err := e.bytesFromJS(args[1])
@@ -5585,7 +5586,7 @@ func (e *businessEngine) editorAppearance(item map[string]any, object ofdgo.Grap
 				gotoAction, dest := *action.Goto, e.viewportDest(*action.Goto.Dest)
 				gotoAction.Dest, action.Goto = &dest, &gotoAction
 			}
-			if data, err := json.Marshal(action); err == nil {
+			if data, err := MarshalJSON(action); err == nil {
 				item["link"] = string(data)
 			}
 		}
@@ -5610,7 +5611,7 @@ func (e *businessEngine) editorAppearance(item map[string]any, object ofdgo.Grap
 			if border := object.ImageObject.Border; border != nil {
 				item["borderColor"] = e.editorColorHex((*ofdgo.FillColor)(border.BorderColor))
 			}
-			if data, err := json.Marshal(object.ImageObject.Border); err == nil {
+			if data, err := MarshalJSON(object.ImageObject.Border); err == nil {
 				item["borderStyle"] = string(data)
 			}
 		}
@@ -5667,7 +5668,7 @@ func (e *businessEngine) editorAppearance(item map[string]any, object ofdgo.Grap
 			c := segments[i].Color
 			values[i] = map[string]any{"position": stop.Offset * 100, "color": e.editorColorHex(&ofdgo.FillColor{Value: c.Value, Index: c.Index, ColorSpace: c.ColorSpace}), "transparency": (1 - float64(stop.Color.A)/255) * 100}
 		}
-		if data, err := json.Marshal(paint); err == nil {
+		if data, err := MarshalJSON(paint); err == nil {
 			item[key+"Gradient"] = map[string]any{"paint": string(data), "stops": values}
 		}
 	}
@@ -6575,7 +6576,7 @@ func (e *businessEngine) detectParagraph(args []platformValue) (any, error) {
 		}
 		fonts[run.Format.Font] = raw
 	}
-	data, err := json.Marshal(map[string]any{
+	data, err := MarshalJSON(map[string]any{
 		"single":    false,
 		"ids":       ids,
 		"lineCount": paragraph.LineCount,
@@ -6763,7 +6764,7 @@ func (e *businessEngine) textSelection(args []platformValue) (any, error) {
 	if fontName := e.resolveFontName(pageIndex, e.currentEditor.Revision(), templateID, first.Font, nil); fontName != "" {
 		item["fontName"] = fontName
 	}
-	data, err := json.Marshal(map[string]any{"item": item, "source": source})
+	data, err := MarshalJSON(map[string]any{"item": item, "source": source})
 	if err != nil {
 		return nil, err
 	}

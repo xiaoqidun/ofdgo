@@ -95,22 +95,22 @@ type OOXImportOptions struct {
 // Valid表示XML-DSig密码学签名与受覆盖部件摘要校验是否通过
 // CertChainVerified表示是否依据OOXImportOptions.SignatureVerifyOptions执行了X.509证书链校验，为false时未执行信任根校验且CertChainValid不代表链无效
 type ImportedSignature struct {
-	PartPath          string `json:"partPath,omitempty"`
-	Valid             bool   `json:"valid"`
-	Signer            string `json:"signer,omitempty"`
-	SignTime          string `json:"signTime,omitempty"`
-	XAdESLevel        string `json:"xadesLevel,omitempty"`
-	SetupID           string `json:"setupId,omitempty"`
-	CertChainVerified bool   `json:"certChainVerified,omitempty"`
-	CertChainValid    bool   `json:"certChainValid,omitempty"`
-	CertVerifyError   string `json:"certVerifyError,omitempty"`
-	RevocationChecked bool   `json:"revocationChecked,omitempty"`
-	RevocationError   string `json:"revocationError,omitempty"`
-	TimestampValid    bool   `json:"timestampValid,omitempty"`
-	TimestampTime     string `json:"timestampTime,omitempty"`
-	Comments          string `json:"comments,omitempty"`
-	Purpose           string `json:"purpose,omitempty"`
-	Error             string `json:"error,omitempty"`
+	PartPath          string
+	Valid             bool
+	Signer            string
+	SignTime          string
+	XAdESLevel        string
+	SetupID           string
+	CertChainVerified bool
+	CertChainValid    bool
+	CertVerifyError   string
+	RevocationChecked bool
+	RevocationError   string
+	TimestampValid    bool
+	TimestampTime     string
+	Comments          string
+	Purpose           string
+	Error             string
 }
 
 // OOXExportOptions 配置DOCX、XLSX、PPTX导出的版面模式与资源策略

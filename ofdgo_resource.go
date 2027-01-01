@@ -156,38 +156,38 @@ type parsedRes struct {
 // ColorSpace的File为ICC文件，未声明ICC及内联DrawParam的File为空且Missing为false
 // Missing表示声明的文件不在包内，与外部字体及零字节文件区分，不表示文件解码结果
 type ResourceInfo struct {
-	Kind       string              `json:"kind"`
-	ID         string              `json:"id"`
-	Name       string              `json:"name"`
-	Format     string              `json:"format"`
-	File       string              `json:"file"`
-	Size       uint64              `json:"size"`
-	Missing    bool                `json:"missing"`
-	Complete   bool                `json:"complete"`
-	References []ResourceReference `json:"references"`
+	Kind       string
+	ID         string
+	Name       string
+	Format     string
+	File       string
+	Size       uint64
+	Missing    bool
+	Complete   bool
+	References []ResourceReference
 }
 
 // ResourceSummary 保存资源摘要及引用总数，内嵌ResourceInfo的References为空
 type ResourceSummary struct {
 	ResourceInfo
-	ReferenceCount int `json:"referenceCount"`
+	ReferenceCount int
 }
 
 // ResourceReference 记录资源引用所在的XML及字段，PageIndex为零基页码，非页面或多实例文件为-1
 // Object为最近的图元标识，模板、注解、图案和复合资源通过File区分，不推断其页面实例数
 type ResourceReference struct {
-	File      string `json:"file"`
-	PageIndex int    `json:"pageIndex"`
-	Object    string `json:"object"`
-	Role      string `json:"role"`
+	File      string
+	PageIndex int
+	Object    string
+	Role      string
 }
 
 // ResourceLocation 保存资源引用的页面实例范围，Page从1开始，Bounds单位为毫米
 // Object为承载引用的图元标识；隐藏或完全裁剪的图元不产生定位结果
 type ResourceLocation struct {
-	Page   int    `json:"page"`
-	Object string `json:"object"`
-	Bounds Box    `json:"bounds"`
+	Page   int
+	Object string
+	Bounds Box
 }
 
 // resourceCatalog 保存当前资源声明和原文位置，供查询及隔离修改复用

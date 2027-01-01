@@ -84,15 +84,15 @@ type TextFormat struct {
 
 // TextFormatPatch 保存格式增量，nil保持原值，false和空背景显式清除对应格式
 type TextFormatPatch struct {
-	Font       *string  `json:"font,omitempty"`
-	Size       *float64 `json:"size,omitempty"`
-	Color      *string  `json:"color,omitempty"`
-	Bold       *bool    `json:"bold,omitempty"`
-	Italic     *bool    `json:"italic,omitempty"`
-	Underline  *bool    `json:"underline,omitempty"`
-	Strikeout  *bool    `json:"strikeout,omitempty"`
-	Shadow     *bool    `json:"shadow,omitempty"`
-	Background *string  `json:"background,omitempty"`
+	Font       *string
+	Size       *float64
+	Color      *string
+	Bold       *bool
+	Italic     *bool
+	Underline  *bool
+	Strikeout  *bool
+	Shadow     *bool
+	Background *string
 }
 
 // richLayoutLine 保存富文本单行逻辑字符结束偏移与排版后行底纵坐标

@@ -22,8 +22,8 @@ github.com/xiaoqidun/jxrgo v1.0.13 h1:MiK0tK0toCo+0m9Te7kA84MpEaUXNyGjfvMdpDCvq+
 github.com/xiaoqidun/jxrgo v1.0.13/go.mod h1:yL8gVFMBwkwTuLV0rh6oUcoqM1gMMWJlsNwkTwAN7Q0=
 github.com/xiaoqidun/ooxgo v1.1.9 h1:7CmY7shlZR/83V8M/vwSoXIlWrWKZXWhARRQZ+bH6i0=
 github.com/xiaoqidun/ooxgo v1.1.9/go.mod h1:gdOyOx2lWdkHtcQAAvIK2WF531YtlT9vndb5qBg2D14=
-github.com/xiaoqidun/pdfgo v1.1.23 h1:2g0Q38PIVd4rLWi/TEsPqrP+pKw+ZJF6V9kK7Y/bTFI=
-github.com/xiaoqidun/pdfgo v1.1.23/go.mod h1:FvhRPgpwMkpQuURTwz3EUnA0DCeNOcormghMupnPk0A=
+github.com/xiaoqidun/pdfgo v1.1.24 h1:xUYcXIYzuScmcjQ6TI62W7fnQ9N7MJCTz5t5zpyGnhw=
+github.com/xiaoqidun/pdfgo v1.1.24/go.mod h1:FvhRPgpwMkpQuURTwz3EUnA0DCeNOcormghMupnPk0A=
 github.com/xiaoqidun/xpsgo v1.0.18 h1:fHDw6To1xyMu8fpJGy8Ozv8g3TMgUwp6RTNRiH47B9k=
 github.com/xiaoqidun/xpsgo v1.0.18/go.mod h1:1IAbvih9J9x4fJCOkge6rNWS+hzMFd4jDbV0GTDWD3E=
 github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=

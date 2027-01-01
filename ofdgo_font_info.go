@@ -46,17 +46,17 @@ const (
 
 // FontInfo 文档字体诊断信息，MatchedFace为实际匹配字体及原文件中的零起始索引，无法读取时为空
 type FontInfo struct {
-	ID          string    `json:"id"`
-	FontName    string    `json:"fontName"`
-	FamilyName  string    `json:"familyName"`
-	Charset     string    `json:"charset"`
-	FontFile    string    `json:"fontFile"`
-	Embedded    bool      `json:"embedded"`
-	Status      string    `json:"status"`
-	Matched     string    `json:"matched"`
-	MatchedFace *FontFace `json:"matchedFace,omitempty"`
-	Detail      string    `json:"detail"`
-	Used        int       `json:"used"`
+	ID          string
+	FontName    string
+	FamilyName  string
+	Charset     string
+	FontFile    string
+	Embedded    bool
+	Status      string
+	Matched     string
+	MatchedFace *FontFace
+	Detail      string
+	Used        int
 	fontPath    string
 	bold        bool
 	italic      bool

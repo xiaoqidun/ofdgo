@@ -390,14 +390,14 @@ type BarcodeOptions struct {
 
 // BarcodeInfo 描述页面上已插入条码对象的可读信息与边界框
 type BarcodeInfo struct {
-	ID         string      `json:"id"`
-	Kind       BarcodeKind `json:"kind"`
-	Content    string      `json:"content"`
-	ErrorLevel string      `json:"errorLevel,omitempty"`
-	ShowText   bool        `json:"showText,omitempty"`
-	Foreground string      `json:"foreground,omitempty"`
-	Background string      `json:"background,omitempty"`
-	Bounds     Box         `json:"bounds"`
+	ID         string
+	Kind       BarcodeKind
+	Content    string
+	ErrorLevel string
+	ShowText   bool
+	Foreground string
+	Background string
+	Bounds     Box
 }
 
 // barcodeRect 表示局部坐标系下的实心矩形

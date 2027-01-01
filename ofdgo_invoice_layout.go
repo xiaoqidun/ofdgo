@@ -80,10 +80,10 @@ type InvoiceLayout struct {
 // Field使用number、buyer.name、items.name等规范字段名，非明细字段的Item必须为-1
 // 原始事实使用facts.N或items.fields.N，N为原始事实索引，不根据名称合并不同上下文
 type InvoiceBinding struct {
-	Field     string `json:"field"`
-	Item      int    `json:"item"`
-	PageIndex int    `json:"pageIndex"`
-	ObjectID  string `json:"objectId"`
+	Field     string
+	Item      int
+	PageIndex int
+	ObjectID  string
 }
 
 // invoiceLayoutField 保存票面字段及独立标签

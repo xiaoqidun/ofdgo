@@ -75,10 +75,10 @@ type InputOptions struct {
 // TransparentStampBackground将印章的白色背景转换为透明
 // StampOpacity设置印章整体不透明度百分比(1至100)，0或100保持原始不透明度
 type CompatibilityOptions struct {
-	IgnorePathCase             bool `json:"ignorePathCase,omitempty"`
-	RelaxImageMask             bool `json:"relaxImageMask,omitempty"`
-	TransparentStampBackground bool `json:"transparentStampBackground,omitempty"`
-	StampOpacity               int  `json:"stampOpacity,omitempty"`
+	IgnorePathCase             bool
+	RelaxImageMask             bool
+	TransparentStampBackground bool
+	StampOpacity               int
 }
 
 // multiCloser 顺序关闭多个关联资源并聚合全部关闭错误

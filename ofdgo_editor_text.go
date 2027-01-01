@@ -47,10 +47,10 @@ var errNoTextReplaced = errors.New("no text replaced")
 // MissingGlyphError 字体缺字错误，FontID为OFD字体资源标识，FontName为字体名，Characters按首次出现顺序保留不重复的缺失字符
 // 可通过errors.As从编辑错误中取得，不表示字体缺失或文件损坏
 type MissingGlyphError struct {
-	FontID     string `json:"fontID"`
-	FontName   string `json:"fontName,omitempty"`
-	Characters string `json:"characters"`
-	Location   string `json:"location,omitempty"`
+	FontID     string
+	FontName   string
+	Characters string
+	Location   string
 }
 
 // TextLayout 本地横向段落选项
@@ -101,9 +101,9 @@ type TextReplaceOptions struct {
 
 // TextReplaceResult 返回批量正文替换的统计与涉及页码
 type TextReplaceResult struct {
-	Replaced int   `json:"replaced"`
-	Skipped  int   `json:"skipped"`
-	Pages    []int `json:"pages,omitempty"`
+	Replaced int
+	Skipped  int
+	Pages    []int
 }
 
 // textLayout 保存可恢复的原文与排版选项，不参与阅读渲染

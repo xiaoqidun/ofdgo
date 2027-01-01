@@ -712,17 +712,6 @@ func successResult(data any) js.Value {
 	return result
 }
 
-// marshalWASMJSON 序列化WASM页面JSON字段，遇非有限浮点自动规整后重试
-// 入参: item 待序列化数据
-// 返回: []byte JSON字节, error 序列化错误
-func marshalWASMJSON(item any) ([]byte, error) {
-	encoded, err := json.Marshal(item)
-	if err == nil {
-		return encoded, nil
-	}
-	return json.Marshal(sanitizeJSONFloats(item))
-}
-
 // wasmStringReadOnlyBytes 返回指向字符串底层内存的只读字节切片，严禁修改返回切片元素
 // 入参: s 源字符串
 // 返回: []byte 零拷贝只读字节视图
@@ -787,7 +776,7 @@ func successPageResult(data map[string]any) js.Value {
 				jsonBag.Set(key, bytesToJS(raw))
 				hasJSON = true
 			default:
-				encoded, err := marshalWASMJSON(item)
+				encoded, err := MarshalJSON(item)
 				if err != nil {
 					if key == "text" {
 						encoded = []byte("{}")
@@ -800,7 +789,7 @@ func successPageResult(data map[string]any) js.Value {
 			}
 		case "objects", "links":
 			if item != nil {
-				encoded, err := marshalWASMJSON(item)
+				encoded, err := MarshalJSON(item)
 				if err != nil {
 					encoded = []byte("[]")
 				}
@@ -1167,28 +1156,6 @@ func releaseWASMJSONBuf(buf *bytes.Buffer) {
 	wasmJSONBufPool.Put(buf)
 }
 
-// encodeNoEscapeWASMJSONTo 以无HTML转义方式向目标缓冲编码JSON，遇非有限浮点自动规整后重试
-// 入参: buf 目标字节缓冲, value 待编码对象
-// 返回: []byte 指向buf底层内存的紧凑JSON切片, error 编码错误
-func encodeNoEscapeWASMJSONTo(buf *bytes.Buffer, value any) ([]byte, error) {
-	buf.Reset()
-	enc := json.NewEncoder(buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(value); err != nil {
-		buf.Reset()
-		enc = json.NewEncoder(buf)
-		enc.SetEscapeHTML(false)
-		if retryErr := enc.Encode(sanitizeJSONFloats(value)); retryErr != nil {
-			return nil, retryErr
-		}
-	}
-	raw := buf.Bytes()
-	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
-		raw = raw[:len(raw)-1]
-	}
-	return raw, nil
-}
-
 // wasmSegmentLen 返回连续帧尾部片段的字节长度
 // 入参: seg 片段对象
 // 返回: int 字节长度
@@ -1237,14 +1204,14 @@ func wasmJSONSegmentValue(value any, fallback string, ownedBufs *[4]*bytes.Buffe
 		}
 	}
 	buf := acquireWASMJSONBuf()
-	raw, err := encodeNoEscapeWASMJSONTo(buf, value)
-	if err != nil {
+	buf.Reset()
+	if err := AppendNoEscapeJSON(buf, value); err != nil {
 		releaseWASMJSONBuf(buf)
 		return wasmFrameSegment{}, err
 	}
 	ownedBufs[*ownedCount] = buf
 	*ownedCount++
-	return wasmFrameSegment{data: raw}, nil
+	return wasmFrameSegment{data: buf.Bytes()}, nil
 }
 
 // encodeWASMPageFramePooled 使用池化输出切片将ofdgoRenderPage结果打包为单块连续二进制帧，供bytesToJS后立即归还
@@ -1426,10 +1393,11 @@ func encodeWASMPageFrameCore(data map[string]any, pooled bool) (*[]byte, error) 
 	}
 	metaBuf := acquireWASMJSONBuf()
 	defer releaseWASMJSONBuf(metaBuf)
-	metaJSON, err := encodeNoEscapeWASMJSONTo(metaBuf, meta)
-	if err != nil {
+	metaBuf.Reset()
+	if err := AppendNoEscapeJSON(metaBuf, meta); err != nil {
 		return nil, err
 	}
+	metaJSON := metaBuf.Bytes()
 	if len(metaJSON) > math.MaxUint32 {
 		return nil, fmt.Errorf("wasm frame metadata exceeds uint32 limit")
 	}
