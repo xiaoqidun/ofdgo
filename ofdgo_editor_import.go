@@ -509,14 +509,7 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 			return nil, err
 		}
 		defer pending.Close()
-		sourceEncrypted := false
-		if pdfSession, ok := pending.session.(*pdfImport); ok && pdfSession.importer != nil && pdfSession.importer.reader != nil && pdfSession.importer.reader.Encryption() != nil {
-			sourceEncrypted = true
-		} else if ooxSession, ok := pending.session.(*ooxImportSession); ok && ooxSession.ooxReader != nil && ooxSession.ooxReader.IsEncrypted() {
-			sourceEncrypted = true
-		} else if encryptedOOX {
-			sourceEncrypted = true
-		}
+		sourceEncrypted := encryptedOOX || pending.session.IsEncrypted()
 		importEditor, _, err := pending.Finish(ctx)
 		if err != nil {
 			return nil, err
@@ -824,7 +817,7 @@ func (e *Editor) mergeExternalImportOptions(options ExternalImportOptions) Exter
 	}
 	var editorRenderOpts []RendererOption
 	if merged.Backends == nil && e.backendsSet {
-		editorRenderOpts = append(editorRenderOpts, WithRenderBackends(e.backends))
+		editorRenderOpts = append(editorRenderOpts, withBackendState(e.backendState))
 	}
 	if len(e.fontDirs) > 0 {
 		editorRenderOpts = append(editorRenderOpts, WithFontDirs(slices.Clone(e.fontDirs)...))

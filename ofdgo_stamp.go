@@ -23,6 +23,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -32,6 +33,7 @@ import (
 
 // defaultWhiteBgTable与defaultWhiteBgChan为默认阈值225预建精确去白底查找表
 var (
+	defaultWhiteBgOnce  sync.Once
 	defaultWhiteBgTable [256]whiteBgEntry
 	defaultWhiteBgChan  [65][256]uint8
 )
@@ -59,17 +61,19 @@ type whiteBgEntry struct {
 	kind     uint8
 }
 
-// init 预计算默认阈值225的去白底平滑过渡与通道反混合表
-func init() {
-	buildWhiteBgTable(225, &defaultWhiteBgTable)
-	for minC := 161; minC <= 224; minC++ {
-		e := defaultWhiteBgTable[minC]
-		idx := minC - 161
-		for ch := 0; ch < 256; ch++ {
-			v := math.Max(0, math.Min(255, (float64(ch)-e.bg)*e.inv))
-			defaultWhiteBgChan[idx][ch] = uint8(math.Round(v))
+// ensureDefaultWhiteBgTables 按需预计算默认阈值225的去白底平滑过渡与通道反混合表
+func ensureDefaultWhiteBgTables() {
+	defaultWhiteBgOnce.Do(func() {
+		buildWhiteBgTable(225, &defaultWhiteBgTable)
+		for minC := 161; minC <= 224; minC++ {
+			e := defaultWhiteBgTable[minC]
+			idx := minC - 161
+			for ch := 0; ch < 256; ch++ {
+				v := math.Max(0, math.Min(255, (float64(ch)-e.bg)*e.inv))
+				defaultWhiteBgChan[idx][ch] = uint8(math.Round(v))
+			}
 		}
-	}
+	})
 }
 
 // GenerateVisualSeal 使用gfxgo高精度抗锯齿渲染圆形公章、椭圆财务章、方形私章或业务图章并返回透明PNG字节
@@ -232,8 +236,11 @@ func RemoveWhiteBackground(data []byte, threshold uint8) ([]byte, error) {
 	}
 	useDefault := threshold == 0 || threshold == 225
 	var customTable [256]whiteBgEntry
-	table := &defaultWhiteBgTable
-	if !useDefault {
+	var table *[256]whiteBgEntry
+	if useDefault {
+		ensureDefaultWhiteBgTables()
+		table = &defaultWhiteBgTable
+	} else {
 		buildWhiteBgTable(threshold, &customTable)
 		table = &customTable
 	}

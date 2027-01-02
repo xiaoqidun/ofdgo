@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
@@ -45,11 +46,12 @@ var jpegScaledZigZag = [64]uint8{
 	53, 60, 61, 54, 47, 55, 62, 63,
 }
 
-// jpegScaledIDCT4Basis 保存1/2降阶4点精确盒平均IDCT的16位定点基矩阵(M[m][k] * 65536)
-var jpegScaledIDCT4Basis [4][4]int64
-
-// jpegScaledIDCT2Basis 保存1/4降阶2点精确盒平均IDCT的16位定点基矩阵(M[m][k] * 65536)
-var jpegScaledIDCT2Basis [2][2]int64
+// jpegScaledIDCTOnce、jpegScaledIDCT4Basis与jpegScaledIDCT2Basis为JPEG降阶IDCT定点基矩阵与惰性初始化锁
+var (
+	jpegScaledIDCTOnce   sync.Once
+	jpegScaledIDCT4Basis [4][4]int64
+	jpegScaledIDCT2Basis [2][2]int64
+)
 
 // OFDCompiler 使用库自有页面语义，字体和几何操作交给当前后端配置
 type OFDCompiler struct{}
@@ -621,28 +623,30 @@ func semanticPaintToGfx(paint Paint, shadingMatrix Matrix) (gfxgo.Paint, error) 
 	}
 }
 
-// init 预计算JPEG缩比4x4与2x2的IDCT定点数基表
-func init() {
-	const invSqrt2 = math.Sqrt2 / 2
-	for m := range 4 {
-		for k := range 4 {
-			alpha := 1.0
-			if k == 0 {
-				alpha = invSqrt2
+// ensureJPEGScaledIDCTBasis 按需预计算JPEG缩比4x4与2x2的IDCT定点数基表
+func ensureJPEGScaledIDCTBasis() {
+	jpegScaledIDCTOnce.Do(func() {
+		const invSqrt2 = math.Sqrt2 / 2
+		for m := range 4 {
+			for k := range 4 {
+				alpha := 1.0
+				if k == 0 {
+					alpha = invSqrt2
+				}
+				v := (alpha * 0.5) * math.Cos(float64(k)*math.Pi/16.0) * math.Cos(float64(2*m+1)*float64(k)*math.Pi/8.0)
+				jpegScaledIDCT4Basis[m][k] = int64(math.Round(v * 65536.0))
 			}
-			v := (alpha * 0.5) * math.Cos(float64(k)*math.Pi/16.0) * math.Cos(float64(2*m+1)*float64(k)*math.Pi/8.0)
-			jpegScaledIDCT4Basis[m][k] = int64(math.Round(v * 65536.0))
 		}
-	}
-	for m := range 2 {
-		jpegScaledIDCT2Basis[m][0] = int64(math.Round((invSqrt2 * 0.5) * 65536.0))
-		sign := 1.0
-		if m == 1 {
-			sign = -1.0
+		for m := range 2 {
+			jpegScaledIDCT2Basis[m][0] = int64(math.Round((invSqrt2 * 0.5) * 65536.0))
+			sign := 1.0
+			if m == 1 {
+				sign = -1.0
+			}
+			v1 := sign * 0.5 * math.Cos(math.Pi/16.0) * math.Cos(math.Pi/8.0) * invSqrt2
+			jpegScaledIDCT2Basis[m][1] = int64(math.Round(v1 * 65536.0))
 		}
-		v1 := sign * 0.5 * math.Cos(math.Pi/16.0) * math.Cos(math.Pi/8.0) * invSqrt2
-		jpegScaledIDCT2Basis[m][1] = int64(math.Round(v1 * 65536.0))
-	}
+	})
 }
 
 // buildJPEGScaledHuff 构建8位快查表与16位规范Huffman解码表
@@ -857,6 +861,7 @@ func decodeJPEGScaledSurfaceContext(ctx context.Context, data []byte, denom int,
 	if denom != 2 && denom != 4 && denom != 8 {
 		return nil, false, nil
 	}
+	ensureJPEGScaledIDCTBasis()
 	if len(data) < 20 || data[0] != 0xFF || data[1] != 0xD8 {
 		return nil, false, nil
 	}

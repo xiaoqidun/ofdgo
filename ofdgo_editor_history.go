@@ -649,12 +649,12 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 		e.ownedTx = before.transactionChanges
 	}
 	e.history, e.historyIndex, e.historyLimit, e.historyBaseRefs = before.history, before.historyIndex, before.historyLimit, before.historyBaseRefs
-	if !sameBackend(e.backends.FontResources, before.backends.FontResources) {
+	if !e.backendState.sameFontResource(before.backendState) {
 		e.clearFontResourceCache()
 	}
 	sameFSConfig := len(e.fontFS) == len(before.fontFS) && (len(e.fontFS) == 0 || &e.fontFS[0] == &before.fontFS[0]) || sameFontFS(e.fontFS, before.fontFS)
-	fontConfigChanged := !sameRenderBackends(e.backends, before.backends) || !slices.Equal(e.fontDirs, before.fontDirs) || !sameFSConfig || e.runtime != before.runtime
-	e.backends, e.fontDirs, e.fontFS = before.backends, before.fontDirs, before.fontFS
+	fontConfigChanged := !e.backendState.same(before.backendState) || !slices.Equal(e.fontDirs, before.fontDirs) || !sameFSConfig || e.runtime != before.runtime
+	e.backendState, e.fontDirs, e.fontFS = before.backendState, before.fontDirs, before.fontFS
 	e.SetRuntime(before.runtime)
 	e.fontSourcesCache = before.fontSourcesCache
 	if changed && (!changes.FontsChanged || !changes.FontsOverwritten) {
@@ -951,10 +951,10 @@ func (e *Editor) restoreTransactionState(state Editor) {
 	state.previewPages = nil
 	state.history, state.historyIndex, state.historyLimit, state.historyBaseRefs = e.history, e.historyIndex, e.historyLimit, e.historyBaseRefs
 	state.serial = max(e.serial, state.serial)
-	if !sameBackend(state.backends.FontResources, e.backends.FontResources) {
+	if !state.backendState.sameFontResource(e.backendState) {
 		state.clearFontResourceCache()
 	}
-	state.backends, state.fontDirs, state.fontFS = e.backends, e.fontDirs, e.fontFS
+	state.backendState, state.fontDirs, state.fontFS = e.backendState, e.fontDirs, e.fontFS
 	state.SetRuntime(e.runtime)
 	state.fontSourcesCache = e.fontSourcesCache
 	state.xmlRefCache = e.xmlRefCache
@@ -1184,7 +1184,7 @@ func (e *Editor) captureTailResources(baseLen int, prev editorTailResources) edi
 	}
 	if key := editorResourceID(e.fontRegistration.id); key != "" && ids[key] {
 		tail.fontRegistration = e.fontRegistration
-		tail.fontBackend = e.backends.FontResources
+		tail.fontBackend = e.backendState.fontResource()
 	}
 	return tail
 }
@@ -1259,7 +1259,7 @@ func (e *Editor) restoreTailResources(tail editorTailResources) {
 			}
 		}
 	}
-	if key := editorResourceID(tail.fontRegistration.id); key != "" && restored[key] && e.fontRegistration.id == "" && sameBackend(e.backends.FontResources, tail.fontBackend) {
+	if key := editorResourceID(tail.fontRegistration.id); key != "" && restored[key] && e.fontRegistration.id == "" && sameBackend(e.backendState.fontResource(), tail.fontBackend) {
 		e.fontRegistration = tail.fontRegistration
 	}
 }
@@ -1430,7 +1430,7 @@ func (e *Editor) retainDocumentResources(source *Editor) {
 		maps.Copy(e.images, source.images)
 		maps.Copy(e.resourceID, source.resourceID)
 		maps.Copy(e.promoted, source.promoted)
-		if sameBackend(e.backends.FontResources, source.backends.FontResources) {
+		if e.backendState.sameFontResource(source.backendState) {
 			e.fontRegistration = source.fontRegistration
 		}
 		e.maxID = max(e.maxID, source.maxID)
@@ -1505,7 +1505,7 @@ func (e *Editor) retainDocumentResources(source *Editor) {
 			}
 		}
 	}
-	if !regConflicted && added[source.fontRegistration.id] && sameBackend(e.backends.FontResources, source.backends.FontResources) {
+	if !regConflicted && added[source.fontRegistration.id] && e.backendState.sameFontResource(source.backendState) {
 		e.fontRegistration = source.fontRegistration
 	}
 	e.maxID = max(e.maxID, source.maxID)

@@ -90,6 +90,7 @@ type importSession interface {
 	PageSynced(target *Reader, index int) bool
 	PageText(ctx context.Context, index int, renderer *Renderer) (*PageText, error)
 	SetEncryption(options *EncryptionOptions) error
+	IsEncrypted() bool
 	Reset(ctx context.Context) error
 	Finish(ctx context.Context) (*Editor, ImportReport, error)
 	Close() error
@@ -210,6 +211,117 @@ func newImporter(session importSession) *Importer {
 	return imp
 }
 
+// NewPDFImporter 建立PDF渐进导入会话，仅链接PDF导入能力且不提前转换页面图元
+// 入参: ctx 取消Context, input 调用方持有的PDF输入源, options 导入选项
+// 返回: *Importer 渐进导入会话, error 读取或格式错误
+func NewPDFImporter(ctx context.Context, input *Input, options ImportOptions) (*Importer, error) {
+	if input == nil {
+		return nil, fmt.Errorf("missing source")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if format := strings.ToLower(strings.TrimSpace(options.InputFormat)); format != "" && format != FormatPDF {
+		return nil, fmt.Errorf("unsupported PDF import format: %s", format)
+	}
+	if options.DocumentIndex != 0 {
+		return nil, fmt.Errorf("PDF input does not support document index")
+	}
+	session, err := newPDFImport(ctx, input, options)
+	if err != nil {
+		return nil, err
+	}
+	return newImporter(session), nil
+}
+
+// ImportPDF 将PDF文档转换为独立OFD编辑文档，失败时不返回部分结果
+// 入参: ctx 取消Context, input PDF输入源, options 导入选项
+// 返回: *Editor 独立编辑文档, ImportReport 导入报告, error 导入错误
+func ImportPDF(ctx context.Context, input *Input, options ImportOptions) (*Editor, ImportReport, error) {
+	pending, err := NewPDFImporter(ctx, input, options)
+	if err != nil {
+		return nil, ImportReport{}, err
+	}
+	defer pending.Close()
+	return pending.Finish(ctx)
+}
+
+// NewXPSImporter 建立XPS或OpenXPS渐进导入会话，仅链接XPS导入能力且不提前转换页面图元
+// 入参: ctx 取消Context, input 调用方持有的XPS/OpenXPS输入源, options 导入选项
+// 返回: *Importer 渐进导入会话, error 读取或格式错误
+func NewXPSImporter(ctx context.Context, input *Input, options ImportOptions) (*Importer, error) {
+	if input == nil {
+		return nil, fmt.Errorf("missing source")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if format := strings.ToLower(strings.TrimSpace(options.InputFormat)); format != "" && format != FormatXPS && format != FormatOXPS && format != "openxps" {
+		return nil, fmt.Errorf("unsupported XPS import format: %s", format)
+	}
+	session, err := newXPSImport(ctx, input, options)
+	if err != nil {
+		return nil, err
+	}
+	return newImporter(session), nil
+}
+
+// ImportXPS 将XPS或OpenXPS文档转换为独立OFD编辑文档，失败时不返回部分结果
+// 入参: ctx 取消Context, input XPS/OpenXPS输入源, options 导入选项
+// 返回: *Editor 独立编辑文档, ImportReport 导入报告, error 导入错误
+func ImportXPS(ctx context.Context, input *Input, options ImportOptions) (*Editor, ImportReport, error) {
+	pending, err := NewXPSImporter(ctx, input, options)
+	if err != nil {
+		return nil, ImportReport{}, err
+	}
+	defer pending.Close()
+	return pending.Finish(ctx)
+}
+
+// NewOOXImporter 建立Office(DOCX/XLSX/PPTX)渐进导入会话，仅链接Office导入能力且不提前转换页面图元
+// 入参: ctx 取消Context, input 调用方持有的Office输入源, options 导入选项
+// 返回: *Importer 渐进导入会话, error 读取或格式错误
+func NewOOXImporter(ctx context.Context, input *Input, options ImportOptions) (*Importer, error) {
+	if input == nil {
+		return nil, fmt.Errorf("missing source")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if format := strings.ToLower(strings.TrimSpace(options.InputFormat)); format != "" && format != FormatDOCX && format != FormatXLSX && format != FormatPPTX {
+		return nil, fmt.Errorf("unsupported Office import format: %s", format)
+	}
+	if options.DocumentIndex != 0 {
+		return nil, fmt.Errorf("Office input does not support document index")
+	}
+	session, err := newOOXImport(ctx, input, options)
+	if err != nil {
+		return nil, err
+	}
+	return newImporter(session), nil
+}
+
+// ImportOOX 将Office(DOCX/XLSX/PPTX)文档转换为独立OFD编辑文档，失败时不返回部分结果
+// 入参: ctx 取消Context, input Office输入源, options 导入选项
+// 返回: *Editor 独立编辑文档, ImportReport 导入报告, error 导入错误
+func ImportOOX(ctx context.Context, input *Input, options ImportOptions) (*Editor, ImportReport, error) {
+	pending, err := NewOOXImporter(ctx, input, options)
+	if err != nil {
+		return nil, ImportReport{}, err
+	}
+	defer pending.Close()
+	return pending.Finish(ctx)
+}
+
 // NewImporter 建立PDF、XPS、OpenXPS或Office(DOCX/XLSX/PPTX)渐进导入会话与页面索引，不提前转换页面图元
 // InputFormat为空时自动识别源格式；输入源由调用方持有至Close
 // 入参: ctx 取消Context, input 调用方持有的输入源, options 导入选项
@@ -243,29 +355,11 @@ func NewImporter(ctx context.Context, input *Input, options ImportOptions) (*Imp
 	}
 	switch {
 	case format == FormatPDF:
-		if options.DocumentIndex != 0 {
-			return nil, fmt.Errorf("PDF input does not support document index")
-		}
-		session, err := newPDFImport(ctx, input, options)
-		if err != nil {
-			return nil, err
-		}
-		return newImporter(session), nil
+		return NewPDFImporter(ctx, input, options)
 	case format == FormatXPS || format == FormatOXPS:
-		session, err := newXPSImport(ctx, input, options)
-		if err != nil {
-			return nil, err
-		}
-		return newImporter(session), nil
+		return NewXPSImporter(ctx, input, options)
 	case format == FormatDOCX || format == FormatXLSX || format == FormatPPTX || encryptedOOX:
-		if options.DocumentIndex != 0 {
-			return nil, fmt.Errorf("Office input does not support document index")
-		}
-		session, err := newOOXImport(ctx, input, options)
-		if err != nil {
-			return nil, err
-		}
-		return newImporter(session), nil
+		return NewOOXImporter(ctx, input, options)
 	default:
 		return nil, fmt.Errorf("unsupported import format: %s", format)
 	}

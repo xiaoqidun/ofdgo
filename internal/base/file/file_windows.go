@@ -15,11 +15,21 @@
 package file
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
+)
+
+// Windows文件替换瞬态冲突错误码与重试次数
+const (
+	errorSharingViolation        = syscall.Errno(32)
+	errorUnableToRemoveReplaced  = syscall.Errno(1175)
+	errorUnableToMoveReplacement = syscall.Errno(1176)
+	replaceRetryCount            = 6
 )
 
 // replaceFileProc 保留目标文件属性并替换文件内容
@@ -44,10 +54,10 @@ func Open(name string) (*os.File, error) {
 	return os.NewFile(uintptr(handle), name), nil
 }
 
-// replace 替换目标，目标不存在时重命名
+// Replace 替换目标，目标不存在时重命名
 // 入参: source 临时路径, target 目标路径
 // 返回: error 替换错误
-func replace(source, target string) error {
+func Replace(source, target string) error {
 	fromPath, err := nativePath(source)
 	if err != nil {
 		return err
@@ -64,14 +74,30 @@ func replace(source, target string) error {
 	if err != nil {
 		return err
 	}
-	result, _, err := replaceFileProc.Call(uintptr(unsafe.Pointer(to)), uintptr(unsafe.Pointer(from)), 0, 0, 0, 0)
-	if result != 0 {
-		return nil
+	var lastErr error
+	for attempt := range replaceRetryCount {
+		result, _, err := replaceFileProc.Call(uintptr(unsafe.Pointer(to)), uintptr(unsafe.Pointer(from)), 0, 0, 0, 0)
+		if result != 0 {
+			return nil
+		}
+		if err == syscall.ERROR_FILE_NOT_FOUND {
+			renameErr := os.Rename(fromPath, toPath)
+			if renameErr == nil {
+				return nil
+			}
+			lastErr = renameErr
+			if !isTransientReplaceErr(renameErr) || attempt == replaceRetryCount-1 {
+				return renameErr
+			}
+		} else {
+			lastErr = &os.LinkError{Op: "replace", Old: source, New: target, Err: err}
+			if !isTransientReplaceErr(err) || attempt == replaceRetryCount-1 {
+				return lastErr
+			}
+		}
+		time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
 	}
-	if err == syscall.ERROR_FILE_NOT_FOUND {
-		return os.Rename(fromPath, toPath)
-	}
-	return &os.LinkError{Op: "replace", Old: source, New: target, Err: err}
+	return lastErr
 }
 
 // nativePath 转换并规整绝对长路径
@@ -140,4 +166,14 @@ func isDrivePath(name string) bool {
 		return false
 	}
 	return name[0] >= 'a' && name[0] <= 'z' || name[0] >= 'A' && name[0] <= 'Z'
+}
+
+// isTransientReplaceErr 判断是否为Windows瞬态文件占用导致的可重试替换错误
+// 入参: err 底层替换或重命名错误
+// 返回: bool 是否可短退避重试
+func isTransientReplaceErr(err error) bool {
+	return errors.Is(err, syscall.ERROR_ACCESS_DENIED) ||
+		errors.Is(err, errorSharingViolation) ||
+		errors.Is(err, errorUnableToRemoveReplaced) ||
+		errors.Is(err, errorUnableToMoveReplacement)
 }

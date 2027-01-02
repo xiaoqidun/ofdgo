@@ -1262,12 +1262,12 @@ func (p *pdfImporter) compileCoverage(node pdfCompositeNode, stroke bool) (pdfCo
 		}
 	}
 	deferredClip := false
-	switch p.editor.Backends().Compiler.(type) {
-	case DefaultBackend, *DefaultBackend:
-	case OFDCompiler, *OFDCompiler:
-		deferredClip = true
-	default:
-		return fallback()
+	if !p.editor.backendState.isCompilerDefault() {
+		if isAnyOFDCompilerValue(p.editor.backendState.backends.Compiler) {
+			deferredClip = true
+		} else if !isAnyDefaultBackendValue(p.editor.backendState.backends.Compiler) {
+			return fallback()
+		}
 	}
 	style, _, _ := node.style()
 	for cur := style.Clips; cur != nil; cur = cur.Parent {

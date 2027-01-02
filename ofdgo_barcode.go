@@ -21,6 +21,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // 支持的工业与国标条码类型
@@ -72,6 +73,7 @@ var qrAlnumChars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
 
 // qrGFExp与qrGFLog为GF(256)本原多项式0x11D查表，qrRSGenTable缓存全部标准纠错字节数生成多项式
 var (
+	qrTablesOnce sync.Once
 	qrGFExp      [512]byte
 	qrGFLog      [256]byte
 	qrRSGenTable [31][]byte
@@ -1097,53 +1099,63 @@ func qrEncodeDataCodewords(content string, mode, version, ecLevel int) []byte {
 	return buf.bits
 }
 
-// init 预计算QR码GF(256)指数对数表及各纠错等级Reed-Solomon生成多项式表
-func init() {
-	x := 1
-	for i := 0; i < 255; i++ {
-		qrGFExp[i] = byte(x)
-		qrGFExp[i+255] = byte(x)
-		qrGFLog[x] = byte(i)
-		x <<= 1
-		if x >= 256 {
-			x ^= 0x11D
-		}
-	}
-	for ecLevel := range qrECPerBlock {
-		for ver := range qrECPerBlock[ecLevel] {
-			ecCount := qrECPerBlock[ecLevel][ver]
-			if ecCount > 0 && ecCount < len(qrRSGenTable) && qrRSGenTable[ecCount] == nil {
-				qrRSGenTable[ecCount] = qrBuildRSGenerator(ecCount)
+// ensureQRTables 按需预计算QR码GF(256)指数对数表及各纠错等级Reed-Solomon生成多项式表
+func ensureQRTables() {
+	qrTablesOnce.Do(func() {
+		x := 1
+		for i := 0; i < 255; i++ {
+			qrGFExp[i] = byte(x)
+			qrGFExp[i+255] = byte(x)
+			qrGFLog[x] = byte(i)
+			x <<= 1
+			if x >= 256 {
+				x ^= 0x11D
 			}
 		}
-	}
+		for ecLevel := range qrECPerBlock {
+			for ver := range qrECPerBlock[ecLevel] {
+				ecCount := qrECPerBlock[ecLevel][ver]
+				if ecCount > 0 && ecCount < len(qrRSGenTable) && qrRSGenTable[ecCount] == nil {
+					qrRSGenTable[ecCount] = qrBuildRSGeneratorRaw(ecCount)
+				}
+			}
+		}
+	})
 }
 
-// qrGFMul 在GF(256)本原多项式0x11D下通过查表计算乘法
+// qrGFMulRaw 在已初始化GF(256)查表后计算乘法
 // 入参: x 乘数, y 被乘数
 // 返回: byte 乘积
-func qrGFMul(x, y byte) byte {
+func qrGFMulRaw(x, y byte) byte {
 	if x == 0 || y == 0 {
 		return 0
 	}
 	return qrGFExp[int(qrGFLog[x])+int(qrGFLog[y])]
 }
 
-// qrBuildRSGenerator 构造指定纠错码字数的Reed-Solomon生成多项式系数
+// qrGFMul 在GF(256)本原多项式0x11D下通过查表计算乘法
+// 入参: x 乘数, y 被乘数
+// 返回: byte 乘积
+func qrGFMul(x, y byte) byte {
+	ensureQRTables()
+	return qrGFMulRaw(x, y)
+}
+
+// qrBuildRSGeneratorRaw 在已初始化GF(256)查表后构造Reed-Solomon生成多项式系数
 // 入参: ecCount 纠错码字数
 // 返回: []byte 生成多项式系数切片
-func qrBuildRSGenerator(ecCount int) []byte {
+func qrBuildRSGeneratorRaw(ecCount int) []byte {
 	gen := make([]byte, ecCount)
 	gen[ecCount-1] = 1
 	root := byte(1)
 	for i := 0; i < ecCount; i++ {
 		for j := 0; j < ecCount; j++ {
-			gen[j] = qrGFMul(gen[j], root)
+			gen[j] = qrGFMulRaw(gen[j], root)
 			if j+1 < ecCount {
 				gen[j] ^= gen[j+1]
 			}
 		}
-		root = qrGFMul(root, 2)
+		root = qrGFMulRaw(root, 2)
 	}
 	return gen
 }
@@ -1152,11 +1164,12 @@ func qrBuildRSGenerator(ecCount int) []byte {
 // 入参: data 数据字节切片, ecCount 纠错码字数
 // 返回: []byte 纠错码字切片
 func qrRSCompute(data []byte, ecCount int) []byte {
+	ensureQRTables()
 	var gen []byte
 	if ecCount > 0 && ecCount < len(qrRSGenTable) && qrRSGenTable[ecCount] != nil {
 		gen = qrRSGenTable[ecCount]
 	} else {
-		gen = qrBuildRSGenerator(ecCount)
+		gen = qrBuildRSGeneratorRaw(ecCount)
 	}
 	rem := make([]byte, ecCount)
 	for _, b := range data {

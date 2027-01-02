@@ -1086,7 +1086,11 @@ function summarizeInvoice(inv, invoiceIndex, detail, opts = {}) {
 function formatPageScope(raw, total) {
 	const s = String(raw || "").trim();
 	if (!s) return `共${total || 1}页`;
-	const body = s.replace(/^第/, "").replace(/页$/, "");
+	const low = s.toLowerCase();
+	if (low === "all" || s === "全部" || s === "全部页") return `共${total || 1}页`;
+	if (low === "odd" || s === "奇数" || s === "奇数页") return "奇数页";
+	if (low === "even" || s === "偶数" || s === "偶数页") return "偶数页";
+	const body = s.replace(/^第/, "").replace(/页$/, "").replace(/\s+/g, "");
 	return body ? `第${body}页` : `共${total || 1}页`;
 }
 
@@ -2386,7 +2390,7 @@ async function extractCrossTabImageBytes(ctx, sourceTabId, { page = 1, objectID 
 		if (cleanRes && !cleanObj) {
 			const exported = await sourceCtx.callWASM("ofdgoExportResource", JSON.stringify(["Image", cleanRes]), null).catch(() => null);
 			const rawBytes = await readExportedBinaryBytes(exported);
-			if (isDirectImageFormat(rawBytes)) return { bytes: rawBytes, sourceName: sourceCtx.tabName, sourceTabLabel: sourceCtx.tabLabel, resourceID: cleanRes };
+			if (isDirectImageFormat(rawBytes)) return { bytes: rawBytes, sourceName: sourceCtx.tabName, sourceTabLabel: sourceCtx.isCrossTab ? sourceCtx.tabLabel : "", resourceID: cleanRes };
 		}
 		const inspected = await sourceCtx.callWASM("ofdgoInspectImage", srcPageIdx, cleanObj, cleanRes, 0, { format: "png" });
 		const rawBytes = await readExportedBinaryBytes(inspected);
@@ -2395,7 +2399,7 @@ async function extractCrossTabImageBytes(ctx, sourceTabId, { page = 1, objectID 
 		return {
 			bytes: rawBytes,
 			sourceName: sourceCtx.tabName,
-			sourceTabLabel: sourceCtx.tabLabel,
+			sourceTabLabel: sourceCtx.isCrossTab ? sourceCtx.tabLabel : "",
 			resourceID: data?.resourceID || cleanRes,
 			pixelWidth: Number(data?.outputWidth || data?.pixelWidth) || 0,
 			pixelHeight: Number(data?.outputHeight || data?.pixelHeight) || 0,
@@ -3200,7 +3204,7 @@ const AI_TOOLS = [
 				const after = ctx.getState();
 				await ctx.navigatePage(Math.max(0, (after.doc?.pageCount || 1) - 1));
 				return {
-					detail: "已创建",
+					detail: "共1张",
 					result: { ok: true, pageCount: after.doc?.pageCount || 1, invoiceResult: after.doc?.invoiceResult || null },
 				};
 			}
@@ -3419,7 +3423,7 @@ const AI_TOOLS = [
 					? { blob: rawBlob, mime: srcMime }
 					: await optimizeVisionImageBytes(rawBlob, VISION_IMAGE_COMPRESS_THRESHOLD, VISION_IMAGE_MAX_SIDE, srcMime);
 				return {
-					detail: resourceID ? `资源${resourceID}` : `第${pageIdx + 1}页`,
+					detail: objectID ? `第${pageIdx + 1}页` : "共1张",
 					result: {
 						mode: "image",
 						page: pageIdx + 1,
@@ -4220,7 +4224,7 @@ const AI_TOOLS = [
 				const createdID = ctx.getState().lastChangedIDs?.[0] || "";
 				await ctx.navigatePage(pageIdx);
 				return {
-					detail: `${pulled.sourceTabLabel} · 第${pageIdx + 1}页`,
+					detail: pulled.sourceTabLabel ? `${pulled.sourceTabLabel} · 共1张` : `第${pageIdx + 1}页`,
 					result: await describeCreatedObject(ctx, pageIdx, { sourceTabId: srcTabId, ...(pulled.resourceID ? { resourceID: pulled.resourceID } : {}), x: roundMM(x), y: roundMM(y), width: roundMM(wMM) }, createdID),
 				};
 			}
@@ -4919,7 +4923,9 @@ const AI_TOOLS = [
 			const st = ctx.getState();
 			const act = String(args.action || "");
 			const curPage = st.pageIndex || 0;
+			const beforeCount = st.doc?.pageCount || 0;
 			const curDim = st.doc?.pages?.[curPage] || { width: 210, height: 297 };
+			let range = "";
 			let ok = false;
 			if (act === "add") {
 				const rawW = Number(args.width);
@@ -4928,7 +4934,7 @@ const AI_TOOLS = [
 				const h = Number.isFinite(rawH) && rawH > 0 ? rawH : curDim.height;
 				ok = await ctx.changeDocument("ofdgoChangePage", "add", curPage, w, h);
 			} else {
-				const range = String(args.pages || `${curPage + 1}`).trim();
+				range = String(args.pages || `${curPage + 1}`).trim();
 				if (act === "copy" || act === "delete") {
 					ok = await ctx.changeDocument("ofdgoBatchPages", act, range);
 				} else if (act === "rotate") {
@@ -4953,7 +4959,9 @@ const AI_TOOLS = [
 			}
 			if (!ok) throw new Error("页面操作失败");
 			const count = ctx.getState().doc?.pageCount || 0;
-			const detail = act === "move" ? `第${clampPage(args.targetPage, count, 1)}页` : `共${count}页`;
+			let detail = `共${Math.max(1, Math.abs(count - beforeCount))}页`;
+			if (act === "move") detail = `第${clampPage(args.targetPage, count, 1)}页`;
+			else if (act === "rotate" || act === "resize") detail = formatPageScope(range, count);
 			return { detail, result: { ok: true, pageCount: count } };
 		},
 	},
@@ -6277,7 +6285,7 @@ const AI_TOOLS = [
 	},
 	{
 		name: "inspect_office_source",
-		label: () => "详查原档",
+		label: () => "读取原件",
 		description: "只读检查当前未编辑外部Office文档（DOCX/XLSX/PPTX及其宏/模板变体）的原生结构、变体/模板/宏标记、敏感度标签与导入签名：XLSX返回工作表列表/起始页码(1基)/页数/维度/指定区域单元格公式与原始值；DOCX返回修订与批注回复；PPTX返回幻灯片尺寸/分节/自定义放映/隐藏页/每页切换(含Morph)/动画步进/音视频媒体/备注与批注。",
 		parameters: {
 			type: "object",
@@ -6346,7 +6354,7 @@ const AI_TOOLS = [
 				if (rev && cmt) detail = `修订${rev}处 · 批注${cmt}条`;
 				else if (rev) detail = `修订${rev}处`;
 				else if (cmt) detail = `批注${cmt}条`;
-				else detail = "无修订";
+				else detail = String(res?.variant || "docx").toUpperCase();
 			} else if (res?.format === "pptx") detail = `共${res.slideCount || 0}页`;
 			return { detail, result: res };
 		},
@@ -6781,7 +6789,7 @@ const AI_TOOLS = [
 						const file = await sourceCtx.getTabDocumentFile({ confirmDecrypt: true, ...(tempDir ? { tempDir } : {}) });
 						if (!file) throw new Error("来源标签文档不可用");
 						const docIndex = Number.isInteger(Number(srcSt.doc?.documentIndex)) && Number(srcSt.doc?.documentIndex) > 0 ? Number(srcSt.doc.documentIndex) : 0;
-						return { file, pageIndices, docIndex, sourceName: sourceCtx.tabName, sourceTabLabel: sourceCtx.tabLabel };
+						return { file, pageIndices, docIndex, sourceName: sourceCtx.tabName, sourceTabLabel: sourceCtx.isCrossTab ? sourceCtx.tabLabel : "" };
 					});
 					const hadDoc = Boolean(ctx.getState().doc);
 					if (!hadDoc) await ctx.createBlankDocument("", 210, 297);
@@ -6803,7 +6811,7 @@ const AI_TOOLS = [
 					const targetPageIdx = Math.max(0, Math.min((ctx.getState().doc?.pageCount || 1) - 1, insertAt));
 					await ctx.navigatePage(targetPageIdx);
 					return {
-						detail: `${prepared.sourceTabLabel} · 共${prepared.pageIndices.length}页`,
+						detail: prepared.sourceTabLabel ? `${prepared.sourceTabLabel} · 共${prepared.pageIndices.length}页` : `共${prepared.pageIndices.length}页`,
 						result: { ok: true, mode, sourceTabId: srcTabId, sourceName: prepared.sourceName, copiedPages: prepared.pageIndices.map(i => i + 1), insertedAt: targetPageIdx + 1, pageCount: ctx.getState().doc?.pageCount || 0 },
 					};
 				} finally {
@@ -6840,7 +6848,7 @@ const AI_TOOLS = [
 					const res = await sourceCtx.callWASM("ofdgoExportSelection", srcPageIdx, rawIDs, true);
 					const bytes = await readExportedBinaryBytes(res);
 					if (!bytes?.length) throw new Error("导出来源对象失败");
-					return { bytes, srcPage: srcPageIdx + 1, sourceName: sourceCtx.tabName, sourceTabLabel: sourceCtx.tabLabel, originX, originY, hasOrigin };
+					return { bytes, srcPage: srcPageIdx + 1, sourceName: sourceCtx.tabName, sourceTabLabel: sourceCtx.isCrossTab ? sourceCtx.tabLabel : "", originX, originY, hasOrigin };
 				});
 				if (!ctx.getState().doc) await ctx.createBlankDocument("", 210, 297);
 				await ctx.ensureEditing();
@@ -6855,7 +6863,7 @@ const AI_TOOLS = [
 				const createdIDs = Array.isArray(ctx.getState().lastChangedIDs) ? ctx.getState().lastChangedIDs.slice() : [];
 				await ctx.navigatePage(targetPageIdx);
 				return {
-					detail: `${exported.sourceTabLabel} · 共${createdIDs.length || rawIDs.length}项`,
+					detail: exported.sourceTabLabel ? `${exported.sourceTabLabel} · 共${createdIDs.length || rawIDs.length}项` : `共${createdIDs.length || rawIDs.length}项`,
 					result: { ok: true, mode, sourceTabId: srcTabId, sourceName: exported.sourceName, sourcePage: exported.srcPage, targetPage: targetPageIdx + 1, ids: createdIDs, ...(hasXY && exported.hasOrigin ? { x: roundMM(exported.originX + dx), y: roundMM(exported.originY + dy) } : {}) },
 				};
 			}
@@ -6873,7 +6881,7 @@ const AI_TOOLS = [
 				const createdID = ctx.getState().lastChangedIDs?.[0] || "";
 				await ctx.navigatePage(targetPageIdx);
 				return {
-					detail: `${pulled.sourceTabLabel} · 第${targetPageIdx + 1}页`,
+					detail: pulled.sourceTabLabel ? `${pulled.sourceTabLabel} · 共1张` : "共1张",
 					result: await describeCreatedObject(ctx, targetPageIdx, { mode, sourceTabId: srcTabId, sourceName: pulled.sourceName, ...(pulled.resourceID ? { resourceID: pulled.resourceID } : {}), x: roundMM(x), y: roundMM(y), width: roundMM(wMM) }, createdID),
 				};
 			}
@@ -6888,7 +6896,7 @@ const AI_TOOLS = [
 				const bytes = await readExportedBinaryBytes(exported);
 				if (!bytes?.length) throw new Error("未能从来源标签读取指定附件");
 				const fileName = String(args.name || "").trim() || found?.name || realID;
-				return { bytes, fileName, sourceName: sourceCtx.tabName, sourceTabLabel: sourceCtx.tabLabel };
+				return { bytes, fileName, sourceName: sourceCtx.tabName, sourceTabLabel: sourceCtx.isCrossTab ? sourceCtx.tabLabel : "" };
 			});
 			if (!ctx.getState().doc) await ctx.createBlankDocument("", 210, 297);
 			await ctx.ensureEditing();
@@ -6896,7 +6904,7 @@ const AI_TOOLS = [
 			const ok = await ctx.changeDocument("ofdgoChangeAttachment", "add", "", [pulledAtt.fileName], [attFile]);
 			if (!ok) throw new Error("复制附件失败");
 			return {
-				detail: `${pulledAtt.sourceTabLabel} · 共1项`,
+				detail: pulledAtt.sourceTabLabel ? `${pulledAtt.sourceTabLabel} · 共1项` : "共1项",
 				result: { ok: true, mode, sourceTabId: srcTabId, sourceName: pulledAtt.sourceName, name: pulledAtt.fileName, bytes: pulledAtt.bytes.byteLength },
 			};
 		},
@@ -10478,7 +10486,7 @@ class AssistantController {
 				: toolArgs.sourceTabId;
 			const id = Number(raw);
 			if (!Number.isInteger(id) || id < 1 || id === ownerTab?.id) return "";
-			return this.options.getTabLabel?.(id) || `标签${id}`;
+			return this.options.getTabLabel?.(id) || "";
 		};
 
 		const formatStepChip = (label, tabLabel, suffix) => {
@@ -10493,6 +10501,8 @@ class AssistantController {
 			const mem = turnRecord.memory;
 			const crossTabLabel = resolveStepTabLabel(toolArgs);
 			const crossTabPrefix = crossTabLabel ? `${crossTabLabel} ` : "";
+			const readTabId = toolArgs && typeof toolArgs === "object" && toolArgs.tabId !== undefined && toolArgs.tabId !== null && String(toolArgs.tabId).trim() !== "" ? Number(toolArgs.tabId) : NaN;
+			const isCrossReadTab = Number.isInteger(readTabId) && readTabId >= 1 && readTabId !== ownerTab?.id;
 			if (toolName === "append_flow_content" && Number(resultObj.endPage) > 0) {
 				mem.lastFlow = { startPage: Number(resultObj.startPage) || 1, endPage: Number(resultObj.endPage), cursorY: Number(resultObj.cursorY) || 0 };
 			}
@@ -10507,7 +10517,7 @@ class AssistantController {
 			if (resultObj.objectID) ids.push(String(resultObj.objectID));
 			else if (Array.isArray(resultObj.ids)) ids.push(...resultObj.ids.slice(0, 3).map(String));
 			else if (Array.isArray(resultObj.objectIDs)) ids.push(...resultObj.objectIDs.slice(0, 3).map(String));
-			if (ids.length && !crossTabPrefix) {
+			if (ids.length && !isCrossReadTab) {
 				const memPage = Number(resultObj.page) || Number(resultObj.targetPage) || Number(resultObj.endPage) || 0;
 				const pagePrefix = memPage > 0 ? `第${memPage}页 ` : "";
 				const entry = `${pagePrefix}id=${ids.join(",")}`;

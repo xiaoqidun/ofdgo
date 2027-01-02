@@ -1819,7 +1819,7 @@ func writeEditorStoreOFD(ctx context.Context, ed *Editor, allowDecrypted bool) (
 	if err := ed.EnsureComplete(ctx); err != nil {
 		return nil, err
 	}
-	snapshot, err := ed.outputSnapshot(ctx, WriteOptions{Format: FormatOFD, AllowDecrypted: allowDecrypted})
+	snapshot, err := ed.outputSnapshot(ctx, WriteOptions{AllowDecrypted: allowDecrypted})
 	if err != nil {
 		return nil, err
 	}
@@ -4128,13 +4128,13 @@ func Merge(ctx context.Context, items []MergeItem, output io.Writer, options Mer
 	if err := emitProgress("write", 0, 1); err != nil {
 		return MergeReport{}, err
 	}
-	writeOpts := WriteOptions{
+	exportOpts := ExportOptions{
 		Format:         outFmt,
 		Compression:    options.Compression,
 		OutputPassword: options.OutputPassword,
 		AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0,
 	}
-	written, err := ed.WriteToWithOptions(ctx, output, writeOpts)
+	written, err := ed.ExportTo(ctx, output, exportOpts)
 	if err != nil {
 		return MergeReport{}, err
 	}
@@ -4550,7 +4550,6 @@ func mergeMultiDocOFD(ctx context.Context, items []MergeItem, output io.Writer, 
 		return MergeReport{}, err
 	}
 	writeOpts := WriteOptions{
-		Format:         FormatOFD,
 		Compression:    options.Compression,
 		OutputPassword: options.OutputPassword,
 		AllowDecrypted: allowDecrypted,
@@ -6143,7 +6142,6 @@ func executeSplitByDocument(ctx context.Context, input *Input, info SourceInfo, 
 				applyToolEditorRendererOptions(ed, options.Runtime, options.RendererOptions)
 				actualPages = ed.PageCount()
 				n, wErr := ed.WriteToWithOptions(ctx, w, WriteOptions{
-					Format:         FormatOFD,
 					Compression:    options.Compression,
 					AllowDecrypted: true,
 				})
@@ -6421,7 +6419,7 @@ func executeSplitImagePlans(ctx context.Context, input *Input, info SourceInfo, 
 					return aErr
 				}
 			}
-			n, wErr := ed.WriteToWithOptions(ctx, w, WriteOptions{Format: outFmt, Compression: options.Compression, OutputPassword: options.OutputPassword, AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0})
+			n, wErr := ed.ExportTo(ctx, w, ExportOptions{Format: outFmt, Compression: options.Compression, OutputPassword: options.OutputPassword, AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0})
 			if wErr != nil {
 				return wErr
 			}
@@ -6605,7 +6603,7 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 					return aErr
 				}
 			}
-			n, wErr := ed.WriteToWithOptions(ctx, w, WriteOptions{Format: outFmt, Compression: options.Compression, OutputPassword: options.OutputPassword, AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0})
+			n, wErr := ed.ExportTo(ctx, w, ExportOptions{Format: outFmt, Compression: options.Compression, OutputPassword: options.OutputPassword, AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0})
 			written = n
 			return wErr
 		})
@@ -6763,7 +6761,7 @@ func executeSplitByTile(ctx context.Context, input *Input, info SourceInfo, outF
 	partInfo := SplitPartInfo{Index: 0, Name: dedupToolFileName(usedNames, partName), Title: "切页", Extension: ext, MIME: mime, Pages: partPages, RangeText: rangeText}
 	var written int64
 	err = emitPart(partInfo, func(w io.Writer) error {
-		n, wErr := outEd.WriteToWithOptions(ctx, w, WriteOptions{Format: outFmt, Compression: options.Compression, OutputPassword: options.OutputPassword, AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0})
+		n, wErr := outEd.ExportTo(ctx, w, ExportOptions{Format: outFmt, Compression: options.Compression, OutputPassword: options.OutputPassword, AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0})
 		written = n
 		return wErr
 	})
@@ -6868,7 +6866,7 @@ func executeSplitByMaxBytes(ctx context.Context, input *Input, info SourceInfo, 
 					}
 				}
 				if err == nil {
-					_, err = ed.WriteToWithOptions(ctx, lw, WriteOptions{Format: outFmt, Compression: options.Compression, OutputPassword: options.OutputPassword, AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0})
+					_, err = ed.ExportTo(ctx, lw, ExportOptions{Format: outFmt, Compression: options.Compression, OutputPassword: options.OutputPassword, AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0})
 				}
 			}
 		} else if usePDFDirect {
@@ -7372,7 +7370,7 @@ func writeOFDSubsetFromReaderToFormat(ctx context.Context, rd *Reader, pages []i
 			}
 		}
 	}
-	return ed.WriteToWithOptions(ctx, w, WriteOptions{
+	return ed.ExportTo(ctx, w, ExportOptions{
 		Format:         outFmt,
 		Compression:    options.Compression,
 		OutputPassword: options.OutputPassword,
@@ -8232,7 +8230,7 @@ func stitchToDocument(ctx context.Context, loader *stitchFrameLoader, frames []s
 		if err := emitProgress("write", 0, 1); err != nil {
 			return StitchReport{}, err
 		}
-		writeOpts := WriteOptions{
+		exportOpts := ExportOptions{
 			Format:         outFmt,
 			Compression:    options.Compression,
 			OutputPassword: options.OutputPassword,
@@ -8249,7 +8247,7 @@ func stitchToDocument(ctx context.Context, loader *stitchFrameLoader, frames []s
 			}
 			var written int64
 			if err := options.PartOutput(part, func(w io.Writer) error {
-				n, wErr := ed.WriteToWithOptions(ctx, w, writeOpts)
+				n, wErr := ed.ExportTo(ctx, w, exportOpts)
 				if wErr != nil {
 					return wErr
 				}
@@ -8271,7 +8269,7 @@ func stitchToDocument(ctx context.Context, loader *stitchFrameLoader, frames []s
 				Parts:        []StitchPartInfo{part},
 			}, nil
 		}
-		written, err := ed.WriteToWithOptions(ctx, output, writeOpts)
+		written, err := ed.ExportTo(ctx, output, exportOpts)
 		if err != nil {
 			return StitchReport{}, err
 		}

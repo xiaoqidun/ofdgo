@@ -1074,7 +1074,7 @@ func (e *Editor) adoptDocumentReader(ctx context.Context, reader *Reader, retire
 	next.encryption = e.encryption
 	next.encHold = e.encHold
 	next.saveTarget, next.sourceFile = e.saveTarget, e.sourceFile
-	next.backends, next.fontDirs, next.fontFS = e.backends, e.fontDirs, e.fontFS
+	next.backendState, next.fontDirs, next.fontFS = e.backendState, e.fontDirs, e.fontFS
 	next.SetRuntime(e.runtime)
 	next.validatedPaths = e.validatedPaths
 	next.identityCounter = e.identityCounter

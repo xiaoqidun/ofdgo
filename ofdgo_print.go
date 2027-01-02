@@ -1442,7 +1442,7 @@ func (e *Editor) PreparePrint(ctx context.Context, options PrintOptions, rendere
 	}
 	defer reader.Close()
 	opts := make([]RendererOption, 0, 3+len(rendererOptions))
-	opts = append(opts, WithRenderBackends(e.backends))
+	opts = append(opts, withBackendState(e.backendState))
 	if len(e.fontDirs) > 0 {
 		opts = append(opts, WithFontDirs(e.fontDirs...))
 	}
@@ -1526,7 +1526,7 @@ func (p *PrintDocument) WriteHTML(ctx context.Context, writer io.Writer, title s
 		}
 	}
 	if p.options.Raster || p.options.Grayscale {
-		if worker.backends.SVG == nil {
+		if !worker.backendState.hasSVG() {
 			return fmt.Errorf("svg: %w", ErrBackendUnavailable)
 		}
 		if _, err := bw.WriteString("</style></head><body>"); err != nil {
@@ -1596,7 +1596,7 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	if writer == nil {
 		return fmt.Errorf("missing print writer")
 	}
-	if worker.backends.PDF == nil {
+	if !worker.backendState.hasPDF() {
 		return fmt.Errorf("pdf: %w", ErrBackendUnavailable)
 	}
 	sheets := make([]codecpdf.PrintSheet, len(p.layout.Sides))
@@ -1697,7 +1697,7 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 	if writer == nil {
 		return fmt.Errorf("missing print writer")
 	}
-	if worker.backends.XPS == nil {
+	if !worker.backendState.hasXPS() {
 		return fmt.Errorf("xps: %w", ErrBackendUnavailable)
 	}
 	xpsFormat, err := codecxps.OutputFormat(format)
@@ -1851,7 +1851,7 @@ func (p *PrintDocument) renderPrintSVGWith(ctx context.Context, worker *Renderer
 	if writer == nil {
 		return fmt.Errorf("missing print writer")
 	}
-	if worker.backends.SVG == nil {
+	if !worker.backendState.hasSVG() {
 		return fmt.Errorf("svg: %w", ErrBackendUnavailable)
 	}
 	out := bufio.NewWriter(convertWriter{ctx: ctx, writer: writer, count: new(int64)})
@@ -1947,7 +1947,8 @@ func (p *PrintDocument) renderPrintImageWith(ctx context.Context, worker *Render
 	if err != nil {
 		return nil, err
 	}
-	if worker.backends.Raster == nil {
+	raster := worker.backendState.raster()
+	if raster == nil {
 		return nil, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
@@ -2000,7 +2001,7 @@ func (p *PrintDocument) renderPrintImageWith(ctx context.Context, worker *Render
 		if tilePage == nil || targetRect.Empty() {
 			continue
 		}
-		tileImg, err := worker.backends.Raster.Render(ctx, tilePage)
+		tileImg, err := raster.Render(ctx, tilePage)
 		if cancelErr := ctx.Err(); cancelErr != nil {
 			return nil, cancelErr
 		}

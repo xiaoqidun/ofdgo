@@ -43,8 +43,11 @@ import (
 // outputImageWorkingSetLimit 指定未提供任务预算时的图像成本估算上限
 const outputImageWorkingSetLimit = 256 << 20
 
-// compressionPNGEncoder 复用并发安全的gfxgo无损PNG条带编码器与DEFLATE状态，避免逐图重建分配
-var compressionPNGEncoder = gfxgo.NewPNGEncoder()
+// compressionPNGEncoderOnce与compressionPNGEncoderVal按需复用并发安全的gfxgo无损PNG编码器
+var (
+	compressionPNGEncoderOnce sync.Once
+	compressionPNGEncoderVal  *gfxgo.PNGEncoder
+)
 
 // outputImageNestedKey 标记当前图像优化处于外层并行池中，避免解码器嵌套并发
 type outputImageNestedKey struct{}
@@ -235,6 +238,15 @@ func gfxImageWorkers(ctx context.Context) int {
 	return max(1, conversionWorkers(ctx))
 }
 
+// getCompressionPNGEncoder 按需返回跨调用复用的gfxgo无损PNG编码器
+// 返回: *gfxgo.PNGEncoder PNG编码器
+func getCompressionPNGEncoder() *gfxgo.PNGEncoder {
+	compressionPNGEncoderOnce.Do(func() {
+		compressionPNGEncoderVal = gfxgo.NewPNGEncoder()
+	})
+	return compressionPNGEncoderVal
+}
+
 // encodePNGWithGFX 使用复用条带状态的gfxgo PNG编码器编码8位图像，16位图像沿用无损16位编码
 // 入参: ctx 取消Context, dst 目标输出流, pixels 像素图像, options 压缩选项
 // 返回: error 编码或取消错误
@@ -252,7 +264,7 @@ func encodePNGWithGFXKnownOpaque(ctx context.Context, dst io.Writer, pixels imag
 	return gfxgo.EncodePNGContext(ctx, dst, pixels, gfxgo.PNGEncodeOptions{
 		CompressionLevel: gfxCompressionLevel(options),
 		Workers:          gfxImageWorkers(ctx),
-		Encoder:          compressionPNGEncoder,
+		Encoder:          getCompressionPNGEncoder(),
 		KnownOpaque:      knownOpaque,
 	})
 }

@@ -938,7 +938,8 @@ func (r *Renderer) ResolveFont(id string, exact bool) (ResolvedFont, error) {
 			return ResolvedFont{}, err
 		}
 	}
-	if r.backends.Fonts == nil {
+	fontsBackend := r.backendState.font()
+	if fontsBackend == nil {
 		return ResolvedFont{}, fmt.Errorf("fonts: %w", ErrBackendUnavailable)
 	}
 	key := resolvedFontKey{id: id, exact: exact, definition: r.fontDefinition(id)}
@@ -948,7 +949,7 @@ func (r *Renderer) ResolveFont(id string, exact bool) (ResolvedFont, error) {
 	if cached, ok := r.resolvedFonts[key]; ok {
 		return cached.font, cached.err
 	}
-	resolved, err := r.backends.Fonts.ResolveFont(r, key.id, exact)
+	resolved, err := fontsBackend.ResolveFont(r, key.id, exact)
 	if r.pageContext != nil {
 		if err := r.pageContext.Err(); err != nil {
 			return ResolvedFont{}, err
@@ -980,7 +981,7 @@ func (r *Renderer) PrepareFont(id string) (*PreparedFont, error) {
 // 入参: id 字体资源标识
 // 返回: *PreparedFont 绘制字体, error 字体解析错误
 func (r *Renderer) prepareFontNative(id string) (*PreparedFont, error) {
-	if isBuiltinSFNTBackend(r.backends.Fonts) {
+	if r.backendState.isBuiltinSFNT() {
 		return r.prepareFontLazy(id)
 	}
 	return r.prepareFont(id, true)
@@ -995,7 +996,7 @@ func (r *Renderer) prepareFontLazy(id string) (*PreparedFont, error) {
 			return nil, err
 		}
 	}
-	if !isBuiltinSFNTBackend(r.backends.Fonts) {
+	if !r.backendState.isBuiltinSFNT() {
 		return r.prepareFont(id, true)
 	}
 	origID := id
@@ -1022,7 +1023,7 @@ func (r *Renderer) prepareFontLazy(id string) (*PreparedFont, error) {
 			return cached, nil
 		}
 	}
-	resolved, err := r.resolveFontSourceMode(r.backends.Fonts, id, false, true)
+	resolved, err := r.resolveFontSourceMode(r.backendState.font(), id, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1102,8 +1103,8 @@ func (r *Renderer) prepareFont(id string, fixCmap bool) (*PreparedFont, error) {
 	}
 	var resolved ResolvedFont
 	var err error
-	if isBuiltinSFNTBackend(r.backends.Fonts) && definition != nil && definition.FontFile != "" {
-		resolved, err = r.resolveFontSourceOptions(r.backends.Fonts, id, false, false, false)
+	if r.backendState.isBuiltinSFNT() && definition != nil && definition.FontFile != "" {
+		resolved, err = r.resolveFontSourceOptions(r.backendState.font(), id, false, false, false)
 	} else {
 		resolved, err = r.ResolveFont(id, false)
 	}

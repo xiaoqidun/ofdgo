@@ -188,18 +188,6 @@ type rasterStreamPage struct {
 	err      error
 }
 
-// isDefaultPDFBackend 判断PDF后端是否为内置默认实现
-// 入参: backend PDF后端
-// 返回: bool 是否为内置默认后端
-func isDefaultPDFBackend(backend PDFBackend) bool {
-	switch backend.(type) {
-	case DefaultBackend, *DefaultBackend:
-		return true
-	default:
-		return false
-	}
-}
-
 // encodeRasterPDFImageStream 将滑窗生成的单页JPEG/PNG/JBIG2字节零重编码直通或编码为PDF图像流
 // 入参: ctx 取消上下文, slot 单页光栅结果, comp 压缩配置, compressLevel zlib等级
 // 返回: codecpdf.EncodedImageStream 已编码PDF图像流, error 编码或取消错误
@@ -411,21 +399,6 @@ func fillWhiteBackground(img image.Image) image.Image {
 	draw.Draw(dst, bounds, image.White, image.Point{}, draw.Src)
 	draw.Draw(dst, bounds, img, bounds.Min, draw.Over)
 	return dst
-}
-
-// rendererUsesDefaultBackends 判断渲染器全部非空后端是否均为内置线程安全默认实现
-// 入参: b 后端组合
-// 返回: bool 是否可安全用于Fork多核并行渲染
-func rendererUsesDefaultBackends(b RenderBackends) bool {
-	def := defaultRenderBackends()
-	return (b.FontResources == nil || sameBackend(b.FontResources, def.FontResources)) &&
-		(b.Fonts == nil || sameBackend(b.Fonts, def.Fonts)) &&
-		(b.Geometry == nil || sameBackend(b.Geometry, def.Geometry)) &&
-		(b.Compiler == nil || sameBackend(b.Compiler, def.Compiler)) &&
-		(b.Raster == nil || sameBackend(b.Raster, def.Raster)) &&
-		(b.SVG == nil || sameBackend(b.SVG, def.SVG)) &&
-		(b.PDF == nil || sameBackend(b.PDF, def.PDF)) &&
-		(b.XPS == nil || sameBackend(b.XPS, def.XPS))
 }
 
 // planAdaptiveRasterWorkers 按单页真实像素工作集、内存预算、页内条带并行收益与总可用CPU核数均衡分配页间与页内并行核数
@@ -1068,7 +1041,7 @@ func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, for
 	archive := zip.NewWriter(convertWriter{ctx: ctx, writer: writer, count: &countWritten})
 	configureArchive(archive, r.compression)
 	totalWorkers := conversionWorkers(ctx)
-	if len(indices) > 1 && totalWorkers > 1 && r.OnPageText == nil && rendererUsesDefaultBackends(r.backends) {
+	if len(indices) > 1 && totalWorkers > 1 && r.OnPageText == nil && r.backendState.usesDefaultBackends() {
 		raster := extension == "png" || extension == "jpg"
 		precompressLevel := -1
 		if method == zip.Deflate {
@@ -1229,11 +1202,7 @@ func (r *Renderer) RenderToMultiPageTextContext(ctx context.Context, writer io.W
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var pageCompiler bool
-	switch r.backends.Compiler.(type) {
-	case DefaultBackend, *DefaultBackend:
-		pageCompiler = true
-	}
+	pageCompiler := r.backendState.isCompilerDefault() || isAnyDefaultBackendValue(r.backendState.backends.Compiler)
 	prevCtx, prevContentOnly := r.pageContext, r.textContentOnly
 	r.pageContext, r.textContentOnly = ctx, pageCompiler
 	defer func() {
@@ -1697,10 +1666,11 @@ func (r *Renderer) RenderToImageWithInfoContext(ctx context.Context, page *PageC
 	if err := r.compatibility.Validate(); err != nil {
 		return RenderedImage{}, err
 	}
-	if r.backends.Raster == nil {
+	raster := r.backendState.raster()
+	if raster == nil {
 		return RenderedImage{}, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
 	}
-	if b, ok := defaultRasterBackend(r.backends.Raster); ok {
+	if b, ok := r.backendState.isDefaultRaster(); ok {
 		compiled, err := r.compilePageGfxScene(ctx, page, b, r.gfxSurfaceCache(), true)
 		if err != nil {
 			return RenderedImage{}, err
@@ -1714,8 +1684,8 @@ func (r *Renderer) RenderToImageWithInfoContext(ctx context.Context, page *PageC
 		}
 		return RenderedImage{Image: img, Opaque: opaque}, nil
 	}
-	_, hasReuse := r.backends.Raster.(RasterSceneReuseBackend)
-	_, hasScene := r.backends.Raster.(RasterSceneBackend)
+	_, hasReuse := raster.(RasterSceneReuseBackend)
+	_, hasScene := raster.(RasterSceneBackend)
 	if !hasReuse && !hasScene {
 		compiled, err := r.CompilePageContext(ctx, page)
 		if err != nil {
@@ -1724,7 +1694,7 @@ func (r *Renderer) RenderToImageWithInfoContext(ctx context.Context, page *PageC
 		if _, _, err := compiled.PixelSize(); err != nil {
 			return RenderedImage{}, err
 		}
-		img, err := r.backends.Raster.Render(ctx, compiled)
+		img, err := raster.Render(ctx, compiled)
 		if cancelErr := ctx.Err(); cancelErr != nil {
 			return RenderedImage{}, cancelErr
 		}
@@ -1779,10 +1749,11 @@ func (r *Renderer) renderToImagePooled(ctx context.Context, page *PageContent) (
 	if err := r.compatibility.Validate(); err != nil {
 		return RenderedImage{}, nil, err
 	}
-	if r.backends.Raster == nil {
+	raster := r.backendState.raster()
+	if raster == nil {
 		return RenderedImage{}, nil, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
 	}
-	if b, ok := defaultRasterBackend(r.backends.Raster); ok {
+	if b, ok := r.backendState.isDefaultRaster(); ok {
 		compiled, err := r.compilePageGfxScene(ctx, page, b, r.gfxSurfaceCache(), true)
 		if err != nil {
 			return RenderedImage{}, nil, err
@@ -1802,8 +1773,8 @@ func (r *Renderer) renderToImagePooled(ctx context.Context, page *PageContent) (
 		}
 		return RenderedImage{Image: img, Opaque: opaque}, release, nil
 	}
-	_, hasReuse := r.backends.Raster.(RasterSceneReuseBackend)
-	_, hasScene := r.backends.Raster.(RasterSceneBackend)
+	_, hasReuse := raster.(RasterSceneReuseBackend)
+	_, hasScene := raster.(RasterSceneBackend)
 	if !hasReuse && !hasScene {
 		res, err := r.RenderToImageWithInfoContext(ctx, page)
 		if err != nil {
@@ -1882,7 +1853,7 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 	var written int64
 	cw := convertWriter{ctx: ctx, writer: outWriter, count: &written}
 	if r.compression.Mode == CompressionUnchanged {
-		if b, ok := defaultRasterBackend(r.backends.Raster); ok {
+		if b, ok := r.backendState.isDefaultRaster(); ok {
 			rt := r.runtime()
 			if rt != nil {
 				defer rt.beginRender()()
@@ -2029,7 +2000,7 @@ func (r *Renderer) RenderToJPEGContext(ctx context.Context, page *PageContent, w
 	outWriter, closeWriter := acquireBufferedWriter(writer)
 	var written int64
 	cw := convertWriter{ctx: ctx, writer: outWriter, count: &written}
-	if b, ok := defaultRasterBackend(r.backends.Raster); ok {
+	if b, ok := r.backendState.isDefaultRaster(); ok {
 		rt := r.runtime()
 		if rt != nil {
 			defer rt.beginRender()()
@@ -2196,7 +2167,7 @@ func (r *Renderer) RenderToMultiPagePDFContext(ctx context.Context, writer io.Wr
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if r.contentMode == ContentModeVector && isDefaultPDFBackend(r.backends.PDF) {
+	if r.contentMode == ContentModeVector && r.backendState.isDefaultPDF() {
 		pages, err := r.collectPDFExportPages(ctx, indices)
 		if err != nil {
 			return err
@@ -2279,7 +2250,7 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 	pageWorkers := min(len(indices), max(1, workers))
 	innerWorkers := 1
 	trimmedFormat := strings.TrimSpace(format)
-	streamingPNG := raster && strings.EqualFold(trimmedFormat, "png") && r.compression.Mode == CompressionUnchanged && rendererUsesDefaultBackends(r.backends)
+	streamingPNG := raster && strings.EqualFold(trimmedFormat, "png") && r.compression.Mode == CompressionUnchanged && r.backendState.usesDefaultBackends()
 	if raster {
 		pageWorkers, innerWorkers = planRasterParallelWorkersMode(ctx, r, doc, indices, workers, pool, streamingPNG)
 	}
@@ -2351,7 +2322,7 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 		renderCtx = withBatchVectorExport(renderCtx)
 	}
 	var avgPageBytes atomic.Int64
-	streamTXT := textOnly && strings.EqualFold(trimmedFormat, "txt") && r.OnPageText == nil && !r.printing && rendererUsesDefaultBackends(r.backends)
+	streamTXT := textOnly && strings.EqualFold(trimmedFormat, "txt") && r.OnPageText == nil && !r.printing && r.backendState.usesDefaultBackends()
 	var sharedTplCache *sharedStreamTemplateCache
 	if streamTXT && r.reader != nil && len(r.reader.currentTemplates()) > 0 {
 		sharedTplCache = &sharedStreamTemplateCache{}
@@ -2589,7 +2560,8 @@ func (r *Renderer) renderPDFPagesContext(ctx context.Context, pages []RenderDocu
 	if err := r.compatibility.Validate(); err != nil {
 		return err
 	}
-	if r.backends.PDF == nil {
+	pdfBackend := r.backendState.pdf()
+	if pdfBackend == nil {
 		return fmt.Errorf("pdf: %w", ErrBackendUnavailable)
 	}
 	defer func() {
@@ -2605,7 +2577,7 @@ func (r *Renderer) renderPDFPagesContext(ctx context.Context, pages []RenderDocu
 	defer func() {
 		r.pageContext = prevCtx
 	}()
-	if err := r.backends.PDF.RenderPDF(ctx, r, pages, writer, progress); err != nil {
+	if err := pdfBackend.RenderPDF(ctx, r, pages, writer, progress); err != nil {
 		return err
 	}
 	return ctx.Err()
@@ -3133,7 +3105,8 @@ func (r *Renderer) renderXPSPagesContext(ctx context.Context, format string, pag
 	if err := r.compatibility.Validate(); err != nil {
 		return err
 	}
-	if r.backends.XPS == nil {
+	xpsBackend := r.backendState.xps()
+	if xpsBackend == nil {
 		return fmt.Errorf("xps: %w", ErrBackendUnavailable)
 	}
 	defer func() {
@@ -3149,7 +3122,7 @@ func (r *Renderer) renderXPSPagesContext(ctx context.Context, format string, pag
 	defer func() {
 		r.pageContext = prevCtx
 	}()
-	if err := r.backends.XPS.RenderXPS(ctx, r, format, pages, writer, progress); err != nil {
+	if err := xpsBackend.RenderXPS(ctx, r, format, pages, writer, progress); err != nil {
 		return err
 	}
 	return ctx.Err()
@@ -3309,7 +3282,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		return err
 	}
 	workers := 1
-	if len(pages) > 2 && r.OnPageText == nil && r.reader != nil && rendererUsesDefaultBackends(r.backends) {
+	if len(pages) > 2 && r.OnPageText == nil && r.reader != nil && r.backendState.usesDefaultBackends() {
 		w := conversionWorkers(r.runtime().context(ctx))
 		if w > 1 {
 			workers = min(len(pages)-1, w)
@@ -3993,7 +3966,7 @@ func (r *Renderer) RenderPagesToOFDContext(ctx context.Context, contents []*Page
 // 返回: error 加密配置错误
 func (r *Renderer) configureOFDExportEditor(ctx context.Context, ed *Editor, skipPassword bool) error {
 	ed.SetCompatibility(r.compatibility)
-	ed.SetRenderBackends(r.Backends())
+	ed.setBackendState(r.backendState)
 	if len(r.fontDirs) > 0 {
 		ed.SetFontDirs(r.fontDirs...)
 	}
@@ -4098,7 +4071,7 @@ func (r *Renderer) runRasterPageSlidingWindow(ctx context.Context, format string
 		return rasterStreamPage{widthMM: box.W, heightMM: box.H, pixelW: pw, pixelH: ph, format: imgFmt, data: data}
 	}
 	totalWorkers := max(1, conversionWorkers(ctx))
-	canParallel := len(pages) > 1 && totalWorkers > 1 && r.OnPageText == nil && rendererUsesDefaultBackends(r.backends)
+	canParallel := len(pages) > 1 && totalWorkers > 1 && r.OnPageText == nil && r.backendState.usesDefaultBackends()
 	pageWorkers := 1
 	innerWorkers := totalWorkers
 	if canParallel {
@@ -4869,7 +4842,7 @@ func (r *Renderer) buildRasterDocumentEditorContext(ctx context.Context, format 
 		ed.SetInfo(*info)
 	}
 	ed.SetCompatibility(r.compatibility)
-	ed.SetRenderBackends(r.Backends())
+	ed.setBackendState(r.backendState)
 	type rasterDocPage struct {
 		widthMM  float64
 		heightMM float64
@@ -4938,7 +4911,7 @@ func (r *Renderer) buildRasterDocumentEditorContext(ctx context.Context, format 
 		return ctx.Err()
 	}
 	totalWorkers := max(1, conversionWorkers(ctx))
-	canParallel := len(pages) > 1 && totalWorkers > 1 && r.OnPageText == nil && rendererUsesDefaultBackends(r.backends)
+	canParallel := len(pages) > 1 && totalWorkers > 1 && r.OnPageText == nil && r.backendState.usesDefaultBackends()
 	pageWorkers := 1
 	innerWorkers := totalWorkers
 	if canParallel {

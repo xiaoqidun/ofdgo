@@ -47,6 +47,7 @@ import (
 	"github.com/xiaoqidun/guigo"
 	"github.com/xiaoqidun/ofdgo"
 	webuiassets "github.com/xiaoqidun/ofdgo/assets/webui"
+	basefile "github.com/xiaoqidun/ofdgo/internal/base/file"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	"github.com/xiaoqidun/ofdgo/internal/build"
 	"github.com/xiaoqidun/ofdgo/internal/printer"
@@ -2008,7 +2009,7 @@ func saveFontIndexCache(cachePath string, cache fontIndexCache) {
 		_ = os.Remove(tmpName)
 		return
 	}
-	if err := os.Rename(tmpName, cachePath); err != nil {
+	if err := basefile.Replace(tmpName, cachePath); err != nil {
 		_ = os.Remove(tmpName)
 	}
 }

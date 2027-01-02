@@ -725,7 +725,7 @@ func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 		}
 	}()
 	editor.runtime = options.Runtime
-	editor.SetRenderBackends(renderer.Backends())
+	editor.setBackendState(renderer.backendState)
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
 	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, fastPreview: options.FastPreview, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}, sharedImages: newPDFSharedImageCacheWithRuntime(options.Runtime), sharedFonts: newPDFSharedFontCache(), sharedThreeD: newPDFSharedThreeDCache(), compositePool: newPDFCompositePool(options.Runtime), localBuf: &pdfCompositeLocalBuf{}, nodeArena: acquirePDFNodeArena(), inParallelTiles: &atomic.Int32{}}
@@ -1235,21 +1235,6 @@ func cloneMemoryPageContent(ctx context.Context, page PageContent) (*PageContent
 // 返回: bool 是否为取消或超时错误
 func isPDFImportCanceled(ctx context.Context, err error) bool {
 	return err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx != nil && ctx.Err() != nil)
-}
-
-// pdfUsesDefaultBackends 判断PDF导入依赖的渲染后端是否均为默认实现，决定是否启用并行页面导入
-// 入参: b 渲染器后端组合
-// 返回: bool 是否全为默认后端
-func pdfUsesDefaultBackends(b RenderBackends) bool {
-	def := defaultRenderBackends()
-	return sameBackend(b.FontResources, def.FontResources) &&
-		sameBackend(b.Fonts, def.Fonts) &&
-		sameBackend(b.Geometry, def.Geometry) &&
-		sameBackend(b.Compiler, def.Compiler) &&
-		sameBackend(b.Raster, def.Raster) &&
-		sameBackend(b.SVG, def.SVG) &&
-		sameBackend(b.PDF, def.PDF) &&
-		sameBackend(b.XPS, def.XPS)
 }
 
 // cloneResourceFilesByKind 深拷贝资源类别到声明文件路径的二级映射表
@@ -3387,7 +3372,7 @@ func (p *pdfImport) convertPages(ctx context.Context, pages []int) error {
 		importer.batchAnnotations = prevBatch
 	}()
 	workers := 1
-	if runtime.GOOS != "js" && runtime.GOARCH != "wasm" && pdfUsesDefaultBackends(importer.renderer.Backends()) && p.options.ResolveFile == nil && p.options.ResolveReference == nil {
+	if runtime.GOOS != "js" && runtime.GOARCH != "wasm" && importer.renderer.backendState.allDefault() && p.options.ResolveFile == nil && p.options.ResolveReference == nil {
 		var inputSize int64
 		if p.input != nil {
 			inputSize = p.input.Size()
@@ -3914,6 +3899,12 @@ func (p *pdfImport) Reset(ctx context.Context) error {
 	return nil
 }
 
+// IsEncrypted 返回当前PDF源文档是否受加密保护
+// 返回: bool 是否加密
+func (p *pdfImport) IsEncrypted() bool {
+	return p != nil && p.importer != nil && p.importer.reader != nil && p.importer.reader.Encryption() != nil
+}
+
 // Close 释放PDF索引、引用缓存和转换状态，不关闭调用方的输入源
 // 返回: error 关闭错误
 func (p *pdfImport) Close() error {
@@ -4072,7 +4063,7 @@ func (p *pdfImport) finishPagesList(ctx context.Context, pending []int, applyTem
 		}
 	}
 	workers := 1
-	if runtime.GOOS != "js" && runtime.GOARCH != "wasm" && pdfUsesDefaultBackends(importer.renderer.Backends()) && p.options.ResolveFile == nil && p.options.ResolveReference == nil && len(leaders) > 1 {
+	if runtime.GOOS != "js" && runtime.GOARCH != "wasm" && importer.renderer.backendState.allDefault() && p.options.ResolveFile == nil && p.options.ResolveReference == nil && len(leaders) > 1 {
 		var inputSize int64
 		if p.input != nil {
 			inputSize = p.input.Size()
@@ -4774,7 +4765,7 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 			if resource.font.FontFile != "" && len(resource.data) != 0 {
 				parsed := res.addedFonts[resource.font.ID]
 				if parsed == nil {
-					parsed, err = openFontResourceWithDigest(importer.editor.backends.FontResources, FontFile{Data: resource.data}, 0, [32]byte{}, true)
+					parsed, err = openFontResourceWithDigest(importer.editor.backendState.fontResource(), FontFile{Data: resource.data}, 0, [32]byte{}, true)
 					if err != nil {
 						return err
 					}
@@ -6296,7 +6287,7 @@ func (pool *pdfPageWorkerPool) newWorker(p *pdfImport, ctx context.Context, slot
 	workerEditor := NewEditor()
 	workerEditor.tempIDPrefix = "w"
 	workerEditor.runtime = mainImporter.runtime
-	workerEditor.SetRenderBackends(workerRenderer.Backends())
+	workerEditor.setBackendState(workerRenderer.backendState)
 	workerEditor.fontDirs, workerEditor.fontFS = workerRenderer.FontSources()
 	workerEditor.fontSourcesCache = workerRenderer.fontSourcesCache
 	workerEditor.sharedFontMetrics = workerRenderer.fontMetrics

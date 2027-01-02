@@ -44,6 +44,9 @@ var backendRegistry = struct {
 	factories map[string]func() RenderBackends
 }{factories: make(map[string]func() RenderBackends)}
 
+// defaultBackendOnce 确保内置默认渲染后端组合按需仅注册一次
+var defaultBackendOnce sync.Once
+
 // Backend 提供稳定的后端标识，不包含前端文案
 type Backend interface {
 	Name() string
@@ -151,10 +154,137 @@ type BackendInfo struct {
 	XPS           string
 }
 
+// renderBackendState 保存渲染器与编辑器的按需默认后端状态，避免窄路径触发未用后端链接
+type renderBackendState struct {
+	backends       RenderBackends
+	defaultMode    bool
+	compilerCustom bool
+	rasterCustom   bool
+	rasterDisabled bool
+}
+
+// defaultRenderBackendState 创建按需解析的默认后端状态
+// 返回: renderBackendState 默认后端状态
+func defaultRenderBackendState() renderBackendState {
+	return renderBackendState{defaultMode: true}
+}
+
+// customRenderBackendState 创建显式指定的后端状态，未配置项不隐式回退默认实现
+// 入参: backends 显式后端组合
+// 返回: renderBackendState 显式后端状态
+func customRenderBackendState(backends RenderBackends) renderBackendState {
+	return renderBackendState{backends: backends}
+}
+
+// isZeroSFNTBackendValue 判断任意后端值是否为零值SFNTBackend，避免触发非空接口方法集链接
+// 入参: backend 待检查后端值
+// 返回: bool 是否为零值SFNTBackend
+func isZeroSFNTBackendValue(backend any) bool {
+	_, ok := backend.(SFNTBackend)
+	return ok
+}
+
+// isAnySFNTBackendValue 判断任意后端值是否为内置SFNTBackend或其非空指针
+// 入参: backend 待检查后端值
+// 返回: bool 是否为内置SFNTBackend
+func isAnySFNTBackendValue(backend any) bool {
+	switch v := backend.(type) {
+	case SFNTBackend:
+		return true
+	case *SFNTBackend:
+		return v != nil
+	default:
+		return false
+	}
+}
+
+// isZeroDefaultBackendValue 判断任意后端值是否为零值DefaultBackend，避免触发非空接口方法集链接
+// 入参: backend 待检查后端值
+// 返回: bool 是否为零值DefaultBackend
+func isZeroDefaultBackendValue(backend any) bool {
+	v, ok := backend.(DefaultBackend)
+	return ok && v == (DefaultBackend{})
+}
+
+// isAnyDefaultBackendValue 判断任意后端值是否为内置DefaultBackend或其非空指针
+// 入参: backend 待检查后端值
+// 返回: bool 是否为内置DefaultBackend
+func isAnyDefaultBackendValue(backend any) bool {
+	switch v := backend.(type) {
+	case DefaultBackend:
+		return true
+	case *DefaultBackend:
+		return v != nil
+	default:
+		return false
+	}
+}
+
+// isAnyOFDCompilerValue 判断任意后端值是否为内置OFDCompiler或其非空指针
+// 入参: backend 待检查后端值
+// 返回: bool 是否为内置OFDCompiler
+func isAnyOFDCompilerValue(backend any) bool {
+	switch v := backend.(type) {
+	case OFDCompiler:
+		return true
+	case *OFDCompiler:
+		return v != nil
+	default:
+		return false
+	}
+}
+
+// sameBackendSlot 在不物化默认后端组合的前提下比较单个后端槽位是否一致
+// 入参: leftDefault 左侧是否隐式默认, left 左侧显式值, rightDefault 右侧是否隐式默认, right 右侧显式值, isZeroDefault 默认零值判断函数
+// 返回: bool 是否为同一配置
+func sameBackendSlot(leftDefault bool, left Backend, rightDefault bool, right Backend, isZeroDefault func(any) bool) bool {
+	if leftDefault && rightDefault {
+		return true
+	}
+	if leftDefault {
+		return isZeroDefault(right)
+	}
+	if rightDefault {
+		return isZeroDefault(left)
+	}
+	return sameBackend(left, right)
+}
+
+// withBackendState 将内部按需后端状态直接应用到渲染器而不物化未用默认后端
+// 入参: state 后端状态
+// 返回: RendererOption 渲染选项
+func withBackendState(state renderBackendState) RendererOption {
+	return func(r *Renderer) {
+		fontsChanged := !r.backendState.sameFont(state) || !r.backendState.sameFontResource(state)
+		if !r.backendState.same(state) {
+			r.backendStates = make(map[any]any)
+			r.sharedBackendMu.Lock()
+			r.sharedBackendStates = make(map[any]any)
+			r.sharedBackendMu.Unlock()
+		}
+		r.backendState = state
+		if fontsChanged {
+			r.resetFontBackendCache()
+		}
+	}
+}
+
+// ensureDefaultRenderBackend 按需延迟注册内置默认渲染后端组合，避免空白导入触发全量后端链接
+func ensureDefaultRenderBackend() {
+	defaultBackendOnce.Do(func() {
+		backendRegistry.Lock()
+		if _, exists := backendRegistry.factories["default"]; !exists {
+			backendRegistry.factories["default"] = defaultRenderBackends
+		}
+		backendRegistry.Unlock()
+	})
+}
+
 // NewRenderBackends 创建已注册后端组合，各项能力通过Info报告实际提供者
 // 入参: name 已注册后端标识
 // 返回: RenderBackends 后端组合, error 未知后端错误
 func NewRenderBackends(name string) (RenderBackends, error) {
+	ensureDefaultRenderBackend()
 	backendRegistry.RLock()
 	factory := backendRegistry.factories[name]
 	backendRegistry.RUnlock()
@@ -168,28 +298,7 @@ func NewRenderBackends(name string) (RenderBackends, error) {
 // 入参: backends 后端组合
 // 返回: RendererOption 渲染选项
 func WithRenderBackends(backends RenderBackends) RendererOption {
-	return func(r *Renderer) {
-		fontsChanged := !sameBackend(r.backends.Fonts, backends.Fonts) || !sameBackend(r.backends.FontResources, backends.FontResources)
-		for _, pair := range [][2]Backend{
-			{r.backends.FontResources, backends.FontResources}, {r.backends.Fonts, backends.Fonts},
-			{r.backends.Geometry, backends.Geometry}, {r.backends.Compiler, backends.Compiler},
-			{r.backends.Raster, backends.Raster}, {r.backends.SVG, backends.SVG},
-			{r.backends.PDF, backends.PDF}, {r.backends.XPS, backends.XPS},
-		} {
-			if !sameBackend(pair[0], pair[1]) {
-				r.backendStates = make(map[any]any)
-				r.sharedBackendMu.Lock()
-				r.sharedBackendStates = make(map[any]any)
-				r.sharedBackendMu.Unlock()
-				break
-			}
-		}
-		r.backends = backends
-		r.rasterDisabled = false
-		if fontsChanged {
-			r.resetFontBackendCache()
-		}
-	}
+	return withBackendState(customRenderBackendState(backends))
 }
 
 // WithRasterBackend 选择当前渲染器的图像、PNG和JPEG后端，不改变SVG、PDF或OFD保存
@@ -197,11 +306,14 @@ func WithRenderBackends(backends RenderBackends) RendererOption {
 // 返回: RendererOption 渲染选项
 func WithRasterBackend(backend RasterBackend) RendererOption {
 	return func(r *Renderer) {
-		if !sameBackend(r.backends.Raster, backend) {
+		next := r.backendState
+		next.rasterDisabled = backend == nil && (r.backendState.hasRaster() || r.backendState.rasterDisabled)
+		next.rasterCustom = true
+		next.backends.Raster = backend
+		if !r.backendState.sameRaster(next) {
 			r.backendStates = make(map[any]any)
 		}
-		r.rasterDisabled = backend == nil && (r.backends.Raster != nil || r.rasterDisabled)
-		r.backends.Raster = backend
+		r.backendState = next
 	}
 }
 
@@ -212,6 +324,7 @@ func RegisterRenderBackend(name string, factory func() RenderBackends) error {
 	if name == "" || factory == nil {
 		return fmt.Errorf("backend name and factory are required")
 	}
+	ensureDefaultRenderBackend()
 	backendRegistry.Lock()
 	defer backendRegistry.Unlock()
 	if _, exists := backendRegistry.factories[name]; exists {
@@ -224,6 +337,7 @@ func RegisterRenderBackend(name string, factory func() RenderBackends) error {
 // RenderBackendInfos 列出已注册组合及其实际能力，供原生程序和WASM共用
 // 返回: map[string]BackendInfo 后端能力
 func RenderBackendInfos() map[string]BackendInfo {
+	ensureDefaultRenderBackend()
 	backendRegistry.RLock()
 	factories := make(map[string]func() RenderBackends, len(backendRegistry.factories))
 	for name, factory := range backendRegistry.factories {
@@ -308,13 +422,393 @@ func (b RenderBackends) Info() BackendInfo {
 	return BackendInfo{FontResources: backendName(b.FontResources), Fonts: backendName(b.Fonts), Geometry: backendName(b.Geometry), Compiler: backendName(b.Compiler), Raster: backendName(b.Raster), SVG: backendName(b.SVG), PDF: backendName(b.PDF), XPS: backendName(b.XPS)}
 }
 
+// isFontResourceDefault 判断字体资源槽位是否使用隐式默认实现
+// 返回: bool 是否为隐式默认
+func (s renderBackendState) isFontResourceDefault() bool {
+	return s.defaultMode && s.backends.FontResources == nil
+}
+
+// isFontDefault 判断字体度量槽位是否使用隐式默认实现
+// 返回: bool 是否为隐式默认
+func (s renderBackendState) isFontDefault() bool {
+	return s.defaultMode && s.backends.Fonts == nil
+}
+
+// isGeometryDefault 判断几何槽位是否使用隐式默认实现
+// 返回: bool 是否为隐式默认
+func (s renderBackendState) isGeometryDefault() bool {
+	return s.defaultMode && s.backends.Geometry == nil
+}
+
+// isCompilerDefault 判断页面编译槽位是否使用隐式默认实现
+// 返回: bool 是否为隐式默认
+func (s renderBackendState) isCompilerDefault() bool {
+	return s.defaultMode && !s.compilerCustom && s.backends.Compiler == nil
+}
+
+// isRasterDefault 判断光栅槽位是否使用隐式默认实现
+// 返回: bool 是否为隐式默认
+func (s renderBackendState) isRasterDefault() bool {
+	return s.defaultMode && !s.rasterCustom && s.backends.Raster == nil
+}
+
+// isSVGDefault 判断SVG槽位是否使用隐式默认实现
+// 返回: bool 是否为隐式默认
+func (s renderBackendState) isSVGDefault() bool {
+	return s.defaultMode && s.backends.SVG == nil
+}
+
+// isPDFDefault 判断PDF槽位是否使用隐式默认实现
+// 返回: bool 是否为隐式默认
+func (s renderBackendState) isPDFDefault() bool {
+	return s.defaultMode && s.backends.PDF == nil
+}
+
+// isXPSDefault 判断XPS槽位是否使用隐式默认实现
+// 返回: bool 是否为隐式默认
+func (s renderBackendState) isXPSDefault() bool {
+	return s.defaultMode && s.backends.XPS == nil
+}
+
+// hasFontResource 判断字体资源能力是否可用
+// 返回: bool 是否已配置
+func (s renderBackendState) hasFontResource() bool {
+	return s.backends.FontResources != nil || s.defaultMode
+}
+
+// hasFont 判断字体度量能力是否可用
+// 返回: bool 是否已配置
+func (s renderBackendState) hasFont() bool {
+	return s.backends.Fonts != nil || s.defaultMode
+}
+
+// hasGeometry 判断几何能力是否可用
+// 返回: bool 是否已配置
+func (s renderBackendState) hasGeometry() bool {
+	return s.backends.Geometry != nil || s.defaultMode
+}
+
+// hasCompiler 判断页面编译能力是否可用
+// 返回: bool 是否已配置
+func (s renderBackendState) hasCompiler() bool {
+	return s.backends.Compiler != nil || s.isCompilerDefault()
+}
+
+// hasRaster 判断光栅能力是否可用
+// 返回: bool 是否已配置
+func (s renderBackendState) hasRaster() bool {
+	return s.backends.Raster != nil || s.isRasterDefault()
+}
+
+// hasSVG 判断SVG导出能力是否可用
+// 返回: bool 是否已配置
+func (s renderBackendState) hasSVG() bool {
+	return s.backends.SVG != nil || s.defaultMode
+}
+
+// hasPDF 判断PDF导出能力是否可用
+// 返回: bool 是否已配置
+func (s renderBackendState) hasPDF() bool {
+	return s.backends.PDF != nil || s.defaultMode
+}
+
+// hasXPS 判断XPS导出能力是否可用
+// 返回: bool 是否已配置
+func (s renderBackendState) hasXPS() bool {
+	return s.backends.XPS != nil || s.defaultMode
+}
+
+// fontResource 按需返回字体资源后端
+// 返回: FontResourceBackend 字体资源后端
+func (s renderBackendState) fontResource() FontResourceBackend {
+	if s.backends.FontResources != nil {
+		return s.backends.FontResources
+	}
+	if s.defaultMode {
+		return SFNTBackend{}
+	}
+	return nil
+}
+
+// font 按需返回字体度量后端
+// 返回: FontBackend 字体度量后端
+func (s renderBackendState) font() FontBackend {
+	if s.backends.Fonts != nil {
+		return s.backends.Fonts
+	}
+	if s.defaultMode {
+		return SFNTBackend{}
+	}
+	return nil
+}
+
+// geometry 按需返回几何后端
+// 返回: GeometryBackend 几何后端
+func (s renderBackendState) geometry() GeometryBackend {
+	if s.backends.Geometry != nil {
+		return s.backends.Geometry
+	}
+	if s.defaultMode {
+		return DefaultBackend{}
+	}
+	return nil
+}
+
+// compiler 按需返回页面编译后端
+// 返回: PageCompiler 页面编译器
+func (s renderBackendState) compiler() PageCompiler {
+	if s.backends.Compiler != nil {
+		return s.backends.Compiler
+	}
+	if s.isCompilerDefault() {
+		return DefaultBackend{}
+	}
+	return nil
+}
+
+// raster 按需返回光栅后端
+// 返回: RasterBackend 光栅后端
+func (s renderBackendState) raster() RasterBackend {
+	if s.backends.Raster != nil {
+		return s.backends.Raster
+	}
+	if s.isRasterDefault() {
+		return DefaultBackend{}
+	}
+	return nil
+}
+
+// svg 按需返回SVG导出后端
+// 返回: SVGBackend SVG导出后端
+func (s renderBackendState) svg() SVGBackend {
+	if s.backends.SVG != nil {
+		return s.backends.SVG
+	}
+	if s.defaultMode {
+		return DefaultBackend{}
+	}
+	return nil
+}
+
+// pdf 按需返回PDF导出后端
+// 返回: PDFBackend PDF导出后端
+func (s renderBackendState) pdf() PDFBackend {
+	if s.backends.PDF != nil {
+		return s.backends.PDF
+	}
+	if s.defaultMode {
+		return DefaultBackend{}
+	}
+	return nil
+}
+
+// xps 按需返回XPS导出后端
+// 返回: XPSBackend XPS导出后端
+func (s renderBackendState) xps() XPSBackend {
+	if s.backends.XPS != nil {
+		return s.backends.XPS
+	}
+	if s.defaultMode {
+		return DefaultBackend{}
+	}
+	return nil
+}
+
+// materialize 构造完整RenderBackends副本，仅在公开查询Backends时物化默认项
+// 返回: RenderBackends 后端组合副本
+func (s renderBackendState) materialize() RenderBackends {
+	if !s.defaultMode {
+		return s.backends
+	}
+	b := s.backends
+	if b.FontResources == nil {
+		b.FontResources = SFNTBackend{}
+	}
+	if b.Fonts == nil {
+		b.Fonts = SFNTBackend{}
+	}
+	if b.Geometry == nil {
+		b.Geometry = DefaultBackend{}
+	}
+	if !s.compilerCustom && b.Compiler == nil {
+		b.Compiler = DefaultBackend{}
+	}
+	if !s.rasterCustom && b.Raster == nil {
+		b.Raster = DefaultBackend{}
+	}
+	if b.SVG == nil {
+		b.SVG = DefaultBackend{}
+	}
+	if b.PDF == nil {
+		b.PDF = DefaultBackend{}
+	}
+	if b.XPS == nil {
+		b.XPS = DefaultBackend{}
+	}
+	return b
+}
+
+// sameFontResource 判断两个状态的字体资源后端配置是否一致
+// 入参: other 另一后端状态
+// 返回: bool 是否一致
+func (s renderBackendState) sameFontResource(other renderBackendState) bool {
+	return sameBackendSlot(s.isFontResourceDefault(), s.backends.FontResources, other.isFontResourceDefault(), other.backends.FontResources, isZeroSFNTBackendValue)
+}
+
+// sameFont 判断两个状态的字体度量后端配置是否一致
+// 入参: other 另一后端状态
+// 返回: bool 是否一致
+func (s renderBackendState) sameFont(other renderBackendState) bool {
+	return sameBackendSlot(s.isFontDefault(), s.backends.Fonts, other.isFontDefault(), other.backends.Fonts, isZeroSFNTBackendValue)
+}
+
+// sameGeometry 判断两个状态的几何后端配置是否一致
+// 入参: other 另一后端状态
+// 返回: bool 是否一致
+func (s renderBackendState) sameGeometry(other renderBackendState) bool {
+	return sameBackendSlot(s.isGeometryDefault(), s.backends.Geometry, other.isGeometryDefault(), other.backends.Geometry, isZeroDefaultBackendValue)
+}
+
+// sameCompiler 判断两个状态的页面编译后端配置是否一致
+// 入参: other 另一后端状态
+// 返回: bool 是否一致
+func (s renderBackendState) sameCompiler(other renderBackendState) bool {
+	return sameBackendSlot(s.isCompilerDefault(), s.backends.Compiler, other.isCompilerDefault(), other.backends.Compiler, isZeroDefaultBackendValue)
+}
+
+// sameRaster 判断两个状态的光栅后端配置是否一致
+// 入参: other 另一后端状态
+// 返回: bool 是否一致
+func (s renderBackendState) sameRaster(other renderBackendState) bool {
+	return sameBackendSlot(s.isRasterDefault(), s.backends.Raster, other.isRasterDefault(), other.backends.Raster, isZeroDefaultBackendValue)
+}
+
+// sameSVG 判断两个状态的SVG后端配置是否一致
+// 入参: other 另一后端状态
+// 返回: bool 是否一致
+func (s renderBackendState) sameSVG(other renderBackendState) bool {
+	return sameBackendSlot(s.isSVGDefault(), s.backends.SVG, other.isSVGDefault(), other.backends.SVG, isZeroDefaultBackendValue)
+}
+
+// samePDF 判断两个状态的PDF后端配置是否一致
+// 入参: other 另一后端状态
+// 返回: bool 是否一致
+func (s renderBackendState) samePDF(other renderBackendState) bool {
+	return sameBackendSlot(s.isPDFDefault(), s.backends.PDF, other.isPDFDefault(), other.backends.PDF, isZeroDefaultBackendValue)
+}
+
+// sameXPS 判断两个状态的XPS后端配置是否一致
+// 入参: other 另一后端状态
+// 返回: bool 是否一致
+func (s renderBackendState) sameXPS(other renderBackendState) bool {
+	return sameBackendSlot(s.isXPSDefault(), s.backends.XPS, other.isXPSDefault(), other.backends.XPS, isZeroDefaultBackendValue)
+}
+
+// same 判断两个完整后端状态的配置是否完全一致
+// 入参: other 另一后端状态
+// 返回: bool 是否完全一致
+func (s renderBackendState) same(other renderBackendState) bool {
+	return s.sameFontResource(other) && s.sameFont(other) && s.sameGeometry(other) && s.sameCompiler(other) && s.sameRaster(other) && s.sameSVG(other) && s.samePDF(other) && s.sameXPS(other)
+}
+
+// usesDefaultBackends 判断所有非空后端是否均为内置线程安全零值默认实现
+// 返回: bool 是否可安全用于Fork并发渲染
+func (s renderBackendState) usesDefaultBackends() bool {
+	return (s.isFontResourceDefault() || s.backends.FontResources == nil || isZeroSFNTBackendValue(s.backends.FontResources)) &&
+		(s.isFontDefault() || s.backends.Fonts == nil || isZeroSFNTBackendValue(s.backends.Fonts)) &&
+		(s.isGeometryDefault() || s.backends.Geometry == nil || isZeroDefaultBackendValue(s.backends.Geometry)) &&
+		(s.isCompilerDefault() || s.backends.Compiler == nil || isZeroDefaultBackendValue(s.backends.Compiler)) &&
+		(s.isRasterDefault() || s.backends.Raster == nil || isZeroDefaultBackendValue(s.backends.Raster)) &&
+		(s.isSVGDefault() || s.backends.SVG == nil || isZeroDefaultBackendValue(s.backends.SVG)) &&
+		(s.isPDFDefault() || s.backends.PDF == nil || isZeroDefaultBackendValue(s.backends.PDF)) &&
+		(s.isXPSDefault() || s.backends.XPS == nil || isZeroDefaultBackendValue(s.backends.XPS))
+}
+
+// allDefault 判断全部八项后端是否均处于未禁用的内置零值默认状态
+// 返回: bool 是否全部等同默认组合
+func (s renderBackendState) allDefault() bool {
+	if s.rasterDisabled {
+		return false
+	}
+	return (s.isFontResourceDefault() || isZeroSFNTBackendValue(s.backends.FontResources)) &&
+		(s.isFontDefault() || isZeroSFNTBackendValue(s.backends.Fonts)) &&
+		(s.isGeometryDefault() || isZeroDefaultBackendValue(s.backends.Geometry)) &&
+		(s.isCompilerDefault() || isZeroDefaultBackendValue(s.backends.Compiler)) &&
+		(s.isRasterDefault() || isZeroDefaultBackendValue(s.backends.Raster)) &&
+		(s.isSVGDefault() || isZeroDefaultBackendValue(s.backends.SVG)) &&
+		(s.isPDFDefault() || isZeroDefaultBackendValue(s.backends.PDF)) &&
+		(s.isXPSDefault() || isZeroDefaultBackendValue(s.backends.XPS))
+}
+
+// usesDefaultFonts 判断字体资源与字体度量后端是否均为内置零值SFNTBackend
+// 返回: bool 是否允许并发字体导入
+func (s renderBackendState) usesDefaultFonts() bool {
+	return (s.isFontResourceDefault() || isZeroSFNTBackendValue(s.backends.FontResources)) &&
+		(s.isFontDefault() || isZeroSFNTBackendValue(s.backends.Fonts))
+}
+
+// canShareImportedFont 判断当前字体后端是否支持跨工作Goroutine共享只读字体实例
+// 返回: bool 是否允许共享
+func (s renderBackendState) canShareImportedFont() bool {
+	return (s.isFontResourceDefault() || isAnySFNTBackendValue(s.backends.FontResources)) &&
+		(s.isFontDefault() || isAnySFNTBackendValue(s.backends.Fonts) || isAnyDefaultBackendValue(s.backends.Fonts))
+}
+
+// usesDefaultStamp 判断签章编译依赖的字体、几何、编译与光栅后端是否均为内置线程安全实现
+// 返回: bool 是否可跨Fork共享签章缓存
+func (s renderBackendState) usesDefaultStamp() bool {
+	return (s.isFontDefault() || s.backends.Fonts == nil || isAnySFNTBackendValue(s.backends.Fonts) || isAnyDefaultBackendValue(s.backends.Fonts)) &&
+		(s.isGeometryDefault() || s.backends.Geometry == nil || isAnyDefaultBackendValue(s.backends.Geometry)) &&
+		(s.isCompilerDefault() || s.backends.Compiler == nil || isAnyDefaultBackendValue(s.backends.Compiler) || isAnyOFDCompilerValue(s.backends.Compiler)) &&
+		(s.isRasterDefault() || s.backends.Raster == nil || isAnyDefaultBackendValue(s.backends.Raster))
+}
+
+// isBuiltinSFNT 判断字体度量后端是否为内置SFNTBackend
+// 返回: bool 是否为内置SFNT字体后端
+func (s renderBackendState) isBuiltinSFNT() bool {
+	return s.isFontDefault() || isAnySFNTBackendValue(s.backends.Fonts)
+}
+
+// isDefaultGeometry 判断几何后端是否为内置DefaultBackend
+// 返回: bool 是否为内置默认几何后端
+func (s renderBackendState) isDefaultGeometry() bool {
+	return s.isGeometryDefault() || isAnyDefaultBackendValue(s.backends.Geometry)
+}
+
+// isDefaultCompiler 判断页面编译后端是否为内置DefaultBackend或OFDCompiler
+// 返回: bool 是否为内置默认编译后端
+func (s renderBackendState) isDefaultCompiler() bool {
+	return s.isCompilerDefault() || isAnyDefaultBackendValue(s.backends.Compiler) || isAnyOFDCompilerValue(s.backends.Compiler)
+}
+
+// isDefaultRaster 判断光栅后端是否为内置DefaultBackend并返回其值副本
+// 返回: DefaultBackend 默认光栅后端值, bool 是否为内置默认光栅后端
+func (s renderBackendState) isDefaultRaster() (DefaultBackend, bool) {
+	if s.isRasterDefault() {
+		return DefaultBackend{}, true
+	}
+	return defaultRasterBackend(s.backends.Raster)
+}
+
+// isDefaultPDF 判断PDF导出后端是否为内置DefaultBackend
+// 返回: bool 是否为内置默认PDF后端
+func (s renderBackendState) isDefaultPDF() bool {
+	return s.isPDFDefault() || isAnyDefaultBackendValue(s.backends.PDF)
+}
+
+// isDefaultXPS 判断XPS导出后端是否为内置DefaultBackend
+// 返回: bool 是否为内置默认XPS后端
+func (s renderBackendState) isDefaultXPS() bool {
+	return s.isXPSDefault() || isAnyDefaultBackendValue(s.backends.XPS)
+}
+
 // Backends 返回当前后端配置副本，可修改后通过WithRenderBackends应用
 // 返回: RenderBackends 后端组合
 func (r *Renderer) Backends() RenderBackends {
 	if r == nil {
 		return RenderBackends{}
 	}
-	return r.backends
+	return r.backendState.materialize()
 }
 
 // CompilePage 编译与后端无关的光栅页面，可交给任意RasterBackend绘制
@@ -345,13 +839,14 @@ func (r *Renderer) CompilePageContext(ctx context.Context, page *PageContent) (*
 	if err := r.compatibility.Validate(); err != nil {
 		return nil, err
 	}
-	if r.backends.Compiler == nil {
+	compiler := r.backendState.compiler()
+	if compiler == nil {
 		return nil, fmt.Errorf("page compiler: %w", ErrBackendUnavailable)
 	}
 	previous := r.pageContext
 	r.pageContext = ctx
 	defer func() { r.pageContext = previous }()
-	result, err := r.backends.Compiler.CompilePage(ctx, r, page)
+	result, err := compiler.CompilePage(ctx, r, page)
 	if canceled := ctx.Err(); canceled != nil {
 		return nil, canceled
 	}

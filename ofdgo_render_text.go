@@ -1507,7 +1507,7 @@ func (r *Renderer) preparedMetrics(prepared *PreparedFont) (FontMetrics, error) 
 	}
 	key := prepared.digest
 	return r.fontMetrics.load(r.pageContext, key, func() (FontMetrics, int, error) {
-		metrics, err := openFontWithDigest(r.backends.Fonts, data, key, true)
+		metrics, err := openFontWithDigest(r.backendState.font(), data, key, true)
 		return metrics, len(data) + 512, err
 	})
 }

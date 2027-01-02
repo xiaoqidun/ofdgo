@@ -429,7 +429,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 			if err != nil {
 				return err
 			}
-			optimizer := &Editor{backends: defaultRenderBackends(), runtime: runtime, compatibility: compatibility, source: &editorSource{reader: r}, output: &outputOptimization{ctx: ctx, options: options.Compression, sizes: sizes, images: images, protectedFiles: compressProtected, protectionReady: true, scan: &packageScanSnapshot{}}}
+			optimizer := &Editor{backendState: defaultRenderBackendState(), runtime: runtime, compatibility: compatibility, source: &editorSource{reader: r}, output: &outputOptimization{ctx: ctx, options: options.Compression, sizes: sizes, images: images, protectedFiles: compressProtected, protectionReady: true, scan: &packageScanSnapshot{}}}
 			defer optimizer.output.release()
 			defer optimizer.output.cleanupStaged()
 			optimizer.OnWriteProgress = func(stage string, completed, total int) error {

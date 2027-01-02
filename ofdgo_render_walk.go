@@ -424,12 +424,7 @@ func (r *Renderer) isDefaultGeometry() bool {
 	if r == nil {
 		return false
 	}
-	switch r.backends.Geometry.(type) {
-	case DefaultBackend, *DefaultBackend:
-		return true
-	default:
-		return false
-	}
+	return r.backendState.isDefaultGeometry()
 }
 
 // WalkPage 按模板、图层、注解和印章顺序访问页面，不依赖任何绘图库

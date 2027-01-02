@@ -42,7 +42,7 @@ type stampContentKey struct {
 // stampContentState 保存跨页及跨Fork共享的有界签章编译结果及配置
 type stampContentState struct {
 	runtime    *Runtime
-	config     RenderBackends
+	config     renderBackendState
 	cache      *renderCache[stampContentKey, []RasterCommand]
 	sceneCache *renderCache[stampContentKey, *gfxgo.Scene]
 }
@@ -153,39 +153,6 @@ func geometryFromRaster(path []RasterSegment) GeometryPath {
 	return result
 }
 
-// isDefaultStampBackends 判断签章编译依赖的字体、几何、编译与光栅后端是否均为线程安全的内置实现
-// 入参: b 后端组合
-// 返回: bool 是否可安全跨Fork共享签章缓存
-func isDefaultStampBackends(b RenderBackends) bool {
-	if b.Fonts != nil {
-		switch b.Fonts.(type) {
-		case SFNTBackend, *SFNTBackend, DefaultBackend, *DefaultBackend:
-		default:
-			return false
-		}
-	}
-	if b.Geometry != nil {
-		switch b.Geometry.(type) {
-		case DefaultBackend, *DefaultBackend:
-		default:
-			return false
-		}
-	}
-	if b.Compiler != nil {
-		switch b.Compiler.(type) {
-		case DefaultBackend, *DefaultBackend, OFDCompiler, *OFDCompiler:
-		default:
-			return false
-		}
-	}
-	if b.Raster != nil {
-		if _, ok := defaultRasterBackend(b.Raster); !ok {
-			return false
-		}
-	}
-	return true
-}
-
 // patternCellNativeSafe 检查底纹单元内容是否可无损交由原生gfxgo.PatternPaint光栅化
 // 入参: r 渲染器, pattern 底纹画刷, matrix 底纹到页面变换矩阵
 // 返回: bool 是否安全走原生PatternPaint
@@ -282,8 +249,8 @@ func (r *Renderer) stampContentState() *stampContentState {
 	if r == nil {
 		return nil
 	}
-	config := r.backends
-	if isDefaultStampBackends(config) {
+	config := r.backendState
+	if config.usesDefaultStamp() {
 		r.sharedBackendMu.RLock()
 		state, ok := r.sharedBackendStates[stampContentStateKey{}].(*stampContentState)
 		r.sharedBackendMu.RUnlock()
@@ -310,10 +277,10 @@ func (r *Renderer) stampContentState() *stampContentState {
 		return state
 	}
 	if state, ok := r.backendStates[stampContentStateKey{}].(*stampContentState); ok && state != nil &&
-		sameBackend(state.config.Fonts, config.Fonts) &&
-		sameBackend(state.config.Geometry, config.Geometry) &&
-		sameBackend(state.config.Compiler, config.Compiler) &&
-		sameBackend(state.config.Raster, config.Raster) {
+		state.config.sameFont(config) &&
+		state.config.sameGeometry(config) &&
+		state.config.sameCompiler(config) &&
+		state.config.sameRaster(config) {
 		return state
 	}
 	if r.backendStates == nil {

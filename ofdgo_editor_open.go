@@ -2336,7 +2336,8 @@ func (e *Editor) editorFontWithKey(id string) (FontMetrics, string, error) {
 	if metrics := e.fontMetrics[cacheKey]; metrics != nil {
 		return metrics, cacheKey, nil
 	}
-	if e.backends.Fonts == nil {
+	fontsBackend := e.backendState.font()
+	if fontsBackend == nil {
 		return nil, "", &EditError{Code: EditFontUnavailable, Err: fmt.Errorf("fonts: %w", ErrBackendUnavailable)}
 	}
 	if data == nil && e.source != nil && external == nil {
@@ -2376,7 +2377,7 @@ func (e *Editor) editorFontWithKey(id string) (FontMetrics, string, error) {
 	openData := data
 	openDigest := rawDigest
 	usedFixed := false
-	builtinSFNT := isBuiltinSFNTBackend(e.backends.Fonts)
+	builtinSFNT := e.backendState.isBuiltinSFNT()
 	if builtinSFNT {
 		if fixed, repaired, _, fixErr := basefont.FixDataForNative(data, true); fixErr == nil && fixed && len(repaired) > 0 {
 			openData = repaired
@@ -2390,9 +2391,9 @@ func (e *Editor) editorFontWithKey(id string) (FontMetrics, string, error) {
 			}
 		}
 	}
-	metrics, err := e.backends.Fonts.OpenFont(openData)
+	metrics, err := fontsBackend.OpenFont(openData)
 	if err != nil && usedFixed {
-		if retry, retryErr := e.backends.Fonts.OpenFont(data); retryErr == nil {
+		if retry, retryErr := fontsBackend.OpenFont(data); retryErr == nil {
 			metrics, err, openData, openDigest = retry, nil, data, rawDigest
 		}
 	}
@@ -2406,7 +2407,7 @@ func (e *Editor) editorFontWithKey(id string) (FontMetrics, string, error) {
 					return cached, cacheKey, nil
 				}
 			}
-			if retry, retryErr := e.backends.Fonts.OpenFont(repaired); retryErr == nil {
+			if retry, retryErr := fontsBackend.OpenFont(repaired); retryErr == nil {
 				metrics, err, openData, openDigest = retry, nil, repaired, retryDigest
 			}
 		}

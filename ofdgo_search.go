@@ -1887,13 +1887,14 @@ func (r *Renderer) PageTextContext(ctx context.Context, page *PageContent) (*Pag
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if r.backends.Compiler == nil {
+	compiler := r.backendState.compiler()
+	if compiler == nil {
 		return nil, fmt.Errorf("%w: page text", ErrBackendUnavailable)
 	}
 	prevCtx := r.pageContext
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
-	text, err := r.backends.Compiler.PageText(ctx, r, page)
+	text, err := compiler.PageText(ctx, r, page)
 	if canceled := ctx.Err(); canceled != nil {
 		return nil, canceled
 	}
@@ -2019,7 +2020,7 @@ func (r *Renderer) forkTextReadOnly(ctx context.Context) (*Renderer, error) {
 		reader.compositeGraphicUnitCache = merged
 	}
 	next.ownsReader = true
-	next.rasterDisabled = true
+	next.backendState.rasterDisabled = true
 	next.textContentOnly = r.textContentOnly
 	next.glyphOutlines = r.glyphOutlines
 	clear(next.outputPassword)

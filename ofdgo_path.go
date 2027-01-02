@@ -501,7 +501,7 @@ func (k ShapeKind) IsOpen() bool {
 // Outline 使用默认几何后端获取SVG轮廓，自定义后端使用Renderer.PathOutline
 // 返回: string SVG路径数据, error 错误信息
 func (p PathObject) Outline() (string, error) {
-	r := &Renderer{backends: defaultRenderBackends()}
+	r := &Renderer{backendState: defaultRenderBackendState()}
 	return r.PathOutline(p)
 }
 

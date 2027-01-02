@@ -1394,7 +1394,7 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 		}
 	}
 	workers := 1
-	if len(pages) > 1 && r.OnPageText == nil && r.reader != nil && rendererUsesDefaultBackends(r.backends) {
+	if len(pages) > 1 && r.OnPageText == nil && r.reader != nil && r.backendState.usesDefaultBackends() {
 		w := conversionWorkers(r.runtime().context(ctx))
 		if w > 1 {
 			workers = min(len(pages), w)

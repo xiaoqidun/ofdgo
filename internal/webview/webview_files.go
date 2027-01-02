@@ -2914,7 +2914,7 @@ func (w *dirStreamFileWriter) Close() error {
 		return err
 	}
 	w.store.evictReadPoolPath(w.targetPath)
-	if err := os.Rename(w.tmpPath, w.targetPath); err != nil {
+	if err := basefile.Replace(w.tmpPath, w.targetPath); err != nil {
 		_ = os.Remove(w.tmpPath)
 		_ = os.Remove(w.targetPath)
 		return err

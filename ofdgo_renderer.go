@@ -80,8 +80,7 @@ type Renderer struct {
 	svgIDPrefix           string
 	svgPrecision          int
 	svgPathMerge          SVGPathMergeOptions
-	backends              RenderBackends
-	rasterDisabled        bool
+	backendState          renderBackendState
 	backendStates         map[any]any
 	sharedBackendMu       sync.RWMutex
 	sharedBackendStates   map[any]any
@@ -309,8 +308,7 @@ func newDerivedRenderer(src *Renderer, reader *Reader, shareImage, cloneSharedSt
 		printing:              src.printing,
 		printContents:         src.printContents,
 		svgPathMerge:          src.svgPathMerge.normalize(),
-		backends:              src.backends,
-		rasterDisabled:        src.rasterDisabled,
+		backendState:          src.backendState,
 		backendStates:         make(map[any]any),
 		sharedBackendStates:   sharedStates,
 		resolvedFonts:         make(map[resolvedFontKey]resolvedFontResult),
@@ -739,12 +737,12 @@ func (r *Renderer) InheritCache(src *Renderer, sameFonts bool) {
 	if r == nil || src == nil || r == src {
 		return
 	}
-	sameFontsBackend := sameBackend(r.backends.Fonts, src.backends.Fonts)
+	sameFontsBackend := r.backendState.sameFont(src.backendState)
 	if sameFontsBackend {
 		if src.fontMetrics != nil {
 			r.fontMetrics = src.fontMetrics
 		}
-		if sameBackend(r.backends.Geometry, src.backends.Geometry) && src.glyphOutlines != nil {
+		if r.backendState.sameGeometry(src.backendState) && src.glyphOutlines != nil {
 			r.glyphOutlines = src.glyphOutlines
 		}
 		if sameFonts && src.fontPreparations != nil {
@@ -766,7 +764,7 @@ func (r *Renderer) InheritCache(src *Renderer, sameFonts bool) {
 			embedded:    src.fontSourcesCache.embedded,
 		}
 	}
-	if sameBackend(r.backends.SVG, src.backends.SVG) {
+	if r.backendState.sameSVG(src.backendState) {
 		src.sharedBackendMu.RLock()
 		resCache, _ := src.sharedBackendStates[svgResourceCacheKey{}].(*renderCache[svgImageResourceKey, SVGImage])
 		idxCache, _ := src.sharedBackendStates[svgImageIndexCacheKey{}].(*renderCache[svgImageIndexKey, svgImageIndexEntry])
@@ -775,7 +773,7 @@ func (r *Renderer) InheritCache(src *Renderer, sameFonts bool) {
 			compactCache, _ = src.sharedBackendStates[svgCompactGlyphCacheKey{}].(*shardedSVGCompactGlyphCache)
 		}
 		var stampCache *renderCache[svgStampKey, *svgStampFragment]
-		if isDefaultStampBackends(r.backends) && isDefaultStampBackends(src.backends) && sameFontsBackend && slices.Equal(r.fontDirs, src.fontDirs) && sameInheritFontFS(r.fontFS, src.fontFS) {
+		if r.backendState.usesDefaultStamp() && src.backendState.usesDefaultStamp() && sameFontsBackend && slices.Equal(r.fontDirs, src.fontDirs) && sameInheritFontFS(r.fontFS, src.fontFS) {
 			stampCache, _ = src.sharedBackendStates[svgStampCacheKey{}].(*renderCache[svgStampKey, *svgStampFragment])
 		}
 		src.sharedBackendMu.RUnlock()
@@ -842,7 +840,11 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	}
 	next.ownsReader = true
 	var seenForkers []any
-	for _, candidate := range []any{r.backends.FontResources, r.backends.Compiler, r.backends.Raster, r.backends.Fonts, r.backends.Geometry, r.backends.SVG, r.backends.PDF, r.backends.XPS} {
+	if r.backendState.defaultMode {
+		(DefaultBackend{}).forkSharedState(r, next)
+		seenForkers = append(seenForkers, DefaultBackend{})
+	}
+	for _, candidate := range []any{r.backendState.backends.FontResources, r.backendState.backends.Compiler, r.backendState.backends.Raster, r.backendState.backends.Fonts, r.backendState.backends.Geometry, r.backendState.backends.SVG, r.backendState.backends.PDF, r.backendState.backends.XPS} {
 		if candidate == nil {
 			continue
 		}

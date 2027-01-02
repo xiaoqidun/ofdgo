@@ -3380,15 +3380,7 @@ func ooxDirectWriteOptions(props ooxgo.DocumentProperties, comp CompressionOptio
 // 入参: b 渲染后端组合
 // 返回: bool 是否完全未改动默认后端
 func ooxBackendsAreDefault(b RenderBackends) bool {
-	def := defaultRenderBackends()
-	return sameBackend(b.FontResources, def.FontResources) &&
-		sameBackend(b.Fonts, def.Fonts) &&
-		sameBackend(b.Geometry, def.Geometry) &&
-		sameBackend(b.Compiler, def.Compiler) &&
-		sameBackend(b.Raster, def.Raster) &&
-		sameBackend(b.SVG, def.SVG) &&
-		sameBackend(b.PDF, def.PDF) &&
-		sameBackend(b.XPS, def.XPS)
+	return customRenderBackendState(b).allDefault()
 }
 
 // convertPDFDirectFallbackToOFDOOX 在PDF转Office存在自定义字体源、后端配置、兼容开关或OnPageText回调时经完整OFD导入与渲染链路透传全部配置
@@ -3527,7 +3519,7 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 	if err := parsedReaderOpts.compatibility.Validate(); err != nil {
 		return report, err
 	}
-	probe := Renderer{renderAnnotations: true, backends: defaultRenderBackends()}
+	probe := Renderer{renderAnnotations: true, backendState: defaultRenderBackendState()}
 	defer probe.Close()
 	if len(options.RendererOptions) > 0 {
 		for _, opt := range options.RendererOptions {
@@ -3567,7 +3559,7 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 	if effectiveCompat == (CompatibilityOptions{}) {
 		effectiveCompat = parsedReaderOpts.compatibility
 	}
-	if len(probe.fontDirs) > 0 || len(probe.fontFS) > 0 || probe.OnPageText != nil || effectiveCompat != (CompatibilityOptions{}) || !ooxBackendsAreDefault(probe.backends) || probe.rasterDisabled {
+	if len(probe.fontDirs) > 0 || len(probe.fontFS) > 0 || probe.OnPageText != nil || effectiveCompat != (CompatibilityOptions{}) || !probe.backendState.allDefault() {
 		return convertPDFDirectFallbackToOFDOOX(ctx, input, writer, format, options, parsedReaderOpts, effectiveCompat, password, outPassword, report, progress)
 	}
 	renderAnnotations := probe.renderAnnotations

@@ -46,8 +46,11 @@ const (
 	pdfSharedRefHubIDLimit    = 4096
 )
 
-// pdfSharedPNGEncoder 复用并发安全的紧凑PNG编码器，避免重复分配DEFLATE与条带缓冲
-var pdfSharedPNGEncoder = gfxgo.NewPNGEncoder()
+// pdfSharedPNGEncoderOnce与pdfSharedPNGEncoderVal按需复用并发安全的紧凑PNG编码器
+var (
+	pdfSharedPNGEncoderOnce sync.Once
+	pdfSharedPNGEncoderVal  *gfxgo.PNGEncoder
+)
 
 // pdfEncodeBufPool 跨图像编码复用4MB以内的临时字节缓冲以消除反复扩容分配
 var pdfEncodeBufPool = sync.Pool{
@@ -1152,7 +1155,7 @@ func encodePDFPNGInspectContext(ctx context.Context, dst io.Writer, img image.Im
 	return gfxgo.EncodePNGContext(ctx, dst, img, gfxgo.PNGEncodeOptions{
 		CompressionLevel: level,
 		Workers:          workers,
-		Encoder:          pdfSharedPNGEncoder,
+		Encoder:          getPDFSharedPNGEncoder(),
 		KnownOpaque:      stats.opaque,
 		MaxProbeBytes:    maxProbe,
 	})
@@ -1315,6 +1318,15 @@ func pdfImageMostlyFlat(img image.Image) bool {
 	return total > 0 && same*100 >= total*85
 }
 
+// getPDFSharedPNGEncoder 按需返回跨调用复用的紧凑PNG编码器
+// 返回: *gfxgo.PNGEncoder PNG编码器
+func getPDFSharedPNGEncoder() *gfxgo.PNGEncoder {
+	pdfSharedPNGEncoderOnce.Do(func() {
+		pdfSharedPNGEncoderVal = gfxgo.NewPNGEncoder()
+	})
+	return pdfSharedPNGEncoderVal
+}
+
 // encodePDFPNGContext 使用gfxgo紧凑无损PNG编码器输出图像并复用全局压缩状态
 // 入参: ctx 取消Context, dst 输出流, img 源图像, knownOpaque 是否确认全不透明, workers 并发工作数
 // 返回: error 编码或取消错误
@@ -1335,7 +1347,7 @@ func encodePDFPNGLevelContext(ctx context.Context, dst io.Writer, img image.Imag
 	return gfxgo.EncodePNGContext(ctx, dst, img, gfxgo.PNGEncodeOptions{
 		CompressionLevel: level,
 		Workers:          workers,
-		Encoder:          pdfSharedPNGEncoder,
+		Encoder:          getPDFSharedPNGEncoder(),
 		KnownOpaque:      knownOpaque,
 	})
 }

@@ -1555,8 +1555,8 @@ func (r *Renderer) fontInfo(font Font, fontPath string) FontInfo {
 		}
 		return info
 	}
-	if r.backends.Fonts != nil {
-		if source, metrics := r.fontSourceMatch(r.backends.Fonts, font.ID, &font, false); metrics != nil {
+	if fontsBackend := r.backendState.font(); fontsBackend != nil {
+		if source, metrics := r.fontSourceMatch(fontsBackend, font.ID, &font, false); metrics != nil {
 			var face FontFace
 			var faceOK bool
 			if typed, ok := metrics.(*sfntFontMetrics); ok {

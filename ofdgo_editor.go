@@ -93,7 +93,7 @@ type Editor struct {
 	fontMetrics              map[string]FontMetrics
 	richGlyphBounds          *richGlyphBoundsCache
 	richBidiFaces            *richBidiFaceCache
-	backends                 RenderBackends
+	backendState             renderBackendState
 	backendsSet              bool
 	images                   map[string]image.Point
 	optimizedImages          map[[32]byte]CompressionOptions
@@ -262,7 +262,7 @@ func NewEditor() *Editor {
 		resourceID:       make(map[editorResourceKey]string),
 		promoted:         make(map[string]string),
 		fontMetrics:      make(map[string]FontMetrics),
-		backends:         defaultRenderBackends(),
+		backendState:     defaultRenderBackendState(),
 		backendsSet:      true,
 		identityCounter:  new(uint64),
 		hasPendingSource: new(atomic.Bool),
@@ -685,20 +685,6 @@ func sameFontFS(left, right []fs.FS) bool {
 	return true
 }
 
-// sameRenderBackends 判断完整后端组合的不可变配置是否完全一致
-// 入参: left 原后端组合, right 新后端组合
-// 返回: bool 是否一致
-func sameRenderBackends(left, right RenderBackends) bool {
-	return sameBackend(left.FontResources, right.FontResources) &&
-		sameBackend(left.Fonts, right.Fonts) &&
-		sameBackend(left.Geometry, right.Geometry) &&
-		sameBackend(left.Compiler, right.Compiler) &&
-		sameBackend(left.Raster, right.Raster) &&
-		sameBackend(left.SVG, right.SVG) &&
-		sameBackend(left.PDF, right.PDF) &&
-		sameBackend(left.XPS, right.XPS)
-}
-
 // cgTransformsSorted 判断字形映射列表是否已按CodePosition非递减排列
 // 入参: transforms 字形映射切片
 // 返回: bool 是否已有序
@@ -841,29 +827,33 @@ func (e *Editor) SetPageCompiler(compiler PageCompiler) {
 		return
 	}
 	e.backendsSet = true
-	if sameBackend(e.backends.Compiler, compiler) {
+	next := e.backendState
+	next.compilerCustom = true
+	next.backends.Compiler = compiler
+	if e.backendState.sameCompiler(next) {
 		return
 	}
-	e.backends.Compiler = compiler
+	e.backendState = next
 	e.fontRenderer = nil
 }
 
-// SetRenderBackends 设置完整后端组合，字体能力变化时更新度量，不改变文档或撤销历史
-// 入参: backends 后端组合，未配置的能力不会沿用默认实现
-func (e *Editor) SetRenderBackends(backends RenderBackends) {
+// setBackendState 同步内部按需后端状态，字体能力变化时更新度量且不物化未用默认后端
+// 入参: state 目标后端状态
+func (e *Editor) setBackendState(state renderBackendState) {
 	if e == nil {
 		return
 	}
 	e.backendsSet = true
-	if sameRenderBackends(e.backends, backends) {
+	if e.backendState.same(state) {
+		e.backendState = state
 		return
 	}
-	fontsChanged := !sameBackend(e.backends.Fonts, backends.Fonts)
-	geomChanged := !sameBackend(e.backends.Geometry, backends.Geometry)
-	if !sameBackend(e.backends.FontResources, backends.FontResources) {
+	fontsChanged := !e.backendState.sameFont(state)
+	geomChanged := !e.backendState.sameGeometry(state)
+	if !e.backendState.sameFontResource(state) {
 		e.clearFontResourceCache()
 	}
-	e.backends = backends
+	e.backendState = state
 	e.fontRenderer = nil
 	if fontsChanged {
 		e.fontMetrics = make(map[string]FontMetrics)
@@ -877,13 +867,19 @@ func (e *Editor) SetRenderBackends(backends RenderBackends) {
 	}
 }
 
+// SetRenderBackends 设置完整后端组合，字体能力变化时更新度量，不改变文档或撤销历史
+// 入参: backends 后端组合，未配置的能力不会沿用默认实现
+func (e *Editor) SetRenderBackends(backends RenderBackends) {
+	e.setBackendState(customRenderBackendState(backends))
+}
+
 // Backends 返回编辑器后端配置副本
 // 返回: RenderBackends 后端组合
 func (e *Editor) Backends() RenderBackends {
 	if e == nil {
 		return RenderBackends{}
 	}
-	return e.backends
+	return e.backendState.materialize()
 }
 
 // SetRuntime 替换后续操作的运行时调度与缓存策略，需与编辑操作串行调用
@@ -931,12 +927,12 @@ func (e *Editor) InheritRendererCache(src *Renderer) {
 	if e == nil || src == nil {
 		return
 	}
-	sameFontsBackend := sameBackend(e.backends.Fonts, src.backends.Fonts)
+	sameFontsBackend := e.backendState.sameFont(src.backendState)
 	if sameFontsBackend {
 		if src.fontMetrics != nil {
 			e.sharedFontMetrics = src.fontMetrics
 		}
-		if sameBackend(e.backends.Geometry, src.backends.Geometry) && src.glyphOutlines != nil {
+		if e.backendState.sameGeometry(src.backendState) && src.glyphOutlines != nil {
 			e.sharedGlyphOutlines = src.glyphOutlines
 		}
 		if src.fontPreparations != nil {
@@ -1934,7 +1930,7 @@ func (e *Editor) newRenderer(reader *Reader) *Renderer {
 	if e.fontSourcesCache == nil {
 		e.fontSourcesCache = newFontSourceCache(e.runtime)
 	}
-	renderer := NewRenderer(reader, WithFontDirs(e.fontDirs...), WithFontFS(e.fontFS...), WithRenderBackends(e.backends), WithRenderCompatibility(e.compatibility))
+	renderer := NewRenderer(reader, WithFontDirs(e.fontDirs...), WithFontFS(e.fontFS...), withBackendState(e.backendState), WithRenderCompatibility(e.compatibility))
 	renderer.fontSourcesCache = e.fontSourcesCache.child()
 	if e.sharedFontMetrics != nil {
 		renderer.fontMetrics = e.sharedFontMetrics

@@ -605,9 +605,8 @@ func (p *xpsImporter) convertPagesParallel(ctx context.Context, pages []int, onP
 	if len(pages) == 0 {
 		return ctx.Err()
 	}
-	def := defaultRenderBackends()
 	workers := 1
-	if runtime.GOOS != "js" && runtime.GOARCH != "wasm" && sameBackend(p.fontResources, def.FontResources) && sameBackend(p.fontBackend, def.Fonts) {
+	if runtime.GOOS != "js" && runtime.GOARCH != "wasm" && isZeroSFNTBackendValue(p.fontResources) && isZeroSFNTBackendValue(p.fontBackend) {
 		workers = min(len(pages), conversionWorkers(ctx))
 	}
 	if workers <= 1 {

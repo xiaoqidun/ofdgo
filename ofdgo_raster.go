@@ -264,13 +264,6 @@ type gfxRasterScene struct {
 	current atomic.Pointer[gfxCompiledScene]
 }
 
-// init 注册默认渲染后端组合
-func init() {
-	if err := RegisterRenderBackend("default", defaultRenderBackends); err != nil {
-		panic(err)
-	}
-}
-
 // rasterBlendToGfx 将光栅透明组混合模式转换为gfxgo混合模式
 // 入参: mode 光栅透明组混合模式
 // 返回: gfxgo.BlendMode gfxgo混合模式
@@ -1220,30 +1213,11 @@ func (r *Renderer) canDirectGfxCompile() (DefaultBackend, bool) {
 	if r == nil {
 		return DefaultBackend{}, false
 	}
-	b, ok := defaultRasterBackend(r.backends.Raster)
+	b, ok := r.backendState.isDefaultRaster()
 	if !ok {
 		return DefaultBackend{}, false
 	}
-	switch c := r.backends.Compiler.(type) {
-	case DefaultBackend, OFDCompiler:
-	case *DefaultBackend:
-		if c == nil {
-			return DefaultBackend{}, false
-		}
-	case *OFDCompiler:
-		if c == nil {
-			return DefaultBackend{}, false
-		}
-	default:
-		return DefaultBackend{}, false
-	}
-	switch g := r.backends.Geometry.(type) {
-	case DefaultBackend:
-	case *DefaultBackend:
-		if g == nil {
-			return DefaultBackend{}, false
-		}
-	default:
+	if !r.backendState.isDefaultCompiler() || !r.backendState.isDefaultGeometry() {
 		return DefaultBackend{}, false
 	}
 	return b, true
@@ -1267,7 +1241,8 @@ func (r *Renderer) PreparePageContext(ctx context.Context, page *PageContent) (R
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if r.backends.Raster == nil {
+	raster := r.backendState.raster()
+	if raster == nil {
 		return nil, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
 	}
 	if b, ok := r.canDirectGfxCompile(); ok {
@@ -1290,10 +1265,10 @@ func (r *Renderer) PreparePageContext(ctx context.Context, page *PageContent) (R
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if backend, ok := r.backends.Raster.(RasterSceneReuseBackend); ok {
+	if backend, ok := raster.(RasterSceneReuseBackend); ok {
 		state, _ := r.backendStates[rasterPreparationKey{}].(rasterPreparationState)
 		var previous RasterScene
-		if sameBackend(state.backend, r.backends.Raster) {
+		if sameBackend(state.backend, raster) {
 			previous = state.scene
 		}
 		scene, err := backend.PrepareReuse(compiled, previous)
@@ -1303,10 +1278,10 @@ func (r *Renderer) PreparePageContext(ctx context.Context, page *PageContent) (R
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		r.backendStates[rasterPreparationKey{}] = rasterPreparationState{backend: r.backends.Raster, scene: scene}
+		r.backendStates[rasterPreparationKey{}] = rasterPreparationState{backend: raster, scene: scene}
 		return scene, nil
 	}
-	if preparer, ok := r.backends.Raster.(rasterContextPreparer); ok {
+	if preparer, ok := raster.(rasterContextPreparer); ok {
 		scene, err := preparer.prepareContext(ctx, compiled)
 		if err != nil {
 			return nil, err
@@ -1316,7 +1291,7 @@ func (r *Renderer) PreparePageContext(ctx context.Context, page *PageContent) (R
 		}
 		return scene, nil
 	}
-	scene, err := PrepareRasterScene(r.backends.Raster, compiled)
+	scene, err := PrepareRasterScene(raster, compiled)
 	if err != nil {
 		return nil, err
 	}
@@ -1343,10 +1318,10 @@ func (r *Renderer) compilePageGfxScene(ctx context.Context, page *PageContent, b
 // internalRasterBackend 获取矢量导出内部局部采样可用的光栅后端
 // 返回: RasterBackend 光栅后端，未配置且非仅禁用图像输出时为nil
 func (r *Renderer) internalRasterBackend() RasterBackend {
-	if r.backends.Raster != nil {
-		return r.backends.Raster
+	if backend := r.backendState.raster(); backend != nil {
+		return backend
 	}
-	if r.rasterDisabled {
+	if r.backendState.rasterDisabled {
 		return DefaultBackend{}
 	}
 	return nil

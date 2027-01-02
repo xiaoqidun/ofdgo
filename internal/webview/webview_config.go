@@ -27,6 +27,7 @@ import (
 
 	"github.com/xiaoqidun/guigo"
 	"github.com/xiaoqidun/ofdgo"
+	basefile "github.com/xiaoqidun/ofdgo/internal/base/file"
 	"github.com/xiaoqidun/ofdgo/internal/printer"
 )
 
@@ -488,7 +489,7 @@ func (h *host) saveConfigLocked(cfg applicationConfig) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := os.Rename(tmpPath, h.configPath); err != nil {
+	if err := basefile.Replace(tmpPath, h.configPath); err != nil {
 		return err
 	}
 	h.config = cfg

@@ -3770,7 +3770,7 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 	if len(pages) > 1 {
 		renderCtx = withBatchVectorExport(ctx)
 	}
-	isDefaultSVG := rendererUsesDefaultBackends(r.backends)
+	isDefaultSVG := r.backendState.usesDefaultBackends()
 	renderOnePage := func(runCtx context.Context, worker *Renderer, i int, pg RenderDocumentPage, known map[string]bool, svgBuf *bytes.Buffer) htmlPageWorkResult {
 		if err := runCtx.Err(); err != nil {
 			return htmlPageWorkResult{err: err}

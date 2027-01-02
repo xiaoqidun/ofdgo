@@ -398,7 +398,7 @@ func newXPSSelectedImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 	editor := NewEditor()
 	editor.runtime = options.Runtime
 	editor.SetCompatibility(renderer.Compatibility())
-	editor.SetRenderBackends(renderer.Backends())
+	editor.setBackendState(renderer.backendState)
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
 	imp := &xpsImporter{
@@ -408,8 +408,8 @@ func newXPSSelectedImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		source:          source,
 		editor:          editor,
 		renderer:        renderer,
-		fontResources:   editor.backends.FontResources,
-		fontBackend:     editor.backends.Fonts,
+		fontResources:   editor.backendState.fontResource(),
+		fontBackend:     editor.backendState.font(),
 		format:          xpsFormatString(source.Format()),
 		docIndex:        options.DocumentIndex,
 		allDocuments:    false,
@@ -583,7 +583,7 @@ func newXPSDocumentImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 	editor := NewEditor()
 	editor.runtime = options.Runtime
 	editor.SetCompatibility(renderer.Compatibility())
-	editor.SetRenderBackends(renderer.Backends())
+	editor.setBackendState(renderer.backendState)
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
 	imp := &xpsImporter{
@@ -593,8 +593,8 @@ func newXPSDocumentImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		source:          source,
 		editor:          editor,
 		renderer:        renderer,
-		fontResources:   editor.backends.FontResources,
-		fontBackend:     editor.backends.Fonts,
+		fontResources:   editor.backendState.fontResource(),
+		fontBackend:     editor.backendState.font(),
 		format:          xpsFormatString(source.Format()),
 		docIndex:        docIndex,
 		allDocuments:    allDocs,
@@ -1953,6 +1953,12 @@ func (x *xpsImport) Reset(ctx context.Context) error {
 	_ = x.Close()
 	*x = *next
 	return nil
+}
+
+// IsEncrypted 返回当前XPS源文档是否受加密保护
+// 返回: bool 固定返回false
+func (x *xpsImport) IsEncrypted() bool {
+	return false
 }
 
 // Close 释放XPS阅读器、增量快照及未交付的编辑器资源，不关闭调用方的输入源

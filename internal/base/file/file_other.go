@@ -30,10 +30,10 @@ func Open(name string) (*os.File, error) {
 	return os.Open(name)
 }
 
-// replace 替换目标路径并同步父目录以提升断电一致性
+// Replace 替换目标路径并同步父目录以提升断电一致性
 // 入参: source 临时路径, target 目标路径
 // 返回: error 替换或目录同步错误
-func replace(source, target string) error {
+func Replace(source, target string) error {
 	if err := os.Rename(source, target); err != nil {
 		return err
 	}

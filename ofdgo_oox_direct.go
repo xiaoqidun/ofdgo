@@ -208,7 +208,7 @@ func ooxDirectResolveRenderConfig(rt *Runtime, options ConvertOptions) (ooxDirec
 		dpi:                dpi,
 		transparentBG:      r.transparentBackground,
 		htmlOptions:        htmlOpts,
-		useDefaultBackends: ooxBackendsAreDefault(r.backends) && !r.rasterDisabled,
+		useDefaultBackends: r.backendState.allDefault(),
 		hasOnPageText:      r.OnPageText != nil,
 		outPassword:        slices.Clone(r.outputPassword),
 	}, nil

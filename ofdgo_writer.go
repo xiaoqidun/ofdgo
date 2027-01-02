@@ -2049,7 +2049,7 @@ func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
 		return nil, err
 	}
 	snapshot.revision, snapshot.serial, snapshot.saveTarget = e.revision, e.serial, e.saveTarget
-	snapshot.backends, snapshot.fontDirs, snapshot.fontFS = e.backends, slices.Clone(e.fontDirs), slices.Clone(e.fontFS)
+	snapshot.backendState, snapshot.fontDirs, snapshot.fontFS = e.backendState, slices.Clone(e.fontDirs), slices.Clone(e.fontFS)
 	hasMaterialized, err := snapshot.retainMaterializedFonts(ctx, e)
 	if err != nil {
 		return nil, err
@@ -2089,27 +2089,22 @@ func (e *Editor) Output() Output {
 // 入参: ctx 取消上下文, options 输出配置
 // 返回: int64 输出字节数, error 保存错误
 func (e *Editor) Save(ctx context.Context, options WriteOptions) (int64, error) {
-	format, err := normalizeDocumentFormat(options.Format)
-	if err != nil {
-		return 0, err
-	}
-	if format != FormatOFD {
-		return 0, fmt.Errorf("Save only supports OFD format; use SaveAs for %s", format)
+	if e == nil {
+		return 0, fmt.Errorf("editor is nil")
 	}
 	return e.saveOutput(ctx, e.saveTarget, options)
 }
 
-// SaveAs 将完整文档另存为指定文档格式（OFD、PDF、XPS、OpenXPS、DOCX、XLSX、PPTX或HTML），仅OFD格式成功后切换保存目标，不改变撤销记录
+// SaveAs 将当前完整OFD文档另存到新目标，成功后切换保存目标，不改变撤销记录
 // 调用需与编辑操作串行，取消或失败时保持原目标
 // 入参: ctx 取消上下文, output 保存目标, options 输出配置
 // 返回: int64 输出字节数, error 保存错误
 func (e *Editor) SaveAs(ctx context.Context, output Output, options WriteOptions) (int64, error) {
-	format, err := normalizeDocumentFormat(options.Format)
-	if err != nil {
-		return 0, err
+	if e == nil {
+		return 0, fmt.Errorf("editor is nil")
 	}
 	n, err := e.saveOutput(ctx, output, options)
-	if err == nil && format == FormatOFD {
+	if err == nil {
 		e.saveTarget = output
 	}
 	return n, err
@@ -2895,22 +2890,19 @@ func (e *Editor) copySnapshotArchive(ctx context.Context, source *zip.Reader) (*
 // 入参: ctx 取消上下文, target 保存目标, options 输出配置
 // 返回: int64 输出字节数, error 保存错误
 func (e *Editor) saveOutput(ctx context.Context, target Output, options WriteOptions) (n int64, err error) {
+	if e == nil {
+		return 0, fmt.Errorf("editor is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if target == nil {
 		return 0, ErrSaveTarget
 	}
-	format, err := normalizeDocumentFormat(options.Format)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if format != FormatOFD {
-		if _, err := e.resolveDocumentFormatPassword(format, options); err != nil {
-			return 0, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
+	if err := options.Compression.Validate(); err != nil {
 		return 0, err
 	}
 	writer, err := target.Begin(ctx)
@@ -2994,7 +2986,7 @@ func (e *Editor) writePagesTo(writer io.Writer, indexes []int) (int64, error) {
 	selected := NewEditor()
 	selected.SetRuntime(e.runtime)
 	selected.SetCompatibility(e.compatibility)
-	selected.SetRenderBackends(e.backends)
+	selected.setBackendState(e.backendState)
 	selected.SetFontDirs(e.fontDirs...)
 	selected.SetFontFS(e.fontFS...)
 	selected.encryption = e.encryption
@@ -3281,7 +3273,7 @@ func (e *Editor) preparePlaintextSinglePass(ctx context.Context) (func(), error)
 				break
 			}
 		}
-		if !hasDraw && e.backends.FontResources != nil {
+		if !hasDraw && e.backendState.hasFontResource() {
 			for _, res := range e.resources {
 				if res.font == nil || res.font.FontFile == "" || res.name == "" || len(res.data) == 0 {
 					continue
@@ -3908,7 +3900,7 @@ func (s *pdfStreamOFDSink) finish(ctx context.Context, e *Editor, pendingAnnots 
 		}
 	}
 	subsetted := make(map[string][]byte)
-	if e.backends.FontResources != nil {
+	if fontRes := e.backendState.fontResource(); fontRes != nil {
 		type fontSubJob struct {
 			name   string
 			data   []byte
@@ -3933,7 +3925,7 @@ func (s *pdfStreamOFDSink) finish(ctx context.Context, e *Editor, pendingAnnots 
 			parsed := e.fonts[res.font.ID]
 			if parsed == nil {
 				var err error
-				parsed, err = e.backends.FontResources.OpenFontResource(FontFile{Data: res.data}, 0)
+				parsed, err = fontRes.OpenFontResource(FontFile{Data: res.data}, 0)
 				if err != nil {
 					continue
 				}
@@ -3983,7 +3975,7 @@ func (s *pdfStreamOFDSink) finish(ctx context.Context, e *Editor, pendingAnnots 
 						sfnt = fm.SFNT
 					}
 				}
-				out, err := subsetEditorFontData(ctx, e.backends.FontResources, sfnt, j.data, chars, explicit, ids, true)
+				out, err := subsetEditorFontData(ctx, fontRes, sfnt, j.data, chars, explicit, ids, true)
 				if err == nil && len(out) > 0 && len(out) < len(j.data) {
 					return out
 				}

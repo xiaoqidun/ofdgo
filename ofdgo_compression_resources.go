@@ -1971,7 +1971,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 		lower = buildOutputLowerIndex(actual)
 	}
 	resolve := func(target string) string { return resolveOutputPath(actual, lower, target) }
-	collect := reader != nil && reader.DocumentCount() > 1 && e.backends.FontResources != nil
+	collect := reader != nil && reader.DocumentCount() > 1 && e.backendState.hasFontResource()
 	refs, resources, references, safe, err := e.scanOutputResourcesSnapshot(e.output.ctx, reader, parts, generated, names, nil, collect)
 	if err != nil || !safe {
 		return err
@@ -2185,7 +2185,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 			largeCounts[resourceSize{role, size}]++
 		} else if media {
 			imageKeys = append(imageKeys, key)
-		} else if font && e.backends.FontResources != nil {
+		} else if font && e.backendState.hasFontResource() {
 			if usage := fontUsage[key]; usage != nil && !usage.unsafe && len(usage.chars)+len(usage.glyphs) > 0 {
 				fontKeys = append(fontKeys, key)
 			}
@@ -2226,7 +2226,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 			}
 			source, prefetched := imageSources[key]
 			usage := fontUsage[key]
-			subset := role == "FontFile" && usage != nil && !usage.unsafe && e.backends.FontResources != nil
+			subset := role == "FontFile" && usage != nil && !usage.unsafe && e.backendState.hasFontResource()
 			var data []byte
 			optimizable := prefetched
 			if !prefetched {
@@ -2254,7 +2254,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 				if fontErr := fontErrors[key]; fontErr != nil {
 					return fmt.Errorf("subset font %s: %w", key, fontErr)
 				}
-				candidate, err := fontCache.subset(e.output.ctx, e.backends.FontResources, data, usage)
+				candidate, err := fontCache.subset(e.output.ctx, e.backendState.fontResource(), data, usage)
 				if err != nil {
 					return fmt.Errorf("subset font %s: %w", key, err)
 				}
@@ -2434,7 +2434,8 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 func (e *Editor) prepareOutputFonts(keys []string, usages map[string]*editorFontUsage, load func(string) ([]byte, error), cache *editorSourceFontCache) (map[string]error, error) {
 	ctx := e.output.ctx
 	workers := conversionWorkers(ctx)
-	if len(keys) < 2 || workers <= 1 || e.backends.FontResources == nil {
+	fontRes := e.backendState.fontResource()
+	if len(keys) < 2 || workers <= 1 || fontRes == nil {
 		return nil, ctx.Err()
 	}
 	batchLimit := int64(min(int64(workers)*(64<<20), int64(outputImageWorkingSetLimit)))
@@ -2448,7 +2449,7 @@ func (e *Editor) prepareOutputFonts(keys []string, usages map[string]*editorFont
 			return nil
 		}
 		if len(batch) >= 2 {
-			taskErrs, err := cache.prepareBatch(ctx, e.backends.FontResources, batch)
+			taskErrs, err := cache.prepareBatch(ctx, fontRes, batch)
 			if err != nil {
 				return err
 			}
@@ -2462,7 +2463,7 @@ func (e *Editor) prepareOutputFonts(keys []string, usages map[string]*editorFont
 			}
 		} else {
 			task := batch[0]
-			if _, err := cache.subset(ctx, e.backends.FontResources, task.data, usages[task.name]); err != nil {
+			if _, err := cache.subset(ctx, fontRes, task.data, usages[task.name]); err != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return ctxErr
 				}

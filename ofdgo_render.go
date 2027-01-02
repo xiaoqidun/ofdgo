@@ -476,13 +476,14 @@ func (r *Renderer) MeasureObjectContext(ctx context.Context, object GraphicObjec
 	if err := ctx.Err(); err != nil {
 		return ObjectMeasurement{}, err
 	}
-	if r.backends.Compiler == nil {
+	compiler := r.backendState.compiler()
+	if compiler == nil {
 		return ObjectMeasurement{}, fmt.Errorf("%w: object measurement", ErrBackendUnavailable)
 	}
 	prevCtx := r.pageContext
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
-	result, err := r.backends.Compiler.MeasureObject(ctx, r, object, options)
+	result, err := compiler.MeasureObject(ctx, r, object, options)
 	if canceled := ctx.Err(); canceled != nil {
 		return ObjectMeasurement{}, canceled
 	}

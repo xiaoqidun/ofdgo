@@ -552,7 +552,7 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 	if mode == FontKeep {
 		return nil, nil
 	}
-	if e.backends.FontResources == nil {
+	if !e.backendState.hasFontResource() {
 		return nil, ErrBackendUnavailable
 	}
 	if e.pendingImport != nil {
@@ -919,10 +919,11 @@ func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader
 		}
 	}
 	var fontCache editorSourceFontCache
+	fontRes := e.backendState.fontResource()
 	var batchErrs map[editorSourceFontKey]error
 	if len(batchTasks) >= 2 {
 		var batchErr error
-		batchErrs, batchErr = fontCache.prepareBatch(ctx, e.backends.FontResources, batchTasks)
+		batchErrs, batchErr = fontCache.prepareBatch(ctx, fontRes, batchTasks)
 		if batchErr != nil {
 			return nil, false, batchErr
 		}
@@ -936,7 +937,7 @@ func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader
 		if subErr := batchErrs[item.key]; subErr != nil {
 			outcome.reason = subErr.Error()
 		} else {
-			candidate, subErr := fontCache.subset(ctx, e.backends.FontResources, item.data, item.usage)
+			candidate, subErr := fontCache.subset(ctx, fontRes, item.data, item.usage)
 			if subErr != nil {
 				if ctx.Err() != nil {
 					return nil, false, ctx.Err()
@@ -1047,7 +1048,8 @@ func (e *Editor) prepareFontBinding(ctx context.Context, scan *editorFontDocumen
 	if scan.unsafe {
 		return nil, fmt.Errorf("font references include unsupported content")
 	}
-	if e.backends.FontResources == nil {
+	fontRes := e.backendState.fontResource()
+	if fontRes == nil {
 		return nil, ErrBackendUnavailable
 	}
 	var data []byte
@@ -1068,7 +1070,7 @@ func (e *Editor) prepareFontBinding(ctx context.Context, scan *editorFontDocumen
 		}
 		index = 0
 	}
-	parsed, err := scan.fontCache.open(ctx, e.backends.FontResources, file, index)
+	parsed, err := scan.fontCache.open(ctx, fontRes, file, index)
 	if err != nil {
 		return nil, err
 	}
@@ -1660,10 +1662,10 @@ func (e *Editor) restoreResourceSnapshot(state Editor) {
 	}
 	state.history, state.historyIndex, state.historyLimit, state.historyBaseRefs = e.history, e.historyIndex, e.historyLimit, e.historyBaseRefs
 	state.serial, state.revision = e.serial, e.revision
-	if !sameBackend(state.backends.FontResources, e.backends.FontResources) {
+	if !state.backendState.sameFontResource(e.backendState) {
 		state.clearFontResourceCache()
 	}
-	state.backends, state.fontDirs, state.fontFS = e.backends, e.fontDirs, e.fontFS
+	state.backendState, state.fontDirs, state.fontFS = e.backendState, e.fontDirs, e.fontFS
 	state.SetRuntime(e.runtime)
 	state.encryption, state.encHold, state.output, state.OnWriteProgress = e.encryption, e.encHold, e.output, e.OnWriteProgress
 	state.saveTarget, state.sourceFile = e.saveTarget, e.sourceFile

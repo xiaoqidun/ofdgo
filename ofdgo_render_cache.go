@@ -29,7 +29,6 @@ import (
 
 	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
-	"github.com/xiaoqidun/ooxgo"
 )
 
 // defaultCacheBytes 定义默认缓存总预算及类别扩展基准
@@ -47,12 +46,6 @@ const ooxFontDigestCacheLimit = 64
 // ooxFontDigestEntryCost 定义单条弱引用字体指纹缓存项的元数据估算字节数
 const ooxFontDigestEntryCost = 128
 
-// defaultOOXFontOnce与defaultOOXFontCache为无显式Runtime时跨文档复用的默认系统字体缓存
-var (
-	defaultOOXFontOnce  sync.Once
-	defaultOOXFontCache *ooxgo.FontCache
-)
-
 // RuntimeOptions 设置共享计算、派生缓存与快照预算，字节预算不限制进程实际分配
 // Parallelism为0时使用GOMAXPROCS，MemoryLimit为0时不指定计算预算
 // CacheBytes为0时使用256MiB，SnapshotBytes为0时使用缓存预算的一半，负值禁用相应缓存
@@ -63,6 +56,17 @@ type RuntimeOptions struct {
 	CacheBytes      int64
 	SnapshotBytes   int64
 	AvailableMemory func() int64
+}
+
+// runtimeManagedCache 抽象可纳入Runtime内存统计与统一清理的扩展格式缓存
+type runtimeManagedCache interface {
+	MemoryBytes() int64
+	Clear()
+}
+
+// runtimeCacheSlot 以结构体指针承载扩展缓存接口，便于atomic.Pointer无锁存取
+type runtimeCacheSlot struct {
+	cache runtimeManagedCache
 }
 
 // Runtime 协调共享缓存与计算任务，通过NewRuntime创建，可跨阅读器使用，不可复制
@@ -81,7 +85,7 @@ type Runtime struct {
 	orderLen         int
 	sharded          []shardedCacheHook
 	ooxFontOnce      sync.Once
-	ooxFontCache     atomic.Pointer[ooxgo.FontCache]
+	ooxFontCache     atomic.Pointer[runtimeCacheSlot]
 	ooxDigestOnce    sync.Once
 	ooxFontDigests   atomic.Pointer[ooxFontDigestCache]
 }
@@ -632,8 +636,8 @@ func (r *Runtime) Clear() {
 			h.clear()
 		}
 	}
-	if fc := r.ooxFontCache.Load(); fc != nil {
-		fc.Clear()
+	if slot := r.ooxFontCache.Load(); slot != nil && slot.cache != nil {
+		slot.cache.Clear()
 	}
 	if dc := r.ooxFontDigests.Load(); dc != nil {
 		dc.clear()
@@ -692,28 +696,10 @@ func (r *Runtime) CacheUsage() int64 {
 		return 0
 	}
 	total := r.used.Load()
-	if fc := r.ooxFontCache.Load(); fc != nil {
-		total += fc.MemoryBytes()
+	if slot := r.ooxFontCache.Load(); slot != nil && slot.cache != nil {
+		total += slot.cache.MemoryBytes()
 	}
 	return total
-}
-
-// ooxDefaultFontCache 返回跨文档并发共享的默认ooxgo系统字体缓存，按需仅初始化一次
-// 返回: *ooxgo.FontCache 共享字体缓存
-func (r *Runtime) ooxDefaultFontCache() *ooxgo.FontCache {
-	if r == nil {
-		defaultOOXFontOnce.Do(func() {
-			defaultOOXFontCache = ooxgo.NewFontCache(ooxgo.FontOptions{})
-		})
-		return defaultOOXFontCache
-	}
-	if fc := r.ooxFontCache.Load(); fc != nil {
-		return fc
-	}
-	r.ooxFontOnce.Do(func() {
-		r.ooxFontCache.Store(ooxgo.NewFontCache(ooxgo.FontOptions{}))
-	})
-	return r.ooxFontCache.Load()
 }
 
 // ooxFontDigestCache 返回受Runtime缓存策略与预算托管的字体摘要缓存，Runtime为空时返回独立会话实例避免跨文档滞留
@@ -2281,7 +2267,7 @@ func (DefaultBackend) forkSharedState(src, dst *Renderer) {
 	pngEnc := src.sharedPNGEncoder()
 	var stampState *stampContentState
 	var svgStamp *renderCache[svgStampKey, *svgStampFragment]
-	if isDefaultStampBackends(src.backends) {
+	if src.backendState.usesDefaultStamp() {
 		stampState = src.stampContentState()
 		svgStamp = src.svgStampFragments()
 	}

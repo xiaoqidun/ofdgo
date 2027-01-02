@@ -46,11 +46,7 @@ import (
 )
 
 // sm3HashPool 复用SM3哈希实例降低多文件摘要分配开销
-var sm3HashPool = sync.Pool{
-	New: func() any {
-		return sm3.New()
-	},
-}
+var sm3HashPool sync.Pool
 
 // sigDigestCopyBufPool 复用64KiB流式摘要读取缓冲，避免每次io.Copy分配32KiB切片
 var sigDigestCopyBufPool = sync.Pool{
@@ -76,8 +72,11 @@ var sigCertPoolCache = struct {
 	items: make(map[[32]byte]*smx509.CertPool, 32),
 }
 
-// emptySigCertPool 复用空证书池实例
-var emptySigCertPool = smx509.NewCertPool()
+// emptySigCertPoolOnce与emptySigCertPoolVal按需惰性初始化空证书池实例
+var (
+	emptySigCertPoolOnce sync.Once
+	emptySigCertPoolVal  *smx509.CertPool
+)
 
 // signatureMethodReplacer 移除签名算法名称中的分隔符
 var signatureMethodReplacer = strings.NewReplacer("-", "", "_", "", " ", "")
@@ -225,12 +224,30 @@ type signatureVerifyOptions struct {
 	cacheMu          *sync.Mutex
 }
 
+// acquireSM3Hash 从对象池借用或按需创建SM3哈希实例
+// 返回: hash.Hash SM3哈希实例
+func acquireSM3Hash() hash.Hash {
+	if h, ok := sm3HashPool.Get().(hash.Hash); ok {
+		h.Reset()
+		return h
+	}
+	return sm3.New()
+}
+
+// getEmptySigCertPool 按需返回共享只读空证书池实例
+// 返回: *smx509.CertPool 空证书池
+func getEmptySigCertPool() *smx509.CertPool {
+	emptySigCertPoolOnce.Do(func() {
+		emptySigCertPoolVal = smx509.NewCertPool()
+	})
+	return emptySigCertPoolVal
+}
+
 // sumSM3Pooled 复用池化SM3哈希器计算字节摘要
 // 入参: data 原文数据
 // 返回: []byte 32字节SM3摘要
 func sumSM3Pooled(data []byte) []byte {
-	h := sm3HashPool.Get().(hash.Hash)
-	h.Reset()
+	h := acquireSM3Hash()
 	_, _ = h.Write(data)
 	out := h.Sum(make([]byte, 0, 32))
 	h.Reset()
@@ -243,7 +260,7 @@ func sumSM3Pooled(data []byte) []byte {
 // 返回: *smx509.CertPool 只读证书池, error 证书解析错误
 func cachedSignatureCertPool(certs [][]byte) (*smx509.CertPool, error) {
 	if len(certs) == 0 {
-		return emptySigCertPool, nil
+		return getEmptySigCertPool(), nil
 	}
 	parsed := make([]*smx509.Certificate, 0, len(certs))
 	hashes := make([][32]byte, 0, len(certs))
@@ -2210,8 +2227,7 @@ func (r *Reader) streamSignatureDigest(ctx context.Context, method, refPath stri
 	case strings.TrimSpace(method) == "":
 		digest = md5.New()
 	case isSM3DigestMethod(method):
-		digest = sm3HashPool.Get().(hash.Hash)
-		digest.Reset()
+		digest = acquireSM3Hash()
 		pooledSM3 = true
 	default:
 		algorithm, ok := signatureDigestHash(method)

@@ -284,7 +284,7 @@ func (e *Editor) EraseObjectsPath(page int, ids []string, points []Point) error 
 	if err != nil || len(region) == 0 {
 		return err
 	}
-	bounds, err := e.backends.Geometry.Bounds(region)
+	bounds, err := e.backendState.geometry().Bounds(region)
 	if err != nil {
 		return err
 	}
@@ -484,15 +484,16 @@ func (e *Editor) eraseObjects(page int, ids []string, box Box, points []Point, r
 		}
 		covered := x == bounds.X && y == bounds.Y && right == bounds.X+bounds.W && bottom == bounds.Y+bounds.H
 		if region != nil {
+			geometry := e.backendState.geometry()
 			path := geometryRectangle(bounds)
-			intersection, err := e.backends.Geometry.Combine(path, region, GeometryIntersect)
+			intersection, err := geometry.Combine(path, region, GeometryIntersect)
 			if err != nil {
 				return err
 			}
 			if len(intersection) == 0 {
 				continue
 			}
-			remainder, err := e.backends.Geometry.Combine(path, region, GeometrySubtract)
+			remainder, err := geometry.Combine(path, region, GeometrySubtract)
 			if err != nil {
 				return err
 			}

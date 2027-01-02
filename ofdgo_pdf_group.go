@@ -1552,7 +1552,7 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 	editor := NewEditor()
 	defer editor.Close()
 	editor.SetRuntime(p.runtime)
-	editor.SetRenderBackends(p.editor.Backends())
+	editor.setBackendState(p.editor.backendState)
 	editor.SetFontDirs(p.editor.fontDirs...)
 	editor.SetFontFS(p.editor.fontFS...)
 	editor.fontSourcesCache = p.renderer.fontSourcesCache
@@ -1771,7 +1771,7 @@ func (p *pdfImporter) renderGroupSceneInto(source *RasterPage, box Box, target *
 			}
 		}
 	}
-	backend := p.editor.Backends().Raster
+	backend := p.editor.backendState.raster()
 	if backend == nil {
 		return nil, fmt.Errorf("PDF local compositing: %w", ErrBackendUnavailable)
 	}

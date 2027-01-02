@@ -413,7 +413,7 @@ func NewRenderer(reader *Reader, opts ...RendererOption) *Renderer {
 		templatePageCache:     make(map[string]*PageContent),
 		imageCache:            newRenderCache[string, image.Image](reader.runtime, imageCacheLimit),
 		svgPathMerge:          SVGPathMergeOptions{}.normalize(),
-		backends:              defaultRenderBackends(),
+		backendState:          defaultRenderBackendState(),
 		backendStates:         make(map[any]any),
 	}
 	r.resetFontCache()

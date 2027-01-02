@@ -119,10 +119,18 @@ type CompressionOptions struct {
 	MaxDPI  int
 }
 
-// WriteOptions 配置文档输出副本的版式格式、压缩策略、Office/HTML导出选项、输出加密口令与脱密许可，Format为空默认OFD，不修改编辑资源和撤销记录
-// OutputPassword非空时对支持加密的输出格式(OFD/PDF/DOCX/XLSX/PPTX)启用口令加密，留空时沿用编辑器原有加密策略
-// 源文档受加密保护且目标非OFD无法保留加密时默认返回ErrEncryptionPolicyRequired，设置AllowDecrypted为true可显式允许脱密输出
+// WriteOptions 配置OFD文档输出副本的压缩策略、输出加密口令与脱密许可，不修改编辑资源和撤销记录
+// OutputPassword非空时对输出OFD启用口令加密，留空时沿用编辑器原有加密策略；AllowDecrypted为true时允许明文输出加密文档
 type WriteOptions struct {
+	Compression    CompressionOptions
+	OutputPassword []byte
+	AllowDecrypted bool
+}
+
+// ExportOptions 配置编辑文档的跨格式导出目标、压缩策略、Office/HTML选项、输出加密口令与脱密许可，Format为空默认OFD，不修改编辑资源和撤销记录
+// OutputPassword非空时对支持加密的输出格式(OFD/PDF/DOCX/XLSX/PPTX)启用口令加密，留空时沿用编辑器原有加密策略
+// 源文档受加密保护且目标无法保留加密时默认返回ErrEncryptionPolicyRequired，设置AllowDecrypted为true可显式允许明文或脱密导出
+type ExportOptions struct {
 	Format         string
 	Compression    CompressionOptions
 	OOXExport      OOXExportOptions
@@ -1311,27 +1319,29 @@ func (o *outputOptimization) release() {
 	o.deflater = nil
 }
 
-// WriteToWithOptions 按指定版式格式与压缩策略写出文档，Format为空默认OFD，签名文档不额外改写OFD资源内容
+// WriteToWithOptions 按指定压缩与加密策略写出OFD文档，签名文档不额外改写OFD资源内容
 // 入参: ctx 取消上下文, writer 输出流, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WriteToWithOptions(ctx context.Context, writer io.Writer, options WriteOptions) (int64, error) {
+	if e == nil {
+		return 0, fmt.Errorf("editor is nil")
+	}
+	if writer == nil {
+		return 0, fmt.Errorf("missing output writer")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := e.EnsureComplete(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
-	}
-	format, err := normalizeDocumentFormat(options.Format)
-	if err != nil {
-		return 0, err
-	}
-	if len(options.OutputPassword) > 0 && !formatSupportsPasswordEncryption(format) {
-		return 0, fmt.Errorf("output format %s does not support encryption: %w", format, ErrEncryptionPolicyRequired)
-	}
-	if format != FormatOFD {
-		return e.writeDocumentFormat(ctx, writer, format, nil, options)
 	}
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
+		return 0, err
+	}
+	if err := options.Compression.Validate(); err != nil {
+		return 0, err
+	}
+	if err := e.EnsureComplete(ctx); err != nil {
 		return 0, err
 	}
 	snapshot, err := e.outputSnapshot(ctx, options)
@@ -1343,50 +1353,41 @@ func (e *Editor) WriteToWithOptions(ctx context.Context, writer io.Writer, optio
 	return snapshot.WriteTo(convertWriter{ctx: ctx, writer: writer, count: &count})
 }
 
-// WritePagesTo 按指定顺序与版式格式另存页面，Format为空默认OFD，仅为所选页面准备资源和压缩计划
+// WritePagesTo 按指定顺序另存页面为独立OFD，仅为所选页面准备资源和压缩计划
 // 保留关联资源、目录、注释和签章外观，生成新文档标识，不改变原文档和撤销记录
 // 签章外观不代表原签名在导出文档中仍有效，页码不可重复或为空
 // 入参: ctx 取消上下文, writer 输出流, indexes 零基页码, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []int, options WriteOptions) (int64, error) {
+	if e == nil {
+		return 0, fmt.Errorf("editor is nil")
+	}
+	if writer == nil {
+		return 0, fmt.Errorf("missing output writer")
+	}
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	format, err := normalizeDocumentFormat(options.Format)
-	if err != nil {
-		return 0, err
-	}
-	if len(options.OutputPassword) > 0 && !formatSupportsPasswordEncryption(format) {
-		return 0, fmt.Errorf("output format %s does not support encryption: %w", format, ErrEncryptionPolicyRequired)
-	}
-	if err := e.validatePageIndexes(indexes); err != nil && len(indexes) > 0 {
-		return 0, err
-	}
-	if len(indexes) > 0 {
-		if err := e.ensurePendingPagesContext(ctx, indexes); err != nil {
-			return 0, err
-		}
-		if err := e.ensurePendingNavigationContext(ctx); err != nil {
-			return 0, err
-		}
-	}
-	if format != FormatOFD {
-		if len(indexes) == 0 {
-			return 0, fmt.Errorf("at least one page is required")
-		}
-		if err := e.validatePageIndexes(indexes); err != nil {
-			return 0, err
-		}
-		return e.writeDocumentFormat(ctx, writer, format, indexes, options)
-	}
-	if err := sameOutputFile(e.sourceFile, writer); err != nil {
-		return 0, err
 	}
 	ctx = e.runtime.context(ctx)
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if len(indexes) == 0 {
+		return 0, fmt.Errorf("no pages selected")
+	}
+	if err := e.validatePageIndexes(indexes); err != nil {
+		return 0, err
+	}
+	if err := sameOutputFile(e.sourceFile, writer); err != nil {
+		return 0, err
+	}
 	if err := options.Compression.Validate(); err != nil {
+		return 0, err
+	}
+	if err := e.ensurePendingPagesContext(ctx, indexes); err != nil {
+		return 0, err
+	}
+	if err := e.ensurePendingNavigationContext(ctx); err != nil {
 		return 0, err
 	}
 	snapshot := *e
@@ -1397,29 +1398,29 @@ func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []i
 	return snapshot.writePagesTo(convertWriter{ctx: ctx, writer: writer, count: &count}, indexes)
 }
 
-// WritePagesToOutput 通过输出事务原子另存指定页面，取消或失败时自动回滚事务
+// WritePagesToOutput 通过输出事务原子另存指定页面为OFD，取消或失败时自动回滚事务
 // 入参: ctx 取消上下文, target 保存目标, indexes 零基页码, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WritePagesToOutput(ctx context.Context, target Output, indexes []int, options WriteOptions) (n int64, err error) {
+	if e == nil {
+		return 0, fmt.Errorf("editor is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if target == nil {
 		return 0, ErrSaveTarget
 	}
-	format, err := normalizeDocumentFormat(options.Format)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if len(options.OutputPassword) > 0 && !formatSupportsPasswordEncryption(format) {
-		return 0, fmt.Errorf("output format %s does not support encryption: %w", format, ErrEncryptionPolicyRequired)
+	if len(indexes) == 0 {
+		return 0, fmt.Errorf("no pages selected")
 	}
-	if format != FormatOFD {
-		if _, err := e.resolveDocumentFormatPassword(format, options); err != nil {
-			return 0, err
-		}
+	if err := e.validatePageIndexes(indexes); err != nil {
+		return 0, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := options.Compression.Validate(); err != nil {
 		return 0, err
 	}
 	tx, err := target.Begin(ctx)
@@ -1447,10 +1448,191 @@ func (e *Editor) WritePagesToOutput(ctx context.Context, target Output, indexes 
 	return n, err
 }
 
+// ExportTo 将当前完整文档导出为指定格式（OFD、PDF、XPS、OpenXPS、DOCX、XLSX、PPTX或HTML），Format为空默认OFD，不修改编辑状态及撤销记录
+// 入参: ctx 取消上下文, writer 输出流, options 导出配置
+// 返回: int64 已写入字节数, error 导出或写入错误
+func (e *Editor) ExportTo(ctx context.Context, writer io.Writer, options ExportOptions) (int64, error) {
+	if e == nil {
+		return 0, fmt.Errorf("editor is nil")
+	}
+	if writer == nil {
+		return 0, fmt.Errorf("missing output writer")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	format, err := normalizeDocumentFormat(options.Format)
+	if err != nil {
+		return 0, err
+	}
+	if err := sameOutputFile(e.sourceFile, writer); err != nil {
+		return 0, err
+	}
+	if err := options.Compression.Validate(); err != nil {
+		return 0, err
+	}
+	if format == FormatOFD {
+		return e.WriteToWithOptions(ctx, writer, WriteOptions{
+			Compression:    options.Compression,
+			OutputPassword: options.OutputPassword,
+			AllowDecrypted: options.AllowDecrypted,
+		})
+	}
+	outPwd, err := e.resolveDocumentFormatPassword(format, options)
+	if err != nil {
+		return 0, err
+	}
+	if err := e.EnsureComplete(ctx); err != nil {
+		return 0, err
+	}
+	return e.writeDocumentFormat(ctx, writer, format, nil, outPwd, options)
+}
+
+// ExportPagesTo 按指定顺序将所选页面导出为指定格式，Format为空默认OFD，页码不可重复或为空，不修改原文档和撤销记录
+// 入参: ctx 取消上下文, writer 输出流, indexes 零基页码, options 导出配置
+// 返回: int64 已写入字节数, error 导出或写入错误
+func (e *Editor) ExportPagesTo(ctx context.Context, writer io.Writer, indexes []int, options ExportOptions) (int64, error) {
+	if e == nil {
+		return 0, fmt.Errorf("editor is nil")
+	}
+	if writer == nil {
+		return 0, fmt.Errorf("missing output writer")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	format, err := normalizeDocumentFormat(options.Format)
+	if err != nil {
+		return 0, err
+	}
+	if len(indexes) == 0 {
+		return 0, fmt.Errorf("no pages selected")
+	}
+	if err := e.validatePageIndexes(indexes); err != nil {
+		return 0, err
+	}
+	if err := sameOutputFile(e.sourceFile, writer); err != nil {
+		return 0, err
+	}
+	if err := options.Compression.Validate(); err != nil {
+		return 0, err
+	}
+	if format == FormatOFD {
+		return e.WritePagesTo(ctx, writer, indexes, WriteOptions{
+			Compression:    options.Compression,
+			OutputPassword: options.OutputPassword,
+			AllowDecrypted: options.AllowDecrypted,
+		})
+	}
+	outPwd, err := e.resolveDocumentFormatPassword(format, options)
+	if err != nil {
+		return 0, err
+	}
+	if err := e.ensurePendingPagesContext(ctx, indexes); err != nil {
+		return 0, err
+	}
+	if err := e.ensurePendingNavigationContext(ctx); err != nil {
+		return 0, err
+	}
+	return e.writeDocumentFormat(ctx, writer, format, indexes, outPwd, options)
+}
+
+// ExportToOutput 通过输出事务原子导出完整文档或指定页面为目标格式，indexes为nil表示全部页面，空非nil切片返回错误，不改变Editor保存目标
+// 入参: ctx 取消上下文, target 保存目标, indexes 可选零基页码，nil表示全部页面, options 导出配置
+// 返回: int64 已写入字节数, error 导出或提交错误
+func (e *Editor) ExportToOutput(ctx context.Context, target Output, indexes []int, options ExportOptions) (n int64, err error) {
+	if e == nil {
+		return 0, fmt.Errorf("editor is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if target == nil {
+		return 0, ErrSaveTarget
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	format, err := normalizeDocumentFormat(options.Format)
+	if err != nil {
+		return 0, err
+	}
+	if err := options.Compression.Validate(); err != nil {
+		return 0, err
+	}
+	if indexes != nil {
+		if len(indexes) == 0 {
+			return 0, fmt.Errorf("no pages selected")
+		}
+		if err := e.validatePageIndexes(indexes); err != nil {
+			return 0, err
+		}
+	}
+	var outPwd []byte
+	if format != FormatOFD {
+		outPwd, err = e.resolveDocumentFormatPassword(format, options)
+		if err != nil {
+			return 0, err
+		}
+	}
+	tx, err := target.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			abortErr := tx.Abort()
+			if err != nil {
+				err = errors.Join(err, abortErr)
+			}
+		}
+	}()
+	if format == FormatOFD {
+		writeOpts := WriteOptions{
+			Compression:    options.Compression,
+			OutputPassword: options.OutputPassword,
+			AllowDecrypted: options.AllowDecrypted,
+		}
+		if indexes == nil {
+			n, err = e.WriteToWithOptions(ctx, tx, writeOpts)
+		} else {
+			n, err = e.WritePagesTo(ctx, tx, indexes, writeOpts)
+		}
+	} else {
+		if indexes == nil {
+			err = e.EnsureComplete(ctx)
+		} else {
+			err = e.ensurePendingPagesContext(ctx, indexes)
+			if err == nil {
+				err = e.ensurePendingNavigationContext(ctx)
+			}
+		}
+		if err == nil {
+			n, err = e.writeDocumentFormat(ctx, tx, format, indexes, outPwd, options)
+		}
+	}
+	if err != nil {
+		return n, err
+	}
+	if err = ctx.Err(); err != nil {
+		return n, err
+	}
+	err = tx.Commit()
+	committed = true
+	return n, err
+}
+
 // resolveDocumentFormatPassword 按源加密状态与目标格式解析非OFD导出的有效加密口令并拦截静默明文泄露
-// 入参: format 规范化非OFD目标格式, options 输出配置
+// 入参: format 规范化非OFD目标格式, options 导出配置
 // 返回: []byte 生效输出口令，无需加密时返回nil, error 加密策略拒绝错误
-func (e *Editor) resolveDocumentFormatPassword(format string, options WriteOptions) ([]byte, error) {
+func (e *Editor) resolveDocumentFormatPassword(format string, options ExportOptions) ([]byte, error) {
 	if len(options.OutputPassword) > 0 {
 		if !formatSupportsPasswordEncryption(format) {
 			return nil, fmt.Errorf("output format %s does not support encryption: %w", format, ErrEncryptionPolicyRequired)
@@ -1473,21 +1655,14 @@ func (e *Editor) resolveDocumentFormatPassword(format string, options WriteOptio
 }
 
 // writeDocumentFormat 从内存快照直接渲染并写出PDF、XPS、OpenXPS、Office(DOCX/XLSX/PPTX)或HTML文档
-// 入参: ctx 取消上下文, writer 输出流, format 目标文档格式, indexes 可选零基页码列表，nil表示全部页面, options 输出配置
+// 入参: ctx 取消上下文, writer 输出流, format 目标文档格式, indexes 可选零基页码列表，nil表示全部页面, outPwd 已解析的输出口令, options 导出配置
 // 返回: int64 已写入字节数, error 渲染或写入错误
-func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, format string, indexes []int, options WriteOptions) (int64, error) {
+func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, format string, indexes []int, outPwd []byte, options ExportOptions) (int64, error) {
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
 		return 0, err
 	}
 	ctx = e.runtime.context(ctx)
 	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if err := options.Compression.Validate(); err != nil {
-		return 0, err
-	}
-	outPwd, err := e.resolveDocumentFormatPassword(format, options)
-	if err != nil {
 		return 0, err
 	}
 	progress := editorProgress(e.OnWriteProgress).withContext(ctx)

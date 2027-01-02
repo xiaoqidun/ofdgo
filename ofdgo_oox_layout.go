@@ -404,7 +404,7 @@ func ooxEncodeExportImage(ctx context.Context, img image.Image, rawBytes []byte,
 		if err := gfxgo.EncodePNGContext(ctx, buf, pix, gfxgo.PNGEncodeOptions{
 			CompressionLevel: pngLevel,
 			Workers:          workers,
-			Encoder:          compressionPNGEncoder,
+			Encoder:          getCompressionPNGEncoder(),
 			KnownOpaque:      opaque,
 		}); err != nil {
 			return nil, false

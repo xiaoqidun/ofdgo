@@ -1065,7 +1065,7 @@ func (e *Editor) PrepareTargets(ctx context.Context, page int, paths []ObjectPat
 		return nil, err
 	}
 	packet := NewEditor()
-	packet.SetRenderBackends(e.backends)
+	packet.setBackendState(e.backendState)
 	packet.SetRuntime(e.runtime)
 	packet.SetFontDirs(e.fontDirs...)
 	packet.SetFontFS(e.fontFS...)

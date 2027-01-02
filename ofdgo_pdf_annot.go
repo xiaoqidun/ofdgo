@@ -1345,7 +1345,7 @@ func (p *pdfImporter) destinationBounds(page *pdfgo.Page) (Box, error) {
 	editor := NewEditor()
 	defer editor.Close()
 	editor.SetRuntime(p.runtime)
-	editor.SetRenderBackends(p.editor.Backends())
+	editor.setBackendState(p.editor.backendState)
 	editor.SetFontDirs(p.editor.fontDirs...)
 	editor.SetFontFS(p.editor.fontFS...)
 	editor.fontSourcesCache = p.renderer.fontSourcesCache
@@ -1380,8 +1380,8 @@ func (p *pdfImporter) destinationBounds(page *pdfgo.Page) (Box, error) {
 	renderer := p.renderer.syncChildRenderer(reader)
 	renderer.transparentBackground = true
 	renderer.renderAnnotations = false
-	if renderer.backends.Fonts != nil {
-		renderer.backends.Fonts = pdfDestinationFontBackend{renderer.backends.Fonts}
+	if fontsBackend := renderer.backendState.font(); fontsBackend != nil {
+		renderer.backendState.backends.Fonts = pdfDestinationFontBackend{fontsBackend}
 	}
 	scene, err := renderer.CompilePageContext(p.ctx, &editor.pages[0])
 	if err != nil {

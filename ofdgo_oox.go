@@ -84,14 +84,14 @@ const (
 // ErrOOXPassword 表示受加密保护的Office文档需要正确的解密口令
 var ErrOOXPassword = errors.New("Office password required")
 
-// OOXML复合文档魔数、SVG光栅回退标识、共享无边框常量及gfx录制器对象池
+// OOXML复合文档魔数、SVG光栅回退标识、共享无边框常量、默认字体缓存与gfx录制器对象池
 var (
-	ooxCFBMagic        = [8]byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}
-	errOOXSVGFallback  = errors.New("oox svg raster fallback")
-	ooxTableBorderNone = &TableBorder{Style: TableBorderNone}
-	ooxGfxRecorderPool = sync.Pool{
-		New: func() any { return gfxgo.NewRecorder() },
-	}
+	ooxCFBMagic         = [8]byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}
+	errOOXSVGFallback   = errors.New("oox svg raster fallback")
+	ooxTableBorderNone  = &TableBorder{Style: TableBorderNone}
+	defaultOOXFontOnce  sync.Once
+	defaultOOXFontCache *ooxgo.FontCache
+	ooxGfxRecorderPool  sync.Pool
 )
 
 // ooxImportConfig 配置OOXML按需选页下推参数
@@ -966,12 +966,14 @@ func newOOXSharedImportCache() *ooxSharedImportCache {
 	}
 }
 
-// acquireOOXGfxRecorder 从池中借用已重置的gfxgo.Recorder
+// acquireOOXGfxRecorder 从池中借用或按需创建已重置的gfxgo.Recorder
 // 返回: *gfxgo.Recorder 可用录制器
 func acquireOOXGfxRecorder() *gfxgo.Recorder {
-	rec := ooxGfxRecorderPool.Get().(*gfxgo.Recorder)
-	rec.Reset()
-	return rec
+	if rec, ok := ooxGfxRecorderPool.Get().(*gfxgo.Recorder); ok {
+		rec.Reset()
+		return rec
+	}
+	return gfxgo.NewRecorder()
 }
 
 // releaseOOXGfxRecorder 重置并归还gfxgo.Recorder至对象池
@@ -1010,14 +1012,6 @@ func newOOXExportSessionCache() *ooxExportSessionCache {
 		stampMaxBytes:  ooxExportStampCacheMaxBytes,
 		stampsInflight: make(map[ooxExportStampKey]*ooxExportStampCall),
 	}
-}
-
-// ooxUsesDefaultBackends 判断OOXML导入依赖的字体后端是否均为默认线程安全实现
-// 入参: b 渲染器后端组合
-// 返回: bool 是否允许启用多核并行导入
-func ooxUsesDefaultBackends(b RenderBackends) bool {
-	def := defaultRenderBackends()
-	return sameBackend(b.FontResources, def.FontResources) && sameBackend(b.Fonts, def.Fonts)
 }
 
 // ooxFontTablesCached 提取SFNT或TTC指定字面的表映射，单字面优先命中全局SFNT解析缓存
@@ -1442,7 +1436,7 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	}()
 	editor.runtime = options.Runtime
 	editor.SetCompatibility(renderer.Compatibility())
-	editor.SetRenderBackends(renderer.Backends())
+	editor.setBackendState(renderer.backendState)
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
 	actualFormat := ooxFormatString(ooxReader.Format())
@@ -18731,9 +18725,9 @@ func (c *ooxSharedImportCache) resolveFontMeta(data []byte, index int, sum [32]b
 }
 
 // loadEmbeddedFont 单飞修复、解析并打开内嵌SFNT或TTC字体资源供多个并行页共享
-// 入参: data 字体原始字节, index 集合字面索引, sum 原字节SHA-256摘要, family 字体族名, backends 渲染后端组合
+// 入参: data 字体原始字节, index 集合字面索引, sum 原字节SHA-256摘要, family 字体族名, state 渲染后端状态
 // 返回: *FontResource 解析后的字体资源, [32]byte 规范化后摘要, FontMetrics 字体度量接口, error 解析错误
-func (c *ooxSharedImportCache) loadEmbeddedFont(data []byte, index int, sum [32]byte, family string, backends RenderBackends) (*FontResource, [32]byte, FontMetrics, error) {
+func (c *ooxSharedImportCache) loadEmbeddedFont(data []byte, index int, sum [32]byte, family string, state renderBackendState) (*FontResource, [32]byte, FontMetrics, error) {
 	key := ooxFontKey{hash: sum, index: index}
 	c.mu.Lock()
 	if call, ok := c.fontsParsed[key]; ok {
@@ -18778,7 +18772,7 @@ func (c *ooxSharedImportCache) loadEmbeddedFont(data []byte, index int, sum [32]
 		sfnt = repaired
 		sfntSum = [32]byte{}
 	}
-	parsed, err := openFontResourceWithDigest(backends.FontResources, FontFile{Name: name + ext, Data: sfnt}, index, sfntSum, true)
+	parsed, err := openFontResourceWithDigest(state.fontResource(), FontFile{Name: name + ext, Data: sfnt}, index, sfntSum, true)
 	if err != nil || parsed == nil {
 		if err != nil {
 			call.err = err
@@ -18790,7 +18784,7 @@ func (c *ooxSharedImportCache) loadEmbeddedFont(data []byte, index int, sum [32]
 		if len(parsed.Data) != len(data) || unsafe.SliceData(parsed.Data) != unsafe.SliceData(data) {
 			parsedSum = sha256.Sum256(parsed.Data)
 		}
-		metrics, mErr := openFontMetricsFromResource(backends.Fonts, parsed, parsedSum, true)
+		metrics, mErr := openFontMetricsFromResource(state.font(), parsed, parsedSum, true)
 		if mErr != nil {
 			call.err = mErr
 		} else if metrics == nil {
@@ -19525,6 +19519,12 @@ func (s *ooxImportSession) Finish(ctx context.Context) (*Editor, ImportReport, e
 	s.finished = true
 	s.editor = nil
 	return editor, s.report, nil
+}
+
+// IsEncrypted 返回当前OOXML源文档是否受加密保护
+// 返回: bool 是否加密
+func (s *ooxImportSession) IsEncrypted() bool {
+	return s != nil && s.ooxReader != nil && s.ooxReader.IsEncrypted()
 }
 
 // Close 释放OOXML阅读器、渲染器、增量快照、字体图像缓存、口令内存及未交付编辑器，不关闭调用方输入源
@@ -21184,7 +21184,7 @@ func (s *ooxImportSession) convertPagesBatch(ctx context.Context, pages []int) e
 		s.deferTableCommit = prevDefer
 	}()
 	workers := 1
-	if len(pending) > 1 && runtime.GOOS != "js" && runtime.GOARCH != "wasm" && s.ooxRenderer != nil && s.editor != nil && ooxUsesDefaultBackends(s.editor.backends) {
+	if len(pending) > 1 && runtime.GOOS != "js" && runtime.GOARCH != "wasm" && s.ooxRenderer != nil && s.editor != nil && s.editor.backendState.usesDefaultFonts() {
 		workers = min(len(pending), conversionWorkers(ctx))
 	}
 	if workers <= 1 {
@@ -24651,7 +24651,7 @@ func (s *ooxImportSession) makeSVGTextResolver() func(context.Context, svg.TextS
 				return gfxgo.Path{}, err
 			}
 		}
-		if span.Text == "" || s.renderer == nil || s.editor == nil || s.editor.backends.Fonts == nil {
+		if span.Text == "" || s.renderer == nil || s.editor == nil || !s.editor.backendState.hasFont() {
 			return gfxgo.Path{}, nil
 		}
 		fs := span.FontSize
@@ -24759,7 +24759,7 @@ func (s *ooxImportSession) makeSVGTextResolver() func(context.Context, svg.TextS
 					if len(data) == 0 {
 						continue
 					}
-					m, mErr := openFontWithDigest(s.editor.backends.Fonts, data, digest, true)
+					m, mErr := openFontWithDigest(s.editor.backendState.font(), data, digest, true)
 					if mErr != nil {
 						continue
 					}
@@ -25161,7 +25161,7 @@ func (s *ooxImportSession) emitSceneImage(ctx context.Context, img *ooxgo.SceneI
 // 返回: *ooxImportedFont 已注册字体记录, error 注册错误
 func (s *ooxImportSession) registerFont(data []byte, index int, family string, weight int, bold, italic bool) (*ooxImportedFont, error) {
 	var embedErr error
-	if len(data) > 0 && s.editor.backends.FontResources != nil && s.editor.backends.Fonts != nil {
+	if len(data) > 0 && s.editor.backendState.hasFontResource() && s.editor.backendState.hasFont() {
 		tag, sum, _ := s.resolveFontTag(data, index)
 		if cached, ok := s.fontsByTag[tag]; ok {
 			return cached, nil
@@ -25170,7 +25170,7 @@ func (s *ooxImportSession) registerFont(data []byte, index int, family string, w
 		var parsedSum [32]byte
 		var metrics FontMetrics
 		if s.shared != nil {
-			parsed, parsedSum, metrics, embedErr = s.shared.loadEmbeddedFont(data, index, sum, family, s.editor.backends)
+			parsed, parsedSum, metrics, embedErr = s.shared.loadEmbeddedFont(data, index, sum, family, s.editor.backendState)
 		} else {
 			ext := ".ttf"
 			if len(data) >= 4 {
@@ -25192,7 +25192,7 @@ func (s *ooxImportSession) registerFont(data []byte, index int, family string, w
 				sfntSum = [32]byte{}
 			}
 			var err error
-			parsed, err = openFontResourceWithDigest(s.editor.backends.FontResources, FontFile{Name: name + ext, Data: sfnt}, index, sfntSum, true)
+			parsed, err = openFontResourceWithDigest(s.editor.backendState.fontResource(), FontFile{Name: name + ext, Data: sfnt}, index, sfntSum, true)
 			if err != nil || parsed == nil {
 				if err != nil {
 					embedErr = err
@@ -25204,7 +25204,7 @@ func (s *ooxImportSession) registerFont(data []byte, index int, family string, w
 				if len(parsed.Data) != len(data) || unsafe.SliceData(parsed.Data) != unsafe.SliceData(data) {
 					parsedSum = sha256.Sum256(parsed.Data)
 				}
-				metrics, embedErr = openFontMetricsFromResource(s.editor.backends.Fonts, parsed, parsedSum, true)
+				metrics, embedErr = openFontMetricsFromResource(s.editor.backendState.font(), parsed, parsedSum, true)
 			}
 		}
 		if embedErr == nil && parsed != nil && metrics != nil {
@@ -26238,7 +26238,7 @@ func (c *ooxPageCollector) rasterizeStamp(stamp Stamp, visible Box) ([]byte, err
 		WithDPI(dpi),
 		WithTransparentBackground(true),
 		WithRenderCompatibility(c.renderer.Compatibility()),
-		WithRenderBackends(c.renderer.Backends()),
+		withBackendState(c.renderer.backendState),
 	}
 	if len(fontDirs) > 0 {
 		subOpts = append(subOpts, WithFontDirs(fontDirs...))
@@ -28142,4 +28142,22 @@ func (r *Renderer) writeDOCXPagesContext(ctx context.Context, pages []RenderDocu
 		embedFonts = ooxCollectOFDEmbeddedFonts(ctx, r, extracted)
 	}
 	return ooxWriteExtractedDOCXWithBookmarks(ctx, writer, extracted, props, outlineLevels, bookmarks, embedFonts, r.ooxExport, writeOpts)
+}
+
+// ooxDefaultFontCache 返回跨文档并发共享的默认ooxgo系统字体缓存，按需仅初始化一次
+// 返回: *ooxgo.FontCache 共享字体缓存
+func (r *Runtime) ooxDefaultFontCache() *ooxgo.FontCache {
+	if r == nil {
+		defaultOOXFontOnce.Do(func() {
+			defaultOOXFontCache = ooxgo.NewFontCache(ooxgo.FontOptions{})
+		})
+		return defaultOOXFontCache
+	}
+	if slot := r.ooxFontCache.Load(); slot != nil {
+		return slot.cache.(*ooxgo.FontCache)
+	}
+	r.ooxFontOnce.Do(func() {
+		r.ooxFontCache.Store(&runtimeCacheSlot{cache: ooxgo.NewFontCache(ooxgo.FontOptions{})})
+	})
+	return r.ooxFontCache.Load().cache.(*ooxgo.FontCache)
 }

@@ -2115,9 +2115,7 @@ func (c *pdfCompositor) axisAlignedFullCoverage(node pdfCompositeNode, outline b
 	if outline || node.text != nil || node.group != nil {
 		return image.Rectangle{}, false
 	}
-	switch c.importer.editor.Backends().Compiler.(type) {
-	case DefaultBackend, *DefaultBackend, OFDCompiler, *OFDCompiler:
-	default:
+	if !c.importer.editor.backendState.isDefaultCompiler() {
 		return image.Rectangle{}, false
 	}
 	var rect Box
@@ -2350,7 +2348,7 @@ func (c *pdfCompositor) acquireCoverage() (*image.RGBA, error) {
 // 入参: box 页面绘制范围
 // 返回: *image.RGBA 未清空画布，不支持缓冲绘制的后端返回nil, error 无效绘制区域
 func (c *pdfCompositor) acquireCoverageBox(box Box) (*image.RGBA, error) {
-	if _, ok := c.importer.editor.Backends().Raster.(RasterBufferBackend); !ok {
+	if _, ok := c.importer.editor.backendState.raster().(RasterBufferBackend); !ok {
 		return nil, nil
 	}
 	page := RasterPage{Width: box.W, Height: box.H, DPI: c.importer.rasterDPI}
@@ -2390,7 +2388,7 @@ func (c *pdfCompositor) acquireCoverageBox(box Box) (*image.RGBA, error) {
 // releaseCoverage 归还当前调用不再读取的画布，槽满时优先保留更大容量缓冲
 // 入参: coverage 当前调用的覆盖图像
 func (c *pdfCompositor) releaseCoverage(coverage image.Image) {
-	if _, ok := c.importer.editor.Backends().Raster.(RasterBufferBackend); !ok || c.scratch == nil {
+	if _, ok := c.importer.editor.backendState.raster().(RasterBufferBackend); !ok || c.scratch == nil {
 		return
 	}
 	if buffer, ok := coverage.(*image.RGBA); ok && buffer != nil && cap(buffer.Pix) <= 4*pdfCompositeTileSize*pdfCompositeTileSize {
@@ -4264,14 +4262,12 @@ func (p *pdfImporter) compositeRegionBounds(node pdfCompositeNode) (Box, error) 
 	if err := p.ctx.Err(); err != nil {
 		return Box{}, err
 	}
-	switch p.editor.Backends().Compiler.(type) {
-	case DefaultBackend, *DefaultBackend, OFDCompiler, *OFDCompiler:
+	if p.editor.backendState.isDefaultCompiler() {
 		geometry, err := p.renderer.Geometry()
 		if err != nil {
 			return Box{}, err
 		}
-		switch geometry.(type) {
-		case DefaultBackend, *DefaultBackend:
+		if isAnyDefaultBackendValue(geometry) {
 			c := pdfCompositor{importer: p, cache: p.compositingCache()}
 			return c.coverageBounds(node)
 		}
@@ -4538,8 +4534,7 @@ func (p *pdfImporter) compositeRegion(backdrop []pdfCompositeNode, node pdfCompo
 		}
 		parallelDone := false
 		if workers > 1 && len(jobs) >= minJobs && totalPixels >= minPixels {
-			switch p.editor.Backends().Raster.(type) {
-			case DefaultBackend, *DefaultBackend:
+			if _, ok := p.editor.backendState.isDefaultRaster(); ok {
 				parallelGeoms, parallelSoftMask, canParallel, preErr := p.prewarmFast32(cache, space, filteredBackdrop, node)
 				if preErr != nil {
 					return preErr

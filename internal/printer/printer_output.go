@@ -17,6 +17,8 @@
 package printer
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -29,7 +31,92 @@ import (
 
 	"github.com/xiaoqidun/ofdgo"
 	basefile "github.com/xiaoqidun/ofdgo/internal/base/file"
+	"github.com/xiaoqidun/xpsgo"
 )
+
+// isFixedZipOFDRootEntry 判断ZIP条目是否为标准OFD根入口文件（OFD.xml或Encryptions.xml），跳过目录及路径穿越项
+// 入参: f ZIP条目头
+// 返回: bool 是否命中OFD根入口
+func isFixedZipOFDRootEntry(f *zip.File) bool {
+	if f == nil || f.FileInfo().IsDir() {
+		return false
+	}
+	name := f.Name
+	if name == "" || strings.HasSuffix(name, "/") || strings.HasSuffix(name, "\\") {
+		return false
+	}
+	if strings.IndexByte(name, '\\') >= 0 {
+		name = strings.ReplaceAll(name, "\\", "/")
+	}
+	name = strings.TrimPrefix(name, "/")
+	for strings.HasPrefix(name, "./") {
+		name = name[2:]
+	}
+	if strings.IndexByte(name, '/') >= 0 {
+		return false
+	}
+	return name == "OFD.xml" || name == "Encryptions.xml"
+}
+
+// detectFixedDocumentFormat 仅识别虚拟打印机支持的固定版式文档（OFD、PDF、XPS与OpenXPS），避免链接Office转换链路
+// 入参: ctx 取消Context, input 已打开的输入源
+// 返回: string ofdgo格式标识, error 读取或不支持的格式错误
+func detectFixedDocumentFormat(ctx context.Context, input *ofdgo.Input) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if input == nil || input.Size() <= 0 {
+		return "", fmt.Errorf("empty document input")
+	}
+	size := input.Size()
+	var header [1024]byte
+	data := header[:min(size, int64(len(header)))]
+	n, err := input.ReadAt(data, 0)
+	if err != nil && err != io.EOF {
+		return "", err
+	}
+	if n != len(data) {
+		return "", io.ErrUnexpectedEOF
+	}
+	if bytes.HasPrefix(data, []byte("%PDF-")) {
+		return ofdgo.FormatPDF, nil
+	}
+	zr, err := zip.NewReader(input, size)
+	if err == nil {
+		for i, f := range zr.File {
+			if i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+			}
+			if isFixedZipOFDRootEntry(f) {
+				return ofdgo.FormatOFD, nil
+			}
+		}
+		xpsFormat, xpsErr := xpsgo.DetectFormat(ctx, input, size)
+		if xpsErr == nil {
+			switch xpsFormat {
+			case xpsgo.FormatXPS:
+				return ofdgo.FormatXPS, nil
+			case xpsgo.FormatOpenXPS:
+				return ofdgo.FormatOXPS, nil
+			}
+		} else if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("unsupported input format")
+	}
+	if !errors.Is(err, zip.ErrFormat) {
+		return "", err
+	}
+	if bytes.Contains(data, []byte("%PDF-")) {
+		return ofdgo.FormatPDF, nil
+	}
+	return "", fmt.Errorf("unsupported input format")
+}
 
 // validateSpoolDocument 轻量校验已接收的临时文档非空且内容格式受支持并与IPP声明兼容
 // 入参: ctx 取消Context, srcPath 源临时路径, declaredMIME IPP声明的MIME格式
@@ -44,8 +131,11 @@ func validateSpoolDocument(ctx context.Context, srcPath, declaredMIME string) (s
 		return "", err
 	}
 	defer input.Close()
-	detected, err := ofdgo.DetectFormat(input)
+	detected, err := detectFixedDocumentFormat(ctx, input)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
 		return "", fmt.Errorf("不支持的打印文档格式: %s", declaredMIME)
 	}
 	if declared != "" && !compatibleDocumentFormat(declared, detected) {
@@ -85,9 +175,9 @@ func declaredDocumentFormat(format string) (string, bool) {
 }
 
 // resolveInputFormat 依据已识别格式、IPP声明与文件内容解析ofdgo可识别的源文档格式
-// 入参: input 已打开的输入源, declared 已识别格式或IPP声明的MIME格式
+// 入参: ctx 取消Context, input 已打开的输入源, declared 已识别格式或IPP声明的MIME格式
 // 返回: string ofdgo格式标识, error 不支持或读取错误
-func resolveInputFormat(input *ofdgo.Input, declared string) (string, error) {
+func resolveInputFormat(ctx context.Context, input *ofdgo.Input, declared string) (string, error) {
 	switch declared {
 	case ofdgo.FormatOFD, ofdgo.FormatPDF, ofdgo.FormatXPS, ofdgo.FormatOXPS:
 		return declared, nil
@@ -95,8 +185,11 @@ func resolveInputFormat(input *ofdgo.Input, declared string) (string, error) {
 	if format, ok := declaredDocumentFormat(declared); ok && format != "" {
 		return format, nil
 	}
-	detected, err := ofdgo.DetectFormat(input)
+	detected, err := detectFixedDocumentFormat(ctx, input)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
 		return "", fmt.Errorf("不支持的打印文档格式: %s", declared)
 	}
 	return detected, nil
@@ -229,7 +322,7 @@ func saveToDirectoryLimit(srcPath, dir, jobName string, maxAttempts int) (string
 			_ = os.Remove(candidate)
 			return "", closeErr
 		}
-		if err := os.Rename(tmpPath, candidate); err != nil {
+		if err := basefile.Replace(tmpPath, candidate); err != nil {
 			_ = os.Remove(candidate)
 			return "", err
 		}
@@ -353,7 +446,7 @@ func (s *Server) deliverJob(job queuedJob, out Output) {
 	s.finishJob(job.id, jobStateCompleted, out.Pages)
 }
 
-// convertJobToOFD 将接收到的OXPS/XPS/PDF/OFD打印流经ofdgo.Convert转换为OFD或校验后无损透传
+// convertJobToOFD 将接收到的OXPS/XPS/PDF/OFD打印流经固定版式窄路径转换为OFD或校验后无损透传
 // 入参: ctx 转换Context, srcPath 源临时路径, declaredFormat IPP声明格式或已识别格式, dstPath 目标OFD临时路径
 // 返回: int 页数, string 实际源格式, error 转换错误
 func (s *Server) convertJobToOFD(ctx context.Context, srcPath, declaredFormat, dstPath string) (int, string, error) {
@@ -367,50 +460,82 @@ func (s *Server) convertJobToOFD(ctx context.Context, srcPath, declaredFormat, d
 			_ = input.Close()
 		}
 	}()
-	format, err := resolveInputFormat(input, declaredFormat)
+	format, err := resolveInputFormat(ctx, input, declaredFormat)
 	if err != nil {
 		return 0, "", err
 	}
-	fontMode := ofdgo.FontEmbed
 	if format == ofdgo.FormatOFD {
-		fontMode = ofdgo.FontKeep
-		report, convertErr := ofdgo.Convert(ctx, input, nil, ofdgo.ConvertOptions{
-			Runtime:       s.options.Runtime,
-			InputFormat:   format,
-			OutputFormat:  ofdgo.FormatOFD,
-			FontMode:      fontMode,
-			SkipUnchanged: true,
-		})
-		if convertErr != nil {
-			return 0, format, convertErr
+		var readerOpts []ofdgo.ReaderOption
+		if s.options.Runtime != nil {
+			readerOpts = append(readerOpts, ofdgo.WithRuntime(s.options.Runtime))
 		}
-		if report.Unchanged {
-			inputOpen = false
-			if closeErr := input.Close(); closeErr != nil {
-				return 0, format, closeErr
-			}
-			if renameErr := os.Rename(srcPath, dstPath); renameErr != nil {
-				return 0, format, renameErr
-			}
-			return report.Pages, report.InputFormat, nil
+		reader, openErr := ofdgo.NewReaderContext(ctx, input, readerOpts...)
+		if openErr != nil {
+			return 0, format, openErr
 		}
+		totalPages := 0
+		for docIdx := range reader.DocumentCount() {
+			docPages, pageErr := reader.DocumentPageCountContext(ctx, docIdx)
+			if pageErr != nil {
+				_ = reader.Close()
+				return 0, format, pageErr
+			}
+			totalPages += docPages
+		}
+		if closeReaderErr := reader.Close(); closeReaderErr != nil {
+			return 0, format, closeReaderErr
+		}
+		if totalPages == 0 {
+			return 0, format, fmt.Errorf("no pages found")
+		}
+		inputOpen = false
+		if closeErr := input.Close(); closeErr != nil {
+			return 0, format, closeErr
+		}
+		if renameErr := basefile.Replace(srcPath, dstPath); renameErr != nil {
+			return 0, format, renameErr
+		}
+		return totalPages, format, nil
+	}
+	importOpts := ofdgo.ImportOptions{Runtime: s.options.Runtime, InputFormat: format}
+	var editor *ofdgo.Editor
+	var report ofdgo.ImportReport
+	switch format {
+	case ofdgo.FormatPDF:
+		editor, report, err = ofdgo.ImportPDF(ctx, input, importOpts)
+	case ofdgo.FormatXPS, ofdgo.FormatOXPS:
+		editor, report, err = ofdgo.ImportXPS(ctx, input, importOpts)
+	default:
+		return 0, format, fmt.Errorf("不支持的打印文档格式: %s", format)
+	}
+	if err != nil {
+		return 0, format, err
+	}
+	defer editor.Close()
+	if _, err := editor.ProcessFontsWithOptions(ctx, ofdgo.FontProcessOptions{Mode: ofdgo.FontEmbed}); err != nil {
+		return 0, format, err
 	}
 	outFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
-		return 0, "", err
+		return 0, format, err
 	}
-	report, convertErr := ofdgo.Convert(ctx, input, outFile, ofdgo.ConvertOptions{
-		Runtime:      s.options.Runtime,
-		InputFormat:  format,
-		OutputFormat: ofdgo.FormatOFD,
-		FontMode:     fontMode,
-	})
+	_, writeErr := editor.WriteToWithOptions(ctx, outFile, ofdgo.WriteOptions{})
 	closeErr := outFile.Close()
-	if convertErr != nil {
-		return 0, format, convertErr
+	if writeErr != nil {
+		_ = os.Remove(dstPath)
+		return 0, format, writeErr
 	}
 	if closeErr != nil {
+		_ = os.Remove(dstPath)
 		return 0, format, closeErr
 	}
-	return report.Pages, report.InputFormat, nil
+	pages := report.Pages
+	if count := editor.PageCount(); count > pages {
+		pages = count
+	}
+	actualFormat := report.InputFormat
+	if actualFormat == "" {
+		actualFormat = format
+	}
+	return pages, actualFormat, nil
 }

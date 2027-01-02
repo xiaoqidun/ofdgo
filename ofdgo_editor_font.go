@@ -726,7 +726,8 @@ func (e *Editor) FontRevision() uint64 {
 // 入参: file 字体文件, index 集合内字体索引，单字体为0
 // 返回: string 字体资源标识, error 错误信息
 func (e *Editor) addFontFile(file FontFile, index int) (string, error) {
-	if e.backends.FontResources == nil {
+	fontRes := e.backendState.fontResource()
+	if fontRes == nil {
 		return "", fmt.Errorf("font resources: %w", ErrBackendUnavailable)
 	}
 	checksum := pdfFastHash128(file.Data)
@@ -735,7 +736,7 @@ func (e *Editor) addFontFile(file FontFile, index int) (string, error) {
 		return previous.id, nil
 	}
 	e.fontRegistration = editorFontRegistration{}
-	parsed, err := e.backends.FontResources.OpenFontResource(file, index)
+	parsed, err := fontRes.OpenFontResource(file, index)
 	if err != nil {
 		return "", err
 	}
@@ -1242,7 +1243,9 @@ func (e *Editor) sourceFontScanIndex(ctx context.Context) (*editorSourceFontInde
 // 入参: parsed 待注册的完整源字体
 // 返回: string 复用字体标识, string 包内字体路径, Font 原字体声明, bool 是否可安全合并
 func (e *Editor) findMergeableSourceFont(parsed *FontResource) (string, string, Font, bool) {
-	if e.source == nil || e.source.reader == nil || e.source.document == nil || e.backends.FontResources == nil || e.backends.Fonts == nil || parsed == nil || !parsed.CanSubset || len(parsed.Data) == 0 {
+	fontRes := e.backendState.fontResource()
+	fontsBackend := e.backendState.font()
+	if e.source == nil || e.source.reader == nil || e.source.document == nil || fontRes == nil || fontsBackend == nil || parsed == nil || !parsed.CanSubset || len(parsed.Data) == 0 {
 		return "", "", Font{}, false
 	}
 	common := e.source.document.CommonData
@@ -1270,7 +1273,7 @@ func (e *Editor) findMergeableSourceFont(parsed *FontResource) (string, string, 
 		}
 	}
 	idx.registeredCount = len(e.resources)
-	newMetrics, err := e.backends.Fonts.OpenFont(parsed.Data)
+	newMetrics, err := fontsBackend.OpenFont(parsed.Data)
 	if err != nil || newMetrics == nil || newMetrics.UnitsPerEm() == 0 {
 		return "", "", Font{}, false
 	}
@@ -1331,7 +1334,7 @@ func (e *Editor) findMergeableSourceFont(parsed *FontResource) (string, string, 
 		exactSame := bytes.Equal(oldData, parsed.Data)
 		var oldMetrics FontMetrics
 		if !exactSame {
-			oldParsed, openResErr := e.backends.FontResources.OpenFontResource(FontFile{Data: oldData}, 0)
+			oldParsed, openResErr := fontRes.OpenFontResource(FontFile{Data: oldData}, 0)
 			if openResErr != nil || oldParsed == nil {
 				continue
 			}
@@ -1350,7 +1353,7 @@ func (e *Editor) findMergeableSourceFont(parsed *FontResource) (string, string, 
 				continue
 			}
 			var openMetricsErr error
-			oldMetrics, openMetricsErr = e.backends.Fonts.OpenFont(oldData)
+			oldMetrics, openMetricsErr = fontsBackend.OpenFont(oldData)
 			if openMetricsErr != nil || oldMetrics == nil || oldMetrics.UnitsPerEm() != newMetrics.UnitsPerEm() {
 				continue
 			}
@@ -1691,7 +1694,7 @@ func (e *Editor) subsetFonts(progress editorProgress) (map[string][]byte, error)
 // 入参: ctx 取消上下文, progress 写出进度
 // 返回: map[string][]byte 新增及升级字体的安全子集, error 扫描或裁剪错误
 func (e *Editor) subsetSnapshotFonts(ctx context.Context, progress editorProgress) (map[string][]byte, error) {
-	if e.source == nil || e.backends.FontResources == nil {
+	if e.source == nil || !e.backendState.hasFontResource() {
 		return nil, ctx.Err()
 	}
 	hasContentChanges := e.hasPageOrContentChanges()
@@ -1830,10 +1833,11 @@ func (e *Editor) subsetSnapshotFonts(ctx context.Context, progress editorProgres
 		})
 	}
 	if len(tasks) > 0 {
+		fontRes := e.backendState.fontResource()
 		err := runFontSubsetTasks(ctx, len(tasks), func(taskCtx context.Context, index int) error {
 			task := &tasks[index]
 			if task.parsed == nil {
-				parsed, openErr := e.backends.FontResources.OpenFontResource(FontFile{Data: task.data}, 0)
+				parsed, openErr := fontRes.OpenFontResource(FontFile{Data: task.data}, 0)
 				if openErr != nil {
 					if ctxErr := taskCtx.Err(); ctxErr != nil {
 						return ctxErr
@@ -1849,7 +1853,7 @@ func (e *Editor) subsetSnapshotFonts(ctx context.Context, progress editorProgres
 			if !task.parsed.CanSubset {
 				return nil
 			}
-			next, changed, subsetErr := computeEditorFontSubset(taskCtx, e.backends.FontResources, task.data, task.parsed, task.usage, task.preserve, false, task.prev)
+			next, changed, subsetErr := computeEditorFontSubset(taskCtx, fontRes, task.data, task.parsed, task.usage, task.preserve, false, task.prev)
 			if subsetErr != nil {
 				task.subsetErr = subsetErr
 				return subsetErr
@@ -2028,7 +2032,7 @@ func (e *Editor) subsetNewFonts(progress editorProgress) (map[string][]byte, err
 		ctx = e.output.ctx
 	}
 	progress = progress.withContext(ctx)
-	if e.backends.FontResources == nil {
+	if !e.backendState.hasFontResource() {
 		return nil, nil
 	}
 	if err := progress.report("fonts", 0, 0); err != nil {
@@ -2067,7 +2071,7 @@ func (e *Editor) subsetNewFonts(progress editorProgress) (map[string][]byte, err
 		resourceFont := e.fonts[resource.font.ID]
 		if resourceFont == nil {
 			var err error
-			resourceFont, err = e.backends.FontResources.OpenFontResource(FontFile{Data: resource.data}, 0)
+			resourceFont, err = e.backendState.fontResource().OpenFontResource(FontFile{Data: resource.data}, 0)
 			if err != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return nil, ctxErr
@@ -2242,9 +2246,10 @@ func (e *Editor) subsetNewFonts(progress editorProgress) (map[string][]byte, err
 		})
 	}
 	if len(tasks) > 0 {
+		fontRes := e.backendState.fontResource()
 		err := runFontSubsetTasks(ctx, len(tasks), func(taskCtx context.Context, index int) error {
 			task := &tasks[index]
-			next, changed, subsetErr := computeEditorFontSubset(taskCtx, e.backends.FontResources, task.data, task.parsed, task.usage, task.preserve, task.allowRemap, task.prev)
+			next, changed, subsetErr := computeEditorFontSubset(taskCtx, fontRes, task.data, task.parsed, task.usage, task.preserve, task.allowRemap, task.prev)
 			if subsetErr != nil {
 				task.err = subsetErr
 				return subsetErr

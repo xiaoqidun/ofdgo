@@ -1455,7 +1455,8 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 		}
 		key := cleanPackagePath(name)
 		usage := fontFiles[key]
-		if e.backends.FontResources == nil || refs.fontUnsafe || usage == nil || usage.unsafe || refs.files[key] || protectedFiles[key] || removed[key] || parts[name] != nil {
+		fontRes := e.backendState.fontResource()
+		if fontRes == nil || refs.fontUnsafe || usage == nil || usage.unsafe || refs.files[key] || protectedFiles[key] || removed[key] || parts[name] != nil {
 			continue
 		}
 		data, err := reader.readFileViewContext(ctx, name)
@@ -1465,7 +1466,7 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		subset, err := fontCache.subset(ctx, e.backends.FontResources, data, usage)
+		subset, err := fontCache.subset(ctx, fontRes, data, usage)
 		if err != nil {
 			return nil, fmt.Errorf("subset font %s: %w", name, err)
 		}

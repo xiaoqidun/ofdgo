@@ -791,7 +791,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			if options.Backends != nil {
 				WithRenderBackends(*options.Backends)(configuration)
 			}
-			editor.SetRenderBackends(configuration.Backends())
+			editor.setBackendState(configuration.backendState)
 			editor.SetFontDirs(configuration.fontDirs...)
 			editor.SetFontFS(configuration.fontFS...)
 			report.FontChanges, err = editor.ProcessFontsWithOptions(ctx, FontProcessOptions{Mode: options.FontMode, OnProgress: func(stage string, completed, total int) error {
@@ -1137,18 +1137,6 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 	return true, result, err
 }
 
-// isDefaultXPSBackend 判断XPS后端是否为内置默认实现
-// 入参: backend XPS后端
-// 返回: bool 是否为内置默认后端
-func isDefaultXPSBackend(backend XPSBackend) bool {
-	switch backend.(type) {
-	case DefaultBackend, *DefaultBackend:
-		return true
-	default:
-		return false
-	}
-}
-
 // renderMultiDocOFDToXPS 将多文档OFD的所有DocBody按序写出为包含多个FixedDocument的XPS或OpenXPS
 // 入参: ctx 取消上下文, reader 源OFD阅读器, format 目标格式, writer 输出流, options 转换选项, progress 进度回调
 // 返回: int 总页数, error 导出错误
@@ -1199,7 +1187,7 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 		if options.Backends != nil {
 			WithRenderBackends(*options.Backends)(r)
 		}
-		if r.backends.XPS == nil {
+		if !r.backendState.hasXPS() {
 			return 0, fmt.Errorf("xps: %w", ErrBackendUnavailable)
 		}
 		pages, pErr := r.collectExportPages(ctx, nil)
@@ -1212,7 +1200,7 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 	if err := progress("export", 0, totalPages); err != nil {
 		return 0, err
 	}
-	if !isDefaultXPSBackend(renderers[0].backends.XPS) {
+	if !renderers[0].backendState.isDefaultXPS() {
 		targetRenderers := renderers
 		customOpts := options
 		customProgress := progress
@@ -1246,7 +1234,7 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 					return 0, rErr
 				}
 				rasterReaders = append(rasterReaders, rd)
-				rr := NewRenderer(rd, WithRenderCompatibility(r.compatibility), WithRenderBackends(r.Backends()))
+				rr := NewRenderer(rd, WithRenderCompatibility(r.compatibility), withBackendState(r.backendState))
 				rr.printing = r.printing
 				if options.Compression.Mode == CompressionLossless {
 					rr.SetCompression(CompressionOptions{Mode: CompressionLossless})
@@ -1813,7 +1801,7 @@ func convertPagedOutput(ctx context.Context, renderer *Renderer, indices []int, 
 		return renderer.RenderToZIPContext(ctx, writer, format, indices...)
 	}
 	totalWorkers := conversionWorkers(ctx)
-	if len(indices) <= 1 || totalWorkers <= 1 || renderer.OnPageText != nil || !rendererUsesDefaultBackends(renderer.backends) {
+	if len(indices) <= 1 || totalWorkers <= 1 || renderer.OnPageText != nil || !renderer.backendState.usesDefaultBackends() {
 		for i, index := range indices {
 			if err := progress("export", i, len(indices)); err != nil {
 				return err

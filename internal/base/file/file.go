@@ -195,7 +195,7 @@ func (w *Writer) Commit() error {
 	if err := w.target.check(); err != nil {
 		return err
 	}
-	if err := replace(w.file.Name(), w.target.name); err != nil {
+	if err := Replace(w.file.Name(), w.target.name); err != nil {
 		return err
 	}
 	w.target.info = info

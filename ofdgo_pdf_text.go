@@ -331,23 +331,6 @@ func newPDFSharedFontCache() *pdfSharedFontCache {
 	}
 }
 
-// canShareImportedFont 判断当前后端组合是否支持跨工作Goroutine共享只读字体实例
-// 入参: backends 渲染与字体后端集合
-// 返回: bool 是否允许跨Goroutine共享
-func canShareImportedFont(backends RenderBackends) bool {
-	switch backends.FontResources.(type) {
-	case SFNTBackend, *SFNTBackend:
-	default:
-		return false
-	}
-	switch backends.Fonts.(type) {
-	case DefaultBackend, *DefaultBackend, SFNTBackend, *SFNTBackend:
-		return true
-	default:
-		return false
-	}
-}
-
 // pdfGlyphExplicitEmpty 判断字形是否在ToUnicode映射中显式映射为空串，与缺失映射区分开
 // 入参: font 源PDF字体, glyph 待检查字形
 // 返回: bool 是否为显式空串映射
@@ -2733,7 +2716,7 @@ func (p *pdfImporter) lookupExternalFont(id string) *Font {
 // 入参: external 外部字体定义, exact 是否要求精确同名匹配
 // 返回: *pdfSharedExternalFontEntry 解析结果条目
 func (p *pdfImporter) resolveExternalFontEntry(external *Font, exact bool) *pdfSharedExternalFontEntry {
-	if external == nil || p.editor == nil || p.editor.backends.Fonts == nil {
+	if external == nil || p.editor == nil || !p.editor.backendState.hasFont() {
 		return &pdfSharedExternalFontEntry{missing: true}
 	}
 	key := pdfExternalFontKey{
@@ -2747,7 +2730,7 @@ func (p *pdfImporter) resolveExternalFontEntry(external *Font, exact bool) *pdfS
 	if key.familyName == "" {
 		key.familyName = key.fontName
 	}
-	useShared := p.sharedFonts != nil && canShareImportedFont(p.editor.backends)
+	useShared := p.sharedFonts != nil && p.editor.backendState.canShareImportedFont()
 	var sharedEntry *pdfSharedExternalFontEntry
 	sharedOwner := false
 	if useShared {
@@ -2792,7 +2775,7 @@ func (p *pdfImporter) resolveExternalFontEntry(external *Font, exact bool) *pdfS
 	if digest == ([32]byte{}) {
 		digest = sha256.Sum256(resolved.Data)
 	}
-	metrics, err := openFontWithDigest(p.editor.backends.Fonts, resolved.Data, digest, true)
+	metrics, err := openFontWithDigest(p.editor.backendState.font(), resolved.Data, digest, true)
 	if err != nil {
 		return finish(nil, nil, [32]byte{}, nil, true)
 	}
@@ -2843,7 +2826,7 @@ func (p *pdfImporter) fallbackExternalFontByPDF(font *pdfgo.Font, exact bool) (*
 // 入参: id 字体资源标识
 // 返回: FontMetrics 回退字体度量
 func (p *pdfImporter) fallbackExternalFontMetrics(id string) FontMetrics {
-	if p.editor == nil || p.editor.backends.Fonts == nil {
+	if p.editor == nil || !p.editor.backendState.hasFont() {
 		return nil
 	}
 	cacheKey := "\x00fb:" + id
@@ -2869,7 +2852,7 @@ func (p *pdfImporter) fallbackExternalFontMetrics(id string) FontMetrics {
 // 入参: id 字体资源标识
 // 返回: FontMetrics 回退字体度量, map[uint16]uint16 竖排替换表
 func (p *pdfImporter) fallbackExternalFont(id string) (FontMetrics, map[uint16]uint16) {
-	if p.editor == nil || p.editor.backends.Fonts == nil {
+	if p.editor == nil || !p.editor.backendState.hasFont() {
 		return nil, nil
 	}
 	cacheKey := "\x00fb:" + id
@@ -3152,7 +3135,7 @@ func (p *pdfImporter) recordRecentText(rec pdfRecentTextRecord) {
 // 入参: id 字体资源标识
 // 返回: FontMetrics 精确匹配的外部字体度量, map[uint16]rune GID到Unicode反向映射表
 func (p *pdfImporter) exactExternalCIDFont(id string) (FontMetrics, map[uint16]rune) {
-	if p.editor == nil || p.editor.backends.Fonts == nil {
+	if p.editor == nil || !p.editor.backendState.hasFont() {
 		return nil, nil
 	}
 	cacheKey := "\x00ecid:" + id
@@ -4532,7 +4515,7 @@ func (p *pdfImporter) resolveDirectTextOutlines(mark pdfgo.TextMark, stroke bool
 	if font == nil || font.Subtype == "Type3" || mark.Size == 0 || mark.HorizontalScale == 0 || len(mark.Glyphs) == 0 || len(mark.Glyphs) != len(mark.Positions) {
 		return nil, nil, false, nil
 	}
-	if p.editor == nil || !canShareImportedFont(p.editor.backends) {
+	if p.editor == nil || !p.editor.backendState.canShareImportedFont() {
 		return nil, nil, false, nil
 	}
 	if mark.Size < 0 || mark.HorizontalScale < 0 {
@@ -4712,11 +4695,7 @@ func (p *pdfImporter) disjointText(node pdfCompositeNode) (bool, error) {
 	case DefaultBackend, *DefaultBackend:
 		defaultGeom = true
 	}
-	defaultComp := false
-	switch p.editor.Backends().Compiler.(type) {
-	case DefaultBackend, *DefaultBackend, OFDCompiler, *OFDCompiler:
-		defaultComp = true
-	}
+	defaultComp := p.editor.backendState.isDefaultCompiler()
 	var inverse pdfgo.Matrix
 	var boxes []Box
 	for _, child := range node.children {
@@ -5183,7 +5162,7 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 	registeredRef := false
 	registeredEntry := false
 	var precomputedGlyphMap map[rune]uint16
-	useShared := p.sharedFonts != nil && canShareImportedFont(p.editor.backends)
+	useShared := p.sharedFonts != nil && p.editor.backendState.canShareImportedFont()
 	if useShared {
 		sourceKey = pdfSharedSourceKey{source: source, strict: p.warning == nil}
 		for {
@@ -5358,12 +5337,14 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 		return nil, err
 	}
 	result.type1Glyphs = type1Glyphs
-	if p.editor.backends.FontResources == nil {
+	fontRes := p.editor.backendState.fontResource()
+	if fontRes == nil {
 		err = fmt.Errorf("PDF font %s resource: %w", source.Name, ErrBackendUnavailable)
 		finishShared(nil, false, false, err)
 		return nil, err
 	}
-	if p.editor.backends.Fonts == nil {
+	fontsBackend := p.editor.backendState.font()
+	if fontsBackend == nil {
 		err = fmt.Errorf("PDF font backend unavailable")
 		finishShared(nil, false, false, err)
 		return nil, err
@@ -5378,7 +5359,7 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 	if cached := p.fontPrograms[key]; cached != nil {
 		result.resource, result.metrics, result.checksum = cached.resource, cached.metrics, cached.checksum
 	} else {
-		result.resource, err = openFontResourceWithDigest(p.editor.backends.FontResources, FontFile{Name: source.Name + ".ttf", Data: program}, 0, [32]byte{}, true)
+		result.resource, err = openFontResourceWithDigest(fontRes, FontFile{Name: source.Name + ".ttf", Data: program}, 0, [32]byte{}, true)
 		if err != nil {
 			err = fmt.Errorf("PDF font %s resource: %w", source.Name, err)
 			finishShared(nil, false, false, err)
@@ -5399,7 +5380,7 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 		} else {
 			result.checksum = pdfFastDigest32(result.resource.Data)
 		}
-		result.metrics, err = openFontMetricsFromResource(p.editor.backends.Fonts, result.resource, [32]byte{}, true)
+		result.metrics, err = openFontMetricsFromResource(fontsBackend, result.resource, [32]byte{}, true)
 		if err != nil {
 			err = fmt.Errorf("PDF font %s metrics: %w", source.Name, err)
 			finishShared(nil, false, false, err)
@@ -5464,7 +5445,8 @@ func (p *pdfImporter) symbolFont(source *pdfgo.Font) (*pdfImportedFont, error) {
 	definition := &Font{ID: name, FontName: name, FamilyName: name}
 	reader := &Reader{doc: &Document{}, fontResourcesRead: true, fontCache: map[string]*Font{name: definition}}
 	resolved, err := p.editor.newRenderer(reader).ResolveFont(name, true)
-	if err != nil || len(resolved.Data) == 0 || p.editor.backends.FontResources == nil {
+	fontRes := p.editor.backendState.fontResource()
+	if err != nil || len(resolved.Data) == 0 || fontRes == nil {
 		p.symbolFonts[source] = nil
 		return nil, nil
 	}
@@ -5476,12 +5458,12 @@ func (p *pdfImporter) symbolFont(source *pdfgo.Font) (*pdfImportedFont, error) {
 		p.symbolFonts[source] = nil
 		return nil, nil
 	}
-	resource, err := openFontResourceWithDigest(p.editor.backends.FontResources, FontFile{Name: name + ".ttf", Data: program}, 0, [32]byte{}, true)
+	resource, err := openFontResourceWithDigest(fontRes, FontFile{Name: name + ".ttf", Data: program}, 0, [32]byte{}, true)
 	if err != nil {
 		return nil, err
 	}
 	checksum := pdfFastDigest32(resource.Data)
-	metrics, err := openFontMetricsFromResource(p.editor.backends.Fonts, resource, [32]byte{}, true)
+	metrics, err := openFontMetricsFromResource(p.editor.backendState.font(), resource, [32]byte{}, true)
 	if err != nil {
 		return nil, err
 	}

@@ -719,7 +719,7 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 	reader := e.source.reader
 	versioned := reader.packageVersioned()
 	if !versioned {
-		if reader.DocumentCount() <= 1 || e.backends.FontResources == nil || !forceMultiDoc && e.output != nil && e.output.options.Mode != CompressionUnchanged {
+		if reader.DocumentCount() <= 1 || !e.backendState.hasFontResource() || !forceMultiDoc && e.output != nil && e.output.options.Mode != CompressionUnchanged {
 			return nil
 		}
 	}
@@ -895,7 +895,8 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 // 入参: ctx 取消上下文, view 独立输出快照, parts 前序输出改动, removed 待删除条目, generated 本次编码的页面引用, protectedFiles 受签章保护的文件路径, compressedFonts 压缩阶段已裁剪收敛的字体哈希
 // 返回: error 读取、裁剪或取消错误
 func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map[string][]byte, removed map[string]bool, generated map[string]editorGeneratedReferences, protectedFiles map[string]bool, compressedFonts map[[32]byte]bool) error {
-	if e.backends.FontResources == nil {
+	fontRes := e.backendState.fontResource()
+	if fontRes == nil {
 		return nil
 	}
 	names := maps.Clone(view.ensureFileNames())
@@ -987,7 +988,7 @@ func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map
 			tasks = append(tasks, editorSourceFontTask{name: name, key: key, data: data, characters: characters, glyphs: glyphs})
 		}
 	}
-	taskErrs, err := cache.prepareBatch(ctx, e.backends.FontResources, tasks)
+	taskErrs, err := cache.prepareBatch(ctx, fontRes, tasks)
 	if err != nil {
 		return err
 	}
@@ -995,7 +996,7 @@ func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map
 		if taskErr := taskErrs[entry.key]; taskErr != nil {
 			return taskErr
 		}
-		subset, err := cache.subset(ctx, e.backends.FontResources, entry.data, entry.usage)
+		subset, err := cache.subset(ctx, fontRes, entry.data, entry.usage)
 		if err != nil {
 			return err
 		}

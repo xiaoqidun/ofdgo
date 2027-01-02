@@ -87,11 +87,13 @@ var (
 
 // svgFracTable1/2/3为L1常驻去尾零小数查表，总占用不足5KB
 var (
-	svgFracTable1 [10][2]byte
-	svgFracTable2 [100][3]byte
-	svgFracLen2   [100]uint8
-	svgFracTable3 [1000][4]byte
-	svgFracLen3   [1000]uint8
+	svgFracTablesOnce  sync.Once
+	svgFracTablesReady atomic.Bool
+	svgFracTable1      [10][2]byte
+	svgFracTable2      [100][3]byte
+	svgFracLen2        [100]uint8
+	svgFracTable3      [1000][4]byte
+	svgFracLen3        [1000]uint8
 )
 
 // svgFragPrefixSeq 为模板与签章共享片段分配进程内唯一的极短局部定义命名空间前缀
@@ -684,37 +686,40 @@ func appendSVGBase62(dst []byte, n int) []byte {
 	return append(dst, tmp[i:]...)
 }
 
-// init 预构建1至3位去尾零小数查表供appendSVGCoord无除法直出
-func init() {
-	for i := 1; i < 10; i++ {
-		svgFracTable1[i] = [2]byte{'.', byte('0' + i)}
-	}
-	for i := 1; i < 100; i++ {
-		d1, d2 := byte('0'+i/10), byte('0'+i%10)
-		svgFracTable2[i][0] = '.'
-		svgFracTable2[i][1] = d1
-		if d2 != '0' {
-			svgFracTable2[i][2] = d2
-			svgFracLen2[i] = 3
-		} else {
-			svgFracLen2[i] = 2
+// ensureSVGFracTables 按需预构建1至3位去尾零小数查表供appendSVGCoord无除法直出
+func ensureSVGFracTables() {
+	svgFracTablesOnce.Do(func() {
+		for i := 1; i < 10; i++ {
+			svgFracTable1[i] = [2]byte{'.', byte('0' + i)}
 		}
-	}
-	for i := 1; i < 1000; i++ {
-		d1, d2, d3 := byte('0'+i/100), byte('0'+(i/10)%10), byte('0'+i%10)
-		svgFracTable3[i][0] = '.'
-		svgFracTable3[i][1] = d1
-		if d3 != '0' {
-			svgFracTable3[i][2] = d2
-			svgFracTable3[i][3] = d3
-			svgFracLen3[i] = 4
-		} else if d2 != '0' {
-			svgFracTable3[i][2] = d2
-			svgFracLen3[i] = 3
-		} else {
-			svgFracLen3[i] = 2
+		for i := 1; i < 100; i++ {
+			d1, d2 := byte('0'+i/10), byte('0'+i%10)
+			svgFracTable2[i][0] = '.'
+			svgFracTable2[i][1] = d1
+			if d2 != '0' {
+				svgFracTable2[i][2] = d2
+				svgFracLen2[i] = 3
+			} else {
+				svgFracLen2[i] = 2
+			}
 		}
-	}
+		for i := 1; i < 1000; i++ {
+			d1, d2, d3 := byte('0'+i/100), byte('0'+(i/10)%10), byte('0'+i%10)
+			svgFracTable3[i][0] = '.'
+			svgFracTable3[i][1] = d1
+			if d3 != '0' {
+				svgFracTable3[i][2] = d2
+				svgFracTable3[i][3] = d3
+				svgFracLen3[i] = 4
+			} else if d2 != '0' {
+				svgFracTable3[i][2] = d2
+				svgFracLen3[i] = 3
+			} else {
+				svgFracLen3[i] = 2
+			}
+		}
+		svgFracTablesReady.Store(true)
+	})
 }
 
 // memSliceFingerprint 计算只读内存切片长度与128位双种子高速内容哈希，避免复用缓冲碰撞串图
@@ -2084,6 +2089,9 @@ func appendSVGCoord(buf []byte, q int64, prec int, scale int64, needSep bool) []
 			buf = append(buf, ' ')
 		}
 		u = uint64(q)
+	}
+	if prec > 0 && prec <= 4 && !svgFracTablesReady.Load() {
+		ensureSVGFracTables()
 	}
 	switch prec {
 	case 0:
@@ -3710,8 +3718,8 @@ func (r *Renderer) RenderFontPreview(ctx context.Context, id string, writer io.W
 	defer func() { r.pageContext = prevCtx }()
 	var resolved ResolvedFont
 	var err error
-	if isBuiltinSFNTBackend(r.backends.Fonts) {
-		resolved, err = r.resolveFontSourceMode(r.backends.Fonts, id, true, true)
+	if r.backendState.isBuiltinSFNT() {
+		resolved, err = r.resolveFontSourceMode(r.backendState.font(), id, true, true)
 	} else {
 		resolved, err = r.ResolveFont(id, true)
 	}
@@ -3820,7 +3828,8 @@ func (r *Renderer) renderSVGContext(ctx context.Context, page *PageContent, writ
 	if err := r.compatibility.Validate(); err != nil {
 		return SVGResources{}, err
 	}
-	if r.backends.SVG == nil {
+	svgBackend := r.backendState.svg()
+	if svgBackend == nil {
 		return SVGResources{}, fmt.Errorf("svg: %w", ErrBackendUnavailable)
 	}
 	prevCtx := r.pageContext
@@ -3828,7 +3837,7 @@ func (r *Renderer) renderSVGContext(ctx context.Context, page *PageContent, writ
 	defer func() { r.pageContext = prevCtx }()
 	var written int64
 	writer = convertWriter{ctx: ctx, writer: writer, count: &written}
-	return r.backends.SVG.RenderSVG(ctx, r, page, writer, mode)
+	return svgBackend.RenderSVG(ctx, r, page, writer, mode)
 }
 
 // renderSVGPage 基于原生页面遍历流式输出SVG与分离资源，常规页面聚合顶部defs并池化访问器与缓冲
@@ -4529,6 +4538,7 @@ func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offs
 		defer releaseSVGBytesBuf(defsBuf)
 		fragPrefix := "t" + strconv.FormatUint(svgFragPrefixSeq.Add(1), 36) + "_"
 		tplSeq := 0
+		tplGlyphSeq := 0
 		sub := acquireSVGVisitor()
 		defer releaseSVGVisitor(sub)
 		sub.ctx = v.ctx
@@ -4550,6 +4560,7 @@ func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offs
 		sub.collectLinks = !v.renderer.renderingStamp
 		sub.ignoreKnownResources = true
 		sub.defSeq = &tplSeq
+		sub.glyphDefSeq = &tplGlyphSeq
 		sub.idPrefix = fragPrefix
 		sub.escapedIDPrefix = fragPrefix
 		sub.pathMerge = v.pathMerge
@@ -4874,7 +4885,7 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 			}
 		}()
 	}
-	if v.renderer != nil && isDefaultStampBackends(v.renderer.backends) {
+	if v.renderer != nil && v.renderer.backendState.usesDefaultStamp() {
 		dh1, dh2 := svgHash128Bytes(stamp.Data)
 		key := svgStampKey{
 			dataHash:        [2]uint64{dh1, dh2},
@@ -4907,6 +4918,7 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 				defer releaseSVGBytesBuf(defsBuf)
 				fragPrefix := "k" + strconv.FormatUint(svgFragPrefixSeq.Add(1), 36) + "_"
 				subSeq := 0
+				subGlyphSeq := 0
 				sub := acquireSVGVisitor()
 				defer releaseSVGVisitor(sub)
 				sub.ctx = v.ctx
@@ -4926,6 +4938,7 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 				sub.collectClips = true
 				sub.ignoreKnownResources = true
 				sub.defSeq = &subSeq
+				sub.glyphDefSeq = &subGlyphSeq
 				sub.idPrefix = fragPrefix
 				sub.escapedIDPrefix = fragPrefix
 				sub.pathMerge = v.pathMerge
@@ -8841,6 +8854,10 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 		sub.suppressObjects = 1
 		sub.buildingPatternDef = true
 		sub.defSeq = v.defSeq
+		if v.glyphDefSeq == nil {
+			glyphSeq := 0
+			v.glyphDefSeq = &glyphSeq
+		}
 		sub.glyphDefSeq = v.glyphDefSeq
 		sub.pathMerge = v.pathMerge
 		sub.knownResource = v.knownResource

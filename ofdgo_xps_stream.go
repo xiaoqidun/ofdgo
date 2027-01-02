@@ -208,7 +208,7 @@ func newXPSStreamImporter(ctx context.Context, options ImportOptions, renderer *
 	editor := NewEditor()
 	editor.runtime = options.Runtime
 	editor.SetCompatibility(renderer.Compatibility())
-	editor.SetRenderBackends(renderer.Backends())
+	editor.setBackendState(renderer.backendState)
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
 	return &xpsImporter{
@@ -216,8 +216,8 @@ func newXPSStreamImporter(ctx context.Context, options ImportOptions, renderer *
 		ctx:               ctx,
 		editor:            editor,
 		renderer:          renderer,
-		fontResources:     editor.backends.FontResources,
-		fontBackend:       editor.backends.Fonts,
+		fontResources:     editor.backendState.fontResource(),
+		fontBackend:       editor.backendState.font(),
 		pagePartIndex:     make(map[string]int),
 		streamAnchors:     make(map[string][]xpsStreamAnchor),
 		rasterDPI:         rasterDPI,

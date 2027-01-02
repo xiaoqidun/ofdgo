@@ -708,10 +708,14 @@ func gfxStrokeStyleFromOptions(options StrokeOptions) gfxgo.StrokeStyle {
 // Geometry 返回当前几何后端，不隐式恢复默认实现
 // 返回: GeometryBackend 几何后端, error 未配置错误
 func (r *Renderer) Geometry() (GeometryBackend, error) {
-	if r == nil || r.backends.Geometry == nil {
+	if r == nil {
 		return nil, fmt.Errorf("geometry: %w", ErrBackendUnavailable)
 	}
-	return r.backends.Geometry, nil
+	geometry := r.backendState.geometry()
+	if geometry == nil {
+		return nil, fmt.Errorf("geometry: %w", ErrBackendUnavailable)
+	}
+	return geometry, nil
 }
 
 // PathOutline 使用配置的几何后端生成页面坐标中的SVG轮廓
@@ -732,10 +736,14 @@ func (r *Renderer) PathOutline(object PathObject) (string, error) {
 // Geometry 返回编辑器配置的几何后端
 // 返回: GeometryBackend 几何后端, error 未配置错误
 func (e *Editor) Geometry() (GeometryBackend, error) {
-	if e == nil || e.backends.Geometry == nil {
+	if e == nil {
 		return nil, fmt.Errorf("geometry: %w", ErrBackendUnavailable)
 	}
-	return e.backends.Geometry, nil
+	geometry := e.backendState.geometry()
+	if geometry == nil {
+		return nil, fmt.Errorf("geometry: %w", ErrBackendUnavailable)
+	}
+	return geometry, nil
 }
 
 // Curves 在输出边界将椭圆弧转换为高精度三次贝塞尔曲线，其他指令保持原样
