@@ -226,7 +226,7 @@ const AI_PROMPTS = {
 		}
 		let tabsHint = "";
 		if (Array.isArray(otherTabs) && otherTabs.length) {
-			tabsHint = `其他已开标签：${otherTabs.slice(0, 16).map(t => `#${t.id} ${t.name}(${t.format},${t.pages}页)`).join("、")}${otherTabs.length > 16 ? " 等" : ""}（只读来源，查询及导出/拆分/拼图/提图可传tabId，复制到当前标签用copy_from_tab）。`;
+			tabsHint = `其他已开标签：${otherTabs.slice(0, 16).map(t => `标签${t.index || t.id}(tabId=${t.id}) ${t.name}(${t.format},${t.pages}页)`).join("、")}${otherTabs.length > 16 ? " 等" : ""}（只读来源，查询及导出/拆分/拼图/提图可传tabId，复制到当前标签用copy_from_tab）。`;
 		}
 		return cur.doc
 			? `${timeHint}文件：${cur.fileName || cur.doc.title || "未命名"}，标题：${cur.doc.title || "-"}，当前：第${cur.pageIndex + 1}页（共${cur.doc.pageCount}页），${cur.editing ? "编辑状态" : "阅读状态"}。${selHint}${attHint}${tabsHint}${fontHint}`
@@ -2386,7 +2386,7 @@ async function extractCrossTabImageBytes(ctx, sourceTabId, { page = 1, objectID 
 		if (cleanRes && !cleanObj) {
 			const exported = await sourceCtx.callWASM("ofdgoExportResource", JSON.stringify(["Image", cleanRes]), null).catch(() => null);
 			const rawBytes = await readExportedBinaryBytes(exported);
-			if (isDirectImageFormat(rawBytes)) return { bytes: rawBytes, sourceName: sourceCtx.tabName, resourceID: cleanRes };
+			if (isDirectImageFormat(rawBytes)) return { bytes: rawBytes, sourceName: sourceCtx.tabName, sourceTabLabel: sourceCtx.tabLabel, resourceID: cleanRes };
 		}
 		const inspected = await sourceCtx.callWASM("ofdgoInspectImage", srcPageIdx, cleanObj, cleanRes, 0, { format: "png" });
 		const rawBytes = await readExportedBinaryBytes(inspected);
@@ -2395,6 +2395,7 @@ async function extractCrossTabImageBytes(ctx, sourceTabId, { page = 1, objectID 
 		return {
 			bytes: rawBytes,
 			sourceName: sourceCtx.tabName,
+			sourceTabLabel: sourceCtx.tabLabel,
 			resourceID: data?.resourceID || cleanRes,
 			pixelWidth: Number(data?.outputWidth || data?.pixelWidth) || 0,
 			pixelHeight: Number(data?.outputHeight || data?.pixelHeight) || 0,
@@ -4219,7 +4220,7 @@ const AI_TOOLS = [
 				const createdID = ctx.getState().lastChangedIDs?.[0] || "";
 				await ctx.navigatePage(pageIdx);
 				return {
-					detail: `标签${srcTabId}、第${pageIdx + 1}页`,
+					detail: `${pulled.sourceTabLabel} · 第${pageIdx + 1}页`,
 					result: await describeCreatedObject(ctx, pageIdx, { sourceTabId: srcTabId, ...(pulled.resourceID ? { resourceID: pulled.resourceID } : {}), x: roundMM(x), y: roundMM(y), width: roundMM(wMM) }, createdID),
 				};
 			}
@@ -6248,7 +6249,7 @@ const AI_TOOLS = [
 			if (indices && indices.length === 1) parts.push(`第${indices[0] + 1}页`);
 			else if (pageCount > 0) parts.push(`共${pageCount}页`);
 			return {
-				detail: parts.join("、"),
+				detail: parts.join(" · "),
 				result: {
 					ok: true,
 					format,
@@ -6342,7 +6343,7 @@ const AI_TOOLS = [
 			else if (res?.format === "docx") {
 				const rev = res.revisionCount || 0;
 				const cmt = res.commentCount || 0;
-				if (rev && cmt) detail = `修订${rev}处、批注${cmt}条`;
+				if (rev && cmt) detail = `修订${rev}处 · 批注${cmt}条`;
 				else if (rev) detail = `修订${rev}处`;
 				else if (cmt) detail = `批注${cmt}条`;
 				else detail = "无修订";
@@ -6456,7 +6457,7 @@ const AI_TOOLS = [
 				if (outPwd) detailParts.push("加密");
 				detailParts.push(`共${res.pages || 0}页`);
 				return {
-					detail: detailParts.join("、"),
+					detail: detailParts.join(" · "),
 					result: { ok: true, format: res.format || format, documents: res.documents || 1, pages: res.pages || 0, sources: selected.map(t => t.name), fileName, openedInTab: openInTab },
 				};
 			} finally {
@@ -6632,7 +6633,7 @@ const AI_TOOLS = [
 					else await ctx.downloadBytes(res.bytes, res.mime, outName);
 				}
 				return {
-					detail: `${String(res.format || format).toUpperCase()}、共${res.pages || 1}页`,
+					detail: `${String(res.format || format).toUpperCase()} · 共${res.pages || 1}页`,
 					result: { ok: true, layout, format: res.format || format, archive: Boolean(res.archive), pages: res.pages || 1, fileName: outName, openedInTab: openInTab },
 				};
 			} finally {
@@ -6780,7 +6781,7 @@ const AI_TOOLS = [
 						const file = await sourceCtx.getTabDocumentFile({ confirmDecrypt: true, ...(tempDir ? { tempDir } : {}) });
 						if (!file) throw new Error("来源标签文档不可用");
 						const docIndex = Number.isInteger(Number(srcSt.doc?.documentIndex)) && Number(srcSt.doc?.documentIndex) > 0 ? Number(srcSt.doc.documentIndex) : 0;
-						return { file, pageIndices, docIndex, sourceName: sourceCtx.tabName };
+						return { file, pageIndices, docIndex, sourceName: sourceCtx.tabName, sourceTabLabel: sourceCtx.tabLabel };
 					});
 					const hadDoc = Boolean(ctx.getState().doc);
 					if (!hadDoc) await ctx.createBlankDocument("", 210, 297);
@@ -6802,7 +6803,7 @@ const AI_TOOLS = [
 					const targetPageIdx = Math.max(0, Math.min((ctx.getState().doc?.pageCount || 1) - 1, insertAt));
 					await ctx.navigatePage(targetPageIdx);
 					return {
-						detail: `标签${srcTabId}、共${prepared.pageIndices.length}页`,
+						detail: `${prepared.sourceTabLabel} · 共${prepared.pageIndices.length}页`,
 						result: { ok: true, mode, sourceTabId: srcTabId, sourceName: prepared.sourceName, copiedPages: prepared.pageIndices.map(i => i + 1), insertedAt: targetPageIdx + 1, pageCount: ctx.getState().doc?.pageCount || 0 },
 					};
 				} finally {
@@ -6839,7 +6840,7 @@ const AI_TOOLS = [
 					const res = await sourceCtx.callWASM("ofdgoExportSelection", srcPageIdx, rawIDs, true);
 					const bytes = await readExportedBinaryBytes(res);
 					if (!bytes?.length) throw new Error("导出来源对象失败");
-					return { bytes, srcPage: srcPageIdx + 1, sourceName: sourceCtx.tabName, originX, originY, hasOrigin };
+					return { bytes, srcPage: srcPageIdx + 1, sourceName: sourceCtx.tabName, sourceTabLabel: sourceCtx.tabLabel, originX, originY, hasOrigin };
 				});
 				if (!ctx.getState().doc) await ctx.createBlankDocument("", 210, 297);
 				await ctx.ensureEditing();
@@ -6854,7 +6855,7 @@ const AI_TOOLS = [
 				const createdIDs = Array.isArray(ctx.getState().lastChangedIDs) ? ctx.getState().lastChangedIDs.slice() : [];
 				await ctx.navigatePage(targetPageIdx);
 				return {
-					detail: `标签${srcTabId}、共${createdIDs.length || rawIDs.length}项`,
+					detail: `${exported.sourceTabLabel} · 共${createdIDs.length || rawIDs.length}项`,
 					result: { ok: true, mode, sourceTabId: srcTabId, sourceName: exported.sourceName, sourcePage: exported.srcPage, targetPage: targetPageIdx + 1, ids: createdIDs, ...(hasXY && exported.hasOrigin ? { x: roundMM(exported.originX + dx), y: roundMM(exported.originY + dy) } : {}) },
 				};
 			}
@@ -6872,7 +6873,7 @@ const AI_TOOLS = [
 				const createdID = ctx.getState().lastChangedIDs?.[0] || "";
 				await ctx.navigatePage(targetPageIdx);
 				return {
-					detail: `标签${srcTabId}、第${targetPageIdx + 1}页`,
+					detail: `${pulled.sourceTabLabel} · 第${targetPageIdx + 1}页`,
 					result: await describeCreatedObject(ctx, targetPageIdx, { mode, sourceTabId: srcTabId, sourceName: pulled.sourceName, ...(pulled.resourceID ? { resourceID: pulled.resourceID } : {}), x: roundMM(x), y: roundMM(y), width: roundMM(wMM) }, createdID),
 				};
 			}
@@ -6887,7 +6888,7 @@ const AI_TOOLS = [
 				const bytes = await readExportedBinaryBytes(exported);
 				if (!bytes?.length) throw new Error("未能从来源标签读取指定附件");
 				const fileName = String(args.name || "").trim() || found?.name || realID;
-				return { bytes, fileName, sourceName: sourceCtx.tabName };
+				return { bytes, fileName, sourceName: sourceCtx.tabName, sourceTabLabel: sourceCtx.tabLabel };
 			});
 			if (!ctx.getState().doc) await ctx.createBlankDocument("", 210, 297);
 			await ctx.ensureEditing();
@@ -6895,7 +6896,7 @@ const AI_TOOLS = [
 			const ok = await ctx.changeDocument("ofdgoChangeAttachment", "add", "", [pulledAtt.fileName], [attFile]);
 			if (!ok) throw new Error("复制附件失败");
 			return {
-				detail: `标签${srcTabId}、共1项`,
+				detail: `${pulledAtt.sourceTabLabel} · 共1项`,
 				result: { ok: true, mode, sourceTabId: srcTabId, sourceName: pulledAtt.sourceName, name: pulledAtt.fileName, bytes: pulledAtt.bytes.byteLength },
 			};
 		},
@@ -10470,11 +10471,28 @@ class AssistantController {
 			return AI_PROMPTS.buildResumeTurn(latestCtx, buildSafeUserPromptText(), turnRecord.steps, turnRecord.memory);
 		};
 
+		const resolveStepTabLabel = toolArgs => {
+			if (!toolArgs || typeof toolArgs !== "object") return "";
+			const raw = toolArgs.tabId !== undefined && toolArgs.tabId !== null && String(toolArgs.tabId).trim() !== ""
+				? toolArgs.tabId
+				: toolArgs.sourceTabId;
+			const id = Number(raw);
+			if (!Number.isInteger(id) || id < 1 || id === ownerTab?.id) return "";
+			return this.options.getTabLabel?.(id) || `标签${id}`;
+		};
+
+		const formatStepChip = (label, tabLabel, suffix) => {
+			const parts = [label];
+			if (tabLabel) parts.push(tabLabel);
+			if (suffix) parts.push(suffix);
+			return parts.join(" · ");
+		};
+
 		const recordToolMemory = (toolName, resultObj, toolArgs = null) => {
 			if (!resultObj || typeof resultObj !== "object") return;
 			const mem = turnRecord.memory;
-			const rawTabId = Number(toolArgs?.tabId);
-			const crossTabPrefix = Number.isInteger(rawTabId) && rawTabId >= 1 && rawTabId !== ownerTab?.id ? `标签${rawTabId}` : "";
+			const crossTabLabel = resolveStepTabLabel(toolArgs);
+			const crossTabPrefix = crossTabLabel ? `${crossTabLabel} ` : "";
 			if (toolName === "append_flow_content" && Number(resultObj.endPage) > 0) {
 				mem.lastFlow = { startPage: Number(resultObj.startPage) || 1, endPage: Number(resultObj.endPage), cursorY: Number(resultObj.cursorY) || 0 };
 			}
@@ -10891,7 +10909,7 @@ class AssistantController {
 								if (batchRefreshTools && ownerTab && runCalls.some(item => visualReadTools.has(item.name))) {
 									await this.options.flushToolBatch?.(ownerTab);
 								}
-								const runChips = runCalls.map(item => this.appendStepNote(stepsWrap, "running", `${formatToolLabel(item.name, item.args)} · 进行中`, ts));
+								const runChips = runCalls.map(item => this.appendStepNote(stepsWrap, "running", formatStepChip(formatToolLabel(item.name, item.args), resolveStepTabLabel(item.args), "进行中"), ts));
 								const runResults = new Array(runCalls.length);
 								let cursor = 0;
 								const workers = Math.min(maxReadConcurrency, runCalls.length);
@@ -10901,17 +10919,18 @@ class AssistantController {
 										if (i >= runCalls.length) break;
 										const tc = runCalls[i];
 										const label = formatToolLabel(tc.name, tc.args);
+										const tabTag = resolveStepTabLabel(tc.args);
 										const chip = runChips[i];
 										if (abortController.signal.aborted) {
 											chip.className = "ai-step skipped";
-											chip.textContent = `${label} · 已中止`;
+											chip.textContent = formatStepChip(label, tabTag, "已中止");
 											runResults[i] = { tc, outputObj: { error: "用户已中止" }, imageBase64: "", imageMime: "image/png", isError: true, passthrough: false, textLabel: "" };
 											continue;
 										}
 										if (ownerTab?.closed) {
 											tabClosed = true;
 											chip.className = "ai-step failed";
-											chip.textContent = `${label} · 标签关闭`;
+											chip.textContent = formatStepChip(label, tabTag, "标签关闭");
 											runResults[i] = { tc, outputObj: { error: "文档标签已关闭" }, imageBase64: "", imageMime: "image/png", isError: true, passthrough: false, textLabel: "" };
 											continue;
 										}
@@ -10925,7 +10944,7 @@ class AssistantController {
 												sentImageInStep = true;
 											}
 											const outputObj = execRes?.result ?? { ok: true };
-											const textLabel = execRes?.detail ? `${label} · ${execRes.detail}` : label;
+											const textLabel = execRes?.detail ? `${label} · ${execRes.detail}` : formatStepChip(label, tabTag, "");
 											chip.className = "ai-step done";
 											chip.textContent = textLabel;
 											runResults[i] = { tc, outputObj, imageBase64, imageMime, isError: false, passthrough: Boolean(execRes?.passthrough), textLabel };
@@ -10934,11 +10953,11 @@ class AssistantController {
 											let outputObj;
 											if (err?.name === "AbortError" || abortController.signal.aborted) {
 												chip.className = "ai-step skipped";
-												chip.textContent = `${label} · 已中止`;
+												chip.textContent = formatStepChip(label, tabTag, "已中止");
 												outputObj = { error: "用户已中止" };
 											} else {
 												chip.className = "ai-step failed";
-												chip.textContent = `${label} · ${formatToolErrorLabel(err)}`;
+												chip.textContent = formatStepChip(label, tabTag, formatToolErrorLabel(err));
 												outputObj = { error: String(err.message || err) };
 											}
 											runResults[i] = { tc, outputObj, imageBase64: "", imageMime: "image/png", isError: true, passthrough: false, textLabel: "" };
@@ -10972,12 +10991,13 @@ class AssistantController {
 							await this.options.flushToolBatch?.(ownerTab);
 						}
 						const label = formatToolLabel(tc.name, tc.args);
+						const tabTag = resolveStepTabLabel(tc.args);
 						if (tc.parseError) {
-							this.appendStepNote(stepsWrap, "failed", `${label} · 参数截断`, ts);
+							this.appendStepNote(stepsWrap, "failed", formatStepChip(label, tabTag, "参数截断"), ts);
 							rawToolOutputs.push({ tc, outputObj: { error: AI_PROMPTS.truncatedToolArgsError }, imageBase64: "", isError: true, passthrough: false });
 							continue;
 						}
-						const chip = this.appendStepNote(stepsWrap, "running", `${label} · 进行中`, ts);
+						const chip = this.appendStepNote(stepsWrap, "running", formatStepChip(label, tabTag, "进行中"), ts);
 						let outputObj;
 						let imageBase64 = "";
 						let imageMime = "image/png";
@@ -11004,7 +11024,7 @@ class AssistantController {
 							outputObj = execRes?.result ?? { ok: true };
 							passthrough = Boolean(execRes?.passthrough);
 							recordToolMemory(tc.name, outputObj, tc.args);
-							const textLabel = execRes?.detail ? `${label} · ${execRes.detail}` : label;
+							const textLabel = execRes?.detail ? `${label} · ${execRes.detail}` : formatStepChip(label, tabTag, "");
 							chip.className = "ai-step done";
 							chip.textContent = textLabel;
 							turnRecord.steps.push(textLabel);
@@ -11013,11 +11033,11 @@ class AssistantController {
 							if (err?.code === "TAB_CLOSED") tabClosed = true;
 							if (err?.name === "AbortError" || abortController.signal.aborted) {
 								chip.className = "ai-step skipped";
-								chip.textContent = `${label} · 已中止`;
+								chip.textContent = formatStepChip(label, tabTag, "已中止");
 								outputObj = { error: "用户已中止" };
 							} else {
 								chip.className = "ai-step failed";
-								chip.textContent = `${label} · ${formatToolErrorLabel(err)}`;
+								chip.textContent = formatStepChip(label, tabTag, formatToolErrorLabel(err));
 								outputObj = { error: String(err.message || err) };
 							}
 						}
@@ -12043,7 +12063,9 @@ export function createAssistantFeature(api) {
 			if (!targetTab || targetTab.closed || targetTab.releasing) throw new Error(`目标标签不存在或已关闭：#${targetId}`);
 			if (!targetTab.state?.doc) throw new Error(`目标标签未打开文档：#${targetId}`);
 			const openSeq = targetTab.state.openSeq;
-			const tabName = targetTab.state.fileName || targetTab.state.doc.title || `标签${targetId}`;
+			const tabIndex = (typeof api.getTabIndex === "function" ? api.getTabIndex(targetTab) : 0) || targetId;
+			const tabLabel = `标签${tabIndex}`;
+			const tabName = targetTab.state.fileName || targetTab.state.doc.title || tabLabel;
 			const watch = typeof api.watchTabReadSignal === "function"
 				? api.watchTabReadSignal(targetTab, openSeq)
 				: { signal: null, release: () => {} };
@@ -12065,6 +12087,8 @@ export function createAssistantFeature(api) {
 				const sourceCtx = {
 					tab: targetTab,
 					tabId: targetTab.id,
+					tabIndex,
+					tabLabel,
 					tabName,
 					isCrossTab: targetTab !== ownerTab,
 					getState: () => {
@@ -12139,12 +12163,15 @@ export function createAssistantFeature(api) {
 				if (!rule || (rule.allow && !rule.allow(reqArgs))) {
 					throw new Error("跨标签仅支持只读操作，写入仅作用于当前标签");
 				}
-				const out = await withSourceTab(reqTabId, sourceCtx => tool.run(sourceCtx, reqArgs));
-				if (out && typeof out === "object") {
-					const prefix = `标签${reqTabId}`;
+				let crossTabLabel = "";
+				const out = await withSourceTab(reqTabId, sourceCtx => {
+					crossTabLabel = sourceCtx.tabLabel;
+					return tool.run(sourceCtx, reqArgs);
+				});
+				if (out && typeof out === "object" && crossTabLabel) {
 					const curDetail = String(out.detail || "").trim();
-					if (!curDetail) out.detail = prefix;
-					else if (!curDetail.startsWith(prefix)) out.detail = `${prefix}、${curDetail}`;
+					if (!curDetail) out.detail = crossTabLabel;
+					else if (!curDetail.startsWith(crossTabLabel)) out.detail = `${crossTabLabel} · ${curDetail}`;
 				}
 				return out;
 			}
@@ -12247,6 +12274,11 @@ export function createAssistantFeature(api) {
 		clearButton: ui.clearButton,
 		messages: ui.messages,
 		getTab: api.getTab,
+		getTabLabel: tabId => {
+			const targetTab = typeof api.getTabById === "function" ? api.getTabById(tabId) : null;
+			const idx = targetTab && typeof api.getTabIndex === "function" ? api.getTabIndex(targetTab) : 0;
+			return idx > 0 ? `标签${idx}` : "";
+		},
 		getContextPrompt,
 		executeTool,
 		beginToolBatch: api.beginToolBatch,

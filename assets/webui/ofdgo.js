@@ -4920,11 +4920,13 @@ function watchTabReadSignal(tab, expectedOpenSeq = null) {
 
 function listOpenDocumentTabs() {
 	const items = [];
-	for (const tab of workspace.tabs) {
+	for (let i = 0; i < workspace.tabs.length; i++) {
+		const tab = workspace.tabs[i];
 		if (!tab || tab.closed || tab.releasing || !tab.state?.doc) continue;
 		const st = tab.state;
 		items.push({
 			id: tab.id,
+			index: i + 1,
 			name: st.fileName || st.doc.title || "未命名.ofd",
 			format: String(st.sourceFormat || st.doc.format || "ofd").toUpperCase(),
 			pages: Number(st.doc.pageCount) || 0,
@@ -4934,6 +4936,12 @@ function listOpenDocumentTabs() {
 		});
 	}
 	return items;
+}
+
+function getOpenDocumentTabIndex(tab) {
+	if (!tab) return 0;
+	const idx = workspace.tabs.indexOf(tab);
+	return idx >= 0 ? idx + 1 : 0;
 }
 
 function getOpenDocumentTabById(tabId) {
@@ -26131,6 +26139,7 @@ function mountAssistantFeature(createAssistantFeatureFn) {
 		syncControls: updateControls,
 		listOpenTabs: listOpenDocumentTabs,
 		getTabById: getOpenDocumentTabById,
+		getTabIndex: getOpenDocumentTabIndex,
 		watchTabReadSignal,
 		exportDocument: async (t, format, indices = null, options = null) => {
 			const target = t || documentTab();
