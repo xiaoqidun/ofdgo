@@ -775,7 +775,7 @@ func pdfSameColorSpace(a, b *pdfgo.ColorSpace) bool {
 // 返回: bool 是否包含结构绑定语义
 func pdfSequenceHasStructure(seq *pdfgo.ContentSequence) bool {
 	for cur := seq; cur != nil; cur = cur.Parent {
-		if cur.Properties["MCID"] != nil || cur.Object != (pdfgo.Reference{}) {
+		if cur.HasMCID || cur.Properties["MCID"] != nil || cur.Object != (pdfgo.Reference{}) {
 			return true
 		}
 	}
@@ -869,8 +869,12 @@ func mergeDirectTextNodesWithMatrixArena(nodes []pdfCompositeNode, start int, fi
 	minStep, maxStep, maxGap := -0.05*em, 4.0*em, 2.5*em
 	lastPos := first.Positions[len(first.Positions)-1]
 	prevX, prevY := lastPos.X, lastPos.Y
+	prevStartX, prevStartY := first.Positions[0].X, first.Positions[0].Y
 	baseY := first.Positions[0].Y
 	prevGlyph := first.Glyphs[len(first.Glyphs)-1]
+	prevFirstGlyph := first.Glyphs[0]
+	firstGlyph := first.Glyphs[0]
+	firstStartX, firstStartY := first.Positions[0].X, first.Positions[0].Y
 	firstHasStruct := hasDocStructure || pdfSequenceHasStructure(first.Sequence)
 	end := start + 1
 	totalGlyphs := len(first.Glyphs)
@@ -911,6 +915,25 @@ func mergeDirectTextNodesWithMatrixArena(nodes []pdfCompositeNode, start int, fi
 		if stepX < minStep || stepX > maxStep || stepX-refAdv > maxGap {
 			break
 		}
+		curFirst := m.Glyphs[0]
+		sameGlyph := func(a, b pdfgo.Glyph) bool {
+			if a.Text != "" && b.Text != "" {
+				return a.Text == b.Text
+			}
+			return a.HasID && b.HasID && a.ID == b.ID
+		}
+		if math.Abs(stepX) < 0.08*em && sameGlyph(curFirst, prevGlyph) {
+			break
+		}
+		if stepX < 0.25*refAdv && sameGlyph(curFirst, prevGlyph) {
+			break
+		}
+		if math.Hypot(firstPt.X-prevStartX, firstPt.Y-prevStartY) < 0.08*em && sameGlyph(curFirst, prevFirstGlyph) {
+			break
+		}
+		if math.Hypot(firstPt.X-firstStartX, firstPt.Y-firstStartY) < 0.08*em && sameGlyph(curFirst, firstGlyph) {
+			break
+		}
 		valid := true
 		for _, pt := range m.Positions {
 			if !finite(pt.X+ox) || !finite(pt.Y+oy) {
@@ -922,6 +945,8 @@ func mergeDirectTextNodesWithMatrixArena(nodes []pdfCompositeNode, start int, fi
 			break
 		}
 		tail := m.Positions[len(m.Positions)-1]
+		prevStartX, prevStartY = firstPt.X, firstPt.Y
+		prevFirstGlyph = curFirst
 		prevX, prevY = tail.X+ox, tail.Y+oy
 		prevGlyph = m.Glyphs[len(m.Glyphs)-1]
 		totalGlyphs += len(m.Glyphs)
@@ -4286,6 +4311,11 @@ func (p *pdfImporter) emitCompositeTextLayer(node pdfCompositeNode, parentClips 
 		}
 		if mark.Style.Clips != nil {
 			if _, _, empty := pdfClipsIntersectionBox(mark.Style.Clips, p.matrix); empty {
+				return nil
+			}
+		}
+		if mark.RawMode != 3 && (fill || stroke) {
+			if p.skipCompositeDuplicateText(mark, fill, stroke) {
 				return nil
 			}
 		}

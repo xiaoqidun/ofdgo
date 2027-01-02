@@ -2576,8 +2576,12 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 							Cap:        capMode,
 							Join:       joinMode,
 							MiterLimit: sp.Style.MiterLimit,
-							Dash:       dashes,
-							DashOffset: sp.Style.DashPhase * scale,
+						}
+						if len(dashes) > 0 || sp.Style.DashPhase != 0 {
+							stroke.Extra = &ooxgo.SceneStrokeExtra{
+								Dash:       dashes,
+								DashOffset: sp.Style.DashPhase * scale,
+							}
 						}
 					}
 				}
@@ -3581,7 +3585,7 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 	if effectiveRuntime == nil {
 		effectiveRuntime = parsedReaderOpts.runtime
 	}
-	pdfOpts := pdfgo.ReaderOptions{Password: password, PasswordUTF8: options.PasswordUTF8, Workers: conversionWorkers(ctx), CachePolicy: pdfgo.CacheStreaming, MaxStreamBytes: effectiveRuntime.pdfMaxStreamBytes()}
+	pdfOpts := pdfgo.ReaderOptions{Password: password, PasswordUTF8: options.PasswordUTF8, Workers: conversionWorkers(ctx), CachePolicy: pdfgo.CacheStreaming}
 	if !options.Strict {
 		pdfOpts.Warning = func(w pdfgo.Diagnostic) {
 			if w.Message == "" {
@@ -3891,7 +3895,7 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 		workers = min(len(indices), conversionWorkers(ctx))
 	}
 	if workers <= 1 {
-		refCache := &codecpdf.ReferenceCache{MaxStreamBytes: pdfOpts.MaxStreamBytes}
+		refCache := &codecpdf.ReferenceCache{}
 		defer refCache.Close()
 		serialSceneOpts := sceneOpts
 		serialSceneOpts.Reference = makeRefResolver(refCache)
@@ -3958,7 +3962,7 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 			wg.Add(1)
 			go func(reader *pdfgo.Reader) {
 				defer wg.Done()
-				workerRefCache := &codecpdf.ReferenceCache{MaxStreamBytes: pdfOpts.MaxStreamBytes}
+				workerRefCache := &codecpdf.ReferenceCache{}
 				defer workerRefCache.Close()
 				workerSceneOpts := sceneOpts
 				workerSceneOpts.Reference = makeRefResolver(workerRefCache)

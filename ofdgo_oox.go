@@ -78,8 +78,6 @@ const (
 	ooxExportImageCacheMaxBytes = 64 << 20
 	ooxExportStampCacheMaxBytes = 32 << 20
 	ooxMaxColumnBins            = 8192
-	ooxMaxOffscreenRasterDim    = 16384
-	ooxMaxOffscreenRasterPixels = 64 << 20
 	ooxXLSXPageLinkPrefix       = "__OFDGO_PAGE_LINK_"
 )
 
@@ -1125,16 +1123,13 @@ func ooxResolveFontCache(rt *Runtime, r *Renderer) (*ooxgo.FontCache, ooxgo.Font
 	return rt.ooxDefaultFontCache(), ooxgo.FontOptions{}, false, nil
 }
 
-// ooxBuildOpenOptions 组装打开ooxgo.Reader的统一选项切片（含凭据、容器限额、严格模式、幻灯片/备注/表格选项与字体缓存）
+// ooxBuildOpenOptions 组装打开ooxgo.Reader的统一选项切片（含凭据、严格模式、幻灯片/备注/表格选项与字体缓存）
 // 入参: rt 运行时策略（可为nil）, input 输入源（用于回退源文件名）, password 解密口令, decrypter 证书私钥解密器, strict 是否严格模式, skipHidden 是否跳过隐藏幻灯片, includeNotes 是否包含备注页, ooxImport Office导入选项, fontCache 共享字体缓存, fontOpts 自定义字体配置, hasCustomFonts 是否启用自定义字体查找, warnings 诊断收集器
 // 返回: []ooxgo.ReaderOption 阅读器选项切片
 func ooxBuildOpenOptions(rt *Runtime, input *Input, password []byte, decrypter crypto.Decrypter, strict, skipHidden, includeNotes bool, ooxImport OOXImportOptions, fontCache *ooxgo.FontCache, fontOpts ooxgo.FontOptions, hasCustomFonts bool, warnings *ooxWarningCollector) []ooxgo.ReaderOption {
 	openOpts := make([]ooxgo.ReaderOption, 0, 18)
 	if warnings != nil {
 		openOpts = append(openOpts, ooxgo.WithWarning(warnings.add))
-	}
-	if limits, ok := ooxContainerLimitsFromRuntime(rt); ok {
-		openOpts = append(openOpts, ooxgo.WithContainerLimits(limits))
 	}
 	openOpts = append(openOpts, ooxgo.WithSceneOutlineMode(ooxgo.SceneOutlineSkip))
 	if len(password) > 0 {
@@ -2278,34 +2273,39 @@ func ooxTransformGlyphPaint(src *ooxgo.ScenePaint, stopUseFg []bool, fg gfxgo.Co
 		return ooxgo.ScenePaint{}
 	}
 	cp := *src
-	if len(src.Stops) > 0 {
-		stops := make([]ooxgo.SceneGradientStop, len(src.Stops))
-		for i, st := range src.Stops {
+	if src.Extra == nil {
+		return cp
+	}
+	ex := *src.Extra
+	cp.Extra = &ex
+	if len(ex.Stops) > 0 {
+		stops := make([]ooxgo.SceneGradientStop, len(ex.Stops))
+		for i, st := range ex.Stops {
 			col := st.Color
 			if i < len(stopUseFg) && stopUseFg[i] {
 				col = gfxgo.Color{R: fg.R, G: fg.G, B: fg.B, A: fg.A * st.Color.A}
 			}
 			stops[i] = ooxgo.SceneGradientStop{Offset: st.Offset, Color: col}
 		}
-		cp.Stops = stops
+		ex.Stops = stops
 	}
 	switch cp.Kind {
 	case ooxgo.ScenePaintLinear:
-		cp.Start = gm.TransformPoint(src.Start)
-		cp.End = gm.TransformPoint(src.End)
+		ex.Start = gm.TransformPoint(src.Extra.Start)
+		ex.End = gm.TransformPoint(src.Extra.End)
 	case ooxgo.ScenePaintRadial:
-		cp.Start = gm.TransformPoint(src.Start)
-		cp.End = gm.TransformPoint(src.End)
+		ex.Start = gm.TransformPoint(src.Extra.Start)
+		ex.End = gm.TransformPoint(src.Extra.End)
 		p := gm.AffineParams()
 		sc := 0.5 * (math.Hypot(p[0], p[1]) + math.Hypot(p[2], p[3]))
-		cp.StartRadius = src.StartRadius * sc
-		cp.Radius = src.Radius * sc
+		ex.StartRadius = src.Extra.StartRadius * sc
+		ex.Radius = src.Extra.Radius * sc
 	case ooxgo.ScenePaintSweep:
-		cp.Start = gm.TransformPoint(src.Start)
+		ex.Start = gm.TransformPoint(src.Extra.Start)
 		p := gm.AffineParams()
 		rot := math.Atan2(p[1], p[0])
-		cp.StartAngle = src.StartAngle + rot
-		cp.EndAngle = src.EndAngle + rot
+		ex.StartAngle = src.Extra.StartAngle + rot
+		ex.EndAngle = src.Extra.EndAngle + rot
 	}
 	return cp
 }
@@ -2516,7 +2516,7 @@ func ooxTileOriginPt(bounds gfxgo.Rect, tw, th, tx, ty float64, align string) (f
 func ooxResolveNoRotatePaint(paint ooxgo.ScenePaint, matPt gfxgo.Matrix, worldBoundsPt gfxgo.Rect) (ooxgo.ScenePaint, gfxgo.Matrix, bool) {
 	scaleMM := gfxgo.Scale(ooxMMPerPt, ooxMMPerPt)
 	matMM := scaleMM.Mul(matPt)
-	if paint.RotateWithShape == nil || *paint.RotateWithShape {
+	if paint.Extra == nil || paint.Extra.RotateWithShape == nil || *paint.Extra.RotateWithShape {
 		return paint, matMM, false
 	}
 	if paint.Kind == ooxgo.ScenePaintNone || paint.Kind == ooxgo.ScenePaintSolid || matPt.IsZero() || matPt.IsIdentity() {
@@ -2530,10 +2530,12 @@ func ooxResolveNoRotatePaint(paint ooxgo.ScenePaint, matPt gfxgo.Matrix, worldBo
 		return paint, matMM, false
 	}
 	wp := paint
-	wp.RotateWithShape = nil
+	ex := *paint.Extra
+	ex.RotateWithShape = nil
+	wp.Extra = &ex
 	switch paint.Kind {
 	case ooxgo.ScenePaintLinear:
-		dir := paint.End.Sub(paint.Start)
+		dir := ex.End.Sub(ex.Start)
 		u := gfxgo.Pt(1, 0)
 		if dir.LenSq() > 1e-12 {
 			u = dir.Norm()
@@ -2543,20 +2545,20 @@ func ooxResolveNoRotatePaint(paint ooxgo.ScenePaint, matPt gfxgo.Matrix, worldBo
 		if halfLen <= 1e-6 {
 			halfLen = 0.5
 		}
-		wp.Start = gfxgo.Pt(wc.X-u.X*halfLen, wc.Y-u.Y*halfLen)
-		wp.End = gfxgo.Pt(wc.X+u.X*halfLen, wc.Y+u.Y*halfLen)
-		wp.Bounds = worldBoundsPt
+		ex.Start = gfxgo.Pt(wc.X-u.X*halfLen, wc.Y-u.Y*halfLen)
+		ex.End = gfxgo.Pt(wc.X+u.X*halfLen, wc.Y+u.Y*halfLen)
+		ex.Bounds = worldBoundsPt
 	case ooxgo.ScenePaintRadial:
-		wc, r := ooxPathGradientCenterRadius(worldBoundsPt, paint.FillToRect)
+		wc, r := ooxPathGradientCenterRadius(worldBoundsPt, ex.FillToRect)
 		if r <= 1e-6 {
 			r = 1
 		}
-		wp.Start = wc
-		wp.End = wc
-		wp.Radius = r
-		wp.Bounds = worldBoundsPt
+		ex.Start = wc
+		ex.End = wc
+		ex.Radius = r
+		ex.Bounds = worldBoundsPt
 	case ooxgo.ScenePaintPathGradient, ooxgo.ScenePaintImage:
-		wp.Bounds = worldBoundsPt
+		ex.Bounds = worldBoundsPt
 	}
 	return wp, scaleMM, true
 }
@@ -2634,7 +2636,7 @@ func ooxBuildTileImagePattern(resID string, wPx, hPx int, boundsPt gfxgo.Rect, m
 // 入参: paint 场景画刷, matMM 局部pt到页面mm的仿射矩阵, box 宿主对象毫米外接框, origWorldPt 未扩描边的原始页面pt包围盒, opacity 附加不透明度
 // 返回: *FillColor OFD填充节点
 func ooxPaintToFillColor(paint ooxgo.ScenePaint, matMM gfxgo.Matrix, box Box, origWorldPt gfxgo.Rect, opacity float64) *FillColor {
-	if paint.RotateWithShape != nil && !*paint.RotateWithShape {
+	if paint.Extra != nil && paint.Extra.RotateWithShape != nil && !*paint.Extra.RotateWithShape {
 		matPt := gfxgo.Scale(ooxPtPerMM, ooxPtPerMM).Mul(matMM)
 		wbPt := origWorldPt
 		if wbPt.Empty() && box.W > 0 && box.H > 0 {
@@ -2648,91 +2650,104 @@ func ooxPaintToFillColor(paint ooxgo.ScenePaint, matMM gfxgo.Matrix, box Box, or
 	case ooxgo.ScenePaintSolid:
 		return ooxColorToFill(paint.Color, opacity)
 	case ooxgo.ScenePaintLinear:
-		if len(paint.Stops) == 0 {
+		ex := paint.Extra
+		if ex == nil || len(ex.Stops) == 0 {
 			return nil
 		}
-		if len(paint.Stops) == 1 {
-			return ooxColorToFill(paint.Stops[0].Color, opacity)
+		if len(ex.Stops) == 1 {
+			return ooxColorToFill(ex.Stops[0].Color, opacity)
 		}
-		p0 := matMM.TransformPoint(paint.Start)
-		p1 := matMM.TransformPoint(paint.End)
+		p0 := matMM.TransformPoint(ex.Start)
+		p1 := matMM.TransformPoint(ex.End)
 		sx, sy := p0.X-box.X, p0.Y-box.Y
-		ex, ey := p1.X-box.X, p1.Y-box.Y
-		dist := math.Hypot(ex-sx, ey-sy)
+		exX, exY := p1.X-box.X, p1.Y-box.Y
+		dist := math.Hypot(exX-sx, exY-sy)
 		if dist <= 1e-6 {
-			return ooxColorToFill(paint.Stops[len(paint.Stops)-1].Color, opacity)
+			return ooxColorToFill(ex.Stops[len(ex.Stops)-1].Color, opacity)
 		}
-		segs := ooxBuildShdSegments(paint.Stops, opacity)
-		mapType, mapUnit := ooxSpreadToMapType(paint.Spread, dist)
+		segs := ooxBuildShdSegments(ex.Stops, opacity)
+		mapType, mapUnit := ooxSpreadToMapType(ex.Spread, dist)
 		return &FillColor{
 			AxialShd: &AxialShd{
 				MapType:    mapType,
 				MapUnit:    mapUnit,
 				Extend:     "3",
 				StartPoint: ofdCompactNumber(sx) + " " + ofdCompactNumber(sy),
-				EndPoint:   ofdCompactNumber(ex) + " " + ofdCompactNumber(ey),
+				EndPoint:   ofdCompactNumber(exX) + " " + ofdCompactNumber(exY),
 				Segment:    segs,
 			},
 		}
 	case ooxgo.ScenePaintRadial:
-		return ooxBuildRadialShd(paint.Start, paint.End, paint.StartRadius, paint.Radius, paint.Spread, paint.Stops, matMM, box, opacity)
-	case ooxgo.ScenePaintSweep:
-		if len(paint.Stops) == 0 {
+		ex := paint.Extra
+		if ex == nil {
 			return nil
 		}
-		if len(paint.Stops) == 1 {
-			return ooxColorToFill(paint.Stops[0].Color, opacity)
+		return ooxBuildRadialShd(ex.Start, ex.End, ex.StartRadius, ex.Radius, ex.Spread, ex.Stops, matMM, box, opacity)
+	case ooxgo.ScenePaintSweep:
+		ex := paint.Extra
+		if ex == nil || len(ex.Stops) == 0 {
+			return nil
+		}
+		if len(ex.Stops) == 1 {
+			return ooxColorToFill(ex.Stops[0].Color, opacity)
 		}
 		r := 10.0
-		if !paint.Bounds.Empty() {
-			if br := max(paint.Bounds.Width(), paint.Bounds.Height()) * 0.5; br > 1e-6 {
+		if !ex.Bounds.Empty() {
+			if br := max(ex.Bounds.Width(), ex.Bounds.Height()) * 0.5; br > 1e-6 {
 				r = br
 			}
 		}
-		sp0 := gfxgo.Pt(paint.Start.X+math.Cos(paint.StartAngle)*r, paint.Start.Y+math.Sin(paint.StartAngle)*r)
-		sp1 := gfxgo.Pt(paint.Start.X+math.Cos(paint.EndAngle)*r, paint.Start.Y+math.Sin(paint.EndAngle)*r)
+		sp0 := gfxgo.Pt(ex.Start.X+math.Cos(ex.StartAngle)*r, ex.Start.Y+math.Sin(ex.StartAngle)*r)
+		sp1 := gfxgo.Pt(ex.Start.X+math.Cos(ex.EndAngle)*r, ex.Start.Y+math.Sin(ex.EndAngle)*r)
 		if sp0.Dist(sp1) <= 1e-4*r {
-			sp0 = gfxgo.Pt(paint.Start.X-math.Cos(paint.StartAngle)*r, paint.Start.Y-math.Sin(paint.StartAngle)*r)
-			sp1 = gfxgo.Pt(paint.Start.X+math.Cos(paint.StartAngle)*r, paint.Start.Y+math.Sin(paint.StartAngle)*r)
+			sp0 = gfxgo.Pt(ex.Start.X-math.Cos(ex.StartAngle)*r, ex.Start.Y-math.Sin(ex.StartAngle)*r)
+			sp1 = gfxgo.Pt(ex.Start.X+math.Cos(ex.StartAngle)*r, ex.Start.Y+math.Sin(ex.StartAngle)*r)
 		}
 		p0 := matMM.TransformPoint(sp0)
 		p1 := matMM.TransformPoint(sp1)
 		sx, sy := p0.X-box.X, p0.Y-box.Y
-		ex, ey := p1.X-box.X, p1.Y-box.Y
-		dist := math.Hypot(ex-sx, ey-sy)
+		exX, exY := p1.X-box.X, p1.Y-box.Y
+		dist := math.Hypot(exX-sx, exY-sy)
 		if dist <= 1e-6 {
-			return ooxColorToFill(paint.Stops[len(paint.Stops)-1].Color, opacity)
+			return ooxColorToFill(ex.Stops[len(ex.Stops)-1].Color, opacity)
 		}
-		segs := ooxBuildShdSegments(paint.Stops, opacity)
-		mapType, mapUnit := ooxSpreadToMapType(paint.Spread, dist)
+		segs := ooxBuildShdSegments(ex.Stops, opacity)
+		mapType, mapUnit := ooxSpreadToMapType(ex.Spread, dist)
 		return &FillColor{
 			AxialShd: &AxialShd{
 				MapType:    mapType,
 				MapUnit:    mapUnit,
 				Extend:     "3",
 				StartPoint: ofdCompactNumber(sx) + " " + ofdCompactNumber(sy),
-				EndPoint:   ofdCompactNumber(ex) + " " + ofdCompactNumber(ey),
+				EndPoint:   ofdCompactNumber(exX) + " " + ofdCompactNumber(exY),
 				Segment:    segs,
 			},
 		}
 	case ooxgo.ScenePaintPathGradient:
-		if len(paint.Stops) == 0 {
+		ex := paint.Extra
+		if ex == nil || len(ex.Stops) == 0 {
 			return nil
 		}
-		if len(paint.Stops) == 1 {
-			return ooxColorToFill(paint.Stops[0].Color, opacity)
+		if len(ex.Stops) == 1 {
+			return ooxColorToFill(ex.Stops[0].Color, opacity)
 		}
-		b := paint.Bounds
+		b := ex.Bounds
 		if b.Empty() {
-			return ooxColorToFill(paint.Stops[len(paint.Stops)-1].Color, opacity)
+			return ooxColorToFill(ex.Stops[len(ex.Stops)-1].Color, opacity)
 		}
-		center, maxDist := ooxPathGradientCenterRadius(b, paint.FillToRect)
+		center, maxDist := ooxPathGradientCenterRadius(b, ex.FillToRect)
 		if maxDist <= 1e-6 {
-			return ooxColorToFill(paint.Stops[len(paint.Stops)-1].Color, opacity)
+			return ooxColorToFill(ex.Stops[len(ex.Stops)-1].Color, opacity)
 		}
-		return ooxBuildRadialShd(center, center, 0, maxDist, paint.Spread, paint.Stops, matMM, box, opacity)
+		return ooxBuildRadialShd(center, center, 0, maxDist, ex.Spread, ex.Stops, matMM, box, opacity)
 	case ooxgo.ScenePaintPattern:
-		return ooxBuildPatternFill(paint.Pattern, paint.Color, paint.BackgroundColor, opacity)
+		var patName string
+		var bgColor gfxgo.Color
+		if ex := paint.Extra; ex != nil {
+			patName = ex.Pattern
+			bgColor = ex.BackgroundColor
+		}
+		return ooxBuildPatternFill(patName, paint.Color, bgColor, opacity)
 	default:
 		return nil
 	}
@@ -2799,9 +2814,9 @@ func ooxImageCropGeometry(visRect, crop gfxgo.Rect, matMM gfxgo.Matrix) (gfxgo.R
 	return fullRect, &ooxClipEntry{path: pb.Build().Transform(matMM)}
 }
 
-// ooxClampRasterSize 校验目标光栅尺寸有限性并在超出安全像素上限时按原始宽高比等比降采样
+// ooxClampRasterSize 校验目标光栅尺寸有限性与整型安全范围并计算像素宽高与缩放倍率
 // 入参: wPt 目标宽pt, hPt 目标高pt, dpi 目标分辨率DPI
-// 返回: int 安全像素宽, int 安全像素高, float64 实际生效缩放倍率, bool 尺寸是否有效
+// 返回: int 像素宽, int 像素高, float64 实际生效缩放倍率, bool 尺寸是否有效
 func ooxClampRasterSize(wPt, hPt, dpi float64) (int, int, float64, bool) {
 	if !finite(wPt) || !finite(hPt) || !finite(dpi) || wPt <= 1e-4 || hPt <= 1e-4 || dpi <= 0 {
 		return 0, 0, 0, false
@@ -2810,45 +2825,19 @@ func ooxClampRasterSize(wPt, hPt, dpi float64) (int, int, float64, bool) {
 	if !finite(scale) || scale <= 0 {
 		return 0, 0, 0, false
 	}
-	maxDim := float64(ooxMaxOffscreenRasterDim)
-	maxPixels := float64(ooxMaxOffscreenRasterPixels)
-	down := 1.0
-	if wPt*scale > maxDim || !finite(wPt*scale) {
-		down = min(down, maxDim/(wPt*scale))
-		if !finite(down) || down <= 0 {
-			down = maxDim / wPt / scale
-		}
+	sw := wPt * scale
+	sh := hPt * scale
+	if !finite(sw) || !finite(sh) || sw <= 0 || sh <= 0 || sw > float64(math.MaxInt32) || sh > float64(math.MaxInt32) {
+		return 0, 0, 0, false
 	}
-	if hPt*scale > maxDim || !finite(hPt*scale) {
-		dh := maxDim / (hPt * scale)
-		if !finite(dh) || dh <= 0 {
-			dh = maxDim / hPt / scale
-		}
-		down = min(down, dh)
-	}
-	if !finite(down) || down <= 0 {
-		down = min(maxDim/wPt, maxDim/hPt) / scale
-		if !finite(down) || down <= 0 {
-			return 0, 0, 0, false
-		}
-	}
-	sw := wPt * scale * down
-	sh := hPt * scale * down
-	if sw*sh > maxPixels && sw > 0 && sh > 0 {
-		down *= math.Sqrt(maxPixels / (sw * sh))
-		sw = wPt * scale * down
-		sh = hPt * scale * down
-	}
-	pxW := min(max(1, int(math.Ceil(sw))), ooxMaxOffscreenRasterDim)
-	pxH := min(max(1, int(math.Ceil(sh))), ooxMaxOffscreenRasterDim)
-	if int64(pxW)*int64(pxH) > int64(ooxMaxOffscreenRasterPixels) {
-		adj := math.Sqrt(maxPixels / float64(int64(pxW)*int64(pxH)))
-		pxW = max(1, int(math.Floor(float64(pxW)*adj)))
-		pxH = max(1, int(math.Floor(float64(pxH)*adj)))
+	pxW := max(1, int(math.Ceil(sw)))
+	pxH := max(1, int(math.Ceil(sh)))
+	if int64(pxW) > math.MaxInt64/4/int64(pxH) {
+		return 0, 0, 0, false
 	}
 	effScale := min(float64(pxW)/wPt, float64(pxH)/hPt)
 	if !finite(effScale) || effScale <= 0 {
-		effScale = scale * down
+		effScale = scale
 	}
 	return pxW, pxH, effScale, true
 }
@@ -4895,19 +4884,21 @@ func ooxBasicScenePaintToGFX(paint ooxgo.ScenePaint, opacity float64) (gfxgo.Pai
 		}
 		return gfxgo.Solid(c), true
 	case ooxgo.ScenePaintLinear:
-		if len(paint.Stops) == 0 {
+		ex := paint.Extra
+		if ex == nil || len(ex.Stops) == 0 {
 			return gfxgo.Paint{}, false
 		}
-		return gfxgo.LinearGradient(paint.Start, paint.End, ooxScaleSceneGradientStops(paint.Stops, op), paint.Spread), true
+		return gfxgo.LinearGradient(ex.Start, ex.End, ooxScaleSceneGradientStops(ex.Stops, op), ex.Spread), true
 	case ooxgo.ScenePaintRadial:
-		if len(paint.Stops) == 0 {
+		ex := paint.Extra
+		if ex == nil || len(ex.Stops) == 0 {
 			return gfxgo.Paint{}, false
 		}
-		r := paint.Radius
-		if r <= 0 && paint.StartRadius <= 0 {
+		r := ex.Radius
+		if r <= 0 && ex.StartRadius <= 0 {
 			r = 1.0
 		}
-		return gfxgo.RadialGradient(paint.Start, paint.StartRadius, paint.End, r, ooxScaleSceneGradientStops(paint.Stops, op), paint.Spread), true
+		return gfxgo.RadialGradient(ex.Start, ex.StartRadius, ex.End, r, ooxScaleSceneGradientStops(ex.Stops, op), ex.Spread), true
 	default:
 		return gfxgo.Paint{}, false
 	}
@@ -4932,12 +4923,13 @@ func ooxNativePDFScenePaint(paint ooxgo.ScenePaint, opacity float64) (gfxgo.Pain
 		}
 		return gfxgo.Solid(c), true, true
 	case ooxgo.ScenePaintLinear, ooxgo.ScenePaintRadial:
-		if len(paint.Stops) == 0 {
+		ex := paint.Extra
+		if ex == nil || len(ex.Stops) == 0 {
 			return gfxgo.Paint{}, false, true
 		}
 		anyVisible := false
 		anyTranslucent := false
-		for _, st := range paint.Stops {
+		for _, st := range ex.Stops {
 			a := float64(st.Color.A) * float64(op)
 			if a > 1e-6 {
 				anyVisible = true
@@ -4949,7 +4941,7 @@ func ooxNativePDFScenePaint(paint ooxgo.ScenePaint, opacity float64) (gfxgo.Pain
 		if !anyVisible {
 			return gfxgo.Paint{}, false, true
 		}
-		if anyTranslucent || paint.Spread == gfxgo.SpreadRepeat || paint.Spread == gfxgo.SpreadReflect || strings.TrimSpace(paint.GradientFlip) != "" || !paint.TileRect.Empty() || (paint.RotateWithShape != nil && !*paint.RotateWithShape) {
+		if anyTranslucent || ex.Spread == gfxgo.SpreadRepeat || ex.Spread == gfxgo.SpreadReflect || strings.TrimSpace(ex.GradientFlip) != "" || !ex.TileRect.Empty() || (ex.RotateWithShape != nil && !*ex.RotateWithShape) {
 			return gfxgo.Paint{}, true, false
 		}
 		gp, ok := ooxBasicScenePaintToGFX(paint, opacity)
@@ -4961,19 +4953,25 @@ func ooxNativePDFScenePaint(paint ooxgo.ScenePaint, opacity float64) (gfxgo.Pain
 		}
 		return gfxgo.Paint{}, true, false
 	case ooxgo.ScenePaintSweep, ooxgo.ScenePaintPathGradient:
-		for _, st := range paint.Stops {
-			if float64(st.Color.A)*float64(op) > 1e-6 {
-				return gfxgo.Paint{}, true, false
+		if paint.Extra != nil {
+			for _, st := range paint.Extra.Stops {
+				if float64(st.Color.A)*float64(op) > 1e-6 {
+					return gfxgo.Paint{}, true, false
+				}
 			}
 		}
 		return gfxgo.Paint{}, false, true
 	case ooxgo.ScenePaintPattern:
-		if float64(paint.Color.A)*float64(op) <= 1e-6 && float64(paint.BackgroundColor.A)*float64(op) <= 1e-6 {
+		var bgA float32
+		if paint.Extra != nil {
+			bgA = paint.Extra.BackgroundColor.A
+		}
+		if float64(paint.Color.A)*float64(op) <= 1e-6 && float64(bgA)*float64(op) <= 1e-6 {
 			return gfxgo.Paint{}, false, true
 		}
 		return gfxgo.Paint{}, true, false
 	case ooxgo.ScenePaintImage:
-		if len(paint.ImageData) == 0 {
+		if paint.Extra == nil || len(paint.Extra.ImageData) == 0 {
 			return gfxgo.Paint{}, false, true
 		}
 		return gfxgo.Paint{}, true, false
@@ -5081,33 +5079,37 @@ func ooxScenePaintToGFX(ctx context.Context, paint ooxgo.ScenePaint, opacity flo
 	if gp, ok := ooxBasicScenePaintToGFX(paint, opacity); ok {
 		return gp, true
 	}
+	ex := paint.Extra
+	if ex == nil {
+		return gfxgo.Paint{}, false
+	}
 	op := float32(ooxClampOpacity(opacity))
 	switch paint.Kind {
 	case ooxgo.ScenePaintSweep:
-		if len(paint.Stops) == 0 {
+		if len(ex.Stops) == 0 {
 			return gfxgo.Paint{}, false
 		}
-		return gfxgo.SweepGradient(paint.Start, paint.StartAngle, paint.EndAngle, ooxScaleSceneGradientStops(paint.Stops, op), paint.Spread), true
+		return gfxgo.SweepGradient(ex.Start, ex.StartAngle, ex.EndAngle, ooxScaleSceneGradientStops(ex.Stops, op), ex.Spread), true
 	case ooxgo.ScenePaintPathGradient:
-		if len(paint.Stops) == 0 {
+		if len(ex.Stops) == 0 {
 			return gfxgo.Paint{}, false
 		}
-		b := paint.Bounds
+		b := ex.Bounds
 		if b.Empty() {
-			c := paint.Stops[len(paint.Stops)-1].Color
+			c := ex.Stops[len(ex.Stops)-1].Color
 			c.A *= op
 			return gfxgo.Solid(c), true
 		}
-		center, r := ooxPathGradientCenterRadius(b, paint.FillToRect)
-		return gfxgo.RadialGradient(center, 0, center, max(r, 1.0), ooxScaleSceneGradientStops(paint.Stops, op), gfxgo.SpreadPad), true
+		center, r := ooxPathGradientCenterRadius(b, ex.FillToRect)
+		return gfxgo.RadialGradient(center, 0, center, max(r, 1.0), ooxScaleSceneGradientStops(ex.Stops, op), gfxgo.SpreadPad), true
 	case ooxgo.ScenePaintPattern:
-		bits, ok := ooxgo.PatternBits(paint.Pattern)
+		bits, ok := ooxgo.PatternBits(ex.Pattern)
 		if !ok {
 			bits, _ = ooxgo.PatternBits("pct50")
 		}
 		img := image.NewNRGBA(image.Rect(0, 0, 8, 8))
 		fg := color.NRGBA{R: uint8(clampUnitByte(float64(paint.Color.R))), G: uint8(clampUnitByte(float64(paint.Color.G))), B: uint8(clampUnitByte(float64(paint.Color.B))), A: uint8(clampUnitByte(float64(paint.Color.A) * float64(op)))}
-		bg := color.NRGBA{R: uint8(clampUnitByte(float64(paint.BackgroundColor.R))), G: uint8(clampUnitByte(float64(paint.BackgroundColor.G))), B: uint8(clampUnitByte(float64(paint.BackgroundColor.B))), A: uint8(clampUnitByte(float64(paint.BackgroundColor.A) * float64(op)))}
+		bg := color.NRGBA{R: uint8(clampUnitByte(float64(ex.BackgroundColor.R))), G: uint8(clampUnitByte(float64(ex.BackgroundColor.G))), B: uint8(clampUnitByte(float64(ex.BackgroundColor.B))), A: uint8(clampUnitByte(float64(ex.BackgroundColor.A) * float64(op)))}
 		for y := 0; y < 8; y++ {
 			for x := 0; x < 8; x++ {
 				if (bits[y]>>(7-uint(x)))&1 != 0 {
@@ -5123,16 +5125,16 @@ func ooxScenePaintToGFX(ctx context.Context, paint ooxgo.ScenePaint, opacity flo
 		}
 		return gfxgo.PatternPaint(gfxgo.PatternSpec{Surface: surf, Bounds: gfxgo.RectXYWH(0, 0, 8, 8), XStep: 8, YStep: 8, Matrix: gfxgo.Scale(0.75, 0.75), Filter: gfxgo.FilterNearest}), true
 	case ooxgo.ScenePaintImage:
-		if len(paint.ImageData) == 0 {
+		if len(ex.ImageData) == 0 {
 			return gfxgo.Paint{}, false
 		}
-		dec, _, err := baseimage.DecodePixelsContext(ctx, paint.ImageData)
+		dec, _, err := baseimage.DecodePixelsContext(ctx, ex.ImageData)
 		if err != nil || dec == nil {
 			return gfxgo.Paint{}, false
 		}
-		if ooxHasImageColorEffects(paint.ImageEffects) {
+		if ooxHasImageColorEffects(ex.ImageEffects) {
 			var effErr error
-			dec, effErr = ooxApplyImageColorEffectsContext(ctx, dec, paint.ImageEffects)
+			dec, effErr = ooxApplyImageColorEffectsContext(ctx, dec, ex.ImageEffects)
 			if effErr != nil || dec == nil {
 				return gfxgo.Paint{}, false
 			}
@@ -5142,7 +5144,7 @@ func ooxScenePaintToGFX(ctx context.Context, paint ooxgo.ScenePaint, opacity flo
 			return gfxgo.Paint{}, false
 		}
 		b := dec.Bounds()
-		sx, sy := paint.TileScaleX, paint.TileScaleY
+		sx, sy := ex.TileScaleX, ex.TileScaleY
 		if sx <= 0 {
 			sx = 1.0
 		}
@@ -5151,7 +5153,7 @@ func ooxScenePaintToGFX(ctx context.Context, paint ooxgo.ScenePaint, opacity flo
 		}
 		tw := float64(b.Dx()) * 0.75 * sx
 		th := float64(b.Dy()) * 0.75 * sy
-		ox, oy := ooxTileOriginPt(paint.Bounds, tw, th, paint.TileOffsetX, paint.TileOffsetY, paint.TileAlign)
+		ox, oy := ooxTileOriginPt(ex.Bounds, tw, th, ex.TileOffsetX, ex.TileOffsetY, ex.TileAlign)
 		return gfxgo.PatternPaint(gfxgo.PatternSpec{
 			Surface: surf,
 			Bounds:  gfxgo.RectXYWH(0, 0, float64(b.Dx()), float64(b.Dy())),
@@ -5172,8 +5174,16 @@ func ooxRecordSceneStrokeGFX(rec *gfxgo.Recorder, path gfxgo.Path, st *ooxgo.Sce
 		return
 	}
 	align := gfxgo.AlignCenter
-	if strings.EqualFold(strings.TrimSpace(st.Align), "in") && ooxPathHasClosedSubpath(path) {
-		align = gfxgo.AlignInside
+	var dashes []float64
+	var dashOffset float64
+	var compound string
+	if st.Extra != nil {
+		if strings.EqualFold(strings.TrimSpace(st.Extra.Align), "in") && ooxPathHasClosedSubpath(path) {
+			align = gfxgo.AlignInside
+		}
+		dashes = st.Extra.Dash
+		dashOffset = st.Extra.DashOffset
+		compound = st.Extra.Compound
 	}
 	miter := st.MiterLimit
 	var miterPtr *float64
@@ -5185,11 +5195,11 @@ func ooxRecordSceneStrokeGFX(rec *gfxgo.Recorder, path gfxgo.Path, st *ooxgo.Sce
 		Cap:        st.Cap,
 		Join:       st.Join,
 		MiterLimit: miterPtr,
-		Dashes:     st.Dash,
-		DashOffset: st.DashOffset,
+		Dashes:     dashes,
+		DashOffset: dashOffset,
 		Align:      align,
 	}
-	bands := ooxCompoundBands(st.Compound)
+	bands := ooxCompoundBands(compound)
 	if len(bands) == 0 {
 		rec.Stroke(path, style, paint)
 		return
@@ -6187,15 +6197,21 @@ func ooxScaleSceneStroke(st *ooxgo.SceneStroke, scale float64) *ooxgo.SceneStrok
 		return nil
 	}
 	cp := *st
+	if st.Extra != nil {
+		ex := *st.Extra
+		cp.Extra = &ex
+	}
 	if scale > 0 && math.Abs(scale-1.0) > 1e-4 {
 		cp.Width = max(st.Width*scale, 0.2)
-		if len(st.Dash) > 0 {
-			cp.Dash = make([]float64, len(st.Dash))
-			for i, d := range st.Dash {
-				cp.Dash[i] = d * scale
+		if cp.Extra != nil {
+			if len(st.Extra.Dash) > 0 {
+				cp.Extra.Dash = make([]float64, len(st.Extra.Dash))
+				for i, d := range st.Extra.Dash {
+					cp.Extra.Dash[i] = d * scale
+				}
 			}
+			cp.Extra.DashOffset = st.Extra.DashOffset * scale
 		}
-		cp.DashOffset = st.DashOffset * scale
 	}
 	return &cp
 }
@@ -6366,7 +6382,7 @@ func ooxApplySheetSummaryFormulas(sh *ooxgo.Sheet, startRow, endRow, nCols int) 
 		}
 		for c := 0; c < nCols; c++ {
 			targetVal, cell, ok := parseCellNum(r, c)
-			if !ok || cell.Formula != "" {
+			if !ok || (cell.Extra != nil && cell.Extra.Formula != "") {
 				continue
 			}
 			sumCont := 0.0
@@ -6407,7 +6423,13 @@ func ooxApplySheetSummaryFormulas(sh *ooxgo.Sheet, startRow, endRow, nCols int) 
 			if formula == "" {
 				continue
 			}
-			cell.Formula = formula
+			if cell.Extra == nil {
+				cell.Extra = &ooxgo.CellExtra{Formula: formula}
+			} else {
+				extra := *cell.Extra
+				extra.Formula = formula
+				cell.Extra = &extra
+			}
 			if cell.Style == nil {
 				cell.Style = &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, VerticalAlign: "center", Align: "right"}
 			} else {
@@ -7361,8 +7383,8 @@ func ooxStrokeToTableBorder(st *ooxgo.SceneStroke) *TableBorder {
 	if st.Paint.Kind == ooxgo.ScenePaintSolid {
 		b.Color = ooxFormatRGB(st.Paint.Color)
 	}
-	if len(st.Dash) > 0 {
-		dashOn := st.Dash[0]
+	if st.Extra != nil && len(st.Extra.Dash) > 0 {
+		dashOn := st.Extra.Dash[0]
 		if dashOn <= max(st.Width*1.45, 1.35) {
 			b.Style = TableBorderDotted
 		} else {
@@ -10673,9 +10695,9 @@ func ooxTableBorderToSceneStroke(b *TableBorder, fallback TableBorder) *ooxgo.Sc
 	st := &ooxgo.SceneStroke{Paint: ooxgo.SolidScenePaint(clr), Width: w}
 	switch eff.Style {
 	case TableBorderDashed:
-		st.Dash = []float64{3.5 * w, 2.0 * w}
+		st.Extra = &ooxgo.SceneStrokeExtra{Dash: []float64{3.5 * w, 2.0 * w}}
 	case TableBorderDotted:
-		st.Dash = []float64{1.0 * w, 1.5 * w}
+		st.Extra = &ooxgo.SceneStrokeExtra{Dash: []float64{1.0 * w, 1.5 * w}}
 	}
 	return st
 }
@@ -14296,11 +14318,11 @@ func ooxWriteExtractedXLSXWithOutlines(ctx context.Context, writer io.Writer, ex
 		for _, sh := range wb.Sheets {
 			for rIdx, rowMap := range sh.Rows {
 				for cIdx, cell := range rowMap {
-					if strings.HasPrefix(cell.LinkLocation, ooxXLSXPageLinkPrefix) && strings.HasSuffix(cell.LinkLocation, "__") {
-						rawNum := strings.TrimSuffix(strings.TrimPrefix(cell.LinkLocation, ooxXLSXPageLinkPrefix), "__")
+					if cell.Extra != nil && strings.HasPrefix(cell.Extra.LinkLocation, ooxXLSXPageLinkPrefix) && strings.HasSuffix(cell.Extra.LinkLocation, "__") {
+						rawNum := strings.TrimSuffix(strings.TrimPrefix(cell.Extra.LinkLocation, ooxXLSXPageLinkPrefix), "__")
 						if pIdx, pErr := strconv.Atoi(rawNum); pErr == nil && pIdx >= 0 {
 							targetSheet, targetRow := resolvePageTarget(pIdx)
-							sh.SetInternalLink(rIdx, cIdx, fmt.Sprintf("'%s'!A%d", strings.ReplaceAll(targetSheet, "'", "''"), targetRow), cell.LinkTooltip)
+							sh.SetInternalLink(rIdx, cIdx, fmt.Sprintf("'%s'!A%d", strings.ReplaceAll(targetSheet, "'", "''"), targetRow), cell.Extra.LinkTooltip)
 						}
 					}
 				}
@@ -20437,9 +20459,9 @@ func (s *ooxImportSession) importAnnotationsAndBookmarks(ctx context.Context) er
 			if t := strings.TrimSpace(cell.Text); t != "" {
 				return t
 			}
-			if len(cell.RichText) > 0 {
+			if cell.Extra != nil && len(cell.Extra.RichText) > 0 {
 				var sb strings.Builder
-				for _, rr := range cell.RichText {
+				for _, rr := range cell.Extra.RichText {
 					sb.WriteString(rr.Text)
 				}
 				if t := strings.TrimSpace(sb.String()); t != "" {
@@ -21826,16 +21848,16 @@ func (s *ooxImportSession) recordScenePathToGFX(ctx context.Context, rec *gfxgo.
 					worldStroke.Width *= sc
 				}
 			}
-			if p.Stroke.HeadEnd != nil || p.Stroke.TailEnd != nil {
+			if p.Stroke.Extra != nil && (p.Stroke.Extra.HeadEnd != nil || p.Stroke.Extra.TailEnd != nil) {
 				if hTip, hDir, tTip, tDir, okEnd := ooxPathEndpoints(worldPath); okEnd {
 					if sc <= 0 {
 						sc = 1.0
 					}
 					arrowLW = p.Stroke.Width * sc
-					if ap, open := ooxBuildArrowHeadPath(hTip, hDir, p.Stroke.HeadEnd, arrowLW); !ap.Empty() {
+					if ap, open := ooxBuildArrowHeadPath(hTip, hDir, p.Stroke.Extra.HeadEnd, arrowLW); !ap.Empty() {
 						arrows = append(arrows, arrowGeom{path: ap, openStroke: open})
 					}
-					if ap, open := ooxBuildArrowHeadPath(tTip, tDir, p.Stroke.TailEnd, arrowLW); !ap.Empty() {
+					if ap, open := ooxBuildArrowHeadPath(tTip, tDir, p.Stroke.Extra.TailEnd, arrowLW); !ap.Empty() {
 						arrows = append(arrows, arrowGeom{path: ap, openStroke: open})
 					}
 				}
@@ -22039,14 +22061,20 @@ func (s *ooxImportSession) buildSceneTextGFXPlan(ctx context.Context, t *ooxgo.S
 			continue
 		}
 		family := t.FontFamily
-		if pg.glyph.FontFamily != "" {
-			family = pg.glyph.FontFamily
+		wVal := t.Weight
+		var fontData []byte
+		var fontIndex int
+		if pg.glyph.Font != nil {
+			if pg.glyph.Font.Family != "" {
+				family = pg.glyph.Font.Family
+			}
+			if pg.glyph.Font.Weight != 0 {
+				wVal = pg.glyph.Font.Weight
+			}
+			fontData = pg.glyph.Font.Data
+			fontIndex = pg.glyph.Font.Index
 		}
-		wVal := pg.glyph.Weight
-		if wVal == 0 {
-			wVal = t.Weight
-		}
-		if font, err := s.registerFont(pg.glyph.FontData, pg.glyph.FontIndex, family, wVal, t.Bold || pg.glyph.Bold, t.Italic || pg.glyph.Italic); err == nil && font != nil && font.metrics != nil {
+		if font, err := s.registerFont(fontData, fontIndex, family, wVal, t.Bold || pg.glyph.Bold, t.Italic || pg.glyph.Italic); err == nil && font != nil && font.metrics != nil {
 			if outliner, ok := font.metrics.(FontOutlines); ok {
 				gid := pg.gid
 				if gid == 0 && pg.glyph.Rune != 0 {
@@ -22093,8 +22121,8 @@ func (s *ooxImportSession) buildSceneTextGFXPlan(ctx context.Context, t *ooxgo.S
 		plan.worldBounds = plan.worldBounds.Union(mp.Transform(matPt).Bounds())
 	}
 	for _, pg := range planned {
-		if pg.hasColor {
-			for _, cl := range pg.glyph.ColorLayers {
+		if pg.hasColor && pg.glyph.Extra != nil {
+			for _, cl := range pg.glyph.Extra.ColorLayers {
 				if cl.Outline.Empty() {
 					continue
 				}
@@ -22114,10 +22142,10 @@ func (s *ooxImportSession) buildSceneTextGFXPlan(ctx context.Context, t *ooxgo.S
 					plan.colorLayers = append(plan.colorLayers, ooxTextGFXColorLayer{path: lp, paint: lPaint})
 				}
 			}
-		} else if pg.hasBitmap && !pg.bmpRect.Empty() {
+		} else if pg.hasBitmap && !pg.bmpRect.Empty() && pg.glyph.Extra != nil {
 			plan.worldBounds = plan.worldBounds.Union(pg.bmpRect.Transform(matPt))
-			if len(pg.glyph.BitmapData) > 0 {
-				if dec, _, err := baseimage.DecodePixelsContext(ctx, pg.glyph.BitmapData); err == nil && dec != nil {
+			if len(pg.glyph.Extra.BitmapData) > 0 {
+				if dec, _, err := baseimage.DecodePixelsContext(ctx, pg.glyph.Extra.BitmapData); err == nil && dec != nil {
 					if surf, sErr := gfxgo.SurfaceFromImage(dec, gfxgo.SRGB()); sErr == nil && surf != nil {
 						plan.bitmaps = append(plan.bitmaps, ooxTextGFXBitmap{surf: surf, rect: pg.bmpRect})
 					}
@@ -22708,10 +22736,11 @@ func (s *ooxImportSession) scenePaintToFillColor(ctx context.Context, paint ooxg
 	if paint.Kind != ooxgo.ScenePaintImage {
 		return ooxPaintToFillColor(paint, matMM, box, origWorldPt, opacity), nil
 	}
-	if len(paint.ImageData) == 0 {
+	ex := paint.Extra
+	if ex == nil || len(ex.ImageData) == 0 {
 		return nil, nil
 	}
-	resID, wPx, hPx, err := s.registerImageWithSize(ctx, paint.ImageData, paint.ImageFormat, paint.Bounds, paint.ImageEffects)
+	resID, wPx, hPx, err := s.registerImageWithSize(ctx, ex.ImageData, ex.ImageFormat, ex.Bounds, ex.ImageEffects)
 	if err != nil {
 		if xpsContextError(ctx, err) || s.options.Strict {
 			return nil, err
@@ -22721,7 +22750,7 @@ func (s *ooxImportSession) scenePaintToFillColor(ctx context.Context, paint ooxg
 	if resID == "" {
 		return nil, nil
 	}
-	return ooxBuildTileImagePattern(resID, wPx, hPx, paint.Bounds, matMM, box, paint.TileScaleX, paint.TileScaleY, paint.TileOffsetX, paint.TileOffsetY, paint.TileFlip, paint.TileAlign, opacity), nil
+	return ooxBuildTileImagePattern(resID, wPx, hPx, ex.Bounds, matMM, box, ex.TileScaleX, ex.TileScaleY, ex.TileOffsetX, ex.TileOffsetY, ex.TileFlip, ex.TileAlign, opacity), nil
 }
 
 // emitPureHardShadow 在满足纯矢量硬阴影安全防护条件时以纯矢量路径输出外阴影，否则返回handled=false交由离屏特效管线处理
@@ -22869,8 +22898,9 @@ func (s *ooxImportSession) emitScenePath(ctx context.Context, p *ooxgo.ScenePath
 		Max: gfxgo.Pt(mmBounds.Max.X*ooxPtPerMM, mmBounds.Max.Y*ooxPtPerMM),
 	}
 	fillPaint, fillMatMM, noRotFill := ooxResolveNoRotatePaint(p.Fill, matPt, worldBoundsPt)
-	if hasFill && fillPaint.Kind == ooxgo.ScenePaintImage && !fillPaint.Tile && len(fillPaint.ImageData) > 0 {
-		imgBounds := fillPaint.Bounds
+	if hasFill && fillPaint.Kind == ooxgo.ScenePaintImage && fillPaint.Extra != nil && !fillPaint.Extra.Tile && len(fillPaint.Extra.ImageData) > 0 {
+		ex := fillPaint.Extra
+		imgBounds := ex.Bounds
 		if imgBounds.Empty() {
 			imgBounds = p.Path.Bounds()
 		}
@@ -22886,13 +22916,13 @@ func (s *ooxImportSession) emitScenePath(ctx context.Context, p *ooxgo.ScenePath
 				imgState = ooxGroupFrame{matrix: gfxgo.Identity(), opacity: state.opacity}
 			}
 			fillImg := &ooxgo.SceneImage{
-				Data:         fillPaint.ImageData,
-				Format:       fillPaint.ImageFormat,
+				Data:         ex.ImageData,
+				Format:       ex.ImageFormat,
 				Bounds:       imgBounds,
-				Crop:         fillPaint.Crop,
+				Crop:         ex.Crop,
 				Matrix:       imgMat,
 				Opacity:      p.Opacity,
-				ImageEffects: fillPaint.ImageEffects,
+				ImageEffects: ex.ImageEffects,
 			}
 			imgObjs, _, iErr := s.emitSceneImage(ctx, fillImg, imgState, subClips)
 			if iErr != nil {
@@ -22911,8 +22941,10 @@ func (s *ooxImportSession) emitScenePath(ctx context.Context, p *ooxgo.ScenePath
 	var bands [][2]float64
 	if hasStroke {
 		lineWidthMM = p.Stroke.Width * strokeScale
-		alignIn = strings.EqualFold(strings.TrimSpace(p.Stroke.Align), "in") && ooxPathHasClosedSubpath(mmPath)
-		bands = ooxCompoundBands(p.Stroke.Compound)
+		if p.Stroke.Extra != nil {
+			alignIn = strings.EqualFold(strings.TrimSpace(p.Stroke.Extra.Align), "in") && ooxPathHasClosedSubpath(mmPath)
+			bands = ooxCompoundBands(p.Stroke.Extra.Compound)
+		}
 		miter := max(p.Stroke.MiterLimit, 1.0)
 		pad := lineWidthMM * min(miter, 10.0)
 		if alignIn {
@@ -22941,7 +22973,9 @@ func (s *ooxImportSession) emitScenePath(ctx context.Context, p *ooxgo.ScenePath
 			po.MiterLimit = p.Stroke.MiterLimit
 			po.MiterLimitSet = true
 		}
-		ooxApplyDashPattern(po, p.Stroke.Dash, p.Stroke.DashOffset, strokeScale)
+		if p.Stroke.Extra != nil {
+			ooxApplyDashPattern(po, p.Stroke.Extra.Dash, p.Stroke.Extra.DashOffset, strokeScale)
+		}
 	}
 	emitFillOnly := func() error {
 		if !hasFill {
@@ -23094,7 +23128,7 @@ func (s *ooxImportSession) emitScenePath(ctx context.Context, p *ooxgo.ScenePath
 			}
 		}
 	}
-	if hasVisibleStroke && (p.Stroke.HeadEnd != nil || p.Stroke.TailEnd != nil) {
+	if hasVisibleStroke && p.Stroke.Extra != nil && (p.Stroke.Extra.HeadEnd != nil || p.Stroke.Extra.TailEnd != nil) {
 		if hTip, hDir, tTip, tDir, ok := ooxPathEndpoints(mmPath); ok {
 			emitEnd := func(tip, dir gfxgo.Point, end *ooxgo.SceneLineEnd) {
 				ap, openStroke := ooxBuildArrowHeadPath(tip, dir, end, lineWidthMM)
@@ -23144,8 +23178,8 @@ func (s *ooxImportSession) emitScenePath(ctx context.Context, p *ooxgo.ScenePath
 				out = append(out, GraphicObject{Type: "PathObject", PathObject: po})
 				s.report.PathObjects++
 			}
-			emitEnd(hTip, hDir, p.Stroke.HeadEnd)
-			emitEnd(tTip, tDir, p.Stroke.TailEnd)
+			emitEnd(hTip, hDir, p.Stroke.Extra.HeadEnd)
+			emitEnd(tTip, tDir, p.Stroke.Extra.TailEnd)
 		}
 	}
 	return out, nil
@@ -23220,14 +23254,14 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 	var lastVertFont *ooxImportedFont
 	hasLastVertFont := false
 	resolveVertFont := func(g *ooxgo.SceneGlyph, fontTag uint64) *ooxImportedFont {
-		if len(g.FontData) == 0 {
+		if g.Font == nil || len(g.Font.Data) == 0 {
 			return nil
 		}
 		family := t.FontFamily
-		if g.FontFamily != "" {
-			family = g.FontFamily
+		if g.Font.Family != "" {
+			family = g.Font.Family
 		}
-		wVal := g.Weight
+		wVal := g.Font.Weight
 		if wVal == 0 {
 			wVal = t.Weight
 		}
@@ -23235,7 +23269,7 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 		if hasLastVertFont && key == lastVertFontKey {
 			return lastVertFont
 		}
-		font, err := s.registerFont(g.FontData, g.FontIndex, family, wVal, key.bold, key.italic)
+		font, err := s.registerFont(g.Font.Data, g.Font.Index, family, wVal, key.bold, key.italic)
 		if err != nil {
 			font = nil
 		}
@@ -23309,18 +23343,18 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 		var fontTag uint64
 		var fontIsItalic bool
 		var otMeta *ooxFontOTMeta
-		if len(g.FontData) > 0 {
-			p := unsafe.SliceData(g.FontData)
-			if p == lastFontPtr && len(g.FontData) == lastFontSize && g.FontIndex == lastFontIdx {
+		if g.Font != nil && len(g.Font.Data) > 0 {
+			p := unsafe.SliceData(g.Font.Data)
+			if p == lastFontPtr && len(g.Font.Data) == lastFontSize && g.Font.Index == lastFontIdx {
 				fontTag = lastFontTag
 				fontIsItalic = lastFontIsItalic
 				otMeta = lastOTMeta
 			} else {
-				fontTag, _, fontIsItalic = s.resolveFontTag(g.FontData, g.FontIndex)
+				fontTag, _, fontIsItalic = s.resolveFontTag(g.Font.Data, g.Font.Index)
 				otMeta = s.fontOTByTag[fontTag]
 				lastFontPtr = p
-				lastFontSize = len(g.FontData)
-				lastFontIdx = g.FontIndex
+				lastFontSize = len(g.Font.Data)
+				lastFontIdx = g.Font.Index
 				lastFontTag = fontTag
 				lastFontIsItalic = fontIsItalic
 				lastOTMeta = otMeta
@@ -23342,8 +23376,8 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 				measuredEnd = endX
 			}
 		}
-		hasColor := len(g.ColorLayers) > 0
-		hasBitmap := !hasColor && len(g.BitmapData) > 0
+		hasColor := g.Extra != nil && len(g.Extra.ColorLayers) > 0
+		hasBitmap := !hasColor && g.Extra != nil && len(g.Extra.BitmapData) > 0
 		wantItalic := t.Italic || g.Italic
 		skew := 0.0
 		if wantItalic && !fontIsItalic {
@@ -23455,20 +23489,21 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 				bmpRect = gfxgo.RectXYWH(t.X+gx+effXOff, baseY-ascPt-g.YOffset, sizePt*scaleX, sizePt)
 			}
 		}
-		if hasBitmap && g.BitmapMetrics.HasMetrics && g.BitmapMetrics.PPEM > 0 {
-			pxScale := sizePt / float64(g.BitmapMetrics.PPEM)
-			bw := g.BitmapMetrics.Width * pxScale * scaleX
-			bh := g.BitmapMetrics.Height * pxScale
+		if hasBitmap && g.Extra != nil && g.Extra.BitmapMetrics.HasMetrics && g.Extra.BitmapMetrics.PPEM > 0 {
+			bm := g.Extra.BitmapMetrics
+			pxScale := sizePt / float64(bm.PPEM)
+			bw := bm.Width * pxScale * scaleX
+			bh := bm.Height * pxScale
 			originX := t.X + gx + effXOff
 			originBaseY := baseY - g.YOffset
 			if isStackVert {
 				originX = t.X + effXOff
 				originBaseY = vertBaseY - g.YOffset
 			}
-			if g.BitmapMetrics.IsOriginOnly {
-				bmpRect = gfxgo.RectXYWH(originX+g.BitmapMetrics.OriginX*pxScale*scaleX, originBaseY-g.BitmapMetrics.OriginY*pxScale-bh, bw, bh)
+			if bm.IsOriginOnly {
+				bmpRect = gfxgo.RectXYWH(originX+bm.OriginX*pxScale*scaleX, originBaseY-bm.OriginY*pxScale-bh, bw, bh)
 			} else {
-				bmpRect = gfxgo.RectXYWH(originX+g.BitmapMetrics.BearingX*pxScale*scaleX, originBaseY-g.BitmapMetrics.BearingY*pxScale, bw, bh)
+				bmpRect = gfxgo.RectXYWH(originX+bm.BearingX*pxScale*scaleX, originBaseY-bm.BearingY*pxScale, bw, bh)
 			}
 		}
 		planned = append(planned, ooxPlannedGlyph{
@@ -23624,8 +23659,11 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 		strokeScale = ooxMMPerPt
 	}
 	emitColorGlyph := func(pg ooxPlannedGlyph) error {
+		if pg.glyph.Extra == nil {
+			return nil
+		}
 		glyphMM := matMM.Mul(pg.colorMat)
-		for _, cl := range pg.glyph.ColorLayers {
+		for _, cl := range pg.glyph.Extra.ColorLayers {
 			if cl.Outline.Empty() {
 				continue
 			}
@@ -23637,8 +23675,8 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 			layerOp := 1.0
 			if cl.Paint != nil && cl.Paint.Kind != ooxgo.ScenePaintNone {
 				layerFill = ooxTransformGlyphPaint(cl.Paint, cl.StopUseForeground, t.Color, pg.colorMat)
-				if layerFill.Bounds.Empty() {
-					layerFill.Bounds = layerPath.Bounds()
+				if layerFill.Extra != nil && layerFill.Extra.Bounds.Empty() {
+					layerFill.Extra.Bounds = layerPath.Bounds()
 				}
 			} else if cl.UseForeground {
 				if t.Fill != nil && t.Fill.Kind != ooxgo.ScenePaintNone {
@@ -23685,12 +23723,12 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 		return nil
 	}
 	emitBitmapGlyph := func(pg ooxPlannedGlyph) error {
-		if len(pg.glyph.BitmapData) == 0 || pg.bmpRect.Empty() {
+		if pg.glyph.Extra == nil || len(pg.glyph.Extra.BitmapData) == 0 || pg.bmpRect.Empty() {
 			return nil
 		}
 		imgObjs, _, iErr := s.emitSceneImage(ctx, &ooxgo.SceneImage{
-			Data:    pg.glyph.BitmapData,
-			Format:  pg.glyph.BitmapFormat,
+			Data:    pg.glyph.Extra.BitmapData,
+			Format:  pg.glyph.Extra.BitmapFormat,
 			Bounds:  pg.bmpRect,
 			Matrix:  textLocalMat,
 			Opacity: 1.0,
@@ -23707,16 +23745,22 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 		}
 		first := items[0].glyph
 		family := t.FontFamily
-		if first.FontFamily != "" {
-			family = first.FontFamily
-		}
-		wVal := first.Weight
-		if wVal == 0 {
-			wVal = t.Weight
+		wVal := t.Weight
+		var fontData []byte
+		var fontIndex int
+		if first.Font != nil {
+			if first.Font.Family != "" {
+				family = first.Font.Family
+			}
+			if first.Font.Weight != 0 {
+				wVal = first.Font.Weight
+			}
+			fontData = first.Font.Data
+			fontIndex = first.Font.Index
 		}
 		bold := t.Bold || first.Bold || wVal >= 600
 		italic := t.Italic || first.Italic
-		font, err := s.registerFont(first.FontData, first.FontIndex, family, wVal, bold, italic)
+		font, err := s.registerFont(fontData, fontIndex, family, wVal, bold, italic)
 		if err != nil {
 			return err
 		}
@@ -24187,7 +24231,15 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 			}
 			if runStart >= 0 {
 				prev := &planned[runStart]
-				same := pg.charDir == prev.charDir && pg.fontTag == prev.fontTag && pg.glyph.FontFamily == prev.glyph.FontFamily && pg.glyph.Bold == prev.glyph.Bold && pg.glyph.Italic == prev.glyph.Italic && pg.glyph.Weight == prev.glyph.Weight
+				var pgFam, prevFam string
+				var pgWeight, prevWeight int
+				if pg.glyph.Font != nil {
+					pgFam, pgWeight = pg.glyph.Font.Family, pg.glyph.Font.Weight
+				}
+				if prev.glyph.Font != nil {
+					prevFam, prevWeight = prev.glyph.Font.Family, prev.glyph.Font.Weight
+				}
+				same := pg.charDir == prev.charDir && pg.fontTag == prev.fontTag && pgFam == prevFam && pg.glyph.Bold == prev.glyph.Bold && pg.glyph.Italic == prev.glyph.Italic && pgWeight == prevWeight
 				if !same {
 					if err := flushRun(i, false); err != nil {
 						return nil, nil, err
@@ -24381,7 +24433,10 @@ func (s *ooxImportSession) emitTextUnderline(ctx context.Context, vertical bool,
 		var pb gfxgo.PathBuilder
 		pb.MoveTo(makePt(start, across))
 		pb.LineTo(makePt(end, across))
-		st := &ooxgo.SceneStroke{Paint: ooxgo.SolidScenePaint(uClr), Width: w, Cap: gfxgo.CapButt, Join: gfxgo.JoinMiter, Dash: dash}
+		st := &ooxgo.SceneStroke{Paint: ooxgo.SolidScenePaint(uClr), Width: w, Cap: gfxgo.CapButt, Join: gfxgo.JoinMiter}
+		if len(dash) > 0 {
+			st.Extra = &ooxgo.SceneStrokeExtra{Dash: dash}
+		}
 		uObjs, uErr := s.emitScenePath(ctx, &ooxgo.ScenePath{Path: pb.Build(), Stroke: st, Matrix: localMat, Opacity: 1.0}, state, clips)
 		if uErr != nil {
 			return uErr
@@ -26854,8 +26909,12 @@ func (c *ooxPageCollector) collectPathObject(obj PathObject, state RenderState) 
 				Cap:        ooxMapOFDCap(style.options.Cap),
 				Join:       ooxMapOFDJoin(style.options.Join),
 				MiterLimit: style.options.MiterLimit,
-				Dash:       dashes,
-				DashOffset: style.options.DashOffset * ooxPtPerMM,
+			}
+			if len(dashes) > 0 || style.options.DashOffset != 0 {
+				stroke.Extra = &ooxgo.SceneStrokeExtra{
+					Dash:       dashes,
+					DashOffset: style.options.DashOffset * ooxPtPerMM,
+				}
 			}
 		} else if sp.Kind == PaintPattern || sp.Kind == PaintMesh {
 			needsRasterPaint = true

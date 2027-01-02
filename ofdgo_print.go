@@ -1634,7 +1634,7 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	slices.Sort(indices)
 	indices = slices.Compact(indices)
 	if len(indices) == 0 {
-		if err := codecpdf.WritePrintPDFWithLimit(ctx, writer, nil, 0, sheets, info, worker.runtime().pdfMaxStreamBytes()); err != nil {
+		if err := codecpdf.WritePrintPDF(ctx, writer, nil, 0, sheets, info); err != nil {
 			return err
 		}
 		ok = true
@@ -1655,7 +1655,7 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 			sheets[i].Placements[j].Page, _ = slices.BinarySearch(indices, sheets[i].Placements[j].Page)
 		}
 	}
-	if err := codecpdf.WritePrintPDFWithLimit(ctx, writer, &source, source.size, sheets, info, worker.runtime().pdfMaxStreamBytes()); err != nil {
+	if err := codecpdf.WritePrintPDF(ctx, writer, &source, source.size, sheets, info); err != nil {
 		return err
 	}
 	ok = true
@@ -1744,7 +1744,6 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 	slices.Sort(indices)
 	indices = slices.Compact(indices)
 	xpsReaderOpts := xpsgo.DefaultReaderOptions()
-	worker.runtime().applyXPSLimits(&xpsReaderOpts.Limits)
 	if len(indices) == 0 {
 		if err := codecxps.WritePrintXPSWithOptions(ctx, writer, xpsFormat, swOpts, ticket, nil, 0, sheets, &xpsReaderOpts); err != nil {
 			return err

@@ -58,7 +58,7 @@ type U3DCamera struct {
 // Nodes按名称覆盖节点，重复名称使用最后一项，每次绘制均从原场景开始
 // Time以秒指定动画采样时刻，零值为初始时刻，不随实际时钟推进
 // ResolveTexture提供外部纹理，空值不访问外部资源；回调自身的内存与超时由调用方控制
-// Background为空时使用白色；缓存与实例上限为0时分别使用256MiB和65536，不含输入及运行时开销
+// Background为空时使用白色
 type U3DRenderOptions struct {
 	Width, Height  int
 	View           string
@@ -75,16 +75,13 @@ type U3DRenderOptions struct {
 	Time           float64
 	Sections       []U3DCrossSection
 	ResolveTexture U3DTextureResolver
-	MaxMemoryBytes int64
-	MaxInstances   int
 }
 
-// Renderer 保存一次绘制的有限预算，不修改调用方场景
+// Renderer 保存一次绘制的场景与帧状态，不修改调用方场景
 type Renderer struct {
 	ctx                                    context.Context
 	model                                  *U3DModel
 	width, height                          int
-	remaining                              uint64
 	depths                                 []float64
 	colors                                 [][3]float64
 	orders                                 []uint64
@@ -138,18 +135,14 @@ type u3dFragment struct {
 	next  int32
 }
 
-// NewRenderer 建立有预算限制的场景实例与资源索引
-// 入参: ctx 取消上下文, model 场景, options 输出与资源限制, states 后续节点覆盖分组
-// 返回: *Renderer 绘制状态, error 参数、场景、预算或取消错误
+// NewRenderer 建立场景实例与资源索引
+// 入参: ctx 取消上下文, model 场景, options 输出配置, states 后续节点覆盖分组
+// 返回: *Renderer 绘制状态, error 参数、场景或取消错误
 func NewRenderer(ctx context.Context, model *U3DModel, options U3DRenderOptions, states ...[]U3DNodeState) (*Renderer, error) {
-	if ctx == nil || model == nil || options.Width <= 0 || options.Height <= 0 || options.MaxMemoryBytes < 0 || options.MaxInstances < 0 || options.Instance < 0 || !finite(options.Time) {
+	if ctx == nil || model == nil || options.Width <= 0 || options.Height <= 0 || options.Instance < 0 || !finite(options.Time) {
 		return nil, fmt.Errorf("invalid U3D render options")
 	}
-	limit := options.MaxMemoryBytes
-	if limit == 0 {
-		limit = DefaultBytes
-	}
-	r := &Renderer{ctx: ctx, model: model, width: options.Width, height: options.Height, remaining: uint64(limit), opacity: -1, mode: options.Mode, creaseAngle: 45, resolveTexture: options.ResolveTexture}
+	r := &Renderer{ctx: ctx, model: model, width: options.Width, height: options.Height, opacity: -1, mode: options.Mode, creaseAngle: 45, resolveTexture: options.ResolveTexture}
 	if options.Mode > U3DRenderShadedIllustration {
 		return nil, fmt.Errorf("unsupported U3D render mode")
 	}
@@ -183,10 +176,6 @@ func NewRenderer(ctx context.Context, model *U3DModel, options U3DRenderOptions,
 	if err := r.checkAnimations(); err != nil {
 		return nil, err
 	}
-	maxInstances := options.MaxInstances
-	if maxInstances == 0 {
-		maxInstances = 65536
-	}
 	groups := append([][]U3DNodeState{options.Nodes}, states...)
 	if err := r.nodeStates(groups...); err != nil {
 		return nil, err
@@ -194,7 +183,7 @@ func NewRenderer(ctx context.Context, model *U3DModel, options U3DRenderOptions,
 	if err := r.prepareAnimations(options.Time); err != nil {
 		return nil, err
 	}
-	if err := r.instances(order, index, maxInstances); err != nil {
+	if err := r.instances(order, index); err != nil {
 		return nil, err
 	}
 	if err := r.poseNodes(); err != nil {
@@ -209,7 +198,7 @@ func NewRenderer(ctx context.Context, model *U3DModel, options U3DRenderOptions,
 
 // Render 在已选择的相机和轮次下生成图像
 // 入参: options 输出与灯光背景, passes 绘制轮次
-// 返回: *image.RGBA 图像, error 参数、绘制、预算或取消错误
+// 返回: *image.RGBA 图像, error 参数、绘制或取消错误
 func (r *Renderer) Render(options U3DRenderOptions, passes []U3DViewPass) (*image.RGBA, error) {
 	if options.Width <= 0 || options.Height <= 0 || options.Width > r.width || options.Height > r.height {
 		return nil, fmt.Errorf("invalid U3D render dimensions")
@@ -315,17 +304,16 @@ func (r *Renderer) Render(options U3DRenderOptions, passes []U3DViewPass) (*imag
 	return r.output, nil
 }
 
-// Reserve 在分配绘制缓存前扣减预算并检查取消状态
-// 入参: count 元素数量, size 元素预算
-// 返回: error 预算或取消错误
+// Reserve 在分配绘制缓存前检查算术溢出及取消状态
+// 入参: count 元素数量, size 元素字节大小
+// 返回: error 溢出或取消错误
 func (r *Renderer) Reserve(count, size uint64) error {
 	if err := r.ctx.Err(); err != nil {
 		return err
 	}
-	if size == 0 || count > r.remaining/size || count > uint64(^uint(0)>>1)/size {
-		return fmt.Errorf("U3D render memory exceeds limit")
+	if size == 0 || count > uint64(^uint(0)>>1)/size {
+		return fmt.Errorf("U3D render memory exceeds capacity")
 	}
-	r.remaining -= count * size
 	return nil
 }
 
@@ -458,7 +446,7 @@ func (r *Renderer) SelectView(options U3DRenderOptions) ([]U3DViewPass, error) {
 }
 
 // resources 建立只读资源索引，空名称保留给标准默认资源
-// 返回: error 名称、预算或取消错误
+// 返回: error 名称或取消错误
 func (r *Renderer) resources() error {
 	count := uint64(len(r.model.Meshes)) + uint64(len(r.model.Shaders)) + uint64(len(r.model.Materials)) + uint64(len(r.model.Lights)) + uint64(len(r.model.Textures)) + uint64(len(r.model.Views)) + uint64(len(r.model.Motions))
 	if err := r.Reserve(count, 96); err != nil {
@@ -526,7 +514,7 @@ func (r *Renderer) resources() error {
 
 // renderPass 分别解析遮挡与混合，绘制轮次之间保留颜色并重置深度
 // 入参: pass 轮次参数, passIndex 轮次索引, last 是否为最后一轮
-// 返回: error 场景、预算或取消错误
+// 返回: error 场景或取消错误
 func (r *Renderer) renderPass(pass U3DViewPass, passIndex int, last bool) error {
 	if pass.Attributes > 1 || pass.FogMode > 2 {
 		return fmt.Errorf("invalid U3D render pass")

@@ -63,7 +63,7 @@ func (r *u3dImageReader) ReadAt(p []byte, offset int64) (int, error) {
 
 // texture 按需合成纹理并缓存，空名称使用ECMA-363第8.4.1节规定的默认纹理
 // 入参: name 纹理名称
-// 返回: *image.NRGBA64 非预乘纹理, error 资源、解码、预算或取消错误
+// 返回: *image.NRGBA64 非预乘纹理, error 资源、解码或取消错误
 func (r *Renderer) texture(name string) (*image.NRGBA64, error) {
 	if err := r.ctx.Err(); err != nil {
 		return nil, err
@@ -109,7 +109,7 @@ func (r *Renderer) texture(name string) (*image.NRGBA64, error) {
 
 // decodeTexture 合成各续图像指定的通道，保留十六位颜色与非预乘透明度
 // 入参: texture 纹理资源
-// 返回: *image.NRGBA64 合成图像, error 格式、预算或取消错误
+// 返回: *image.NRGBA64 合成图像, error 格式或取消错误
 func (r *Renderer) decodeTexture(texture *U3DTexture) (*image.NRGBA64, error) {
 	switch texture.ImageType {
 	case 1, 14, 15, 16, 17:
@@ -168,7 +168,7 @@ func (r *Renderer) decodeTexture(texture *U3DTexture) (*image.NRGBA64, error) {
 
 // textureSource 读取内置通道或按顺序尝试外部地址，不修改模型中的图像声明
 // 入参: pixels 目标纹理, source 通道图像
-// 返回: error 读取、解码、预算或取消错误
+// 返回: error 读取、解码或取消错误
 func (r *Renderer) textureSource(pixels *image.NRGBA64, source U3DTextureImage) error {
 	if !source.External {
 		return r.textureChannels(pixels, source)
@@ -201,9 +201,9 @@ func (r *Renderer) textureSource(pixels *image.NRGBA64, source U3DTextureImage) 
 	return last
 }
 
-// textureChannels 解码并合成一幅续图像，临时预算包括像素、分块及压缩数据开销
+// textureChannels 解码并合成一幅续图像
 // 入参: pixels 目标纹理, source 通道图像
-// 返回: error 格式、预算或取消错误
+// 返回: error 格式或取消错误
 func (r *Renderer) textureChannels(pixels *image.NRGBA64, source U3DTextureImage) error {
 	var config func(io.Reader) (image.Config, error)
 	var decode func(io.Reader) (image.Image, error)
@@ -217,8 +217,6 @@ func (r *Renderer) textureChannels(pixels *image.NRGBA64, source U3DTextureImage
 	default:
 		return fmt.Errorf("invalid image compression")
 	}
-	budget := r.remaining
-	defer func() { r.remaining = budget }()
 	if err := r.Reserve(uint64(len(source.Data)), 4); err != nil {
 		return err
 	}

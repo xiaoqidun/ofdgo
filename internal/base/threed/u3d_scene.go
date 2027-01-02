@@ -178,7 +178,7 @@ func (m u3dMatrix) normal(n u3dVector) u3dVector {
 }
 
 // sceneGraph 校验父子关系并确定拓扑顺序，只有默认根的后代接入场景
-// 返回: []int 拓扑顺序, map[string]int 节点索引, error 结构、预算或取消错误
+// 返回: []int 拓扑顺序, map[string]int 节点索引, error 结构或取消错误
 func (r *Renderer) sceneGraph() ([]int, map[string]int, error) {
 	nodes := r.model.Nodes
 	if err := r.Reserve(uint64(len(nodes)), 161); err != nil {
@@ -271,9 +271,9 @@ func (r *Renderer) sceneGraph() ([]int, map[string]int, error) {
 }
 
 // instances 按拓扑顺序展开接入场景的父路径，不将未解析的父节点视为默认根
-// 入参: order 拓扑顺序, index 节点索引, limit 最大实例数
-// 返回: error 变换、预算、实例上限或取消错误
-func (r *Renderer) instances(order []int, index map[string]int, limit int) error {
+// 入参: order 拓扑顺序, index 节点索引
+// 返回: error 变换或取消错误
+func (r *Renderer) instances(order []int, index map[string]int) error {
 	nodes := r.model.Nodes
 	for _, i := range order {
 		if err := r.ctx.Err(); err != nil {
@@ -311,9 +311,6 @@ func (r *Renderer) instances(order []int, index map[string]int, limit int) error
 				return fmt.Errorf("unsupported U3D non-affine node transform")
 			}
 			for _, p := range parents {
-				if len(r.scene) >= limit {
-					return fmt.Errorf("U3D instance count exceeds limit")
-				}
 				if err := r.Reserve(1, 384); err != nil {
 					return err
 				}

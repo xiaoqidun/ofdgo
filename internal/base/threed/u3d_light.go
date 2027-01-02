@@ -169,7 +169,7 @@ func u3dAlphaTest(function uint32, value, reference float64) bool {
 }
 
 // collectLights 收集本轮根节点下启用的光源实例
-// 返回: error 参数、预算或取消错误
+// 返回: error 参数或取消错误
 func (r *Renderer) collectLights() error {
 	if r.lighting != nil {
 		return nil
@@ -246,7 +246,6 @@ func (r *Renderer) collectLights() error {
 			}
 			values := make([]u3dRenderLight, len(r.lights), capacity)
 			copy(values, r.lights)
-			r.remaining += uint64(cap(r.lights)) * 128
 			r.lights = values
 		}
 		r.lights = append(r.lights, item)
@@ -256,7 +255,7 @@ func (r *Renderer) collectLights() error {
 
 // overrideLighting 校验并建立替代光源，不依赖模型光源节点
 // 入参: lighting 灯光覆盖，空值保留模型灯光
-// 返回: error 参数、预算或取消错误
+// 返回: error 参数或取消错误
 func (r *Renderer) overrideLighting(lighting *U3DLighting) error {
 	if lighting == nil {
 		return nil

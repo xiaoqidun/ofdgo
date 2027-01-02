@@ -27,6 +27,7 @@ import (
 	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
+	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 )
 
 // defaultPathLineWidth 为默认描边宽度，单位为毫米
@@ -108,14 +109,20 @@ type Renderer struct {
 	renderingTemplate     bool
 	stampBox              Box
 	stampBgPending        bool
-	renderRGBA            *image.RGBA
 	pngEncoder            *gfxgo.PNGEncoder
-	clipDepth             int
 	trEntryBuf            []textGlyphTransformEntry
 	trGlyphBuf            []textGlyph
 	directGlyphBuf        []gfxgo.GlyphItem
 	directOutlineFuncs    map[directGlyphOutlineCacheKey]gfxgo.GlyphOutlineFunc
+	glyphIdxCache         *[512]rendererGlyphIndexSlot
 	outputPassword        []byte
+}
+
+// rendererGlyphIndexSlot 为渲染器内固定大小直映快表单槽，缓存单字体Unicode码点到GID映射
+type rendererGlyphIndexSlot struct {
+	sfnt *basefont.SFNT
+	ch   rune
+	gid  uint16
 }
 
 // directGlyphOutlineCacheKey 按字体标识与粗体状态缓存直录字形轮廓回调闭包
@@ -866,7 +873,7 @@ func (r *Renderer) Close() error {
 	if !r.sharedImageCache {
 		r.imageCache.detachBudget()
 	}
-	r.renderRGBA = nil
+	r.glyphIdxCache = nil
 	r.sharedBackendMu.Lock()
 	r.pngEncoder = nil
 	r.sharedBackendMu.Unlock()
@@ -913,7 +920,7 @@ func (r *Renderer) ClearCache() {
 	r.sharedImageCache = false
 	r.templatePageCache = make(map[string]*PageContent)
 	r.transparentEdges = nil
-	r.renderRGBA = nil
+	r.glyphIdxCache = nil
 	r.directOutlineFuncs = nil
 	r.directGlyphBuf = nil
 	r.trEntryBuf = nil
@@ -1008,7 +1015,7 @@ func (r *Renderer) RebindReader(reader *Reader) {
 	}
 	r.backendStates = make(map[any]any)
 	r.transparentEdges = nil
-	r.renderRGBA = nil
+	r.glyphIdxCache = nil
 	r.directOutlineFuncs = nil
 	r.directGlyphBuf = nil
 	r.trEntryBuf = nil

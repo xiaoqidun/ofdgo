@@ -56,9 +56,6 @@ const (
 	pdfInformationNamespace = "https://ofdgo.aite.me/ns/pdf/information/1"
 )
 
-// pdfStructureDataBudget 限制结构树序列化中字符串与流数据的累计原始字节预算
-const pdfStructureDataBudget = 64 << 20
-
 // pdfStructureContentCacheKey 隔离单次结构投影中重复解析的内容容器标识
 type pdfStructureContentCacheKey struct {
 	itemType pdfgo.Name
@@ -147,7 +144,7 @@ type pdfStructureBinding struct {
 	end      int
 }
 
-// pdfStructureValues 保存属性值类型、间接对象共享关系及运行时数据预算
+// pdfStructureValues 保存属性值类型及间接对象共享关系
 type pdfStructureValues struct {
 	ctx       context.Context
 	reader    *pdfgo.Reader
@@ -155,8 +152,6 @@ type pdfStructureValues struct {
 	elements  map[pdfgo.Reference]bool
 	objects   []StructureNode
 	auxiliary bool
-	maxBytes  int64
-	dataBytes int64
 }
 
 // pdfMetadataValue 保留字段是否声明及其来源，空文本不作为缺省值
@@ -190,11 +185,20 @@ func pdfStructureAttribute(name, value string) []StructureAttribute {
 	return []StructureAttribute{{Name: name, Value: base64.StdEncoding.EncodeToString([]byte(value))}, {Name: name + "Encoding", Value: "base64"}}
 }
 
-// pdfStructureContentKey 解析来源区段中的MCID，空值表示非结构标记
+// pdfStructureContentKey 优先使用pdfgo零分配MCID字段解析来源区段，空值表示非结构标记
 // 入参: sequence 来源区段
 // 返回: pdfStructureContent 来源键, bool 是否具有MCID, error 属性或来源错误
 func pdfStructureContentKey(sequence *pdfgo.ContentSequence) (pdfStructureContent, bool, error) {
 	var key pdfStructureContent
+	if sequence.HasMCID {
+		if sequence.Reader == nil || sequence.Page == nil {
+			return key, false, fmt.Errorf("missing PDF marked content source")
+		}
+		if sequence.MCID < 0 {
+			return key, false, fmt.Errorf("invalid PDF marked content ID")
+		}
+		return pdfStructureContent{reader: sequence.Reader, page: sequence.Page.Reference, stream: sequence.Stream, mcid: sequence.MCID}, true, nil
+	}
 	value := sequence.Properties["MCID"]
 	if value == nil {
 		return key, false, nil
@@ -438,16 +442,6 @@ func writePDFStructureAttrXML(buf *bytes.Buffer, name, value string) {
 	buf.WriteString(`Encoding="base64"`)
 }
 
-// pdfStructureBudgetFromRuntime 从共享运行时提取PDF结构树数据预算，nil回退默认预算，负值表示不限制
-// 入参: rt 运行时策略
-// 返回: int64 字节预算
-func pdfStructureBudgetFromRuntime(rt *Runtime) int64 {
-	if rt == nil {
-		return 0
-	}
-	return rt.options.MaxEntryBytes
-}
-
 // objectReferences 汇总注解及XObject调用对应的已提交图元，按页面顺序确定性排列
 // 入参: ctx 取消上下文, mainReader 主文档阅读器, pageIndexes 主文档页引用顺序, pageOrder OFD页面标识顺序
 // 返回: map[pdfStructureObject][]StructureReference 对象引用索引, error 来源或取消错误
@@ -526,7 +520,7 @@ func (b *pdfStructureBindings) objectReferences(ctx context.Context, mainReader 
 // observe 保存已读取的标记区段并在未预检全书结构树时按页探测父树绑定，不登记尚未提交的图元
 // 入参: ctx 取消上下文, sequence 来源区段
 func (b *pdfStructureBindings) observe(ctx context.Context, sequence *pdfgo.ContentSequence) {
-	if sequence != nil && sequence.Properties["MCID"] != nil {
+	if sequence != nil && (sequence.HasMCID || sequence.Properties["MCID"] != nil) {
 		b.contents = append(b.contents, sequence)
 		if sequence.Reader != nil && !b.prepared[sequence.Reader] && b.lazyTrees[sequence.Reader] != nil {
 			b.markLazyContent(ctx, sequence)
@@ -851,7 +845,7 @@ func (b *pdfStructureBindings) contentProperties(values *pdfStructureValues, mai
 				delete(properties, "MCID")
 			}
 			if len(properties) != 0 {
-				property, err := values.encode(properties, 0)
+				property, err := values.encode(properties)
 				if err != nil {
 					return nil, err
 				}
@@ -1006,7 +1000,7 @@ func (v *pdfStructureValues) extensions(dictionary pdfgo.Dictionary, known []pdf
 		if err := v.ctx.Err(); err != nil {
 			return nil, err
 		}
-		value, err := v.encode(dictionary[key], 0)
+		value, err := v.encode(dictionary[key])
 		if err != nil {
 			return nil, err
 		}
@@ -1015,40 +1009,13 @@ func (v *pdfStructureValues) extensions(dictionary pdfgo.Dictionary, known []pdf
 	return result, v.ctx.Err()
 }
 
-// budgetLimit 返回结构树序列化数据字节上限，负值表示不限制，零值回退默认64MiB预算
-// 返回: int64 生效字节预算
-func (v *pdfStructureValues) budgetLimit() int64 {
-	if v.maxBytes < 0 {
-		return -1
-	}
-	if v.maxBytes > 0 {
-		return v.maxBytes
-	}
-	return pdfStructureDataBudget
-}
-
-// consumeData 校验并累加结构树字符串或流数据的原始字节占用
-// 入参: size 新增字节数
-// 返回: error 超出预算错误
-func (v *pdfStructureValues) consumeData(size int) error {
-	limit := v.budgetLimit()
-	if limit >= 0 && int64(size) > limit-v.dataBytes {
-		return fmt.Errorf("PDF structure data budget exceeded")
-	}
-	v.dataBytes += int64(size)
-	return nil
-}
-
 // encode 按原始类型保存属性对象，间接对象仅展开一次，字符串保留原始字节
-// 入参: object 属性对象, depth 当前值层级
-// 返回: StructureNode 类型化属性值, error 读取、层级或取消错误
-func (v *pdfStructureValues) encode(object pdfgo.Object, depth int) (StructureNode, error) {
+// 入参: object 属性对象
+// 返回: StructureNode 类型化属性值, error 读取或取消错误
+func (v *pdfStructureValues) encode(object pdfgo.Object) (StructureNode, error) {
 	node := StructureNode{Namespace: pdfStructureNamespace}
 	if err := v.ctx.Err(); err != nil {
 		return node, err
-	}
-	if depth > 128 {
-		return node, fmt.Errorf("PDF structure attribute limit exceeded")
 	}
 	switch value := object.(type) {
 	case nil:
@@ -1066,9 +1033,6 @@ func (v *pdfStructureValues) encode(object pdfgo.Object, depth int) (StructureNo
 		node.Name = "Name"
 		node.Attributes = pdfStructureAttribute("Value", string(value))
 	case pdfgo.String:
-		if err := v.consumeData(len(value)); err != nil {
-			return node, err
-		}
 		node.Name, node.Text = "String", base64.StdEncoding.EncodeToString(value)
 		node.Attributes = []StructureAttribute{{Name: "Encoding", Value: "base64"}}
 	case pdfgo.Reference:
@@ -1093,7 +1057,7 @@ func (v *pdfStructureValues) encode(object pdfgo.Object, depth int) (StructureNo
 					return node, nil
 				}
 			}
-			child, err := v.encode(resolved, depth+1)
+			child, err := v.encode(resolved)
 			if err != nil {
 				return node, err
 			}
@@ -1102,7 +1066,7 @@ func (v *pdfStructureValues) encode(object pdfgo.Object, depth int) (StructureNo
 	case pdfgo.Array:
 		node.Name = "Array"
 		for _, object := range value {
-			child, err := v.encode(object, depth+1)
+			child, err := v.encode(object)
 			if err != nil {
 				return node, err
 			}
@@ -1111,7 +1075,7 @@ func (v *pdfStructureValues) encode(object pdfgo.Object, depth int) (StructureNo
 	case pdfgo.Dictionary:
 		node.Name = "Dictionary"
 		for _, key := range slices.Sorted(maps.Keys(value)) {
-			child, err := v.encode(value[key], depth+1)
+			child, err := v.encode(value[key])
 			if err != nil {
 				return node, err
 			}
@@ -1119,7 +1083,7 @@ func (v *pdfStructureValues) encode(object pdfgo.Object, depth int) (StructureNo
 		}
 	case *pdfgo.Stream:
 		node.Name = "Stream"
-		dictionary, err := v.encode(value.Dictionary, depth+1)
+		dictionary, err := v.encode(value.Dictionary)
 		if err != nil {
 			return node, err
 		}
@@ -1136,9 +1100,6 @@ func (v *pdfStructureValues) encode(object pdfgo.Object, depth int) (StructureNo
 		if err != nil {
 			return node, err
 		}
-		if err := v.consumeData(len(data)); err != nil {
-			return node, err
-		}
 		node.Children = []StructureNode{dictionary, {Name: dataName, Namespace: pdfStructureNamespace, Attributes: []StructureAttribute{{Name: "Encoding", Value: "base64"}}, Text: base64.StdEncoding.EncodeToString(data)}}
 	default:
 		return node, fmt.Errorf("invalid PDF structure attribute value")
@@ -1148,7 +1109,7 @@ func (v *pdfStructureValues) encode(object pdfgo.Object, depth int) (StructureNo
 
 // encodeAuxiliaryXML 零中间StructureNode树地将PDF辅助对象直接流式编码为标准标引XML字节
 // 入参: name 来源字段名, object 原始PDF对象
-// 返回: []byte 完整标引XML字节, error 读取、层级、预算或取消错误
+// 返回: []byte 完整标引XML字节, error 读取或取消错误
 func (v *pdfStructureValues) encodeAuxiliaryXML(name string, object pdfgo.Object) ([]byte, error) {
 	var mainBuf bytes.Buffer
 	var objectsBuf bytes.Buffer
@@ -1162,16 +1123,10 @@ func (v *pdfStructureValues) encodeAuxiliaryXML(name string, object pdfgo.Object
 		}
 		return new(bytes.Buffer)
 	}
-	var writeObj func(*bytes.Buffer, pdfgo.Object, int, int) error
-	writeObj = func(out *bytes.Buffer, obj pdfgo.Object, depth, xmlDepth int) error {
+	var writeObj func(*bytes.Buffer, pdfgo.Object) error
+	writeObj = func(out *bytes.Buffer, obj pdfgo.Object) error {
 		if err := v.ctx.Err(); err != nil {
 			return err
-		}
-		if depth > 128 {
-			return fmt.Errorf("PDF structure attribute limit exceeded")
-		}
-		if xmlDepth > structureMaxDepth {
-			return fmt.Errorf("custom tag structure limit exceeded")
 		}
 		switch value := obj.(type) {
 		case nil:
@@ -1202,9 +1157,6 @@ func (v *pdfStructureValues) encodeAuxiliaryXML(name string, object pdfgo.Object
 			writePDFStructureAttrXML(out, "Value", string(value))
 			out.WriteString("></Name>")
 		case pdfgo.String:
-			if err := v.consumeData(len(value)); err != nil {
-				return err
-			}
 			out.WriteString(`<String Encoding="base64">`)
 			if len(value) != 0 {
 				encLen := base64.StdEncoding.EncodedLen(len(value))
@@ -1251,7 +1203,7 @@ func (v *pdfStructureValues) encodeAuxiliaryXML(name string, object pdfgo.Object
 				}
 				if !skip {
 					childBuf := acquireBuf()
-					if err := writeObj(childBuf, resolved, depth+1, 4); err != nil {
+					if err := writeObj(childBuf, resolved); err != nil {
 						return err
 					}
 					objectsBuf.WriteString(`<Indirect Number="`)
@@ -1268,7 +1220,7 @@ func (v *pdfStructureValues) encodeAuxiliaryXML(name string, object pdfgo.Object
 		case pdfgo.Array:
 			out.WriteString("<Array>")
 			for _, item := range value {
-				if err := writeObj(out, item, depth+1, xmlDepth+1); err != nil {
+				if err := writeObj(out, item); err != nil {
 					return err
 				}
 			}
@@ -1282,13 +1234,10 @@ func (v *pdfStructureValues) encodeAuxiliaryXML(name string, object pdfgo.Object
 				}
 				slices.Sort(keys)
 				for _, key := range keys {
-					if xmlDepth+1 > structureMaxDepth {
-						return fmt.Errorf("custom tag structure limit exceeded")
-					}
 					out.WriteString("<Entry")
 					writePDFStructureAttrXML(out, "Key", key)
 					out.WriteByte('>')
-					if err := writeObj(out, value[pdfgo.Name(key)], depth+1, xmlDepth+2); err != nil {
+					if err := writeObj(out, value[pdfgo.Name(key)]); err != nil {
 						return err
 					}
 					out.WriteString("</Entry>")
@@ -1297,7 +1246,7 @@ func (v *pdfStructureValues) encodeAuxiliaryXML(name string, object pdfgo.Object
 			out.WriteString("</Dictionary>")
 		case *pdfgo.Stream:
 			out.WriteString("<Stream>")
-			if err := writeObj(out, value.Dictionary, depth+1, xmlDepth+1); err != nil {
+			if err := writeObj(out, value.Dictionary); err != nil {
 				return err
 			}
 			data := value.Data
@@ -1313,12 +1262,6 @@ func (v *pdfStructureValues) encodeAuxiliaryXML(name string, object pdfgo.Object
 			}
 			if err != nil {
 				return err
-			}
-			if err := v.consumeData(len(data)); err != nil {
-				return err
-			}
-			if xmlDepth+1 > structureMaxDepth {
-				return fmt.Errorf("custom tag structure limit exceeded")
 			}
 			out.WriteByte('<')
 			out.WriteString(dataName)
@@ -1339,7 +1282,7 @@ func (v *pdfStructureValues) encodeAuxiliaryXML(name string, object pdfgo.Object
 		}
 		return v.ctx.Err()
 	}
-	if err := writeObj(&mainBuf, object, 0, 2); err != nil {
+	if err := writeObj(&mainBuf, object); err != nil {
 		return nil, err
 	}
 	totalLen := len(pdfStructureNamespace) + len(name) + mainBuf.Len() + objectsBuf.Len() + 128
@@ -1760,7 +1703,7 @@ func (p *pdfImporter) projectStructure(ctx context.Context, mainReader *pdfgo.Re
 		semTree = nil
 	}
 	root := StructureNode{Name: "Structure", Namespace: pdfStructureNamespace}
-	values := pdfStructureValues{ctx: ctx, reader: p.reader, seen: make(map[pdfgo.Reference]bool), maxBytes: pdfStructureBudgetFromRuntime(p.runtime)}
+	values := pdfStructureValues{ctx: ctx, reader: p.reader, seen: make(map[pdfgo.Reference]bool)}
 	if tree.Reference != (pdfgo.Reference{}) {
 		root.Attributes = pdfStructureSource(tree.Reference)
 	}
@@ -1794,7 +1737,7 @@ func (p *pdfImporter) projectStructure(ctx context.Context, mainReader *pdfgo.Re
 	}
 	for _, key := range []pdfgo.Name{"RoleMap", "ClassMap"} {
 		if value := tree.Dictionary[key]; value != nil {
-			node, err := values.encode(value, 0)
+			node, err := values.encode(value)
 			if err != nil {
 				return err
 			}
@@ -1851,7 +1794,7 @@ func (p *pdfImporter) projectStructure(ctx context.Context, mainReader *pdfgo.Re
 				}
 				for _, key := range []pdfgo.Name{"A", "C"} {
 					if value := item.Dictionary[key]; value != nil {
-						child, err := values.encode(value, 0)
+						child, err := values.encode(value)
 						if err != nil {
 							return err
 						}
@@ -1896,7 +1839,7 @@ func (p *pdfImporter) projectStructure(ctx context.Context, mainReader *pdfgo.Re
 				} else {
 					decoded, err = pdfgo.DecodeTextString(text)
 					if err != nil {
-						original, err := values.encode(text, 0)
+						original, err := values.encode(text)
 						if err != nil {
 							return err
 						}
@@ -2104,7 +2047,7 @@ func (p *pdfImporter) pdfCatalogObject(name pdfgo.Name) (pdfgo.Object, error) {
 // 入参: ctx 取消上下文, name 来源字段, object 原始对象
 // 返回: error 读取、编码或提交错误
 func (p *pdfImporter) preservePDFObject(ctx context.Context, name string, object pdfgo.Object) error {
-	values := pdfStructureValues{ctx: ctx, reader: p.reader, seen: make(map[pdfgo.Reference]bool), auxiliary: true, maxBytes: pdfStructureBudgetFromRuntime(p.runtime)}
+	values := pdfStructureValues{ctx: ctx, reader: p.reader, seen: make(map[pdfgo.Reference]bool), auxiliary: true}
 	data, err := values.encodeAuxiliaryXML(name, object)
 	if err != nil {
 		return err
@@ -2113,7 +2056,7 @@ func (p *pdfImporter) preservePDFObject(ctx context.Context, name string, object
 		*p.pendingAuxiliary = append(*p.pendingAuxiliary, data)
 		return ctx.Err()
 	}
-	_, err = p.editor.addStructureXML(ctx, CustomTag{TypeID: pdfAuxiliaryTagType, NameSpace: pdfStructureNamespace}, data)
+	_, err = p.editor.addValidatedStructureXML(ctx, CustomTag{TypeID: pdfAuxiliaryTagType, NameSpace: pdfStructureNamespace}, data, nil)
 	return err
 }
 
@@ -2265,7 +2208,7 @@ func (p *pdfImporter) documentMetadata(ctx context.Context, strict bool) error {
 	}
 	p.editor.SetInfo(projected)
 	if root != nil {
-		if _, err := p.editor.addStructureXML(ctx, CustomTag{TypeID: pdfMetadataTagType, NameSpace: root.Namespace}, packet); err != nil {
+		if _, err := p.editor.addValidatedStructureXML(ctx, CustomTag{TypeID: pdfMetadataTagType, NameSpace: root.Namespace}, packet, nil); err != nil {
 			return err
 		}
 	}
@@ -2274,7 +2217,7 @@ func (p *pdfImporter) documentMetadata(ctx context.Context, strict bool) error {
 		if err != nil {
 			return err
 		}
-		if _, err = p.editor.addStructureXML(ctx, CustomTag{TypeID: pdfInformationTagType, NameSpace: pdfInformationNamespace}, data); err != nil {
+		if _, err = p.editor.addValidatedStructureXML(ctx, CustomTag{TypeID: pdfInformationTagType, NameSpace: pdfInformationNamespace}, data, nil); err != nil {
 			return err
 		}
 	}
@@ -2412,7 +2355,7 @@ func (buffer *pdfObjectBuffer) structureBindings(ctx context.Context) ([]pdfStru
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if current == sequence || current.Properties["MCID"] != nil || current.Object != (pdfgo.Reference{}) {
+				if current == sequence || current.HasMCID || current.Properties["MCID"] != nil || current.Object != (pdfgo.Reference{}) {
 					sources.add(current)
 				}
 			}

@@ -667,7 +667,7 @@ button {
 	color: var(--text);
 	line-height: normal;
 	cursor: pointer;
-	transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
 }
 
 button:disabled {
@@ -898,13 +898,13 @@ select:focus {
 .print-options select:not(:disabled, :focus):hover,
 .convert-table :is(input, select):not(:disabled, :focus):hover,
 .splice-dialog :is(input:not([type="checkbox"], [type="radio"], [type="file"], [type="color"], [type="range"]), select):not(:disabled, :focus):hover,
-.editor-number:not(:has(input:disabled), :focus-within):hover,
-.page-control:not(:has(input:disabled), :focus-within):hover,
-.font-picker:not(:has(input:disabled), :focus-within):hover,
-.size-picker:not(:has(input:disabled), :focus-within):hover,
-.compatibility-unit:not(:has(input:disabled), :focus-within):hover,
-.assistant-model-combo:not(:has(> .assistant-model-input:disabled), :focus-within):hover,
-.assistant-box:not(:has(textarea:disabled), :focus-within, .drag-over):hover,
+.editor-number:not(.is-disabled, :focus-within):hover,
+.page-control:not(.is-disabled, :focus-within):hover,
+.font-picker:not(.is-disabled, :focus-within):hover,
+.size-picker:not(.is-disabled, :focus-within):hover,
+.compatibility-unit:not(.is-disabled, :focus-within):hover,
+.assistant-model-combo:not(.is-disabled, :focus-within):hover,
+.assistant-box:not(.is-disabled, :focus-within, .drag-over):hover,
 .printer-input:not(.assistant-model-input):not(:disabled, :focus, [data-invalid="true"]):hover {
 	border-color: var(--field-border-hover);
 	background-color: var(--field-bg-hover);
@@ -1078,7 +1078,7 @@ select:focus {
 	grid-template-columns: var(--editor-control-width);
 }
 
-.editor-erase:has(#eraseButton[data-pressed="true"]:not(:disabled)) #eraseMode:not(:disabled) {
+.editor-erase.is-pressed #eraseMode:not(:disabled) {
 	color: var(--accent-strong);
 }
 
@@ -1140,7 +1140,7 @@ select:focus {
 	grid-template-columns: repeat(4, var(--editor-control-width));
 }
 
-.editor-group:has(#penTool) {
+.editor-group.editor-insert {
 	grid-template-columns: repeat(4, var(--editor-control-width));
 }
 
@@ -1179,7 +1179,7 @@ select:focus {
 	height: var(--control-height);
 	border: 1px solid var(--field-border);
 	background: var(--field-bg);
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
 .editor-number input {
@@ -1206,19 +1206,19 @@ select:focus {
 	user-select: none;
 }
 
-.editor-number:has(input:disabled) {
+.editor-number.is-disabled {
 	background: var(--field-disabled-bg);
 	border-color: var(--field-disabled-border);
 	cursor: not-allowed;
 }
 
-.editor-number:has(input:disabled) :is(input, span) {
+.editor-number.is-disabled :is(input, span) {
 	opacity: 1;
 	background: transparent;
 	color: var(--btn-disabled-fg);
 }
 
-.editor-group:has(#textFont) {
+.editor-group.editor-text {
 	grid-template-columns: repeat(5, 28px) repeat(2, 42px);
 	column-gap: 8px;
 }
@@ -1236,7 +1236,7 @@ select:focus {
 	column-gap: 4px;
 }
 
-.editor-group:has(#textFont) .button {
+.editor-group.editor-text .button {
 	padding: 0;
 	font-family: Arial, sans-serif;
 	font-size: 16px;
@@ -1248,14 +1248,14 @@ select:focus {
 .text-format-strikeout { text-decoration: line-through; }
 .text-format-shadow { text-shadow: 2px 2px 1px color-mix(in srgb, var(--text) 42%, transparent); }
 
-.editor-group:has(#textFont) [data-pressed="mixed"]:not(:disabled),
+.editor-group.editor-text [data-pressed="mixed"]:not(:disabled),
 #textWrap[data-pressed="mixed"]:not(:disabled) {
 	border: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
 	background: var(--mixed-fill);
 	color: var(--accent-strong);
 }
 
-.editor-group:has(#textFont) [data-pressed="mixed"]:not(:disabled):hover,
+.editor-group.editor-text [data-pressed="mixed"]:not(:disabled):hover,
 #textWrap[data-pressed="mixed"]:not(:disabled):hover {
 	border-color: color-mix(in srgb, var(--accent) 72%, transparent);
 	background-color: var(--accent-soft);
@@ -1282,21 +1282,21 @@ select:focus {
 	grid-template-columns: 26px 16px;
 }
 
-.text-highlight:has([data-pressed="true"]:not(:disabled)),
-.tool-split:has(.button[data-pressed="true"]:not(:disabled)),
-.shape-paint:has(.button[data-pressed="true"]):not(:has(.button:disabled):has(.color-input:disabled)) {
+.text-highlight.is-pressed,
+.tool-split.is-pressed,
+.shape-paint.is-pressed:not(.is-all-disabled) {
 	background: var(--selected-fill);
 }
 
-.text-highlight:has([data-pressed="mixed"]:not(:disabled)),
-.shape-paint:has(.button[data-pressed="mixed"]:not(:disabled)) {
+.text-highlight.is-mixed,
+.shape-paint.is-mixed {
 	background: var(--mixed-fill);
 	outline: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
 	outline-offset: -1px;
 }
 
-.text-highlight:has([data-pressed="mixed"]:not(:disabled)):hover,
-.shape-paint:has(.button[data-pressed="mixed"]:not(:disabled)):hover {
+.text-highlight.is-mixed:hover,
+.shape-paint.is-mixed:hover {
 	background: var(--accent-soft);
 	outline-color: color-mix(in srgb, var(--accent) 72%, transparent);
 }
@@ -1309,12 +1309,12 @@ select:focus {
 	border-radius: var(--radius-control) 0 0 var(--radius-control);
 }
 
-.editor-group:has(#textFont) .text-highlight .button,
-.editor-group:has(#textFont) .text-color .button {
+.editor-group.editor-text .text-highlight .button,
+.editor-group.editor-text .text-color .button {
 	padding: 0;
 }
 
-.editor-group:has(#textFont) .text-color .button {
+.editor-group.editor-text .text-color .button {
 	font-size: 14.5px;
 }
 
@@ -1328,7 +1328,7 @@ select:focus {
 
 .editor-toolbar :is(.text-highlight, .shape-paint, .tool-split) .button[data-pressed="true"],
 .editor-toolbar :is(.text-highlight, .shape-paint) .button[data-pressed="mixed"],
-.editor-group:has(#textFont) .text-highlight .button[data-pressed="mixed"]:not(:disabled) {
+.editor-group.editor-text .text-highlight .button[data-pressed="mixed"]:not(:disabled) {
 	border-color: transparent;
 	background: transparent;
 }
@@ -1337,19 +1337,19 @@ select:focus {
 	color: var(--accent-strong);
 }
 
-.editor-toolbar .shape-paint:has(.button:disabled):has(.color-input:disabled) .button[data-pressed="true"],
-.editor-toolbar .tool-split:has(.button:disabled):has(select:disabled) .button[data-pressed="true"] {
+.editor-toolbar .shape-paint.is-all-disabled .button[data-pressed="true"],
+.editor-toolbar .tool-split.is-all-disabled .button[data-pressed="true"] {
 	color: var(--text);
 }
 
-.shape-paint:has(.color-input:not(:disabled)) .button[data-pressed="true"]:disabled {
+.shape-paint.is-color-enabled .button[data-pressed="true"]:disabled {
 	opacity: 0.78;
 	cursor: default;
 }
 
 .editor-toolbar :is(.text-highlight, .shape-paint, .tool-split) .button[data-pressed="true"]:not(:disabled):hover,
 .editor-toolbar :is(.text-highlight, .shape-paint) .button[data-pressed="mixed"]:not(:disabled):hover,
-.editor-group:has(#textFont) .text-highlight .button[data-pressed="mixed"]:not(:disabled):hover {
+.editor-group.editor-text .text-highlight .button[data-pressed="mixed"]:not(:disabled):hover {
 	border-color: transparent;
 	background: color-mix(in srgb, var(--accent) 11%, transparent);
 }
@@ -1423,10 +1423,10 @@ select:focus {
 }
 
 .text-highlight [data-pressed="mixed"]:not(:disabled) span::after,
-.text-highlight:has(.color-input.mixed-color:not(:disabled)) [data-pressed="true"]:not(:disabled) span::after,
-.text-color:has(.color-input.mixed-color:not(:disabled)) .button span::after,
+.text-highlight.is-mixed-color [data-pressed="true"]:not(:disabled) span::after,
+.text-color.is-mixed-color .button span::after,
 .shape-paint .button[data-pressed="mixed"]:not(:disabled) span::after,
-.shape-paint:has(.color-input.mixed-color:not(:disabled)) .button[data-pressed="true"] span::after {
+.shape-paint.is-mixed-color .button[data-pressed="true"] span::after {
 	background: repeating-linear-gradient(135deg, var(--input) 0 3px, var(--accent) 3px 6px);
 }
 
@@ -1451,10 +1451,10 @@ select:focus {
 	background-color: var(--hover-fill);
 }
 
-.text-highlight:has([data-pressed="true"]:not(:disabled)) .color-input:not(:disabled):hover,
-.text-highlight:has([data-pressed="mixed"]:not(:disabled)) .color-input:not(:disabled):hover,
-.shape-paint:has(.button[data-pressed="true"]) .color-input:not(:disabled):hover,
-.shape-paint:has(.button[data-pressed="mixed"]:not(:disabled)) .color-input:not(:disabled):hover {
+.text-highlight.is-pressed .color-input:not(:disabled):hover,
+.text-highlight.is-mixed .color-input:not(:disabled):hover,
+.shape-paint.is-pressed .color-input:not(:disabled):hover,
+.shape-paint.is-mixed .color-input:not(:disabled):hover {
 	background-color: color-mix(in srgb, var(--accent) 11%, transparent);
 }
 
@@ -1490,8 +1490,8 @@ select:focus {
 	background-color: var(--hover-fill);
 }
 
-.tool-split:has(.button[data-pressed="true"]:not(:disabled)) > select:not([multiple]):not([size]):not(:disabled):hover,
-.tool-split:has(.button[data-pressed="true"]:not(:disabled)) > select:not([multiple]):not([size])[data-dropdown-open="true"] {
+.tool-split.is-pressed > select:not([multiple]):not([size]):not(:disabled):hover,
+.tool-split.is-pressed > select:not([multiple]):not([size])[data-dropdown-open="true"] {
 	background-color: color-mix(in srgb, var(--accent) 11%, transparent);
 }
 
@@ -1511,7 +1511,7 @@ select:focus {
 	outline-offset: -2px;
 }
 
-.editor-group:has(#shapeFill) {
+.editor-group.editor-shape {
 	grid-template-columns: repeat(2, 60px);
 }
 
@@ -1523,7 +1523,7 @@ select:focus {
 	border: 1px solid var(--field-border);
 	background: var(--field-bg);
 	overflow: hidden;
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
 .font-picker #textFont,
@@ -1544,7 +1544,7 @@ select:focus {
 	font-variant-numeric: tabular-nums;
 }
 
-:is(.font-picker, .size-picker):has(input:disabled) {
+:is(.font-picker, .size-picker).is-disabled {
 	background: var(--field-disabled-bg);
 	border-color: var(--field-disabled-border);
 	cursor: not-allowed;
@@ -1998,7 +1998,7 @@ button:not(:disabled):active {
 	color: var(--text-muted);
 	text-align: center;
 	font-variant-numeric: tabular-nums;
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
 .page-control input {
@@ -2014,7 +2014,7 @@ button:not(:disabled):active {
 	background: transparent;
 }
 
-.page-control:has(input:disabled) {
+.page-control.is-disabled {
 	background: var(--field-disabled-bg);
 	border-color: var(--field-disabled-border);
 	color: var(--btn-disabled-fg);
@@ -2036,7 +2036,7 @@ button:not(:disabled):active {
 	border-radius: var(--radius-control);
 	background-color: var(--field-bg);
 	color: var(--text);
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
 .toolbar-select,
@@ -2112,7 +2112,7 @@ button:not(:disabled):active {
 }
 
 .toolbar-select select:disabled + span,
-.toolbar-select:has(select:disabled)::after {
+.toolbar-select.is-disabled::after {
 	opacity: 0.48;
 }
 
@@ -2370,7 +2370,7 @@ button:not(:disabled):active {
 	border-radius: var(--radius-control);
 	background-color: var(--field-bg);
 	color: inherit;
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
 .convert-table .icon-button {
@@ -4327,7 +4327,7 @@ button:not(:disabled):active {
 	border-radius: var(--radius-control);
 	background-color: var(--field-bg);
 	color: var(--text);
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
 .form-select select,
@@ -4536,7 +4536,7 @@ button:not(:disabled):active {
 	border-radius: var(--radius-control);
 	background: var(--field-bg);
 	cursor: pointer;
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
 .form-dialog .color-input:not(:disabled, :focus):hover {
@@ -4703,7 +4703,7 @@ button:not(:disabled):active {
 	white-space: nowrap;
 }
 
-.form-unit:has(> input:not([type="checkbox"], [type="radio"], [type="file"], [type="color"]) + span:last-child:not(.settings-readonly)) {
+.form-unit.is-input-unit {
 	display: flex;
 	align-items: center;
 	gap: 0;
@@ -4713,33 +4713,33 @@ button:not(:disabled):active {
 	border-radius: var(--radius-control);
 	background: var(--field-bg);
 	overflow: hidden;
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
-.form-unit:has(> input:not([type="checkbox"], [type="radio"], [type="file"], [type="color"]) + span:last-child:not(.settings-readonly)):not(:has(> input:is(:disabled, [data-invalid="true"])), :focus-within):hover {
+.form-unit.is-input-unit:not(.is-disabled, .is-invalid, :focus-within):hover {
 	border-color: var(--field-border-hover);
 	background-color: var(--field-bg-hover);
 }
 
-.form-unit:has(> input:not([type="checkbox"], [type="radio"], [type="file"], [type="color"]) + span:last-child:not(.settings-readonly)):not(:has(> input[data-invalid="true"])):focus-within {
+.form-unit.is-input-unit:not(.is-invalid):focus-within {
 	border-color: var(--accent);
 	background-color: var(--field-bg-focus);
 	box-shadow: var(--field-focus-ring);
 }
 
-.form-unit:has(> input:not([type="checkbox"], [type="radio"], [type="file"], [type="color"])[data-invalid="true"] + span:last-child:not(.settings-readonly)) {
+.form-unit.is-input-unit.is-invalid {
 	border-color: var(--danger);
 	box-shadow: var(--field-danger-ring);
 }
 
-.form-unit:has(> input:not([type="checkbox"], [type="radio"], [type="file"], [type="color"]):disabled + span:last-child:not(.settings-readonly)) {
+.form-unit.is-input-unit.is-disabled {
 	background-color: var(--field-disabled-bg);
 	border-color: var(--field-disabled-border);
 	cursor: not-allowed;
 }
 
-.form-unit:has(> input:not([type="checkbox"], [type="radio"], [type="file"], [type="color"]) + span:last-child:not(.settings-readonly)) > input,
-.form-unit:has(> input:not([type="checkbox"], [type="radio"], [type="file"], [type="color"]) + span:last-child:not(.settings-readonly)) > input:is(:hover, :focus, :focus-visible, :disabled, [data-invalid="true"]) {
+.form-unit.is-input-unit > input,
+.form-unit.is-input-unit > input:is(:hover, :focus, :focus-visible, :disabled, [data-invalid="true"]) {
 	flex: 1 1 0;
 	width: 0;
 	min-width: 0;
@@ -4752,7 +4752,7 @@ button:not(:disabled):active {
 	outline: none;
 }
 
-.form-unit:has(> input:not([type="checkbox"], [type="radio"], [type="file"], [type="color"]) + span:last-child:not(.settings-readonly)) > span {
+.form-unit.is-input-unit > span {
 	flex: none;
 	display: inline-flex;
 	align-items: center;
@@ -4763,7 +4763,7 @@ button:not(:disabled):active {
 	user-select: none;
 }
 
-.form-unit:has(> input:not([type="checkbox"], [type="radio"], [type="file"], [type="color"]):disabled + span:last-child:not(.settings-readonly)) > :is(input, span) {
+.form-unit.is-input-unit.is-disabled > :is(input, span) {
 	color: var(--btn-disabled-fg);
 }
 
@@ -5188,7 +5188,7 @@ body[data-hide-meta] .meta-panel {
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
 	background: var(--field-bg);
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
 .assistant-box.drag-over {
@@ -5453,10 +5453,10 @@ body[data-hide-meta] .meta-panel {
 	border-radius: var(--radius-control);
 	background: var(--field-bg);
 	overflow: hidden;
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
-.assistant-model-combo:has(> .assistant-model-input:disabled) {
+.assistant-model-combo.is-disabled {
 	background: var(--field-disabled-bg);
 	border-color: var(--field-disabled-border);
 	cursor: not-allowed;
@@ -5691,8 +5691,8 @@ body[data-hide-meta] .meta-panel {
 	overflow: hidden;
 }
 
-.page-list-panel:has(.navigation-tabs:not([hidden])),
-.meta-panel:has(.meta-tabs:not([hidden])) {
+.page-list-panel.has-tabs,
+.meta-panel.has-tabs {
 	padding-top: 0;
 }
 
@@ -5755,7 +5755,7 @@ body[data-hide-meta] .meta-panel {
 	background-color: var(--field-bg);
 	color: var(--text);
 	font-size: 12px;
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
 .document-dialog {
@@ -6839,45 +6839,45 @@ button.outline-toggle:not(:disabled):hover {
 	padding-left: 2px;
 }
 
-.outline-row:has(> button.outline-link) {
+.outline-row.is-link {
 	cursor: pointer;
 }
 
-.outline-row:has(> button.outline-link):hover {
+.outline-row.is-link:hover {
 	background: var(--hover-fill);
 }
 
-.outline-row:has(> button.outline-link:not(:disabled):active) {
+.outline-row.is-link:active {
 	background: var(--btn-subtle-active);
 }
 
-.outline-row:has(> button.outline-link):hover > .outline-link {
+.outline-row.is-link:hover > .outline-link {
 	color: var(--accent-strong);
 }
 
-.outline-row:has(> button.outline-link):hover > .outline-toggle-spacer::before {
+.outline-row.is-link:hover > .outline-toggle-spacer::before {
 	background: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 
-.outline-row:has(> .outline-link.selected),
-.outline-row:has(> .outline-link.selected):hover {
+.outline-row.is-selected,
+.outline-row.is-selected:hover {
 	background: var(--selected-fill);
 }
 
-.outline-row:has(> .outline-link.selected) > .outline-toggle,
-.outline-row:has(> .outline-link.selected) > .outline-link {
+.outline-row.is-selected > .outline-toggle,
+.outline-row.is-selected > .outline-link {
 	color: var(--accent-strong);
 }
 
-.outline-row:has(> .outline-link.selected) > .outline-link > :first-child {
+.outline-row.is-selected > .outline-link > :first-child {
 	font-weight: 500;
 }
 
-.outline-row:has(> .outline-link.selected) > .outline-toggle-spacer::before {
+.outline-row.is-selected > .outline-toggle-spacer::before {
 	background: var(--accent);
 }
 
-.outline-row:has(> .outline-link.selected) .outline-page {
+.outline-row.is-selected .outline-page {
 	color: var(--accent);
 }
 
@@ -6892,8 +6892,8 @@ button.outline-toggle:not(:disabled):hover {
 		background: GrayText;
 	}
 
-	.outline-row:has(> .outline-link.selected) > .outline-toggle::before,
-	.outline-row:has(> .outline-link.selected) > .outline-toggle-spacer::before {
+	.outline-row.is-selected > .outline-toggle::before,
+	.outline-row.is-selected > .outline-toggle-spacer::before {
 		background: HighlightText;
 	}
 }
@@ -6943,7 +6943,7 @@ button.outline-toggle:not(:disabled):hover {
 	color: var(--text);
 	font-size: 13px;
 	appearance: none;
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
 .search-form input[type="search"] {
@@ -7492,7 +7492,7 @@ button.outline-toggle:not(:disabled):hover {
 	transform: translateX(-50%);
 }
 
-.progress-panel:has(> button:not([hidden])) {
+.progress-panel.has-action {
 	grid-template-columns: auto minmax(0, 1fr) auto;
 }
 
@@ -8523,19 +8523,19 @@ audio.page-media {
 	overflow-wrap: anywhere;
 }
 
-.doc-font-head:has(.font-binding-action) {
+.doc-font-head.has-binding-action {
 	display: grid;
 	grid-template-columns: minmax(0, 1fr) auto auto;
 	align-items: center;
 	gap: 6px;
 }
 
-.doc-font-head:has(.font-binding-action) .doc-font-name {
+.doc-font-head.has-binding-action .doc-font-name {
 	grid-column: 1;
 	grid-row: 1;
 }
 
-.doc-font-head:has(.font-binding-action) .doc-font-badges {
+.doc-font-head.has-binding-action .doc-font-badges {
 	grid-column: 2;
 	grid-row: 1;
 	margin: 0;
@@ -8900,7 +8900,7 @@ audio.page-media {
 	background: var(--field-bg);
 	color: var(--text);
 	font-size: 12px;
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
 .font-source {
@@ -9043,7 +9043,7 @@ audio.page-media {
 		background-position: right 1px center;
 	}
 
-	.editor-group:has(#textFont) {
+	.editor-group.editor-text {
 		column-gap: 7px;
 	}
 
@@ -9052,7 +9052,7 @@ audio.page-media {
 		column-gap: 3px;
 	}
 
-	.editor-group:has(#shapeFill) {
+	.editor-group.editor-shape {
 		grid-template-columns: repeat(2, 52px);
 	}
 
@@ -9719,10 +9719,10 @@ audio.page-media {
 	background: var(--field-bg);
 	font-variant-numeric: tabular-nums;
 	flex: none;
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
-.compatibility-unit:has(input:disabled) {
+.compatibility-unit.is-disabled {
 	background: var(--field-disabled-bg);
 	border-color: var(--field-disabled-border);
 	cursor: not-allowed;
@@ -9747,7 +9747,7 @@ audio.page-media {
 	user-select: none;
 }
 
-.compatibility-unit:has(input:disabled) :is(input, span) {
+.compatibility-unit.is-disabled :is(input, span) {
 	opacity: 1;
 	color: var(--btn-disabled-fg);
 }
@@ -9851,7 +9851,7 @@ audio.page-media {
 	color: var(--text);
 	font-variant-numeric: tabular-nums;
 	text-overflow: ellipsis;
-	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+	transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
 .printer-action {
@@ -10371,8 +10371,23 @@ select:not([multiple]):not([size])::picker-icon {
 	z-index: 6;
 }
 
-.edit-table-plus-pin {
+.edit-table-plus-col {
+	top: calc(-18px / var(--table-ui-scale));
+	width: calc(16px / var(--table-ui-scale));
+	height: calc(18px / var(--table-ui-scale));
+}
+
+.edit-table-plus-row {
+	left: calc(-18px / var(--table-ui-scale));
+	width: calc(18px / var(--table-ui-scale));
+	height: calc(16px / var(--table-ui-scale));
+}
+
+.edit-table-plus-zone::before {
+	content: "+";
 	position: absolute;
+	left: 0;
+	top: 0;
 	width: 15px;
 	height: 15px;
 	border-radius: 50%;
@@ -10389,25 +10404,40 @@ select:not([multiple]):not([size])::picker-icon {
 	transition: opacity 120ms ease, background 120ms ease;
 }
 
-.edit-table-plus-guide {
+.edit-table-plus-zone::after {
+	content: "";
 	position: absolute;
 	background: var(--accent);
 	opacity: 0;
 	pointer-events: none;
+	transform-origin: 0 0;
 	transition: opacity 120ms ease;
 }
 
-.edit-table-plus-zone:hover .edit-table-plus-pin {
+.edit-table-plus-col::after {
+	left: calc(7px / var(--table-ui-scale));
+	top: calc(18px / var(--table-ui-scale));
+	width: 1.5px;
+	height: var(--table-h);
+	transform: scaleX(calc(1 / var(--table-ui-scale)));
+}
+
+.edit-table-plus-row::after {
+	top: calc(7px / var(--table-ui-scale));
+	left: calc(18px / var(--table-ui-scale));
+	height: 1.5px;
+	width: var(--table-w);
+	transform: scaleY(calc(1 / var(--table-ui-scale)));
+}
+
+.edit-table-plus-zone:hover::before {
 	opacity: 1;
-}
-
-.edit-table-plus-zone:hover .edit-table-plus-guide {
-	opacity: 0.7;
-}
-
-.edit-table-plus-pin:hover {
 	background: var(--accent);
 	color: var(--on-accent);
+}
+
+.edit-table-plus-zone:hover::after {
+	opacity: 0.7;
 }
 
 .edit-table-resizer-v,
@@ -10917,8 +10947,8 @@ select:not([multiple]):not([size])::picker-icon {
 	.table-border-hover,
 	.edit-table-col-sel,
 	.edit-table-row-sel,
-	.edit-table-plus-pin,
-	.edit-table-plus-guide,
+	.edit-table-plus-zone::before,
+	.edit-table-plus-zone::after,
 	.edit-hf-band {
 		transition: none;
 	}

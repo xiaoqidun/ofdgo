@@ -53,7 +53,6 @@ const (
 	zipExtraIDZIP64            uint16 = 0x0001
 	zipUint16Max                      = (1 << 16) - 1
 	zipUint32Max                      = (1 << 32) - 1
-	zipMaxCDReadSize                  = 256 << 20
 	fastZipDataOffsetChunkBits        = 10
 	fastZipDataOffsetChunkSize        = 1 << fastZipDataOffsetChunkBits
 	fastZipDataOffsetChunkMask        = fastZipDataOffsetChunkSize - 1
@@ -66,7 +65,7 @@ const (
 type fastZipEntry struct {
 	nameOff    uint32
 	nameLen    uint32
-	cdOff      uint32
+	cdOff      int64
 	method     uint16
 	flags      uint16
 	crc32      uint32
@@ -158,7 +157,7 @@ func probeZipFormatWithHintContext(ctx context.Context, r io.ReaderAt, size int6
 		return fastZipFormatProbe{}, nil, err
 	}
 	baseOffset, cdStart, ok := resolveFastZipCDStart(size, dirEnd, dirEndOff)
-	if !ok || dirEnd.dirSize > zipMaxCDReadSize {
+	if !ok {
 		return fastZipFormatProbe{}, nil, zip.ErrFormat
 	}
 	hint := &fastZipOpenHint{
@@ -254,7 +253,7 @@ func probeZipFormatWithHintContext(ctx context.Context, r io.ReaderAt, size int6
 }
 
 // newFastZipReaderContext 按取消Context打开只读ZIP索引器并构建零指针索引表
-// 跳过目录条目并按实际文件数与路径总字节精准预分配，dataOffsets采用分块惰性分配
+// 跳过目录条目并按中央目录大小估算条目数与路径缓冲预分配，dataOffsets采用分块惰性分配
 // 入参: ctx 取消Context, r 随机读取源, size 归档字节数
 // 返回: *fastZipReader 只读ZIP索引器, error 解析、校验或取消错误
 func newFastZipReaderContext(ctx context.Context, r io.ReaderAt, size int64) (*fastZipReader, error) {
@@ -276,7 +275,7 @@ func newFastZipReaderWithHintContext(ctx context.Context, r io.ReaderAt, size in
 	var dirEnd fastZipDirectoryEnd
 	var baseOffset, cdStart int64
 	var cdBuf []byte
-	if hint != nil && hint.dirEnd.dirSize >= 0 && hint.dirEnd.dirSize <= zipMaxCDReadSize && hint.cdStart >= 0 && hint.cdStart <= size-hint.dirEnd.dirSize {
+	if hint != nil && hint.dirEnd.dirSize >= 0 && hint.dirEnd.dirSize <= int64(math.MaxInt) && hint.cdStart >= 0 && hint.cdStart <= size-hint.dirEnd.dirSize {
 		dirEnd = hint.dirEnd
 		baseOffset = hint.baseOffset
 		cdStart = hint.cdStart
@@ -292,7 +291,7 @@ func newFastZipReaderWithHintContext(ctx context.Context, r io.ReaderAt, size in
 		}
 		var ok bool
 		baseOffset, cdStart, ok = resolveFastZipCDStart(size, dirEnd, dirEndOff)
-		if !ok || dirEnd.dirSize > zipMaxCDReadSize {
+		if !ok || dirEnd.dirSize > int64(math.MaxInt) {
 			return nil, zip.ErrFormat
 		}
 	}
@@ -309,14 +308,20 @@ func newFastZipReaderWithHintContext(ctx context.Context, r io.ReaderAt, size in
 			return nil, err
 		}
 	}
-	fileCount, nameBytes, ok := countFastZipFileEntries(cdBuf)
-	if !ok {
-		return nil, zip.ErrFormat
+	maxPossible := len(cdBuf) / zipCDHeaderLen
+	estCount := maxPossible
+	if dirEnd.dirRecords > 0 && (dirEnd.zip64 || dirEnd.dirRecords != uint64(zipUint16Max)) {
+		if dirEnd.dirRecords < uint64(estCount) {
+			estCount = int(dirEnd.dirRecords)
+		}
+	} else if maxPossible > 0 {
+		estCount = min(maxPossible, max(len(cdBuf)/(zipCDHeaderLen+24), 1))
 	}
+	estNameBytes := max(len(cdBuf)-estCount*zipCDHeaderLen, 0)
 	seed := maphash.MakeSeed()
-	entries := make([]fastZipEntry, 0, fileCount)
-	arenaBuf := make([]byte, 0, nameBytes)
-	slotCap := fastZipNextPow2(max(fileCount*2, 16))
+	entries := make([]fastZipEntry, 0, estCount)
+	arenaBuf := make([]byte, 0, estNameBytes)
+	slotCap := fastZipNextPow2(max(estCount*2, 16))
 	slots := make([]uint32, slotCap)
 	slotMask := uint32(slotCap - 1)
 	var cleanScratch []byte
@@ -351,7 +356,7 @@ func newFastZipReaderWithHintContext(ctx context.Context, r io.ReaderAt, size in
 		}
 		rawName := cdBuf[pos+zipCDHeaderLen : pos+zipCDHeaderLen+nameLen]
 		extra := cdBuf[pos+zipCDHeaderLen+nameLen : pos+zipCDHeaderLen+nameLen+extraLen]
-		cdPos := uint32(pos)
+		cdPos := int64(pos)
 		pos += entryTotal
 		recordCount++
 		if uncompSize == zipUint32Max || compSize == zipUint32Max || lfhOffset == int64(zipUint32Max) {
@@ -458,40 +463,6 @@ func resolveFastZipCDStart(size int64, dirEnd fastZipDirectoryEnd, dirEndOff int
 		return 0, 0, false
 	}
 	return 0, dirEnd.dirOffset, true
-}
-
-// countFastZipFileEntries 预扫描Central Directory统计非目录条目数与名称字节总长，用于精准预分配
-// 入参: cdBuf 中央目录字节缓冲
-// 返回: int 非目录条目数, int 路径名称总字节数, bool 格式是否合法
-func countFastZipFileEntries(cdBuf []byte) (int, int, bool) {
-	pos := 0
-	fileCount := 0
-	nameBytes := 0
-	for pos < len(cdBuf) {
-		if len(cdBuf)-pos < zipCDHeaderLen {
-			return 0, 0, false
-		}
-		if binary.LittleEndian.Uint32(cdBuf[pos:pos+4]) != zipSigCD {
-			return 0, 0, false
-		}
-		creatorVer := binary.LittleEndian.Uint16(cdBuf[pos+4 : pos+6])
-		nameLen := int(binary.LittleEndian.Uint16(cdBuf[pos+28 : pos+30]))
-		extraLen := int(binary.LittleEndian.Uint16(cdBuf[pos+30 : pos+32]))
-		commentLen := int(binary.LittleEndian.Uint16(cdBuf[pos+32 : pos+34]))
-		extAttrs := binary.LittleEndian.Uint32(cdBuf[pos+38 : pos+42])
-		entryTotal := zipCDHeaderLen + nameLen + extraLen + commentLen
-		if entryTotal > len(cdBuf)-pos {
-			return 0, 0, false
-		}
-		rawName := cdBuf[pos+zipCDHeaderLen : pos+zipCDHeaderLen+nameLen]
-		pos += entryTotal
-		if isFastZipDirRecord(rawName, creatorVer, extAttrs) {
-			continue
-		}
-		fileCount++
-		nameBytes += nameLen
-	}
-	return fileCount, nameBytes, true
 }
 
 // matchFastZipOFDEntry 零分配检查规范化条目路径是否为OFD根入口或加密入口
@@ -1106,7 +1077,7 @@ func (r *fastZipReader) readFileHeader(idx int) (zip.FileHeader, error) {
 		return zip.FileHeader{}, zip.ErrFormat
 	}
 	e := r.entries[idx]
-	pos := r.cdStart + int64(e.cdOff)
+	pos := r.cdStart + e.cdOff
 	if pos < 0 || pos > r.size-zipCDHeaderLen {
 		return zip.FileHeader{}, zip.ErrFormat
 	}

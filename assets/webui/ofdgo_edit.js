@@ -2888,6 +2888,7 @@ export class CanvasEditor {
 
 	clear() {
 		this.clearSeq++;
+		clearDistributeGlyphWidthCache();
 		this.clearSelection();
 	}
 
@@ -5989,27 +5990,95 @@ function compressEastAsianMeasuredLine(parts, steps, start, end, overflow, stepB
 	return true;
 }
 
+let distributeMeasureHost = null;
+let distributeMeasureCanvasCtx = null;
+const distributeGlyphWidthCache = new Map();
+let distributeGlyphFontGeneration = 0;
+let distributeGlyphFontsSize = typeof document !== "undefined" ? (document.fonts?.size ?? 0) : 0;
+
+export function clearDistributeGlyphWidthCache() {
+	distributeGlyphFontGeneration++;
+	distributeGlyphFontsSize = typeof document !== "undefined" ? (document.fonts?.size ?? 0) : 0;
+	distributeGlyphWidthCache.clear();
+}
+
+if (typeof document !== "undefined") {
+	document.fonts?.addEventListener?.("loadingdone", clearDistributeGlyphWidthCache);
+}
+
+function getDistributeCanvasCtx() {
+	if (distributeMeasureCanvasCtx) return distributeMeasureCanvasCtx;
+	try {
+		if (typeof OffscreenCanvas === "function") {
+			distributeMeasureCanvasCtx = new OffscreenCanvas(1, 1).getContext("2d");
+		}
+	} catch {}
+	if (!distributeMeasureCanvasCtx) {
+		distributeMeasureCanvasCtx = document.createElement("canvas").getContext("2d");
+	}
+	return distributeMeasureCanvasCtx;
+}
+
+function buildCanvasFontString(computed) {
+	const style = computed.fontStyle || "normal";
+	const variant = computed.fontVariant === "small-caps" || computed.fontVariantCaps === "small-caps" ? "small-caps" : "normal";
+	const weight = computed.fontWeight || "400";
+	const size = computed.fontSize || "16px";
+	const family = computed.fontFamily || "sans-serif";
+	return `${style} ${variant} ${weight} ${size} ${family}`;
+}
+
+function measureCanvasTokenWidth(ctx, fontKey, text) {
+	if (!ctx || !text) return 0;
+	const fontsSize = typeof document !== "undefined" ? (document.fonts?.size ?? 0) : 0;
+	if (fontsSize !== distributeGlyphFontsSize) {
+		distributeGlyphFontGeneration++;
+		distributeGlyphFontsSize = fontsSize;
+		distributeGlyphWidthCache.clear();
+	}
+	const cacheKey = `${distributeGlyphFontGeneration}\0${fontKey}\0${text}`;
+	const cached = distributeGlyphWidthCache.get(cacheKey);
+	if (cached !== undefined) return cached;
+	if (ctx.font !== fontKey) ctx.font = fontKey;
+	const width = ctx.measureText(text).width;
+	if (distributeGlyphWidthCache.size >= 8192) distributeGlyphWidthCache.clear();
+	distributeGlyphWidthCache.set(cacheKey, width);
+	return width;
+}
+
 function measureEastAsianParagraph(copy, range, spacing, wordSpacing, mode, wrap, autoSpace, compressPunct, syntheticBoldAdvance, firstIndent) {
 	const copyRect = copy.getBoundingClientRect();
 	if (!(copyRect.width > 0)) return undefined;
 	const style = getComputedStyle(copy);
 	if (style.direction === "rtl") return null;
-	copy.style.whiteSpace = "pre";
-	copy.style.letterSpacing = "0px";
-	copy.style.wordSpacing = "0px";
-	copy.style.textIndent = "0px";
+	const ctx = getDistributeCanvasCtx();
 	const parts = [];
 	for (const span of copy.children) {
 		const node = span.firstChild;
 		if (node?.nodeType !== 3) continue;
-		const sz = parseFloat(span.style.fontSize) || 0;
+		const spanStyle = getComputedStyle(span);
+		const sz = parseFloat(span.style.fontSize) || parseFloat(spanStyle.fontSize) || 0;
 		const css = span.style.cssText;
 		const synBold = span.dataset.synBold === "true";
+		const fontKey = buildCanvasFontString(spanStyle);
+		const stretch = spanStyle.fontStretch || "normal";
+		const useCanvas = Boolean(ctx && (stretch === "normal" || stretch === "100%"));
+		if (!useCanvas) {
+			copy.style.whiteSpace = "pre";
+			copy.style.letterSpacing = "0px";
+			copy.style.wordSpacing = "0px";
+			copy.style.textIndent = "0px";
+		}
 		for (const part of graphemes.segment(node.textContent)) {
-			range.setStart(node, part.index);
-			range.setEnd(node, part.index + part.segment.length);
-			const rect = range.getBoundingClientRect();
-			parts.push({ text: part.segment, adv: rect.width, size: sz, style: css, synBold });
+			let adv;
+			if (useCanvas) {
+				adv = measureCanvasTokenWidth(ctx, fontKey, part.segment);
+			} else {
+				range.setStart(node, part.index);
+				range.setEnd(node, part.index + part.segment.length);
+				adv = range.getBoundingClientRect().width;
+			}
+			parts.push({ text: part.segment, adv, size: sz, style: css, synBold });
 		}
 	}
 	if (!parts.length) return null;
@@ -6156,8 +6225,27 @@ function measureEastAsianParagraph(copy, range, spacing, wordSpacing, mode, wrap
 }
 
 function measureDistributedParagraphs(input, entries, containerWidth) {
+	if (!distributeMeasureHost || !distributeMeasureHost.isConnected) {
+		const created = document.createElement("div");
+		Object.assign(created.style, {
+			position: "fixed", left: "-99999px", top: "0px",
+			width: "1px", height: "1px", overflow: "hidden",
+			visibility: "hidden", pointerEvents: "none", contain: "strict",
+		});
+		document.body.append(created);
+		distributeMeasureHost = created;
+	}
+	const host = distributeMeasureHost;
 	const probe = input.cloneNode(false);
-	Object.assign(probe.style, { position: "fixed", left: "-99999px", top: "0px", transform: "none", visibility: "hidden", pointerEvents: "none", width: `${containerWidth}px` });
+	Object.assign(probe.style, {
+		position: "relative",
+		left: "0px",
+		top: "0px",
+		transform: "none",
+		visibility: "hidden",
+		pointerEvents: "none",
+		width: `${containerWidth}px`,
+	});
 	probe.contentEditable = "false";
 	const items = entries.map(entry => {
 		const paragraph = entry?.paragraph || entry;
@@ -6167,9 +6255,10 @@ function measureDistributedParagraphs(input, entries, containerWidth) {
 		probe.append(copy);
 		return { copy, mode, wrap: entry?.wrap !== false, autoSpace: Boolean(entry?.autoSpace), compressPunct: Boolean(entry?.compressPunct), syntheticBoldAdvance: Boolean(entry?.syntheticBoldAdvance), firstIndent: entry?.firstIndent || 0 };
 	});
-	document.body.append(probe);
+	host.replaceChildren(probe);
 	try {
 		const range = document.createRange();
+		const ctx = getDistributeCanvasCtx();
 		return items.map(({ copy, mode, wrap, autoSpace, compressPunct, syntheticBoldAdvance, firstIndent }) => {
 			const style = getComputedStyle(copy);
 			const spacing = parseFloat(style.letterSpacing) || 0;
@@ -6181,12 +6270,17 @@ function measureDistributedParagraphs(input, entries, containerWidth) {
 			if (!(copyRect.width > 0)) return undefined;
 			if (style.direction === "rtl") return null;
 			const tokens = [];
+			const tokenAdvances = [];
 			for (const span of copy.children) {
 				const node = span.firstChild;
 				if (node?.nodeType !== 3) continue;
 				const css = span.style.cssText;
+				const spanStyle = ctx ? getComputedStyle(span) : null;
+				const fontKey = spanStyle ? buildCanvasFontString(spanStyle) : "";
 				for (const part of graphemes.segment(node.textContent)) {
 					tokens.push({ node, start: part.index, end: part.index + part.segment.length, text: part.segment, style: css });
+					const adv = ctx ? measureCanvasTokenWidth(ctx, fontKey, part.segment) + spacing + (part.segment === " " ? wordSpacing : 0) : 0;
+					tokenAdvances.push(adv > 0 ? adv : 0);
 				}
 			}
 			const total = tokens.length;
@@ -6216,7 +6310,7 @@ function measureDistributedParagraphs(input, entries, containerWidth) {
 			};
 			const lines = [];
 			let lineStart = 0;
-			let prevLineLen = 0;
+			let lineIdx = 0;
 			while (lineStart < total) {
 				let anchorIdx = lineStart;
 				while (anchorIdx < total && isZeroRect(rectAt(anchorIdx))) anchorIdx++;
@@ -6230,41 +6324,63 @@ function measureDistributedParagraphs(input, entries, containerWidth) {
 				if (lineStart === total - 1 || onSameLine(lineTop, lineBottom, total - 1, anchorIdx)) {
 					lineEnd = total - 1;
 				} else {
-					let lo = anchorIdx;
-					let step = prevLineLen > 1 ? prevLineLen : 16;
-					let hi = Math.min(total - 1, lo + step);
-					while (hi < total - 1 && onSameLine(lineTop, lineBottom, hi, anchorIdx)) {
-						const rh = rectAt(resolveValidIdx(hi, anchorIdx));
-						if (!isZeroRect(rh)) {
-							if (rh.top < lineTop) lineTop = rh.top;
-							if (rh.bottom > lineBottom) lineBottom = rh.bottom;
-						}
-						lo = hi;
-						step <<= 1;
-						hi = Math.min(total - 1, lo + step);
+					const availWidth = lineIdx === 0 ? Math.max(1, copyRect.width - firstIndent) : copyRect.width;
+					let est = anchorIdx;
+					let acc = 0;
+					while (est < total - 1) {
+						const nextW = tokenAdvances[est];
+						if (est > anchorIdx && acc + nextW > availWidth + 1) break;
+						acc += nextW;
+						est++;
 					}
-					if (hi === total - 1 && onSameLine(lineTop, lineBottom, hi, anchorIdx)) {
-						lo = hi;
-					} else {
-						while (lo + 1 < hi) {
-							const mid = (lo + hi) >>> 1;
-							if (onSameLine(lineTop, lineBottom, mid, anchorIdx)) {
-								const rm = rectAt(resolveValidIdx(mid, anchorIdx));
-								if (!isZeroRect(rm)) {
-									if (rm.top < lineTop) lineTop = rm.top;
-									if (rm.bottom > lineBottom) lineBottom = rm.bottom;
-								}
-								lo = mid;
-							} else {
-								hi = mid;
+					let lo = anchorIdx;
+					let hi = total - 1;
+					if (est > anchorIdx && est < total - 1) {
+						if (onSameLine(lineTop, lineBottom, est, anchorIdx)) {
+							const re = rectAt(resolveValidIdx(est, anchorIdx));
+							if (!isZeroRect(re)) {
+								if (re.top < lineTop) lineTop = re.top;
+								if (re.bottom > lineBottom) lineBottom = re.bottom;
 							}
+							lo = est;
+							let step = 4;
+							while (lo < total - 1) {
+								const probeIdx = Math.min(total - 1, lo + step);
+								if (onSameLine(lineTop, lineBottom, probeIdx, anchorIdx)) {
+									const rp = rectAt(resolveValidIdx(probeIdx, anchorIdx));
+									if (!isZeroRect(rp)) {
+										if (rp.top < lineTop) lineTop = rp.top;
+										if (rp.bottom > lineBottom) lineBottom = rp.bottom;
+									}
+									lo = probeIdx;
+									step <<= 1;
+								} else {
+									hi = probeIdx;
+									break;
+								}
+							}
+						} else {
+							hi = est;
+						}
+					}
+					while (lo + 1 < hi) {
+						const mid = (lo + hi) >>> 1;
+						if (onSameLine(lineTop, lineBottom, mid, anchorIdx)) {
+							const rm = rectAt(resolveValidIdx(mid, anchorIdx));
+							if (!isZeroRect(rm)) {
+								if (rm.top < lineTop) lineTop = rm.top;
+								if (rm.bottom > lineBottom) lineBottom = rm.bottom;
+							}
+							lo = mid;
+						} else {
+							hi = mid;
 						}
 					}
 					lineEnd = lo;
 				}
-				prevLineLen = lineEnd - lineStart + 1;
 				lines.push({ start: lineStart, end: lineEnd + 1 });
 				lineStart = lineEnd + 1;
+				lineIdx++;
 			}
 			if (mode === "justify" && lines.length <= 1) return null;
 			return lines.map((line, index) => {
@@ -6312,7 +6428,7 @@ function measureDistributedParagraphs(input, entries, containerWidth) {
 			});
 		});
 	} finally {
-		probe.remove();
+		host.replaceChildren();
 	}
 }
 
@@ -6848,7 +6964,20 @@ function paintShape(node, shape, box) {
 }
 
 export function createHeaderFooterController(deps) {
-	const { el, getState, documentTab, documentContentKey, isForegroundDocument, formDialogOpen, callTabWASM, changeDocument, fontManager, fontPicker, sizePicker, textFormatButtons, textFontChoice, editorFonts, readTextFont, setStatus, canvasEditor, ensureLocalFonts, pageView, updateObjectControls, updatePendingChanges, syncColorIndicator, displayPoints } = deps;
+	const { el, getState, documentTab, documentContentKey, isForegroundDocument, formDialogOpen, callTabWASM, changeDocument, fontManager, fontPicker, sizePicker, textFormatButtons, textFontChoice, editorFonts, readTextFont, setStatus, canvasEditor, ensureLocalFonts, pageView, updateObjectControls, updatePendingChanges, syncColorIndicator, displayPoints, setDisabled } = deps;
+	const applyDisabled = (node, value) => {
+		if (!node) return;
+		if (setDisabled) {
+			setDisabled(node, value);
+			return;
+		}
+		const next = Boolean(value);
+		if (node.disabled !== next) node.disabled = next;
+		const parent = node.parentElement;
+		if (parent?.classList.contains("is-input-unit") || parent?.classList.contains("editor-number")) {
+			parent.classList.toggle("is-disabled", next);
+		}
+	};
 	const HF_PT_TO_MM = 25.4 / 72;
 	const HF_MM_TO_PT = 72 / 25.4;
 	const HF_LINE_GAP_MM = 1.6;
@@ -7356,8 +7485,8 @@ export function createHeaderFooterController(deps) {
 		ui.optDiffOddEven.checked = Boolean(rule.differentOddEven);
 		if (document.activeElement !== ui.headerOffset) ui.headerOffset.value = String(hM.edge);
 		if (document.activeElement !== ui.footerOffset) ui.footerOffset.value = String(fM.edge);
-		ui.headerOffset.disabled = hfState.optScope === "footer";
-		ui.footerOffset.disabled = hfState.optScope === "header";
+		applyDisabled(ui.headerOffset, hfState.optScope === "footer");
+		applyDisabled(ui.footerOffset, hfState.optScope === "header");
 		if (document.activeElement !== ui.marginLeft) ui.marginLeft.value = String(targetM.ml);
 		if (document.activeElement !== ui.marginRight) ui.marginRight.value = String(targetM.mr);
 		if (document.activeElement !== ui.opacity) ui.opacity.value = String(targetBand.opacityPct);
@@ -8272,16 +8401,17 @@ export function createHeaderFooterController(deps) {
 			if (disabled) ui.removeRule.disabled = true;
 			fontPicker.setDisabled(disabled);
 			sizePicker.setDisabled(disabled);
-			el.textColorButton.disabled = el.textColor.disabled = disabled;
+			applyDisabled(el.textColorButton, disabled);
+			applyDisabled(el.textColor, disabled);
 			for (const btn of textFormatButtons) {
 				const key = btn.dataset.textFormat;
 				const supported = key === "bold" || key === "italic" || key === "underline";
-				btn.disabled = disabled || !supported;
+				applyDisabled(btn, disabled || !supported);
 				btn.setAttribute("data-pressed", String(!disabled && supported && Boolean(band[key])));
 			}
-			if (ui.textBg) ui.textBg.disabled = true;
+			if (ui.textBg) applyDisabled(ui.textBg, true);
 			for (const ctrl of ui.paragraphControls) {
-				ctrl.disabled = true;
+				applyDisabled(ctrl, true);
 				if (ctrl.hasAttribute("data-pressed")) ctrl.setAttribute("data-pressed", "false");
 			}
 			const fc = band.fontChoice;
@@ -8304,17 +8434,19 @@ export function createHeaderFooterController(deps) {
 			if (el.shapeGroupTitle.textContent !== "样式") el.shapeGroupTitle.textContent = "样式";
 			if (el.shapeFillLabel.textContent !== "填充") el.shapeFillLabel.textContent = "填充";
 			if (el.shapeStrokeLabel.textContent !== "边线") el.shapeStrokeLabel.textContent = "边线";
-			el.shapeFill.disabled = el.shapeFillColor.disabled = true;
+			applyDisabled(el.shapeFill, true);
+			applyDisabled(el.shapeFillColor, true);
 			el.shapeFill.setAttribute("data-pressed", "false");
 			const hasLine = Boolean(band.line.style && band.line.style !== "none");
 			const lineColor = band.line.color || "#b4bcc4";
-			el.shapeStroke.disabled = el.shapeStrokeColor.disabled = disabled;
+			applyDisabled(el.shapeStroke, disabled);
+			applyDisabled(el.shapeStrokeColor, disabled);
 			el.shapeStroke.setAttribute("data-pressed", String(!disabled && hasLine));
 			el.shapeStrokeColor.classList.remove("mixed-color");
 			el.shapeStrokeColor.dataset.mixed = "";
 			if (reset || document.activeElement !== el.shapeStrokeColor) el.shapeStrokeColor.value = lineColor;
 			syncColorIndicator(el.shapeStrokeColor);
-			el.shapeWidth.disabled = disabled || !hasLine;
+			applyDisabled(el.shapeWidth, disabled || !hasLine);
 			el.shapeWidth.placeholder = "";
 			if (reset || document.activeElement !== el.shapeWidth) el.shapeWidth.value = String(band.line.widthPt);
 			return true;

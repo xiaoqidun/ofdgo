@@ -52,7 +52,6 @@ type pngColor struct {
 // 入参: ctx 取消上下文, data 原始编码
 // 返回: []byte ICC编码, *pngColor 校准参数, error 格式或配置错误
 func pngColorProfile(ctx context.Context, data []byte) ([]byte, *pngColor, error) {
-	const profileLimit = 16 << 20
 	chunks := make(map[string][]byte)
 	for at := 8; at < len(data); {
 		if err := ctx.Err(); err != nil {
@@ -103,16 +102,13 @@ func pngColorProfile(ctx context.Context, data []byte) ([]byte, *pngColor, error
 		if err != nil {
 			return nil, nil, err
 		}
-		profile, err := io.ReadAll(io.LimitReader(contextInput{ReadCloser: reader, ctx: ctx}, profileLimit+1))
+		profile, err := io.ReadAll(contextInput{ReadCloser: reader, ctx: ctx})
 		closeErr := reader.Close()
 		if err != nil {
 			return nil, nil, err
 		}
 		if closeErr != nil {
 			return nil, nil, closeErr
-		}
-		if len(profile) > profileLimit {
-			return nil, nil, fmt.Errorf("PNG ICC profile exceeds size limit")
 		}
 		if input.Len() != 0 {
 			return nil, nil, fmt.Errorf("trailing PNG ICC data")

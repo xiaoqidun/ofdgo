@@ -362,7 +362,7 @@ func (h *host) newVirtualPrinterServer(ctx context.Context, listenAddr string) (
 		Name:           printer.DefaultName,
 		Mode:           printer.ModeDesktop,
 		Runtime:        h.runtime,
-		ConvertWorkers: min(4, max(2, runtime.GOMAXPROCS(0)/2)),
+		ConvertWorkers: max(2, runtime.GOMAXPROCS(0)/2),
 		OnPrepare:      h.prepareVirtualPrinterOutput,
 		OnError: func(err error) {
 			h.emit("ofdgo.error", err.Error())

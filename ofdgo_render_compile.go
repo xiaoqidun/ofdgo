@@ -2746,13 +2746,6 @@ func (c *semanticCompiler) resolveGfxClipStack(clips *Clips, boundary string, lo
 		}
 	}
 	if clips != nil {
-		if c.renderer.clipDepth >= maxClipDepth {
-			return nil, Box{}, false, false, fmt.Errorf("clip nesting depth exceeds limit %d", maxClipDepth)
-		}
-		c.renderer.clipDepth++
-		defer func() {
-			c.renderer.clipDepth--
-		}()
 		clipMat, _ := renderObjectMatrix(boundary, local, state)
 		if !clips.usesObjectMatrix() {
 			clipMat, _ = renderObjectMatrix(boundary, IdentityMatrix(), state)

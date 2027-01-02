@@ -567,7 +567,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	}
 	if report.InputFormat == FormatPDF && (format == FormatDOCX || format == FormatXLSX || format == FormatPPTX) && (options.Backends == nil || ooxBackendsAreDefault(*options.Backends)) {
 		if len(outPassword) == 0 && options.KeepPassword {
-			keptPwd, encErr := resolvePDFKeepPassword(operationInput, size, format, effectiveRuntime, password, options.PasswordUTF8)
+			keptPwd, encErr := resolvePDFKeepPassword(operationInput, size, format, password, options.PasswordUTF8)
 			if encErr != nil {
 				return report, encErr
 			}
@@ -672,7 +672,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		var importReport ImportReport
 		if report.InputFormat == FormatPDF {
 			if len(outPassword) == 0 && options.KeepPassword {
-				keptPwd, encErr := resolvePDFKeepPassword(operationInput, size, format, effectiveRuntime, password, options.PasswordUTF8)
+				keptPwd, encErr := resolvePDFKeepPassword(operationInput, size, format, password, options.PasswordUTF8)
 				if encErr != nil {
 					return report, encErr
 				}
@@ -968,10 +968,7 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 	result = report
 	writer := convertWriter{ctx: ctx, writer: output, count: &result.Bytes}
 	readerOpts := xpsgo.DefaultReaderOptions()
-	rt.applyXPSLimits(&readerOpts.Limits)
 	pkgOpts := xpsgo.DefaultPackageOptions()
-	pkgOpts.MaxImagePixels = xpsMaxImagePixels
-	rt.applyXPSLimits(&pkgOpts.Limits)
 	var warnMu sync.Mutex
 	var warnList []Diagnostic
 	warnSeen := make(map[Diagnostic]bool)
@@ -1036,8 +1033,6 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 	}
 	composeOpts := xpsgo.DefaultComposeOptions()
 	composeOpts.Format = dstFormat
-	composeOpts.MaxImagePixels = xpsMaxImagePixels
-	rt.applyXPSLimits(&composeOpts.Limits)
 	composeOpts.Metadata = xpsReader
 	composeOpts.DiscardSignatures = true
 	composeOpts.DiscardSignatureLocations = true
@@ -1118,14 +1113,14 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 			opt.MaxDPI = float64(options.Compression.ImageDPI())
 		}
 		if !composed {
-			if _, err = pkg.PruneResources(ctx, &opt); err != nil {
+			if _, err = pkg.PruneResources(ctx); err != nil {
 				return true, result, err
 			}
 		}
 		if _, recompErr := pkg.RecompressImages(ctx, &opt); recompErr != nil {
 			return true, result, recompErr
 		}
-		if _, err = pkg.DeduplicateResources(ctx, &opt); err != nil {
+		if _, err = pkg.DeduplicateResources(ctx); err != nil {
 			return true, result, err
 		}
 		writeOpts.SubsetFonts = true
@@ -1277,9 +1272,6 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 		streamComp = CompressionOptions{}
 	}
 	swOpts := xpsStreamWriteOptions(streamComp, false)
-	if reader != nil {
-		reader.runtime.applyXPSLimits(&swOpts.Limits)
-	}
 	sw, err := xpsgo.NewStreamWriter(ctx, writer, xpsFormat, &swOpts)
 	if err != nil {
 		return 0, err
@@ -1498,7 +1490,6 @@ func renderMultiDocCustomXPS(ctx context.Context, xpsFormat xpsgo.Format, format
 			return 0, err
 		}
 		xpsRdOpts := xpsgo.DefaultReaderOptions()
-		r.runtime().applyXPSLimits(&xpsRdOpts.Limits)
 		xr, err := xpsgo.NewReader(ctx, buf, buf.size, &xpsRdOpts)
 		if err != nil {
 			return 0, err
@@ -1516,10 +1507,6 @@ func renderMultiDocCustomXPS(ctx context.Context, xpsFormat xpsgo.Format, format
 	}
 	composeOpts := xpsgo.DefaultComposeOptions()
 	composeOpts.Format = xpsFormat
-	composeOpts.MaxImagePixels = xpsMaxImagePixels
-	if len(renderers) > 0 {
-		renderers[0].runtime().applyXPSLimits(&composeOpts.Limits)
-	}
 	composeOpts.DeduplicateResources = options.Compression.Mode != CompressionUnchanged
 	composeOpts.Metadata = readers[0]
 	pkg, err := xpsgo.Compose(ctx, docs, &composeOpts)
@@ -1717,9 +1704,6 @@ func DetectFormatContext(ctx context.Context, input *Input, options ...ReaderOpt
 				continue
 			}
 			var ooxOpts []ooxgo.ReaderOption
-			if limits, ok := ooxContainerLimitsFromRuntime(settings.runtime); ok {
-				ooxOpts = append(ooxOpts, ooxgo.WithContainerLimits(limits))
-			}
 			if len(cred.Password) > 0 {
 				ooxOpts = append(ooxOpts, ooxgo.WithPassword(cred.Password))
 			}
@@ -2614,12 +2598,7 @@ func ooxPasswordUnlocked(ctx context.Context, input *Input, size int64, encInfo 
 	if encInfo == nil || !encInfo.PasswordProtected || len(password) == 0 {
 		return false, nil
 	}
-	ooxOpts := make([]ooxgo.ReaderOption, 0, 2)
-	if limits, ok := ooxContainerLimitsFromRuntime(rt); ok {
-		ooxOpts = append(ooxOpts, ooxgo.WithContainerLimits(limits))
-	}
-	ooxOpts = append(ooxOpts, ooxgo.WithPassword(password))
-	rd, err := ooxgo.OpenContext(ctx, input, size, ooxOpts...)
+	rd, err := ooxgo.OpenContext(ctx, input, size, ooxgo.WithPassword(password))
 	if err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -2699,10 +2678,10 @@ func extractRendererContentMode(opts []RendererOption) (ContentMode, bool) {
 }
 
 // resolvePDFKeepPassword 在KeepPassword启用时按PDF真实加密态解析输出口令或拦截不可保留的加密转换
-// 入参: input 随机输入源, size 输入长度, targetFormat 目标输出格式, rt 生效运行时策略, password 源解密口令, passwordUTF8 是否按UTF-8编码
+// 入参: input 随机输入源, size 输入长度, targetFormat 目标输出格式, password 源解密口令, passwordUTF8 是否按UTF-8编码
 // 返回: []byte 应沿用的输出口令, error 打开错误或加密策略拒绝错误
-func resolvePDFKeepPassword(input *Input, size int64, targetFormat string, rt *Runtime, password []byte, passwordUTF8 bool) ([]byte, error) {
-	pdfEnc, encErr := pdfInputEncrypted(input, size, rt, password, passwordUTF8)
+func resolvePDFKeepPassword(input *Input, size int64, targetFormat string, password []byte, passwordUTF8 bool) ([]byte, error) {
+	pdfEnc, encErr := pdfInputEncrypted(input, size, password, passwordUTF8)
 	if encErr != nil {
 		return nil, encErr
 	}
@@ -2732,7 +2711,7 @@ func convertPDFNative(ctx context.Context, input *Input, size int64, writer io.W
 		}
 		warnMu.Unlock()
 	}
-	pdfOpts := pdfgo.ReaderOptions{Password: password, PasswordUTF8: options.PasswordUTF8, Workers: conversionWorkers(ctx), MaxStreamBytes: rt.pdfMaxStreamBytes()}
+	pdfOpts := pdfgo.ReaderOptions{Password: password, PasswordUTF8: options.PasswordUTF8, Workers: conversionWorkers(ctx)}
 	if !options.Strict {
 		pdfOpts.Warning = func(w pdfgo.Diagnostic) {
 			if w.Message == "" {
@@ -2833,10 +2812,10 @@ func convertPDFNative(ctx context.Context, input *Input, size int64, writer io.W
 }
 
 // pdfInputEncrypted 检测PDF输入源是否实际处于加密状态，避免KeepPassword误加密明文文档
-// 入参: input 随机输入源, size 输入字节数, rt 生效运行时策略, password 可选解密口令, passwordUTF8 口令是否按UTF-8编码
+// 入参: input 随机输入源, size 输入字节数, password 可选解密口令, passwordUTF8 口令是否按UTF-8编码
 // 返回: bool 源PDF是否实际加密, error 打开或口令错误
-func pdfInputEncrypted(input *Input, size int64, rt *Runtime, password []byte, passwordUTF8 bool) (bool, error) {
-	pdfReader, err := pdfgo.NewReaderWithOptions(input, size, pdfgo.ReaderOptions{Password: password, PasswordUTF8: passwordUTF8, Workers: 1, CachePolicy: pdfgo.CacheStreaming, MaxStreamBytes: rt.pdfMaxStreamBytes()})
+func pdfInputEncrypted(input *Input, size int64, password []byte, passwordUTF8 bool) (bool, error) {
+	pdfReader, err := pdfgo.NewReaderWithOptions(input, size, pdfgo.ReaderOptions{Password: password, PasswordUTF8: passwordUTF8, Workers: 1, CachePolicy: pdfgo.CacheStreaming})
 	if err != nil {
 		return false, wrapPDFOpenError(err, len(password) > 0)
 	}

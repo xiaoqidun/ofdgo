@@ -32,12 +32,11 @@ import (
 	"time"
 )
 
-// 单作业载荷超限及作业取消与中止原因错误
+// 作业取消与中止原因错误
 var (
-	errSpoolLimitExceeded = errors.New("打印作业载荷超出大小限制")
-	errJobCanceled        = errors.New("打印作业已取消")
-	errJobAborted         = errors.New("打印作业已中止")
-	ippReaderPool         = sync.Pool{
+	errJobCanceled = errors.New("打印作业已取消")
+	errJobAborted  = errors.New("打印作业已中止")
+	ippReaderPool  = sync.Pool{
 		New: func() any {
 			return bufio.NewReaderSize(nil, 32<<10)
 		},
@@ -299,12 +298,7 @@ func (s *Server) handlePrintJob(w http.ResponseWriter, reqCtx context.Context, r
 	}
 	s.mu.Unlock()
 	spoolCtx, stopSpool := s.bindSpoolContext(w, reqCtx, jobCtx)
-	hasLimit := s.options.MaxSpoolBytes > 0
-	spoolLimit := s.options.MaxSpoolBytes
-	if !hasLimit {
-		spoolLimit = 0
-	}
-	n, err := s.spoolPayloadWithLimit(spoolCtx, srcPath, payload, false, spoolLimit, hasLimit)
+	n, err := s.spoolPayload(spoolCtx, srcPath, payload, false)
 	spoolCanceled := spoolCtx.Err() != nil
 	stopSpool()
 	if err != nil {
@@ -397,12 +391,7 @@ func (s *Server) handleSendDocument(w http.ResponseWriter, reqCtx context.Contex
 	jobCtx := job.ctx
 	s.mu.Unlock()
 	spoolCtx, stopSpool := s.bindSpoolContext(w, reqCtx, jobCtx)
-	hasLimit := s.options.MaxSpoolBytes > 0
-	remaining := math.MaxInt64 - existing
-	if hasLimit {
-		remaining = s.options.MaxSpoolBytes - existing
-	}
-	n, err := s.spoolPayloadWithLimit(spoolCtx, srcPath, payload, appendMode, remaining, hasLimit)
+	n, err := s.spoolPayload(spoolCtx, srcPath, payload, appendMode)
 	spoolCanceled := spoolCtx.Err() != nil
 	stopSpool()
 	if err != nil {
@@ -598,10 +587,6 @@ func (s *Server) bindSpoolContext(w http.ResponseWriter, reqCtx, jobCtx context.
 // 入参: id 作业编号, jobCtx 作业级Context, err 接收错误
 // 返回: uint16 IPP状态码
 func (s *Server) handleSpoolFailure(id int32, jobCtx context.Context, err error) uint16 {
-	if errors.Is(err, errSpoolLimitExceeded) {
-		s.finishJob(id, jobStateAborted, 0)
-		return statusClientRequestTooBig
-	}
 	if errors.Is(err, context.Canceled) || jobCtx.Err() != nil || s.isJobCanceled(id) {
 		s.finishJob(id, jobStateCanceled, 0)
 		return statusClientNotPossible
@@ -625,41 +610,13 @@ func (s *Server) handleFormatFailure(id int32, jobCtx context.Context, declaredF
 	return statusClientDocumentFormatError
 }
 
-// spoolPayloadWithLimit 按显式限流开关将文档载荷流式写入临时文件，剩余配额为0时仍允许0字节EOF收尾
-// 入参: ctx 取消上下文, path 临时文件路径, r 文档载荷流, appendMode 是否追加, limit 剩余允许写入字节数, hasLimit 是否启用配额上限
-// 返回: int64 本次写入字节数, error 写入、取消或超限错误
-func (s *Server) spoolPayloadWithLimit(ctx context.Context, path string, r io.Reader, appendMode bool, limit int64, hasLimit bool) (int64, error) {
+// spoolPayload 将文档载荷流式写入临时文件并在接收期间响应取消与防整型溢出
+// 入参: ctx 取消上下文, path 临时文件路径, r 文档载荷流, appendMode 是否追加
+// 返回: int64 本次写入字节数, error 写入或取消错误
+func (s *Server) spoolPayload(ctx context.Context, path string, r io.Reader, appendMode bool) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		_ = os.Remove(path)
 		return 0, err
-	}
-	if hasLimit && limit < 0 {
-		_ = os.Remove(path)
-		return 0, errSpoolLimitExceeded
-	}
-	if hasLimit && limit == 0 {
-		var probe [1]byte
-		for {
-			if err := ctx.Err(); err != nil {
-				_ = os.Remove(path)
-				return 0, err
-			}
-			nr, readErr := r.Read(probe[:])
-			if nr > 0 {
-				_ = os.Remove(path)
-				return 0, errSpoolLimitExceeded
-			}
-			if readErr == io.EOF {
-				return 0, nil
-			}
-			if readErr != nil {
-				_ = os.Remove(path)
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return 0, ctxErr
-				}
-				return 0, readErr
-			}
-		}
 	}
 	flags := os.O_CREATE | os.O_WRONLY
 	if appendMode {
@@ -688,10 +645,10 @@ func (s *Server) spoolPayloadWithLimit(ctx context.Context, path string, r io.Re
 				_ = os.Remove(path)
 				return total, err
 			}
-			if int64(nr) > math.MaxInt64-total || (hasLimit && total+int64(nr) > limit) {
+			if int64(nr) > math.MaxInt64-total {
 				_ = f.Close()
 				_ = os.Remove(path)
-				return total, errSpoolLimitExceeded
+				return total, fmt.Errorf("打印作业载荷字节数溢出")
 			}
 			nw, writeErr := f.Write(buf[:nr])
 			total += int64(nw)

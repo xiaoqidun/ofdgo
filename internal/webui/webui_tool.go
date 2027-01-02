@@ -35,6 +35,20 @@ type toolFileOutput struct {
 	data      []byte
 }
 
+// stitchStreamDirWriter 按流首魔数延迟确定拼图流式写盘的目标扩展名，区分裸单图与多图ZIP
+type stitchStreamDirWriter struct {
+	dir        OutputDirWriter
+	baseName   string
+	defaultExt string
+	sniffZIP   bool
+	head       [4]byte
+	headLen    int
+	finalName  string
+	wc         io.WriteCloser
+	size       int64
+	closed     bool
+}
+
 // toolPaperFromJS 从前端选项对象读取与新建文档对齐的纸张规格参数
 // 入参: raw 纸张选项对象
 // 返回: ofdgo.PaperOptions 规范化纸张配置
@@ -676,8 +690,37 @@ func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
 		return successResult(map[string]any{"plans": list}), nil
 	}
 	if archive {
+		ctx := e.operationContext()
+		if dirWriter := outputDirWriterFromContext(ctx); dirWriter != nil {
+			zipBase := strings.TrimSpace(opts.Name)
+			if zipBase == "" {
+				zipBase = "split"
+			}
+			var rep ofdgo.SplitReport
+			finalName, n, wErr := writeStreamToDir(dirWriter, outputFileNameWithExt(zipBase, "zip"), func(w io.Writer) error {
+				var err error
+				rep, err = ofdgo.Split(ctx, input, w, opts)
+				return err
+			})
+			if wErr != nil {
+				return nil, wErr
+			}
+			return successResult(map[string]any{
+				"archive":        true,
+				"format":         rep.OutputFormat,
+				"extension":      "zip",
+				"mime":           "application/zip",
+				"count":          len(rep.Parts),
+				"name":           finalName,
+				"size":           n,
+				"written":        true,
+				"files":          []any{map[string]any{"name": finalName, "extension": "zip", "mime": "application/zip", "size": n, "written": true}},
+				"streamedToDisk": true,
+				"warnings":       toolDiagnosticsToJS(rep.Warnings),
+			}), nil
+		}
 		var zipBuf bytes.Buffer
-		rep, err := ofdgo.Split(e.operationContext(), input, &zipBuf, opts)
+		rep, err := ofdgo.Split(ctx, input, &zipBuf, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -886,6 +929,63 @@ func (e *businessEngine) toolStitch(args []platformValue) (any, error) {
 	}
 	ctx := e.operationContext()
 	archive := !isNilValue(settings) && settings.Type() == platformTypeObject && optionalBool(settings.Get("archive"))
+	if archive {
+		if dirWriter := outputDirWriterFromContext(ctx); dirWriter != nil {
+			zipBase := strings.TrimSpace(opts.Name)
+			if zipBase == "" {
+				zipBase = "stitch"
+			}
+			normFmt := ofdgo.NormalizeFormat(opts.OutputFormat)
+			if normFmt == "" {
+				normFmt = ofdgo.FormatPNG
+			}
+			defaultExt := ofdgo.FormatExtension(normFmt)
+			if defaultExt == "" {
+				defaultExt = "png"
+			}
+			sniffZIP := true
+			switch normFmt {
+			case ofdgo.FormatOFD, ofdgo.FormatPDF, ofdgo.FormatTIFF, ofdgo.FormatJB2, ofdgo.FormatJXR:
+				sniffZIP = false
+			}
+			sw := &stitchStreamDirWriter{
+				dir:        dirWriter,
+				baseName:   zipBase,
+				defaultExt: defaultExt,
+				sniffZIP:   sniffZIP,
+			}
+			rep, sErr := ofdgo.Stitch(ctx, items, sw, opts)
+			if sErr != nil {
+				sw.abort()
+				return nil, sErr
+			}
+			finalName, n, fErr := sw.finish()
+			if fErr != nil {
+				return nil, fErr
+			}
+			isArchive := len(rep.Parts) > 1
+			ext := ofdgo.FormatExtension(rep.OutputFormat)
+			mime := ofdgo.FormatMIME(rep.OutputFormat)
+			if isArchive {
+				ext = "zip"
+				mime = "application/zip"
+			}
+			return successResult(map[string]any{
+				"archive":        isArchive,
+				"format":         rep.OutputFormat,
+				"extension":      ext,
+				"mime":           mime,
+				"pages":          rep.Pages,
+				"width":          rep.Width,
+				"height":         rep.Height,
+				"name":           finalName,
+				"size":           n,
+				"written":        true,
+				"files":          []any{map[string]any{"name": finalName, "extension": ext, "mime": mime, "size": n, "written": true}},
+				"streamedToDisk": true,
+			}), nil
+		}
+	}
 	if !archive {
 		if dirWriter := outputDirWriterFromContext(ctx); dirWriter != nil {
 			var writtenFiles []any
@@ -1121,8 +1221,36 @@ func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 		}
 	}
 	if archive {
+		ctx := e.operationContext()
+		if dirWriter := outputDirWriterFromContext(ctx); dirWriter != nil {
+			zipBase := strings.TrimSpace(opts.Name)
+			if zipBase == "" {
+				zipBase = "images"
+			}
+			var rep ofdgo.ImageExtractReport
+			finalName, n, wErr := writeStreamToDir(dirWriter, outputFileNameWithExt(zipBase, "zip"), func(w io.Writer) error {
+				var err error
+				rep, err = ofdgo.ExtractImages(ctx, input, w, opts)
+				return err
+			})
+			if wErr != nil {
+				return nil, wErr
+			}
+			return successResult(map[string]any{
+				"archive":        true,
+				"mode":           string(rep.Mode),
+				"count":          len(rep.Images),
+				"extension":      "zip",
+				"mime":           "application/zip",
+				"name":           finalName,
+				"size":           n,
+				"written":        true,
+				"files":          []any{map[string]any{"name": finalName, "extension": "zip", "mime": "application/zip", "size": n, "written": true}},
+				"streamedToDisk": true,
+			}), nil
+		}
 		var zipBuf bytes.Buffer
-		rep, err := ofdgo.ExtractImages(e.operationContext(), input, &zipBuf, opts)
+		rep, err := ofdgo.ExtractImages(ctx, input, &zipBuf, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -1230,4 +1358,111 @@ func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 		"count":   len(files),
 		"files":   toolFilesToJS(files),
 	}), nil
+}
+
+// openTarget 按目标扩展名在授权目录内打开延迟流式写入器
+// 入参: ext 目标文件扩展名
+// 返回: error 打开错误
+func (w *stitchStreamDirWriter) openTarget(ext string) error {
+	finalName, wc, err := w.dir.OpenWriter(outputFileNameWithExt(w.baseName, ext))
+	if err != nil {
+		return err
+	}
+	w.finalName = finalName
+	w.wc = wc
+	return nil
+}
+
+// Write 缓冲首部魔数以判定实际文件扩展名，确认后直接流式透传底层写入器
+// 入参: p 待写入字节切片
+// 返回: int 已写入字节数, error 写入错误
+func (w *stitchStreamDirWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.wc == nil {
+		if !w.sniffZIP {
+			if err := w.openTarget(w.defaultExt); err != nil {
+				return 0, err
+			}
+		} else {
+			n := copy(w.head[w.headLen:], p)
+			w.headLen += n
+			if w.headLen < len(w.head) {
+				return n, nil
+			}
+			ext := w.defaultExt
+			if w.head == [4]byte{'P', 'K', 0x03, 0x04} {
+				ext = "zip"
+			}
+			if err := w.openTarget(ext); err != nil {
+				return 0, err
+			}
+			written, err := w.wc.Write(w.head[:w.headLen])
+			w.size += int64(written)
+			if err != nil {
+				return 0, err
+			}
+			if written < w.headLen {
+				return 0, io.ErrShortWrite
+			}
+			w.headLen = 0
+			if n < len(p) {
+				rem, remErr := w.wc.Write(p[n:])
+				w.size += int64(rem)
+				return n + rem, remErr
+			}
+			return n, nil
+		}
+	}
+	written, err := w.wc.Write(p)
+	w.size += int64(written)
+	return written, err
+}
+
+// finish 刷出不足首部长度的残留字节并原子提交底层流式写入器
+// 返回: string 最终落盘文件名, int64 写入字节数, error 提交错误
+func (w *stitchStreamDirWriter) finish() (string, int64, error) {
+	if w.closed {
+		return w.finalName, w.size, nil
+	}
+	w.closed = true
+	if w.wc == nil {
+		if err := w.openTarget(w.defaultExt); err != nil {
+			return "", 0, err
+		}
+		if w.headLen > 0 {
+			written, err := w.wc.Write(w.head[:w.headLen])
+			w.size += int64(written)
+			w.headLen = 0
+			if err != nil {
+				if aborter, ok := w.wc.(interface{ Abort() error }); ok {
+					_ = aborter.Abort()
+				} else {
+					_ = w.wc.Close()
+				}
+				return "", 0, err
+			}
+		}
+	}
+	if err := w.wc.Close(); err != nil {
+		return "", 0, err
+	}
+	return w.finalName, w.size, nil
+}
+
+// abort 在拼图出错或取消时中止写入并清理未提交的目标文件
+func (w *stitchStreamDirWriter) abort() {
+	if w.closed {
+		return
+	}
+	w.closed = true
+	if w.wc == nil {
+		return
+	}
+	if aborter, ok := w.wc.(interface{ Abort() error }); ok {
+		_ = aborter.Abort()
+	} else {
+		_ = w.wc.Close()
+	}
 }

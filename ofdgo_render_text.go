@@ -548,6 +548,31 @@ func appendTextCodeRunes(dst []rune, value string) []rune {
 	return dst
 }
 
+// cachedSFNTGlyphIndex 通过渲染器内512槽固定直映快表加速sfnt.GlyphIndex查找，未命中无缝回退完整cmap查找
+// 入参: sfnt 内置SFNT字体度量, ch Unicode码点
+// 返回: uint16 字形编号
+func (r *Renderer) cachedSFNTGlyphIndex(sfnt sfntFontMetrics, ch rune) uint16 {
+	raw := sfnt.SFNT
+	if raw == nil {
+		return sfnt.GlyphIndex(ch)
+	}
+	cache := r.glyphIdxCache
+	if cache == nil {
+		cache = new([512]rendererGlyphIndexSlot)
+		r.glyphIdxCache = cache
+	}
+	idx := (uint32(ch)*2654435761 ^ uint32(raw.NumGlyphs())*2246822519) & 511
+	slot := &cache[idx]
+	if slot.sfnt == raw && slot.ch == ch {
+		return slot.gid
+	}
+	gid := sfnt.GlyphIndex(ch)
+	slot.sfnt = raw
+	slot.ch = ch
+	slot.gid = gid
+	return gid
+}
+
 // prepareDirectGlyphRun 为直录模式下的实色文字快速构建gfxgo.GlyphRun，按需同步采集文本与选区并跳过冗余Boundary矩形裁剪
 // 入参: object 文字对象, state 继承状态, needText 是否同步采集页面文本与字框
 // 返回: directGlyphRun 定位字形片段, bool 是否命中直录字形缓存通道, error 字体或几何错误
@@ -695,17 +720,17 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 			if !strings.ContainsAny(val, "\r\n\\") {
 				for byteIdx := 0; byteIdx < len(val); {
 					if b := val[byteIdx]; b < utf8.RuneSelf {
-						ids = append(ids, sfnt.GlyphIndex(rune(b)))
+						ids = append(ids, r.cachedSFNTGlyphIndex(sfnt, rune(b)))
 						byteIdx++
 						continue
 					}
 					ch, sz := utf8.DecodeRuneInString(val[byteIdx:])
-					ids = append(ids, sfnt.GlyphIndex(ch))
+					ids = append(ids, r.cachedSFNTGlyphIndex(sfnt, ch))
 					byteIdx += sz
 				}
 			} else {
 				forEachTextCodeRune(val, func(ch rune) {
-					ids = append(ids, sfnt.GlyphIndex(ch))
+					ids = append(ids, r.cachedSFNTGlyphIndex(sfnt, ch))
 				})
 			}
 			runeCount = len(ids)
@@ -737,7 +762,7 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 				gid := uint16(glyph.GlyphID)
 				if glyph.GlyphID < 0 {
 					ch, _ := utf8.DecodeRuneInString(glyph.Text)
-					gid = sfnt.GlyphIndex(ch)
+					gid = r.cachedSFNTGlyphIndex(sfnt, ch)
 				}
 				ids[i] = gid
 			}

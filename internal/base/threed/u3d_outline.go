@@ -38,7 +38,7 @@ type u3dOutlineEdge struct {
 
 // outlineFace 收集当前绘制轮次中的原始网格边，正面法线在同一半圆内取角度极值
 // 入参: outline 共享边索引, world 世界坐标, vertices 相机顶点, front 是否正面, visible 是否绘制面
-// 返回: error 数值、预算或取消错误
+// 返回: error 数值或取消错误
 func (r *Renderer) outlineFace(outline *u3dOutline, world [3]u3dVector, vertices [3]u3dVertex, front, visible bool) error {
 	normal := u3dTriangleNormal(world)
 	if normal == (u3dVector{}) {

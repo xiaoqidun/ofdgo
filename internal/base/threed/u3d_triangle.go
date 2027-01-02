@@ -122,13 +122,6 @@ type u3dWorkerFrag struct {
 	frag  u3dFragment
 }
 
-// u3dWorkerFragQuota 管理工作协程在并行光栅化期间的透明片元原子预算租约
-type u3dWorkerFragQuota struct {
-	shared  *atomic.Int64
-	workers int64
-	local   int64
-}
-
 // u3dTileBatch 保存可池化复用的屏幕Tile分桶与多核光栅化临时切片
 type u3dTileBatch struct {
 	tris            []u3dRasterTri
@@ -161,7 +154,6 @@ func (r *Renderer) drawMesh(instance u3dInstance, node *U3DNode, mesh *U3DMesh, 
 			return err
 		}
 		outline = &u3dOutline{index: make(map[[2]u3dVector]int)}
-		defer func() { r.remaining += 1024 + uint64(len(outline.edges))*1024 }()
 	}
 	if r.mode == U3DRenderShadedWireframe || r.mode == U3DRenderShadedVertices {
 		if err := r.Reserve(1, 1024); err != nil {
@@ -169,7 +161,6 @@ func (r *Renderer) drawMesh(instance u3dInstance, node *U3DNode, mesh *U3DMesh, 
 		}
 		r.primitives = make(map[u3dPrimitiveKey]struct{})
 		defer func() {
-			r.remaining += 1024 + uint64(len(r.primitives))*512 + uint64(len(r.texturedPrimitives))*1024
 			r.primitives = nil
 			r.texturedPrimitives = nil
 		}()
@@ -182,13 +173,10 @@ func (r *Renderer) drawMesh(instance u3dInstance, node *U3DNode, mesh *U3DMesh, 
 	if err := r.Reserve(count, 24); err != nil {
 		return err
 	}
-	defer func() { r.remaining += count * 24 }()
-	camBytes := uint64(len(mesh.Positions)) * 25
-	if camBytes > 0 {
+	if len(mesh.Positions) > 0 {
 		if err := r.Reserve(uint64(len(mesh.Positions)), 25); err != nil {
 			return err
 		}
-		defer func() { r.remaining += camBytes }()
 	}
 	positions := make([]u3dVector, len(mesh.Positions))
 	camPositions := make([]u3dVector, len(mesh.Positions))
@@ -255,7 +243,6 @@ func (r *Renderer) drawMesh(instance u3dInstance, node *U3DNode, mesh *U3DMesh, 
 	if shaded && !mesh.ExcludeNormals && invertible && len(mesh.Positions) > 0 && len(mesh.Faces) >= 4 {
 		if r.Reserve(uint64(len(mesh.Positions)), 56) == nil {
 			shadeCache = make([]u3dShadeCacheEntry, len(mesh.Positions))
-			defer func() { r.remaining += uint64(len(mesh.Positions)) * 56 }()
 		}
 	}
 	var nextCacheGen uint32
@@ -758,7 +745,7 @@ func (r *Renderer) prepareRasterTriangle(triangle [3]u3dVertex, shader U3DShader
 
 // enqueueRasterTriangle 将预投影三角面加入Tile批处理队列，满批或面积达阈值时并行写出
 // 入参: batch 池化批处理容器, triangle 已裁剪三角面, shader 着色器, textures 预解析纹理组, fog 雾效常量
-// 返回: error 投影、数值、预算或取消错误
+// 返回: error 投影、数值或取消错误
 func (r *Renderer) enqueueRasterTriangle(batch *u3dTileBatch, triangle [3]u3dVertex, shader U3DShader, textures *u3dTextureSet, fog *u3dPassFog) error {
 	var tri u3dRasterTri
 	visible, err := r.prepareRasterTriangle(triangle, shader, textures, fog, &tri, &batch.uvLayers)
@@ -781,7 +768,7 @@ func (r *Renderer) enqueueRasterTriangle(batch *u3dTileBatch, triangle [3]u3dVer
 
 // flushRasterBatch 按32x32屏幕Tile分桶并多核并行光栅化当前三角面批次，保持每像素绘制顺序与单线程完全一致
 // 入参: batch 池化批处理容器
-// 返回: error 光栅化、预算或取消错误
+// 返回: error 光栅化或取消错误
 func (r *Renderer) flushRasterBatch(batch *u3dTileBatch) error {
 	nTris := len(batch.tris)
 	if nTris == 0 {
@@ -805,7 +792,7 @@ func (r *Renderer) flushRasterBatch(batch *u3dTileBatch) error {
 			if tri.uvCount > 0 {
 				layers = uvs[tri.uvStart : tri.uvStart+int32(tri.uvCount)]
 			}
-			if err := r.rasterPreparedTriangle(tri, layers, tri.leftInt, tri.rightInt, tri.topInt, tri.bottomInt, nil, nil); err != nil {
+			if err := r.rasterPreparedTriangle(tri, layers, tri.leftInt, tri.rightInt, tri.topInt, tri.bottomInt, nil); err != nil {
 				return err
 			}
 		}
@@ -858,7 +845,7 @@ func (r *Renderer) flushRasterBatch(batch *u3dTileBatch) error {
 			if tri.uvCount > 0 {
 				layers = uvs[tri.uvStart : tri.uvStart+int32(tri.uvCount)]
 			}
-			if err := r.rasterPreparedTriangle(tri, layers, tri.leftInt, tri.rightInt, tri.topInt, tri.bottomInt, nil, nil); err != nil {
+			if err := r.rasterPreparedTriangle(tri, layers, tri.leftInt, tri.rightInt, tri.topInt, tri.bottomInt, nil); err != nil {
 				return err
 			}
 		}
@@ -892,23 +879,6 @@ func (r *Renderer) flushRasterBatch(batch *u3dTileBatch) error {
 	} else {
 		batch.workerFrags = batch.workerFrags[:workers]
 	}
-	availInChunk := uint64(0)
-	if allocated := uint64(len(r.chunks)) * 512; allocated > uint64(r.fragments) {
-		availInChunk = allocated - uint64(r.fragments)
-	}
-	const chunkCost = uint64(512*56 + 48)
-	maxByMem := availInChunk
-	if chunksAvail := r.remaining / chunkCost; chunksAvail > (math.MaxUint64-availInChunk)/512 {
-		maxByMem = math.MaxInt32
-	} else {
-		maxByMem += chunksAvail * 512
-	}
-	maxByCount := uint64(0)
-	if r.fragments < math.MaxInt32 {
-		maxByCount = uint64(math.MaxInt32 - r.fragments)
-	}
-	var fragBudget atomic.Int64
-	fragBudget.Store(int64(min(maxByMem, maxByCount)))
 	var nextTile atomic.Int64
 	var failed atomic.Bool
 	var firstErr error
@@ -920,8 +890,6 @@ func (r *Renderer) flushRasterBatch(batch *u3dTileBatch) error {
 		go func(workerID int) {
 			defer wg.Done()
 			local := batch.workerFrags[workerID]
-			quota := u3dWorkerFragQuota{shared: &fragBudget, workers: int64(workers)}
-			defer quota.release()
 			for {
 				if failed.Load() || r.ctx.Err() != nil {
 					return
@@ -945,7 +913,7 @@ func (r *Renderer) flushRasterBatch(batch *u3dTileBatch) error {
 					if tri.uvCount > 0 {
 						layers = uvs[tri.uvStart : tri.uvStart+int32(tri.uvCount)]
 					}
-					if err := r.rasterPreparedTriangle(tri, layers, max(tri.leftInt, tLeft), min(tri.rightInt, tRight), max(tri.topInt, tTop), min(tri.bottomInt, tBottom), &local, &quota); err != nil {
+					if err := r.rasterPreparedTriangle(tri, layers, max(tri.leftInt, tLeft), min(tri.rightInt, tRight), max(tri.topInt, tTop), min(tri.bottomInt, tBottom), &local); err != nil {
 						if failed.CompareAndSwap(false, true) {
 							errMu.Lock()
 							firstErr = err
@@ -954,7 +922,6 @@ func (r *Renderer) flushRasterBatch(batch *u3dTileBatch) error {
 						return
 					}
 				}
-				quota.release()
 			}
 			batch.workerFrags[workerID] = local
 		}(w)
@@ -986,40 +953,9 @@ func (r *Renderer) flushRasterBatch(batch *u3dTileBatch) error {
 	return nil
 }
 
-// take 从批次共享原子片元配额中扣减单条透明片元额度，富余时按64条批领，逼近上限时逐条精确扣减
-// 返回: bool 是否仍有剩余配额
-func (q *u3dWorkerFragQuota) take() bool {
-	if q.local > 0 {
-		q.local--
-		return true
-	}
-	for {
-		rem := q.shared.Load()
-		if rem <= 0 {
-			return false
-		}
-		step := int64(1)
-		if rem > q.workers*64 {
-			step = 64
-		}
-		if q.shared.CompareAndSwap(rem, rem-step) {
-			q.local = step - 1
-			return true
-		}
-	}
-}
-
-// release 将工作协程尚未使用的本地透明片元配额原子归还至共享预算计数器
-func (q *u3dWorkerFragQuota) release() {
-	if q.local > 0 {
-		q.shared.Add(q.local)
-		q.local = 0
-	}
-}
-
 // rasterTriangle 使用像素中心和左上边规则光栅化，透视插值保持颜色与深度一致
 // 入参: triangle 已裁剪三角面, shader 着色器, textures 预解析纹理组, fog 雾效常量
-// 返回: error 数值、预算或取消错误
+// 返回: error 数值或取消错误
 func (r *Renderer) rasterTriangle(triangle [3]u3dVertex, shader U3DShader, textures *u3dTextureSet, fog *u3dPassFog) error {
 	var tri u3dRasterTri
 	var uvStack [8]u3dRasterTriLayerUV
@@ -1028,13 +964,13 @@ func (r *Renderer) rasterTriangle(triangle [3]u3dVertex, shader U3DShader, textu
 	if err != nil || !visible {
 		return err
 	}
-	return r.rasterPreparedTriangle(&tri, uvs, tri.leftInt, tri.rightInt, tri.topInt, tri.bottomInt, nil, nil)
+	return r.rasterPreparedTriangle(&tri, uvs, tri.leftInt, tri.rightInt, tri.topInt, tri.bottomInt, nil)
 }
 
 // rasterPreparedTriangle 在指定屏幕矩形窗口内光栅化已预计算的三角面，支持无锁Tile并发写入SoA帧缓冲
-// 入参: tri 预计算三角面, layers 紧凑激活纹理层微分切片, clipLeft 左边界, clipRight 右边界, clipTop 上边界, clipBottom 下边界, localFrags 并发模式局部片元缓冲, fragQuota 并发片元预算租约
-// 返回: error 数值、预算或取消错误
-func (r *Renderer) rasterPreparedTriangle(tri *u3dRasterTri, layers []u3dRasterTriLayerUV, clipLeft, clipRight, clipTop, clipBottom int, localFrags *[]u3dWorkerFrag, fragQuota *u3dWorkerFragQuota) error {
+// 入参: tri 预计算三角面, layers 紧凑激活纹理层微分切片, clipLeft 左边界, clipRight 右边界, clipTop 上边界, clipBottom 下边界, localFrags 并发模式局部片元缓冲
+// 返回: error 数值或取消错误
+func (r *Renderer) rasterPreparedTriangle(tri *u3dRasterTri, layers []u3dRasterTriLayerUV, clipLeft, clipRight, clipTop, clipBottom int, localFrags *[]u3dWorkerFrag) error {
 	if clipLeft > clipRight || clipTop > clipBottom {
 		return nil
 	}
@@ -1283,9 +1219,6 @@ func (r *Renderer) rasterPreparedTriangle(tri *u3dRasterTri, layers []u3dRasterT
 					colors[pixel] = [3]float64{color[0], color[1], color[2]}
 				} else if !(shader.Blend == 0x606 && color[3] == 0 || shader.Blend == 0x607 && color[3] == 1) {
 					if localFrags != nil {
-						if fragQuota != nil && !fragQuota.take() {
-							return fmt.Errorf("U3D render memory exceeds limit")
-						}
 						*localFrags = append(*localFrags, u3dWorkerFrag{
 							pixel: pixel,
 							frag:  u3dFragment{color: color, depth: depth, order: triOrder, blend: shader.Blend},
@@ -1305,7 +1238,7 @@ func (r *Renderer) rasterPreparedTriangle(tri *u3dRasterTri, layers []u3dRasterT
 
 // appendFragment 向全局透明片元块池追加一条待混合片元并挂接像素链表
 // 入参: pixel 像素索引, frag 透明片元
-// 返回: error 预算或片元上限错误
+// 返回: error 溢出或取消错误
 func (r *Renderer) appendFragment(pixel int, frag u3dFragment) error {
 	if r.fragments >= math.MaxInt32 {
 		return fmt.Errorf("U3D fragment count exceeds limit")
@@ -1326,7 +1259,7 @@ func (r *Renderer) appendFragment(pixel int, frag u3dFragment) error {
 
 // fragment 直接保存不透明覆盖，透明及其他混合方式保留逐像素深度
 // 入参: pixel 像素索引, depth 深度, color 颜色, blend 混合方式
-// 返回: error 预算或取消错误
+// 返回: error 溢出或取消错误
 func (r *Renderer) fragment(pixel int, depth float64, color [4]float64, blend uint32) error {
 	if !finite(depth) {
 		return fmt.Errorf("invalid U3D fragment depth")
@@ -1344,7 +1277,7 @@ func (r *Renderer) fragment(pixel int, depth float64, color [4]float64, blend ui
 }
 
 // resolveFragments 按每个像素的远近排序，正确处理相交透明面和着色器叠加，大透明面并行解析
-// 返回: error 预算或取消错误
+// 返回: error 取消错误
 func (r *Renderer) resolveFragments() error {
 	if r.fragments == 0 {
 		return r.ctx.Err()
@@ -1484,7 +1417,6 @@ func (r *Renderer) resolveFragments() error {
 				}
 				values := make([]int, len(r.scratch), capacity)
 				copy(values, r.scratch)
-				r.remaining += uint64(cap(r.scratch)) * 8
 				r.scratch = values
 			}
 			r.scratch = append(r.scratch, current)

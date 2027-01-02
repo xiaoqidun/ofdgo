@@ -23,14 +23,6 @@ import (
 	"math"
 )
 
-// DefaultBytes 限制默认解码数据规模，不包括调用方已有输入及运行时开销
-const DefaultBytes = 256 << 20
-
-// U3DOptions 控制U3D解码规模，MaxDecodedBytes为0时采用256MiB上限
-type U3DOptions struct {
-	MaxDecodedBytes int64
-}
-
 // U3DModel 保存独立于PDF的U3D场景及动作数据，不执行动作或读取外部文件
 type U3DModel struct {
 	Major, Minor int16
@@ -105,11 +97,10 @@ type u3dBlock struct {
 	data, meta []byte
 }
 
-// u3dDecoder 保存单次解码预算及场景索引，不跨调用缓存输入
+// u3dDecoder 保存单次解码场景索引，不跨调用缓存输入
 type u3dDecoder struct {
 	ctx       context.Context
 	model     U3DModel
-	remaining uint64
 	plain     bool
 	meshes    map[string]*u3dMeshDeclaration
 	meshOrder []string
@@ -122,20 +113,16 @@ type u3dDecoder struct {
 // 保留动作轨道和动画修饰器，不在解码时求值；绘制能力由RenderU3D另行校验
 // 渐进网格尚未支持
 // 点集球面预测暂限不超过两个非对跖方向，不推测多方向合并次序
-// 入参: ctx 取消上下文, data U3D数据, options 解码限制
-// 返回: *U3DModel 独立场景数据, error 格式、能力、预算或取消错误
-func DecodeU3D(ctx context.Context, data []byte, options U3DOptions) (*U3DModel, error) {
-	if ctx == nil || options.MaxDecodedBytes < 0 {
+// 入参: ctx 取消上下文, data U3D数据
+// 返回: *U3DModel 独立场景数据, error 格式、能力或取消错误
+func DecodeU3D(ctx context.Context, data []byte) (*U3DModel, error) {
+	if ctx == nil {
 		return nil, fmt.Errorf("invalid U3D decode options")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	limit := options.MaxDecodedBytes
-	if limit == 0 {
-		limit = DefaultBytes
-	}
-	d := u3dDecoder{ctx: ctx, remaining: uint64(limit), meshes: make(map[string]*u3dMeshDeclaration), nodes: make(map[string]int), palettes: make(map[uint32]map[string]bool)}
+	d := u3dDecoder{ctx: ctx, meshes: make(map[string]*u3dMeshDeclaration), nodes: make(map[string]int), palettes: make(map[uint32]map[string]bool)}
 	header, next, err := u3dReadBlock(data, 0)
 	if err != nil {
 		return nil, err
@@ -256,23 +243,22 @@ func u3dReadBlock(data []byte, offset int) (u3dBlock, int, error) {
 	return u3dBlock{binary.LittleEndian.Uint32(header), data[start : start+size], data[metaStart : metaStart+meta]}, int(end), nil
 }
 
-// reserve 在分配解码数组前检查总预算及取消状态
-// 入参: count 元素数量, size 元素规模上界
-// 返回: error 预算或取消错误
+// reserve 在分配解码数组前检查算术溢出及取消状态
+// 入参: count 元素数量, size 元素字节大小
+// 返回: error 溢出或取消错误
 func (d *u3dDecoder) reserve(count, size uint64) error {
 	if err := d.ctx.Err(); err != nil {
 		return err
 	}
-	if size == 0 || count > d.remaining/size || count > uint64(^uint(0)>>1)/size {
-		return fmt.Errorf("U3D decoded data exceeds limit")
+	if size == 0 || count > uint64(^uint(0)>>1)/size {
+		return fmt.Errorf("U3D decoded data exceeds capacity")
 	}
-	d.remaining -= count * size
 	return nil
 }
 
 // metadata 校验元数据结构并保留原始数据，不解释或执行其中的动作
 // 入参: block 数据块, name 所属资源名
-// 返回: error 结构、预算或取消错误
+// 返回: error 结构或取消错误
 func (d *u3dDecoder) metadata(block u3dBlock, name string) error {
 	if len(block.meta) == 0 {
 		return nil
@@ -465,7 +451,7 @@ func (d *u3dDecoder) block(block u3dBlock, owner string, chain int, index uint32
 
 // node 读取节点与父变换，允许引用后续声明的父节点
 // 入参: r 字段读取器, kind 节点类型, name 节点名
-// 返回: error 结构或预算错误
+// 返回: error 结构或溢出错误
 func (d *u3dDecoder) node(r *u3dValues, kind uint32, name string) error {
 	if _, exists := d.nodes[name]; exists {
 		return fmt.Errorf("duplicate U3D node %q", name)
@@ -512,7 +498,7 @@ func (d *u3dDecoder) node(r *u3dValues, kind uint32, name string) error {
 
 // shading 分别读取网格、线集和点集着色列表，保留列表内各着色器的先后次序
 // 入参: r 字段读取器, name 目标节点名
-// 返回: error 结构、能力或预算错误
+// 返回: error 结构或能力错误
 func (d *u3dDecoder) shading(r *u3dValues, name string) error {
 	index, exists := d.nodes[name]
 	if !exists || d.model.Nodes[index].Kind != "Model" {

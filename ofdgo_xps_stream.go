@@ -39,8 +39,6 @@ type XPSStreamPrintOptions struct {
 	WatermarkFont             []byte
 	PinParts                  []string
 	IgnoreUnsupportedFeatures bool
-	MaxSheets                 int
-	MaxPlacements             int
 	OnSheet                   func(ctx context.Context, sheetIndex int, back bool, editor *Editor, pageIndex int) error
 }
 
@@ -50,8 +48,6 @@ type XPSStreamOptions struct {
 	Import             ImportOptions
 	Print              *XPSStreamPrintOptions
 	InterleavedTickets bool
-	MaxInputBytes      int64
-	MaxMemoryBytes     int64
 	MaxCacheBytes      int64
 }
 
@@ -123,7 +119,7 @@ func ImportXPSStream(ctx context.Context, stream io.Reader, options XPSStreamOpt
 	if options.Import.DocumentIndex < 0 {
 		return nil, ImportReport{}, fmt.Errorf("document index %d out of range", options.Import.DocumentIndex)
 	}
-	if options.MaxInputBytes < 0 || options.MaxMemoryBytes < 0 || options.MaxCacheBytes < 0 {
+	if options.MaxCacheBytes < 0 {
 		return nil, ImportReport{}, fmt.Errorf("invalid XPS stream limits")
 	}
 	if options.Print != nil && (options.Import.DocumentIndex != 0 || options.Import.ExtractDocument) {
@@ -156,12 +152,6 @@ func ImportXPSStream(ctx context.Context, stream io.Reader, options XPSStreamOpt
 func buildXPSStreamReadOptions(options XPSStreamOptions, coreOpts xpsgo.CorePropertiesOptions) xpsgo.StreamReadOptions {
 	streamOpts := xpsgo.DefaultStreamReadOptions()
 	streamOpts.CoreProperties = coreOpts
-	if options.MaxInputBytes > 0 {
-		streamOpts.MaxInputBytes = options.MaxInputBytes
-	}
-	if options.MaxMemoryBytes > 0 {
-		streamOpts.MaxMemoryBytes = options.MaxMemoryBytes
-	}
 	if options.MaxCacheBytes > 0 {
 		streamOpts.MaxCacheBytes = options.MaxCacheBytes
 	}
@@ -181,9 +171,6 @@ func buildXPSStreamPrintPlanOptions(ctx context.Context, opts *XPSStreamPrintOpt
 	}
 	if !finite(opts.PaperWidth) || opts.PaperWidth < 0 || !finite(opts.PaperHeight) || opts.PaperHeight < 0 {
 		return plan, fmt.Errorf("invalid XPS stream print paper size")
-	}
-	if opts.MaxSheets < 0 || opts.MaxPlacements < 0 {
-		return plan, fmt.Errorf("invalid XPS stream print limits")
 	}
 	if len(opts.DefaultPrintTicket) > 0 {
 		settings, err := xpsgo.ParsePrintSettings(ctx, opts.DefaultPrintTicket, nil)
@@ -211,12 +198,6 @@ func buildXPSStreamPrintPlanOptions(ctx context.Context, opts *XPSStreamPrintOpt
 		}
 	}
 	plan.Print.IgnoreUnsupportedFeatures = opts.IgnoreUnsupportedFeatures
-	if opts.MaxSheets > 0 {
-		plan.MaxSheets = opts.MaxSheets
-	}
-	if opts.MaxPlacements > 0 {
-		plan.MaxPlacements = opts.MaxPlacements
-	}
 	return plan, nil
 }
 

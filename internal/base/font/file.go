@@ -27,13 +27,6 @@ import (
 	"unicode/utf8"
 )
 
-// 字体集合流式读取的字体数、表目录项数及单表字节上限
-const (
-	maxFaceCount      = 4096
-	maxFaceTableCount = 4096
-	maxFaceTableSize  = 4 << 20
-)
-
 // Face 字体文件中的字体名称与零起始索引，不依赖文件名
 // Family和Style为排版族，MenuFamily和MenuStyle为兼容四款式的菜单名称
 // FamilyKey区分兼容族、厂商和版本，未知时为空；Bold和Italic表示字体固有样式
@@ -151,7 +144,7 @@ func ReadLocalizedFacesAt(reader io.ReaderAt, size int64, platform, language uin
 	case "ttcf":
 		version := binary.BigEndian.Uint32(header[4:])
 		count := uint64(binary.BigEndian.Uint32(header[8:]))
-		if (version != 0x00010000 && version != 0x00020000) || count == 0 || count > (fileSize-12)/4 || count > maxFaceCount {
+		if (version != 0x00010000 && version != 0x00020000) || count == 0 || count > (fileSize-12)/4 {
 			return nil, fmt.Errorf("invalid font collection header")
 		}
 		rawOffsets := make([]byte, count*4)
@@ -182,7 +175,7 @@ func ReadLocalizedFacesAt(reader io.ReaderAt, size int64, platform, language uin
 		}
 		tableCount := uint64(binary.BigEndian.Uint16(sfntHeader[4:]))
 		dirOffset := faceOffset + 12
-		if tableCount == 0 || tableCount > (fileSize-dirOffset)/16 || tableCount > maxFaceTableCount {
+		if tableCount == 0 || tableCount > (fileSize-dirOffset)/16 {
 			return nil, fmt.Errorf("invalid font table directory")
 		}
 		directory := make([]byte, tableCount*16)
@@ -206,7 +199,7 @@ func ReadLocalizedFacesAt(reader io.ReaderAt, size int64, platform, language uin
 			if tag != "name" && tag != "head" && tag != "OS/2" {
 				continue
 			}
-			if length > maxFaceTableSize {
+			if length > uint64(math.MaxInt) {
 				return nil, fmt.Errorf("%s font table too large", tag)
 			}
 			key := [2]uint64{start, length}

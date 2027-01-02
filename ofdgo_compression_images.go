@@ -467,7 +467,7 @@ func jxrLosslessPreservable(info jxrgo.Info) bool {
 // optimizeJXRResource 压缩单帧主图JPEG XR为更小的PNG或有损JPEG，保留容器物理分辨率
 // 多帧、预览图及无损模式下无法完整保留色彩与扩展元数据时保持原编码
 // 入参: ctx 取消Context, data JPEG XR编码, options 压缩选项, size 显示像素需求
-// 返回: []byte 图片编码，超限或失败时保留原文, error 编码或取消错误
+// 返回: []byte 图片编码，解码或重编跳过时保留原文, error 编码或取消错误
 func optimizeJXRResource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
 	workers := conversionWorkers(ctx)
 	if nested, _ := ctx.Value(outputImageNestedKey{}).(bool); nested {
@@ -475,7 +475,6 @@ func optimizeJXRResource(ctx context.Context, data []byte, options CompressionOp
 	}
 	dec, err := jxrgo.NewDecoderBytes(ctx, data, &jxrgo.DecodeOptions{
 		Workers: max(1, workers),
-		Limits:  jxrgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)},
 		Warning: func(jxrgo.Diagnostic) {},
 	})
 	if err != nil {
@@ -534,7 +533,7 @@ func jxlLosslessPreservable(info jxlgo.Info) bool {
 // optimizeJXLResource 压缩静态单帧JPEG XL为更小的标准PNG或有损JPEG，保留EXIF物理分辨率
 // 动画及无损模式下无法完整保留色彩与扩展元数据时保持原编码
 // 入参: ctx 取消Context, data JPEG XL编码, options 压缩选项, size 显示像素需求
-// 返回: []byte 图片编码，超限或失败时保留原文, error 编码或取消错误
+// 返回: []byte 图片编码，解码或重编跳过时保留原文, error 编码或取消错误
 func optimizeJXLResource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
 	workers := conversionWorkers(ctx)
 	if nested, _ := ctx.Value(outputImageNestedKey{}).(bool); nested {
@@ -542,7 +541,6 @@ func optimizeJXLResource(ctx context.Context, data []byte, options CompressionOp
 	}
 	dec, err := jxlgo.NewDecoderBytes(ctx, data, &jxlgo.DecodeOptions{
 		Workers: max(1, workers),
-		Limits:  jxlgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)},
 		Warning: func(jxlgo.Diagnostic) {},
 	})
 	if err != nil {
@@ -564,7 +562,7 @@ func optimizeJXLResource(ctx context.Context, data []byte, options CompressionOp
 	if err != nil {
 		return data, ctx.Err()
 	}
-	pixels, err := raster.Display(ctx, &jxlgo.DisplayOptions{ApplyICC: true, UnpremultiplyAlpha: true, Limits: jxlgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)}})
+	pixels, err := raster.Display(ctx, &jxlgo.DisplayOptions{ApplyICC: true, UnpremultiplyAlpha: true})
 	if err != nil || pixels == nil {
 		return data, ctx.Err()
 	}
@@ -726,7 +724,7 @@ func optimizeGIFResource(ctx context.Context, data []byte, options CompressionOp
 
 // optimizeJP2Resource 在有损模式下解码JP2或J2K码流并降采样重编为更小的JPEG或PNG
 // 入参: ctx 取消Context, data JP2或J2K编码, options 压缩选项, size 显示像素需求
-// 返回: []byte 图片编码，超限或失败时保留原文, error 编码或取消错误
+// 返回: []byte 图片编码，解码或重编跳过时保留原文, error 编码或取消错误
 func optimizeJP2Resource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
 	info, err := baseimage.DecodeJ2KInfoContext(ctx, data, nil)
 	if err != nil {
@@ -742,7 +740,6 @@ func optimizeJP2Resource(ctx context.Context, data []byte, options CompressionOp
 	}
 	pixels, err := baseimage.DecodeJ2KContext(ctx, data, &j2kgo.DecodeOptions{
 		Workers: max(1, workers),
-		Limits:  j2kgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)},
 	})
 	if err != nil || pixels == nil {
 		return data, ctx.Err()

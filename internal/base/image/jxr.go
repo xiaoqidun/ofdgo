@@ -54,51 +54,11 @@ func IsJXR(data []byte) bool {
 // 入参: _ 诊断记录
 func ignoreJXRWarning(_ jxrgo.Diagnostic) {}
 
-// jxrLimits 根据上下文解码限额构造JPEG XR资源上限，未配置字段保持不限
-// 入参: ctx 上下文
-// 返回: jxrgo.Limits 解码资源上限
-func jxrLimits(ctx context.Context) jxrgo.Limits {
-	cfg := DecodeLimitsFromContext(ctx)
-	const unlimited = ^uint64(0)
-	out := jxrgo.Limits{
-		MaxInputBytes:  unlimited,
-		MaxPixels:      unlimited,
-		MaxMemoryBytes: unlimited,
-	}
-	if cfg.MaxInputBytes > 0 {
-		out.MaxInputBytes = cfg.MaxInputBytes
-	}
-	if cfg.MaxPixels > 0 {
-		out.MaxPixels = cfg.MaxPixels
-	}
-	if cfg.MaxMemoryBytes > 0 {
-		out.MaxMemoryBytes = cfg.MaxMemoryBytes
-	}
-	return out
-}
-
-// mergeJXRLimits 合并调用方显式限额与上下文解码限额，非零字段优先保留调用方配置
-// 入参: ctx 上下文, explicit 调用方显式限额
-// 返回: jxrgo.Limits 合并后的限额
-func mergeJXRLimits(ctx context.Context, explicit jxrgo.Limits) jxrgo.Limits {
-	out := jxrLimits(ctx)
-	if explicit.MaxInputBytes > 0 {
-		out.MaxInputBytes = explicit.MaxInputBytes
-	}
-	if explicit.MaxPixels > 0 {
-		out.MaxPixels = explicit.MaxPixels
-	}
-	if explicit.MaxMemoryBytes > 0 {
-		out.MaxMemoryBytes = explicit.MaxMemoryBytes
-	}
-	return out
-}
-
-// jxrDecodeOptionsContext 构造带上下文资源限额、可选警告回调与并发上限的JPEG XR解码配置
-// 入参: ctx 上下文, workers 最大并发协程数，0表示自动, warning 非标准恢复警告回调
+// jxrDecodeOptions 构造带可选警告回调与并发上限的JPEG XR解码配置
+// 入参: workers 最大并发协程数，0表示自动, warning 非标准恢复警告回调
 // 返回: *jxrgo.DecodeOptions 解码配置
-func jxrDecodeOptionsContext(ctx context.Context, workers int, warning func(jxrgo.Diagnostic)) *jxrgo.DecodeOptions {
-	return &jxrgo.DecodeOptions{Workers: max(0, workers), Limits: jxrLimits(ctx), Warning: warning}
+func jxrDecodeOptions(workers int, warning func(jxrgo.Diagnostic)) *jxrgo.DecodeOptions {
+	return &jxrgo.DecodeOptions{Workers: max(0, workers), Warning: warning}
 }
 
 // selectPrimaryJXR 定位JPEG XR容器中的唯一非预览主图，与单页TIFF约束一致
@@ -170,7 +130,7 @@ func DecodeJXRWithInfoContext(ctx context.Context, data []byte, workers int, war
 	if err := ctx.Err(); err != nil {
 		return nil, jxrgo.Info{}, err
 	}
-	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptionsContext(ctx, workers, warning))
+	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(workers, warning))
 	if err != nil {
 		return nil, jxrgo.Info{}, err
 	}
@@ -199,7 +159,7 @@ func DecodeJXRConfigContext(ctx context.Context, data []byte) (image.Config, err
 	if err := ctx.Err(); err != nil {
 		return image.Config{}, err
 	}
-	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptionsContext(ctx, 0, ignoreJXRWarning))
+	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(0, ignoreJXRWarning))
 	if err != nil {
 		return image.Config{}, err
 	}
@@ -224,7 +184,7 @@ func DecodeJXRInfoContext(ctx context.Context, data []byte) (jxrgo.Info, error) 
 	if err := ctx.Err(); err != nil {
 		return jxrgo.Info{}, err
 	}
-	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptionsContext(ctx, 0, ignoreJXRWarning))
+	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(0, ignoreJXRWarning))
 	if err != nil {
 		return jxrgo.Info{}, err
 	}
@@ -288,7 +248,7 @@ func ReadJXRPagesInfoContext(ctx context.Context, data []byte) ([]JXRPageInfo, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptionsContext(ctx, 0, ignoreJXRWarning))
+	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(0, ignoreJXRWarning))
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +278,7 @@ func DecodeJXRPagesContext(ctx context.Context, data []byte) ([]JXRPage, error) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptionsContext(ctx, 0, ignoreJXRWarning))
+	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(0, ignoreJXRWarning))
 	if err != nil {
 		return nil, err
 	}
@@ -687,12 +647,9 @@ func EncodeMultiPageJXRContext(ctx context.Context, w io.Writer, pages []image.I
 		}
 	}
 	var res *jxrgo.Resolution
-	var explicitLimits jxrgo.Limits
 	if opts != nil {
 		res = opts.Resolution
-		explicitLimits = opts.Limits
 	}
-	limits := mergeJXRLimits(ctx, explicitLimits)
 	imageType := jxrgo.ImageTypePage
 	firstSize := pages[0].Bounds().Size()
 	for _, page := range pages[1:] {
@@ -710,12 +667,9 @@ func EncodeMultiPageJXRContext(ctx context.Context, w io.Writer, pages []image.I
 		var pageOpts *jxrgo.EncodeOptions
 		if opts != nil {
 			copied := *opts
-			copied.Limits = limits
 			pageOpts = &copied
-		} else {
-			pageOpts = &jxrgo.EncodeOptions{Limits: limits}
 		}
 		inputs[i] = jxrgo.ImageInput{Info: info, Rows: rows, Options: pageOpts}
 	}
-	return jxrgo.EncodeImages(ctx, w, inputs, &jxrgo.FileEncodeOptions{Limits: limits})
+	return jxrgo.EncodeImages(ctx, w, inputs, nil)
 }

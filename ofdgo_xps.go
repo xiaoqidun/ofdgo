@@ -138,6 +138,7 @@ type xpsImporter struct {
 	warningMu          sync.Mutex
 	warningSeen        map[Diagnostic]bool
 	stage              *xpsPageStage
+	hub                *xpsSharedResHub
 	shared             *xpsSharedParseCache
 	workerFonts        map[string]*xpsCachedFont
 	trackFontUsage     bool
@@ -241,7 +242,6 @@ func newXPSImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	}
 	inputReader := &xpsImportInput{ctx: ctx, input: input}
 	readerOpts := xpsgo.DefaultReaderOptions()
-	options.Runtime.applyXPSLimits(&readerOpts.Limits)
 	var openWarnMu sync.Mutex
 	var openWarnings []Diagnostic
 	var warnTarget *xpsImporter

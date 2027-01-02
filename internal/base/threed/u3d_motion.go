@@ -42,10 +42,9 @@ type U3DKeyFrame struct {
 
 // motion 读取ECMA-363第9.8.6节的动作资源，首尾帧保留未量化数值
 // 入参: values 字段读取器, name 资源名
-// 返回: error 结构、数值、预算或取消错误
+// 返回: error 结构、数值或取消错误
 func (d *u3dDecoder) motion(values *u3dValues, name string) error {
 	r := u3dResourceReader{values: values, decoder: d}
-	defer r.release()
 	count := r.u32()
 	motion := U3DMotion{Name: name, TimeInverseQuantization: r.f32(), RotationInverseQuantization: r.f32()}
 	if err := r.err(); err != nil {

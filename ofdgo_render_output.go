@@ -33,6 +33,7 @@ import (
 	"image/jpeg"
 	"io"
 	"maps"
+	"math"
 	"runtime"
 	"slices"
 	"strconv"
@@ -89,6 +90,13 @@ var (
 		},
 	}
 )
+
+// RenderedImage 保存单页光栅渲染结果图像及全画布不透明标志，便于调用方按需跳过白底清屏
+// 自定义光栅后端场景下Opaque保守为false
+type RenderedImage struct {
+	Image  image.Image
+	Opaque bool
+}
 
 // batchRasterExportKey 标记多页批量光栅导出上下文以区分单页独享图与跨页复用图
 type batchRasterExportKey struct{}
@@ -420,11 +428,46 @@ func rendererUsesDefaultBackends(b RenderBackends) bool {
 		(b.XPS == nil || sameBackend(b.XPS, def.XPS))
 }
 
-// planRasterParallelWorkersMode 根据内存预算与是否条带流式PNG规划多页光栅并发数与单页内部编码核数
+// planAdaptiveRasterWorkers 按单页真实像素工作集、内存预算、页内条带并行收益与总可用CPU核数均衡分配页间与页内并行核数
+// 始终尽量满足pageWorkers*innerWorkers≈totalWorkers，高清大图与常规页兼顾低堆峰与抗长尾，小页全核页间并行且无固定硬上限
+// 入参: totalWorkers 可用总核数, pageCount 导出页数, canvasBytes 单页光栅画布字节数估算, memBudget 可用内存预算(<=0采用默认值), streamingPNG 是否走无整页画布条带流式PNG编码
+// 返回: int 页面并发数, int 单页内部并发核数
+func planAdaptiveRasterWorkers(totalWorkers, pageCount int, canvasBytes, memBudget int64, streamingPNG bool) (int, int) {
+	total := max(1, totalWorkers)
+	maxPages := min(max(1, pageCount), total)
+	if memBudget <= 0 {
+		memBudget = int64(defaultRasterParallelBudget)
+	}
+	var pageEst int64
+	if streamingPNG {
+		pageEst = max(canvasBytes/2+int64(4<<20), int64(10<<20))
+	} else if canvasBytes > math.MaxInt64-int64(4<<20) {
+		pageEst = math.MaxInt64
+	} else {
+		pageEst = max(canvasBytes+int64(4<<20), int64(16<<20))
+	}
+	memPages := max(1, int(memBudget/pageEst))
+	desiredInner := 1
+	if total > 1 && canvasBytes > 0 {
+		innerStrideBytes := int64(16 << 20)
+		if streamingPNG {
+			innerStrideBytes = int64(8 << 20)
+		}
+		if canvasBytes >= int64(total)*innerStrideBytes {
+			desiredInner = total
+		} else {
+			desiredInner = max(1, int((canvasBytes+innerStrideBytes-1)/innerStrideBytes))
+		}
+	}
+	pageWorkers := max(1, min(maxPages, min(memPages, max(1, total/desiredInner))))
+	innerWorkers := max(1, total/pageWorkers)
+	return pageWorkers, innerWorkers
+}
+
+// planRasterParallelWorkersMode 根据单页真实像素工作集、内存预算与是否条带流式PNG规划多页光栅并发数与单页内部编码核数
 // 入参: ctx 取消上下文, r 渲染器, doc 文档定义, indices 导出页索引, totalWorkers 可用总核数, pool 共享转换调度器, streamingPNG 是否走无整页画布条带流式PNG编码
 // 返回: int 页面并发数, int 单页内部并发核数
 func planRasterParallelWorkersMode(ctx context.Context, r *Renderer, doc *Document, indices []int, totalWorkers int, pool *ConversionPool, streamingPNG bool) (int, int) {
-	maxPages := min(len(indices), max(1, totalWorkers))
 	memBudget := int64(defaultRasterParallelBudget)
 	if pool != nil {
 		if lim := pool.memoryLimit(); lim > 0 {
@@ -441,21 +484,7 @@ func planRasterParallelWorkersMode(ctx context.Context, r *Renderer, doc *Docume
 			canvasBytes = estimateRasterPageBytes(r, &hdr)
 		}
 	}
-	var pageEst int64
-	if streamingPNG {
-		pageEst = max(canvasBytes/4+int64(6<<20), int64(10<<20))
-	} else {
-		pageEst = max(canvasBytes, int64(16<<20))
-	}
-	capPages := maxPages
-	if totalWorkers >= 12 {
-		capPages = min(capPages, max(4, min(8, totalWorkers/2)))
-	} else if totalWorkers > 8 {
-		capPages = min(capPages, 6)
-	}
-	pageWorkers := max(1, min(int(memBudget/pageEst), capPages))
-	innerWorkers := max(1, totalWorkers/pageWorkers)
-	return pageWorkers, innerWorkers
+	return planAdaptiveRasterWorkers(totalWorkers, len(indices), canvasBytes, memBudget, streamingPNG)
 }
 
 // formatPDFDate 将OFD或ISO日期文本规范化为PDF标准日期字符串
@@ -904,7 +933,6 @@ func encodeRasterPageImageWithFormat(ctx context.Context, img image.Image, forma
 		}
 		if format == FormatOFD || format == FormatPDF {
 			jbOpts := jbig2EncodeOptionsForTool(dpi)
-			jbOpts.MaxPageBytes = uint64(len(pngBytes))
 			var jbBuf bytes.Buffer
 			if jbErr := jbig2.EncodeContext(ctx, &jbBuf, mono, jbOpts); jbErr == nil && jbBuf.Len() > 0 && jbBuf.Len() < len(pngBytes) {
 				return jbBuf.Bytes(), "jb2", pw, ph, nil
@@ -1089,7 +1117,7 @@ func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, for
 		}
 		return ctx.Err()
 	}
-	isBatchRaster := len(indices) > 1 && (extension == "png" || extension == "jpg")
+	isBatchRaster := extension == "png" || extension == "jpg"
 	isBatchVector := len(indices) > 1 && (extension == "svg" || extension == "html")
 	renderCtx := ctx
 	if isBatchRaster {
@@ -1227,8 +1255,11 @@ func (r *Renderer) RenderToMultiPageTextContext(ctx context.Context, writer io.W
 	}
 	var count int64
 	bw := bufio.NewWriterSize(convertWriter{ctx: ctx, writer: writer, count: &count}, 64<<10)
-	if pageCompiler && len(indices) >= 16 {
-		workers := min(runtime.GOMAXPROCS(0), 8, len(indices)/2)
+	if pageCompiler && len(indices) >= 4 {
+		workers := min(runtime.GOMAXPROCS(0), len(indices)/2)
+		if workers < 2 && runtime.GOMAXPROCS(0) >= 2 {
+			workers = 2
+		}
 		if shared := r.runtime(); shared != nil && shared.options.Parallelism > 0 && shared.options.Parallelism < workers {
 			workers = shared.options.Parallelism
 		}
@@ -1580,14 +1611,23 @@ func (r *Renderer) RenderToImage(page *PageContent) (image.Image, error) {
 // 入参: ctx 取消上下文，nil使用后台上下文, pageIndex 零起始页面索引
 // 返回: image.Image 图像对象, error 索引、渲染或取消错误
 func (r *Renderer) RenderPageToImageContext(ctx context.Context, pageIndex int) (image.Image, error) {
+	res, err := r.RenderPageToImageWithInfoContext(ctx, pageIndex)
+	return res.Image, err
+}
+
+// RenderPageToImageWithInfoContext 按零起始页索引渲染单页为光栅图并返回全画布不透明标志
+// 自定义光栅后端场景下Opaque保守为false
+// 入参: ctx 取消上下文，nil使用后台上下文, pageIndex 零起始页面索引
+// 返回: RenderedImage 图像结果及不透明标志, error 索引、渲染或取消错误
+func (r *Renderer) RenderPageToImageWithInfoContext(ctx context.Context, pageIndex int) (RenderedImage, error) {
 	if r == nil || r.reader == nil {
-		return nil, fmt.Errorf("renderer is nil")
+		return RenderedImage{}, fmt.Errorf("renderer is nil")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return RenderedImage{}, err
 	}
 	var page *PageContent
 	var err error
@@ -1597,63 +1637,105 @@ func (r *Renderer) RenderPageToImageContext(ctx context.Context, pageIndex int) 
 		page, err = r.reader.readPageContentByIndexReadOnly(ctx, pageIndex, false)
 	}
 	if err != nil {
-		return nil, err
+		return RenderedImage{}, err
 	}
-	return r.RenderToImageContext(ctx, page)
+	return r.RenderToImageWithInfoContext(ctx, page)
+}
+
+// RenderPageToImagePooledContext 按零起始页索引借用共享画布池渲染单页并返回图像、全画布不透明标志及归还回调
+// 自定义光栅后端场景下Opaque保守为false，调用归还回调后不可再读写图像像素，出错时归还回调恒为nil
+// 入参: ctx 取消上下文，nil使用后台上下文, pageIndex 零起始页面索引
+// 返回: RenderedImage 临时画布图像及不透明标志, func() 归还回调, error 索引、渲染或取消错误
+func (r *Renderer) RenderPageToImagePooledContext(ctx context.Context, pageIndex int) (RenderedImage, func(), error) {
+	if r == nil || r.reader == nil {
+		return RenderedImage{}, nil, fmt.Errorf("renderer is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return RenderedImage{}, nil, err
+	}
+	var page *PageContent
+	var err error
+	if r.OnPageText != nil {
+		page, err = r.reader.PageContentByIndexContext(ctx, pageIndex)
+	} else {
+		page, err = r.reader.readPageContentByIndexReadOnly(ctx, pageIndex, false)
+	}
+	if err != nil {
+		return RenderedImage{}, nil, err
+	}
+	return r.renderToImagePooled(ctx, page)
 }
 
 // RenderToImageContext 按取消上下文渲染为光栅图
 // 入参: ctx 取消上下文，nil使用后台上下文, page 页面内容
 // 返回: image.Image 图像对象, error 渲染或取消错误
 func (r *Renderer) RenderToImageContext(ctx context.Context, page *PageContent) (image.Image, error) {
+	res, err := r.RenderToImageWithInfoContext(ctx, page)
+	return res.Image, err
+}
+
+// RenderToImageWithInfoContext 按取消上下文渲染单页为独立光栅图并返回全画布不透明标志
+// 自定义光栅后端场景下Opaque保守为false
+// 入参: ctx 取消上下文，nil使用后台上下文, page 页面内容
+// 返回: RenderedImage 图像结果及不透明标志, error 渲染或取消错误
+func (r *Renderer) RenderToImageWithInfoContext(ctx context.Context, page *PageContent) (RenderedImage, error) {
 	if r == nil {
-		return nil, fmt.Errorf("renderer is nil")
+		return RenderedImage{}, fmt.Errorf("renderer is nil")
 	}
 	if page == nil {
-		return nil, fmt.Errorf("page is nil")
+		return RenderedImage{}, fmt.Errorf("page is nil")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return RenderedImage{}, err
 	}
 	if err := r.compatibility.Validate(); err != nil {
-		return nil, err
+		return RenderedImage{}, err
 	}
 	if r.backends.Raster == nil {
-		return nil, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
+		return RenderedImage{}, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
 	}
 	if b, ok := defaultRasterBackend(r.backends.Raster); ok {
 		compiled, err := r.compilePageGfxScene(ctx, page, b, r.gfxSurfaceCache(), true)
 		if err != nil {
-			return nil, err
+			return RenderedImage{}, err
 		}
-		img, err := b.renderCompiledImage(ctx, r.runtime(), compiled)
+		img, opaque, err := b.renderCompiledImage(ctx, r.runtime(), compiled)
 		if cancelErr := ctx.Err(); cancelErr != nil {
-			return nil, cancelErr
+			return RenderedImage{}, cancelErr
 		}
-		return img, err
+		if err != nil {
+			return RenderedImage{}, err
+		}
+		return RenderedImage{Image: img, Opaque: opaque}, nil
 	}
 	_, hasReuse := r.backends.Raster.(RasterSceneReuseBackend)
 	_, hasScene := r.backends.Raster.(RasterSceneBackend)
 	if !hasReuse && !hasScene {
 		compiled, err := r.CompilePageContext(ctx, page)
 		if err != nil {
-			return nil, err
+			return RenderedImage{}, err
 		}
 		if _, _, err := compiled.PixelSize(); err != nil {
-			return nil, err
+			return RenderedImage{}, err
 		}
 		img, err := r.backends.Raster.Render(ctx, compiled)
 		if cancelErr := ctx.Err(); cancelErr != nil {
-			return nil, cancelErr
+			return RenderedImage{}, cancelErr
 		}
-		return img, err
+		if err != nil {
+			return RenderedImage{}, err
+		}
+		return RenderedImage{Image: img}, nil
 	}
 	scene, err := r.PreparePageContext(ctx, page)
 	if err != nil {
-		return nil, err
+		return RenderedImage{}, err
 	}
 	var img image.Image
 	if cs, ok := scene.(rasterContextScene); ok {
@@ -1662,72 +1744,92 @@ func (r *Renderer) RenderToImageContext(ctx context.Context, page *PageContent) 
 		img, err = scene.Render()
 	}
 	if cancelErr := ctx.Err(); cancelErr != nil {
-		return nil, cancelErr
+		return RenderedImage{}, cancelErr
 	}
-	return img, err
+	if err != nil {
+		return RenderedImage{}, err
+	}
+	return RenderedImage{Image: img}, nil
 }
 
-// renderToImagePooled 内部渲染单页为光栅图并在支持时借用池化RGBA画布，即时释放中间页面与大Surface并返回不透明标记
+// RenderToImagePooledContext 借用共享画布池渲染单页并返回图像、全画布不透明标志及归还回调
+// 自定义光栅后端场景下Opaque保守为false，调用归还回调后不可再读写图像像素，出错时归还回调恒为nil
+// 入参: ctx 取消上下文，nil使用后台上下文, page 页面内容
+// 返回: RenderedImage 临时画布图像及不透明标志, func() 归还回调, error 渲染或取消错误
+func (r *Renderer) RenderToImagePooledContext(ctx context.Context, page *PageContent) (RenderedImage, func(), error) {
+	return r.renderToImagePooled(ctx, page)
+}
+
+// renderToImagePooled 内部渲染单页为光栅图并在支持时借用共享Surface池（超大画布直交GC），即时释放中间页面与大Surface并返回不透明标记
 // 入参: ctx 取消上下文, page 页面内容
-// 返回: image.Image 图像对象, bool 是否全画布不透明, func() 归还回调, error 渲染或取消错误
-func (r *Renderer) renderToImagePooled(ctx context.Context, page *PageContent) (image.Image, bool, func(), error) {
+// 返回: RenderedImage 图像结果及不透明标志, func() 归还回调, error 渲染或取消错误
+func (r *Renderer) renderToImagePooled(ctx context.Context, page *PageContent) (RenderedImage, func(), error) {
 	if r == nil {
-		return nil, false, nil, fmt.Errorf("renderer is nil")
+		return RenderedImage{}, nil, fmt.Errorf("renderer is nil")
 	}
 	if page == nil {
-		return nil, false, nil, fmt.Errorf("page is nil")
+		return RenderedImage{}, nil, fmt.Errorf("page is nil")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, false, nil, err
+		return RenderedImage{}, nil, err
 	}
 	if err := r.compatibility.Validate(); err != nil {
-		return nil, false, nil, err
+		return RenderedImage{}, nil, err
 	}
 	if r.backends.Raster == nil {
-		return nil, false, nil, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
+		return RenderedImage{}, nil, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
 	}
 	if b, ok := defaultRasterBackend(r.backends.Raster); ok {
 		compiled, err := r.compilePageGfxScene(ctx, page, b, r.gfxSurfaceCache(), true)
 		if err != nil {
-			return nil, false, nil, err
+			return RenderedImage{}, nil, err
 		}
-		img, opaque, release, err := b.renderCompiledPooled(ctx, r.runtime(), compiled, &r.renderRGBA)
+		img, opaque, release, err := b.renderCompiledPooled(ctx, r.runtime(), compiled)
 		if cancelErr := ctx.Err(); cancelErr != nil {
 			if release != nil {
 				release()
 			}
-			return nil, false, nil, cancelErr
+			return RenderedImage{}, nil, cancelErr
 		}
 		if err != nil {
-			return nil, false, nil, err
+			if release != nil {
+				release()
+			}
+			return RenderedImage{}, nil, err
 		}
-		return img, opaque, release, nil
+		return RenderedImage{Image: img, Opaque: opaque}, release, nil
 	}
 	_, hasReuse := r.backends.Raster.(RasterSceneReuseBackend)
 	_, hasScene := r.backends.Raster.(RasterSceneBackend)
 	if !hasReuse && !hasScene {
-		img, err := r.RenderToImageContext(ctx, page)
-		return img, false, func() {}, err
+		res, err := r.RenderToImageWithInfoContext(ctx, page)
+		if err != nil {
+			return RenderedImage{}, nil, err
+		}
+		return res, func() {}, nil
 	}
 	scene, err := r.PreparePageContext(ctx, page)
 	if err != nil {
-		return nil, false, nil, err
+		return RenderedImage{}, nil, err
 	}
 	if ps, ok := scene.(rasterPooledScene); ok {
-		img, release, err := ps.renderPooledContext(ctx, &r.renderRGBA)
+		img, opaque, release, err := ps.renderPooledContext(ctx)
 		if cancelErr := ctx.Err(); cancelErr != nil {
 			if release != nil {
 				release()
 			}
-			return nil, false, nil, cancelErr
+			return RenderedImage{}, nil, cancelErr
 		}
 		if err != nil {
-			return nil, false, nil, err
+			if release != nil {
+				release()
+			}
+			return RenderedImage{}, nil, err
 		}
-		return img, false, release, nil
+		return RenderedImage{Image: img, Opaque: opaque}, release, nil
 	}
 	var img image.Image
 	if cs, ok := scene.(rasterContextScene); ok {
@@ -1736,9 +1838,12 @@ func (r *Renderer) renderToImagePooled(ctx context.Context, page *PageContent) (
 		img, err = scene.Render()
 	}
 	if cancelErr := ctx.Err(); cancelErr != nil {
-		return nil, false, nil, cancelErr
+		return RenderedImage{}, nil, cancelErr
 	}
-	return img, false, func() {}, err
+	if err != nil {
+		return RenderedImage{}, nil, err
+	}
+	return RenderedImage{Image: img}, func() {}, nil
 }
 
 // RenderToPNG 渲染为PNG，像素尺寸由DPI决定
@@ -1831,7 +1936,7 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 			return err
 		}
 	}
-	img, knownOpaque, release, err := r.renderToImagePooled(ctx, page)
+	rendered, release, err := r.renderToImagePooled(ctx, page)
 	if err != nil {
 		if closeWriter != nil {
 			_ = closeWriter(false)
@@ -1839,6 +1944,7 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 		return err
 	}
 	defer release()
+	img, knownOpaque := rendered.Image, rendered.Opaque
 	if err := ctx.Err(); err != nil {
 		if closeWriter != nil {
 			_ = closeWriter(false)
@@ -1983,7 +2089,7 @@ func (r *Renderer) RenderToJPEGContext(ctx context.Context, page *PageContent, w
 		}
 		return err
 	}
-	img, knownOpaque, release, err := r.renderToImagePooled(ctx, page)
+	rendered, release, err := r.renderToImagePooled(ctx, page)
 	if err != nil {
 		if closeWriter != nil {
 			_ = closeWriter(false)
@@ -1991,6 +2097,7 @@ func (r *Renderer) RenderToJPEGContext(ctx context.Context, page *PageContent, w
 		return err
 	}
 	defer release()
+	img, knownOpaque := rendered.Image, rendered.Opaque
 	if err := ctx.Err(); err != nil {
 		if closeWriter != nil {
 			_ = closeWriter(false)
@@ -2175,8 +2282,6 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 	streamingPNG := raster && strings.EqualFold(trimmedFormat, "png") && r.compression.Mode == CompressionUnchanged && rendererUsesDefaultBackends(r.backends)
 	if raster {
 		pageWorkers, innerWorkers = planRasterParallelWorkersMode(ctx, r, doc, indices, workers, pool, streamingPNG)
-	} else if len(indices) <= 6 {
-		pageWorkers = min(pageWorkers, max(2, (len(indices)+1)/2))
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -2212,7 +2317,7 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 		}
 		poolWorkers = append(poolWorkers, pageWorker{renderer: clone, render: fn})
 	}
-	window := min(len(indices), max(1, pageWorkers+min(max(1, pageWorkers/2), 4)))
+	window := min(len(indices), pageWorkers*2)
 	jobs := make(chan *convertPageTask, window)
 	slots := make([]chan *convertPageTask, window)
 	tasks := make([]convertPageTask, window)
@@ -2233,8 +2338,8 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 	if pageWorkers >= 2 && workers > pageWorkers {
 		encodeWorkers = max(1, workers/pageWorkers)
 	}
-	pngWorkers := min(encodeWorkers, 8)
-	jpegWorkers := min(encodeWorkers, 8)
+	pngWorkers := encodeWorkers
+	jpegWorkers := encodeWorkers
 	renderCtx := withRenderWorkerQuota(runCtx, renderWorkerQuota{
 		tileWorkers: tileWorkers,
 		pngWorkers:  pngWorkers,
@@ -2328,6 +2433,11 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 					} else if cerr := fw.Close(); cerr != nil {
 						task.err = cerr
 					}
+					if task.buf.Cap() > convertPageTaskBufLimit {
+						task.buf = bytes.Buffer{}
+					} else {
+						task.buf.Reset()
+					}
 				}
 				if acquired {
 					pool.release(true, estimated)
@@ -2361,7 +2471,11 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 			if task.err != nil {
 				firstErr = task.err
 			} else {
-				if n := int64(task.buf.Len()); n > 0 {
+				n := int64(task.buf.Len())
+				if n == 0 && task.rawSize > 0 {
+					n = int64(task.rawSize)
+				}
+				if n > 0 {
 					old := avgPageBytes.Load()
 					if old == 0 {
 						avgPageBytes.Store(n)
@@ -4045,13 +4159,10 @@ func (r *Renderer) runRasterPageSlidingWindow(ctx context.Context, format string
 		}
 		return ctx.Err()
 	}
-	window := min(len(pages), min(len(forked)*2, 8))
-	if window < 1 {
-		window = 1
-	}
+	window := min(len(pages), len(forked)*2)
 	tileWorkers := max(1, innerWorkers)
-	pngWorkers := 1
-	jpegWorkers := min(tileWorkers, 4)
+	pngWorkers := tileWorkers
+	jpegWorkers := tileWorkers
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	workerCtx := withBatchRasterExport(withRenderWorkerQuota(runCtx, renderWorkerQuota{
@@ -4299,7 +4410,6 @@ func (r *Renderer) streamRasterPagesXPS(ctx context.Context, format string, page
 		return err
 	}
 	swOpts := xpsStreamWriteOptions(r.compression, false)
-	r.runtime().applyXPSLimits(&swOpts.Limits)
 	sw, err := xpsgo.NewStreamWriter(ctx, writer, xpsFormat, &swOpts)
 	if err != nil {
 		return err
@@ -4916,8 +5026,8 @@ func (r *Renderer) buildRasterDocumentEditorContext(ctx context.Context, format 
 		return ed, nil
 	}
 	tileWorkers := max(1, innerWorkers)
-	encodeWorkers := min(tileWorkers, 4)
-	batchSize := len(forked) * 2
+	encodeWorkers := tileWorkers
+	batchSize := len(forked) + 1
 	for start := 0; start < len(pages); start += batchSize {
 		end := min(start+batchSize, len(pages))
 		batch := pages[start:end]

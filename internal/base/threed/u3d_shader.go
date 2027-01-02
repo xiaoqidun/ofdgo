@@ -253,7 +253,7 @@ func (s *u3dTextureSet) color(color *[4]float64, coordinates *[8][3]float64, pos
 
 // shaderTextures 校验并缓存启用的纹理，未使用的着色器不会触发图像解码
 // 入参: shader 着色器
-// 返回: *u3dTextureSet 纹理组合，空值表示无纹理, error 参数、能力、预算或取消错误
+// 返回: *u3dTextureSet 纹理组合，空值表示无纹理, error 参数、能力或取消错误
 func (r *Renderer) shaderTextures(shader U3DShader) (*u3dTextureSet, error) {
 	if shader.Textures == ([8]*U3DTextureLayer{}) {
 		return nil, nil

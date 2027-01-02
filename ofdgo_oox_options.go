@@ -21,8 +21,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/xiaoqidun/ooxgo"
 )
 
 // Office导出时的版面重建策略枚举
@@ -171,40 +169,6 @@ func ooxImportTransformsSameFormat(format string, options OOXImportOptions) bool
 		return true
 	}
 	return format != FormatXLSX && len(options.SheetFilter) > 0
-}
-
-// ooxContainerLimitsFromRuntime 将运行时单条目解压上限配置转换为下游ooxgo容器限额
-// 入参: rt 运行时策略，可为nil
-// 返回: ooxgo.ContainerLimits 容器限额配置, bool 是否应透传至ooxgo
-func ooxContainerLimitsFromRuntime(rt *Runtime) (ooxgo.ContainerLimits, bool) {
-	if rt == nil {
-		return ooxgo.ContainerLimits{}, false
-	}
-	maxEntry := rt.options.MaxEntryBytes
-	if maxEntry < 0 {
-		return ooxgo.ContainerLimits{
-			MaxEntries:          -1,
-			MaxPartBytes:        -1,
-			MaxTotalBytes:       -1,
-			MaxStreamPartBytes:  -1,
-			MaxRelsBytes:        -1,
-			MaxReaderTotalBytes: -1,
-			MaxDepth:            -1,
-		}, true
-	}
-	if maxEntry == 0 {
-		return ooxgo.ContainerLimits{}, false
-	}
-	limits := ooxgo.ContainerLimits{
-		MaxPartBytes:       maxEntry,
-		MaxStreamPartBytes: maxEntry,
-		MaxRelsBytes:       maxEntry,
-	}
-	if maxEntry > int64(2<<30) {
-		limits.MaxTotalBytes = -1
-		limits.MaxReaderTotalBytes = -1
-	}
-	return limits, true
 }
 
 // ooxExportOptionsActive 判断Office导出选项是否包含非零干预配置

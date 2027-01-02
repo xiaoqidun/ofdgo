@@ -39,12 +39,11 @@ type u3dPlaybackCache struct {
 	render  *Renderer
 	bounds  map[*U3DMotionTrack][2]float64
 	samples map[u3dPlaybackKey]U3DKeyFrame
-	bytes   uint64
 }
 
 // limits 校验轨道时间并缓存范围，避免共享动作按节点数量重复扫描全部帧
 // 入参: track 动作轨道
-// 返回: [2]float64 首末时间, error 空轨道、数值、预算或取消错误
+// 返回: [2]float64 首末时间, error 空轨道、数值或取消错误
 func (c *u3dPlaybackCache) limits(track *U3DMotionTrack) ([2]float64, error) {
 	if err := c.render.ctx.Err(); err != nil {
 		return [2]float64{}, err
@@ -71,20 +70,18 @@ func (c *u3dPlaybackCache) limits(track *U3DMotionTrack) ([2]float64, error) {
 		if err := c.render.Reserve(1, 1024); err != nil {
 			return bounds, err
 		}
-		c.bytes += 1024
 		c.bounds = make(map[*U3DMotionTrack][2]float64)
 	}
 	if err := c.render.Reserve(1, 96); err != nil {
 		return bounds, err
 	}
-	c.bytes += 96
 	c.bounds[track] = bounds
 	return bounds, nil
 }
 
 // sample 复用相同轨道和时间的姿态，缓存只在本次求值期间有效
 // 入参: track 动作轨道, time 已换算的动作时间
-// 返回: U3DKeyFrame 采样姿态, error 轨道、预算或取消错误
+// 返回: U3DKeyFrame 采样姿态, error 轨道或取消错误
 func (c *u3dPlaybackCache) sample(track *U3DMotionTrack, time float64) (U3DKeyFrame, error) {
 	if err := c.render.ctx.Err(); err != nil {
 		return U3DKeyFrame{}, err
@@ -101,23 +98,20 @@ func (c *u3dPlaybackCache) sample(track *U3DMotionTrack, time float64) (U3DKeyFr
 		if err := c.render.Reserve(1, 1024); err != nil {
 			return frame, err
 		}
-		c.bytes += 1024
 		c.samples = make(map[u3dPlaybackKey]U3DKeyFrame)
 	}
 	if err := c.render.Reserve(1, 128); err != nil {
 		return frame, err
 	}
-	c.bytes += 128
 	c.samples[key] = frame
 	return frame, nil
 }
 
 // prepareAnimations 按资源链、节点链顺序求值，不保存上一帧状态或推进实际时钟
 // 入参: time 从初始时刻起算的秒数
-// 返回: error 动作、骨架、修饰顺序、预算或取消错误
+// 返回: error 动作、骨架、修饰顺序或取消错误
 func (r *Renderer) prepareAnimations(time float64) error {
 	cache := u3dPlaybackCache{render: r}
-	defer func() { r.remaining += cache.bytes }()
 	for i := range r.model.Nodes {
 		if err := r.ctx.Err(); err != nil {
 			return err
@@ -160,9 +154,6 @@ func (r *Renderer) prepareAnimations(time float64) error {
 				if err := r.sampleAnimation(&state, node, mesh, &animation, motion, chain, time, &cache); err != nil {
 					return err
 				}
-			}
-			if len(group) > 1 {
-				r.remaining += uint64(len(group)) * 48
 			}
 		}
 		if used {
@@ -224,7 +215,7 @@ func (r *Renderer) animationTime(animation *U3DAnimation, tracks []U3DMotionTrac
 
 // sampleAnimation 求值单个动作的节点或骨骼姿态，锁定根骨骼时保留其初始变换
 // 入参: state 本节点累计状态, node 节点, mesh 模型几何, animation 修饰器, motion 动作, chain 链类别, time 时间, cache 本次采样缓存
-// 返回: error 轨道、修饰顺序、预算或取消错误
+// 返回: error 轨道、修饰顺序或取消错误
 func (r *Renderer) sampleAnimation(state *u3dAnimationState, node *U3DNode, mesh *U3DMesh, animation *U3DAnimation, motion *U3DMotion, chain int, time float64, cache *u3dPlaybackCache) error {
 	if animation.Attributes&4 != 0 {
 		if chain == 0 {
@@ -259,7 +250,6 @@ func (r *Renderer) sampleAnimation(state *u3dAnimationState, node *U3DNode, mesh
 	if err := r.Reserve(uint64(len(mesh.Bones)), 96); err != nil {
 		return err
 	}
-	defer func() { r.remaining += uint64(len(mesh.Bones)) * 96 }()
 	tracks := make(map[string]int, len(mesh.Bones))
 	for i, bone := range mesh.Bones {
 		if i%256 == 0 {
@@ -316,7 +306,6 @@ func (r *Renderer) sampleAnimation(state *u3dAnimationState, node *U3DNode, mesh
 		}
 	}
 	if len(state.bones) == 0 {
-		r.remaining += uint64(cap(state.bones)) * 64
 		state.bones = nil
 		return nil
 	}

@@ -503,7 +503,9 @@ export class PrintDialog {
 		const rows = {device:this.isDevice(), export:el.Printer.value === "pdf", sides:el.Duplex.value !== "simplex", manual:isManual, range:el.Scope.value === "range", xlsx:Boolean(this.context?.xlsxSheetPrint), paper:el.Paper.value === "custom", scale:el.Scaling.value === "custom" || mode === "poster", multiple:mode === "multiple", gap:mode === "multiple" || mode === "booklet", booklet:mode === "booklet", poster:mode === "poster"};
 		for (const row of el.Panel.querySelectorAll("[data-print-row]")) {
 			row.hidden = !rows[row.dataset.printRow];
-			for (const input of row.querySelectorAll("input, select")) input.disabled = row.hidden;
+			for (const input of row.querySelectorAll("input, select")) {
+				input.disabled = row.hidden;
+			}
 		}
 		el.ExcelAutoLandscape.disabled = !rows.xlsx || el.ExcelLayout.value === "sheet";
 		el.Scaling.disabled = mode === "poster" || mode === "booklet";
@@ -672,6 +674,7 @@ export class PrintDialog {
 		this.el.Previous.disabled = busy || !count || this.side === 0;
 		this.el.Next.disabled = busy || !count || this.side + 1 === count;
 		this.el.PreviewNumber.disabled = busy || !count;
+		this.el.PreviewNumber.parentElement?.classList.toggle("is-disabled", this.el.PreviewNumber.disabled);
 		this.el.PreviewNumber.max = count || 1;
 		this.el.PreviewNumber.value = count ? this.side + 1 : 1;
 		this.el.PageCount.textContent = String(count);

@@ -2546,7 +2546,7 @@ func (r *xpsPageRenderer) drawTextObject(object TextObject, state RenderState) e
 			return err
 		}
 		def := r.renderer.fontDefinition(object.Font)
-		bold := object.Weight >= 700
+		bold := object.Weight >= 600 && !textObjectSameColorStroke(r.renderer, object)
 		italic := object.Italic
 		if def != nil {
 			if bold && basefont.NoSyntheticBold(def.FontName, def.FamilyName) {
@@ -2560,7 +2560,7 @@ func (r *xpsPageRenderer) drawTextObject(object TextObject, state RenderState) e
 			}
 		}
 		if bold && !preparedFontBold(prepared, metrics) {
-			fauxBold = 0.015
+			fauxBold = 0.02
 		}
 		if italic && !preparedFontItalic(prepared, metrics) {
 			fauxItalic = 0.3

@@ -104,6 +104,22 @@ type versionEditGraph struct {
 	used  map[string]bool
 }
 
+// decodeVersionSignaturesContext 优先零反射解析签名列表XML并在非UTF-8或含DTD时回退标准库
+// 入参: ctx 取消上下文, data 签名列表XML字节
+// 返回: Signatures 解析后的签名列表, bool 是否解析成功且包含条目
+func decodeVersionSignaturesContext(ctx context.Context, data []byte) (Signatures, bool) {
+	if list, fastOK, fastErr := decodeSignaturesFast(ctx, data); fastErr == nil && fastOK {
+		return list, len(list.List) > 0
+	} else if fastErr != nil {
+		return Signatures{}, false
+	}
+	var list Signatures
+	if xml.Unmarshal(data, &list) != nil || len(list.List) == 0 {
+		return Signatures{}, false
+	}
+	return list, true
+}
+
 // parseDocumentVersionFast 使用池化无反射fastXMLScanner解析版本描述XML，遇到冷门语法时返回false回退标准解码器
 // 入参: ctx 取消上下文, id 期望版本标识, location 版本描述包内路径, data 原始XML字节
 // 返回: DocumentVersionInfo 版本信息, bool 是否由快速扫描器处理完毕, error 结构、校验或取消错误
@@ -957,34 +973,65 @@ func (r *Reader) versionSignaturesContext(ctx context.Context, location string) 
 			return "/" + name
 		}
 	}
+	own, ownMatches := r.versionOwnSignatureListContext(ctx, *r.versionInfo, path.Dir(name))
+	if own == "" {
+		if r.versionHasMatchedSignature(ctx, name) {
+			return "/" + name
+		}
+		return ""
+	}
 	nameMatches := r.versionMatchedSignatureKeys(ctx, name)
-	if own := r.versionOwnSignatureListContext(ctx, *r.versionInfo, path.Dir(name)); own != "" {
-		if len(nameMatches) == 0 {
+	if len(nameMatches) == 0 {
+		return "/" + own
+	}
+	for key := range ownMatches {
+		if !nameMatches[key] {
 			return "/" + own
 		}
-		ownMatches := r.versionMatchedSignatureKeys(ctx, own)
-		for key := range ownMatches {
-			if !nameMatches[key] {
-				return "/" + own
-			}
-		}
 	}
-	if len(nameMatches) != 0 {
-		return "/" + name
-	}
-	return ""
+	return "/" + name
 }
 
-// versionMatchedSignatureKeys 收集指定签名列表中归属当前版本的签名条目键集合
+// versionHasMatchedSignature 零反射惰性检测指定签名列表是否存在任意归属当前版本的签名，命中首条即早停
+// 入参: ctx 取消上下文, listPath 规范化签名列表路径
+// 返回: bool 是否存在归属当前版本的签名
+func (r *Reader) versionHasMatchedSignature(ctx context.Context, listPath string) bool {
+	if !r.hasPackageFile(listPath) {
+		return false
+	}
+	data, err := r.readFileViewContext(ctx, listPath)
+	if err != nil {
+		return false
+	}
+	list, ok := decodeVersionSignaturesContext(ctx, data)
+	if !ok {
+		return false
+	}
+	scope, err := r.buildVersionSignatureScope(ctx, listPath, list)
+	if err != nil {
+		return false
+	}
+	for _, sigRef := range list.List {
+		if r.versionSignatureMatches(ctx, scope, sigRef) {
+			return true
+		}
+	}
+	return false
+}
+
+// versionMatchedSignatureKeys 零反射收集指定签名列表中归属当前版本的签名条目键集合
 // 入参: ctx 取消上下文, listPath 规范化签名列表路径
 // 返回: map[[2]string]bool 归属当前版本的签名标识与路径键集合
 func (r *Reader) versionMatchedSignatureKeys(ctx context.Context, listPath string) map[[2]string]bool {
+	if !r.hasPackageFile(listPath) {
+		return nil
+	}
 	data, err := r.readFileViewContext(ctx, listPath)
 	if err != nil {
 		return nil
 	}
-	var list Signatures
-	if xml.Unmarshal(data, &list) != nil || len(list.List) == 0 {
+	list, ok := decodeVersionSignaturesContext(ctx, data)
+	if !ok {
 		return nil
 	}
 	scope, err := r.buildVersionSignatureScope(ctx, listPath, list)
@@ -1071,26 +1118,29 @@ func (r *Reader) probeRootElementContext(ctx context.Context, name string) (xml.
 	}
 }
 
-// versionOwnSignatureListContext 从当前版本文件清单中查找包含本版本有效签名的独立签名列表
+// versionOwnSignatureListContext 从当前版本文件清单中查找包含本版本有效签名的独立签名列表及其匹配键集合
 // 入参: ctx 取消上下文, version 当前版本描述, preferredDir 优先匹配的目录路径
-// 返回: string 命中的独立签名列表包内路径，未命中返回空字符串
-func (r *Reader) versionOwnSignatureListContext(ctx context.Context, version DocumentVersionInfo, preferredDir string) string {
+// 返回: string 命中的独立签名列表包内路径，未命中返回空字符串, map[[2]string]bool 命中的签名键集合
+func (r *Reader) versionOwnSignatureListContext(ctx context.Context, version DocumentVersionInfo, preferredDir string) (string, map[[2]string]bool) {
 	if ctx.Err() != nil || len(version.Files) == 0 {
-		return ""
+		return "", nil
 	}
 	type candidate struct {
 		path    string
 		sameDir bool
 		matches int
+		keys    map[[2]string]bool
 	}
+	docRootLoc := cleanPackagePath(version.DocRoot)
+	versionLoc := cleanPackagePath(version.Location)
 	seen := make(map[string]bool, len(version.Files))
 	var best candidate
 	for _, file := range version.Files {
 		if ctx.Err() != nil {
-			return ""
+			return "", nil
 		}
 		loc := cleanPackagePath(file.Location)
-		if !validPackagePath(loc) || seen[loc] || loc == "OFD.xml" || !strings.EqualFold(path.Ext(loc), ".xml") {
+		if !validPackagePath(loc) || seen[loc] || loc == "OFD.xml" || loc == docRootLoc || loc == versionLoc || !strings.EqualFold(path.Ext(loc), ".xml") {
 			continue
 		}
 		seen[loc] = true
@@ -1102,34 +1152,35 @@ func (r *Reader) versionOwnSignatureListContext(ctx context.Context, version Doc
 		if err != nil {
 			continue
 		}
-		var list struct {
-			XMLName xml.Name `xml:"Signatures"`
-			Signatures
-		}
-		if xml.Unmarshal(raw, &list) != nil || list.XMLName.Local != "Signatures" || classifyOFDNamespace(list.XMLName.Space) == ofdXMLUnknown || len(list.List) == 0 {
+		list, ok := decodeVersionSignaturesContext(ctx, raw)
+		if !ok {
 			continue
 		}
-		scope, err := r.buildVersionSignatureScope(ctx, loc, list.Signatures)
+		scope, err := r.buildVersionSignatureScope(ctx, loc, list)
 		if err != nil {
 			continue
 		}
-		matches := 0
+		var keys map[[2]string]bool
 		for _, sigRef := range list.List {
 			sigPath := cleanPackagePath(signatureRefPath(loc, sigRef.BaseLoc))
 			if !validPackagePath(sigPath) || !r.hasPackageFile(sigPath) {
 				continue
 			}
 			if r.versionSignatureMatches(ctx, scope, sigRef) {
-				matches++
+				if keys == nil {
+					keys = make(map[[2]string]bool)
+				}
+				keys[[2]string{sigRef.ID, sigPath}] = true
 			}
 		}
-		if matches == 0 {
+		if len(keys) == 0 {
 			continue
 		}
 		cand := candidate{
 			path:    loc,
 			sameDir: preferredDir != "" && path.Dir(loc) == preferredDir,
-			matches: matches,
+			matches: len(keys),
+			keys:    keys,
 		}
 		if best.path == "" ||
 			cand.sameDir != best.sameDir && cand.sameDir ||
@@ -1137,7 +1188,7 @@ func (r *Reader) versionOwnSignatureListContext(ctx context.Context, version Doc
 			best = cand
 		}
 	}
-	return best.path
+	return best.path, best.keys
 }
 
 // buildVersionSignatureScope 构建当前版本的签章归属判定上下文

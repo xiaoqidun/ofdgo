@@ -58,14 +58,11 @@ type Input struct {
 	readPool *inputReadPool
 }
 
-// InputOptions 设置顺序输入的缓存及大小限制，单位为字节
+// InputOptions 设置顺序输入的内存缓冲阈值（字节）与临时目录
 // MemoryLimit为0时使用8MiB，浏览器WASM仅用内存；负值表示仅用内存
 // TempDir为空时使用系统临时目录，不自动创建调用方指定的目录
-// MaxSize为0时不限制输入大小，OpenFile和ReadInput均检查此限制
-// 无临时文件系统的平台可显式使用仅内存模式，并通过MaxSize限制输入
 type InputOptions struct {
 	MemoryLimit int64
-	MaxSize     int64
 	TempDir     string
 }
 
@@ -87,9 +84,9 @@ type multiCloser struct {
 }
 
 // OpenFile 打开文件输入，不复制文件内容，Close释放文件句柄
-// 入参: ctx 取消上下文, path 文件路径, options 输入选项
-// 返回: *Input 输入源, error 打开或大小错误
-func OpenFile(ctx context.Context, path string, options InputOptions) (*Input, error) {
+// 入参: ctx 取消上下文, path 文件路径, _ 预留输入选项
+// 返回: *Input 输入源, error 打开或取消错误
+func OpenFile(ctx context.Context, path string, _ InputOptions) (*Input, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -112,7 +109,7 @@ func OpenFile(ctx context.Context, path string, options InputOptions) (*Input, e
 		return nil, fmt.Errorf("invalid input")
 	}
 	input := &Input{reader: f, size: size, path: path, file: f, info: info}
-	if err := input.checkOptions(ctx, options); err != nil {
+	if err := ctx.Err(); err != nil {
 		input.Close()
 		return nil, err
 	}
@@ -142,7 +139,7 @@ func NewInput(reader io.ReaderAt, size int64) (*Input, error) {
 // 入参: ctx 取消上下文, reader 输入流, options 输入选项
 // 返回: *Input 输入源, error 读取、缓存或取消错误
 func ReadInput(ctx context.Context, reader io.Reader, options InputOptions) (*Input, error) {
-	if reader == nil || options.MaxSize < 0 {
+	if reader == nil {
 		return nil, fmt.Errorf("invalid input options")
 	}
 	if err := ctx.Err(); err != nil {
@@ -178,7 +175,7 @@ func ReadInput(ctx context.Context, reader io.Reader, options InputOptions) (*In
 					fileInfo = nil
 				}
 				input := &Input{reader: source, size: size - offset, info: fileInfo}
-				if err := input.checkOptions(ctx, options); err != nil {
+				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
 				return input, nil
@@ -218,8 +215,8 @@ func ReadInput(ctx context.Context, reader io.Reader, options InputOptions) (*In
 		}
 		if n > 0 {
 			empty = 0
-			if input.size > int64(^uint64(0)>>1)-int64(n) || options.MaxSize > 0 && int64(n) > options.MaxSize-input.size {
-				return nil, fmt.Errorf("input exceeds size limit")
+			if input.size > int64(^uint64(0)>>1)-int64(n) {
+				return nil, fmt.Errorf("input size overflow")
 			}
 			if input.file == nil && limit >= 0 && input.size+int64(n) > limit {
 				file, failure := basefile.NewTemp(options.TempDir)
@@ -691,16 +688,6 @@ func (s *Input) Close() error {
 		err = errors.Join(err, os.Remove(file.Name()))
 	}
 	return err
-}
-
-// checkOptions 检查取消状态及输入大小
-// 入参: ctx 取消上下文, options 输入选项
-// 返回: error 取消或大小错误
-func (s *Input) checkOptions(ctx context.Context, options InputOptions) error {
-	if options.MaxSize < 0 || options.MaxSize > 0 && s.size > options.MaxSize {
-		return fmt.Errorf("input exceeds size limit")
-	}
-	return ctx.Err()
 }
 
 // Validate 检查非标准兼容选项的参数范围

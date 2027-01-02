@@ -60,7 +60,11 @@ func FileNames(file io.ReaderAt) [][]string {
 		return nil
 	}
 	count := uint64(binary.BigEndian.Uint32(header[8:]))
-	if count == 0 || count > maxFaceCount {
+	if count == 0 || count > uint64(int(^uint(0)>>1))/4 {
+		return nil
+	}
+	var tail [1]byte
+	if err := readAtFull(reader, tail[:], int64(12+count*4-1)); err != nil {
 		return nil
 	}
 	rawOffsets := make([]byte, count*4)
@@ -108,7 +112,11 @@ func fontFaceNames(file io.ReaderAt, offset int64, tableCache map[[2]uint64][]st
 		return nil
 	}
 	tableCount := uint64(binary.BigEndian.Uint16(header[4:]))
-	if tableCount == 0 || tableCount > maxFaceTableCount {
+	if tableCount == 0 || uint64(offset)+12+tableCount*16 > uint64(int64(^uint64(0)>>1)) {
+		return nil
+	}
+	var dirTail [1]byte
+	if err := readAtFull(file, dirTail[:], offset+12+int64(tableCount*16)-1); err != nil {
 		return nil
 	}
 	entries := make([]byte, tableCount*16)
@@ -121,7 +129,7 @@ func fontFaceNames(file io.ReaderAt, offset int64, tableCache map[[2]uint64][]st
 		}
 		tableOffset := uint64(binary.BigEndian.Uint32(entries[i+8:]))
 		length := uint64(binary.BigEndian.Uint32(entries[i+12:]))
-		if length == 0 || length > maxFaceTableSize {
+		if length == 0 || length > uint64(int(^uint(0)>>1)) || tableOffset > uint64(int64(^uint64(0)>>1))-length {
 			return nil
 		}
 		key := [2]uint64{tableOffset, length}
@@ -129,6 +137,10 @@ func fontFaceNames(file io.ReaderAt, offset int64, tableCache map[[2]uint64][]st
 			if cached, ok := tableCache[key]; ok {
 				return cached
 			}
+		}
+		var tableTail [1]byte
+		if err := readAtFull(file, tableTail[:], int64(tableOffset+length-1)); err != nil {
+			return nil
 		}
 		data := make([]byte, length)
 		if err := readAtFull(file, data, int64(tableOffset)); err != nil {

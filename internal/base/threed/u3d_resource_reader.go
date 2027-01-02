@@ -26,7 +26,6 @@ type u3dResourceReader struct {
 	decoder *u3dDecoder
 	bits    *u3dBits
 	hist    [8]u3dHistogram
-	charged uint64
 }
 
 // value 读取指定上下文的压缩字段，首次使用时初始化算术区间
@@ -44,13 +43,7 @@ func (r *u3dResourceReader) value(ctx int, small bool) uint32 {
 	}
 	if r.bits == nil {
 		r.bits = newU3DBits(r.values.data[r.values.pos:])
-		r.bits.reserve = func(count, size uint64) error {
-			if err := r.decoder.reserve(count, size); err != nil {
-				return err
-			}
-			r.charged += count * size
-			return nil
-		}
+		r.bits.reserve = r.decoder.reserve
 	}
 	return r.bits.dynamicValue(&r.hist[ctx], small)
 }
@@ -132,10 +125,4 @@ func (r *u3dResourceReader) done() error {
 		r.values.pos = len(r.values.data)
 	}
 	return r.values.done()
-}
-
-// release 归还当前块压缩上下文占用的临时预算
-func (r *u3dResourceReader) release() {
-	r.decoder.remaining += r.charged
-	r.charged = 0
 }

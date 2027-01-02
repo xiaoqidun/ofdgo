@@ -49,7 +49,7 @@ func u3dTextureChannels(channels uint8) uint8 {
 
 // textureDeclaration 按ECMA-363第9.8.5.1节读取纹理及通道图像声明
 // 入参: r 字段读取器, name 纹理名称
-// 返回: error 格式、预算或取消错误
+// 返回: error 格式或取消错误
 func (d *u3dDecoder) textureDeclaration(r *u3dValues, name string) error {
 	if _, exists := d.textures[name]; exists {
 		return fmt.Errorf("duplicate U3D texture %q", name)
@@ -132,7 +132,7 @@ func (d *u3dDecoder) textureDeclaration(r *u3dValues, name string) error {
 
 // textureContinuation 按声明长度合并纹理分片，不与输入共享存储
 // 入参: r 字段读取器, name 纹理名称
-// 返回: error 格式、预算或取消错误
+// 返回: error 格式或取消错误
 func (d *u3dDecoder) textureContinuation(r *u3dValues, name string) error {
 	index := r.u32()
 	if r.err != nil {

@@ -249,7 +249,7 @@ func (r *u3dBits) dynamic(h *u3dHistogram) uint32 {
 	return r.dynamicValue(h, false)
 }
 
-// dynamicValue 按字段位宽处理动态上下文的转义字面量，分配前检查可选预算
+// dynamicValue 按字段位宽处理动态上下文的转义字面量
 // 入参: h 频次上下文, small 是否为8位字段
 // 返回: uint32 解码值
 func (r *u3dBits) dynamicValue(h *u3dHistogram, small bool) uint32 {
@@ -295,7 +295,7 @@ func (r *u3dBits) dynamicValue(h *u3dHistogram, small bool) uint32 {
 	return value
 }
 
-// histogramAdd 在频次数组扩展前计入解码预算
+// histogramAdd 扩展频次数组并更新符号频次
 // 入参: h 频次上下文, symbol 待更新符号
 func (r *u3dBits) histogramAdd(h *u3dHistogram, symbol uint32) {
 	if r.err != nil {

@@ -957,7 +957,7 @@ func editorBinaryImage(ctx context.Context, data []byte, img image.Image) ([]byt
 		}
 	}
 	var output bytes.Buffer
-	if err := jbig2.EncodeContext(ctx, &output, img, &jbig2.Options{MaxPageBytes: uint64(len(data))}); err != nil || output.Len() >= len(data) {
+	if err := jbig2.EncodeContext(ctx, &output, img, nil); err != nil || output.Len() >= len(data) {
 		return nil, ctx.Err()
 	}
 	if err := ctx.Err(); err != nil {

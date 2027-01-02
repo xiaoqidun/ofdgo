@@ -20,7 +20,6 @@ const DETACHED_THUMB_LIMIT = 48;
 const DETACHED_THUMB_MAX_BYTES = 24 * 1024 * 1024;
 const DETACHED_THUMB_MAX_NODES = 120000;
 const FONT_RETAIN_BUFFER_LIMIT = 128;
-const MAX_CONCURRENT_FONTS = 6;
 const MAX_IMAGE_DECODE_CONCURRENCY = 2;
 const IMAGE_DECODE_LRU_LIMIT = 12;
 const PRESENT_FRAME_BUDGET_MS = 8;
@@ -44,8 +43,6 @@ const HAIRLINE_SYNC_PAGE_BUDGET = 2;
 const HAIRLINE_FRAME_BUDGET_MS = 4;
 const MAX_OVERSCAN_ROWS_SINGLE = 2;
 const MAX_OVERSCAN_ROWS_DOUBLE = 1;
-const NATIVE_PAGE_CACHE_CAP_SVG = 192 * 1024 * 1024;
-const NATIVE_PAGE_CACHE_CAP_RASTER = 320 * 1024 * 1024;
 const TEXT_WIDTH_CACHE_LIMIT = 4096;
 const RASTER_UPGRADE_DELAY = 160;
 const SLOW_PAGE_DELAY = 300;
@@ -105,6 +102,7 @@ const svgFontBytes = new WeakMap();
 const activeFontFaceByName = new Map();
 const fontLoadControllers = new WeakMap();
 const docSparseSizes = new WeakMap();
+const docFitBuckets = new WeakMap();
 const stateDetachedThumbs = new WeakMap();
 const stateRuntime = new WeakMap();
 const textWidthCache = new Map();
@@ -219,9 +217,8 @@ function mapTotalBytes(map) {
 }
 
 function pageCacheBudget(rasterMode) {
-	if (nativeHost?.cacheBytes) {
-		const cap = rasterMode ? NATIVE_PAGE_CACHE_CAP_RASTER : NATIVE_PAGE_CACHE_CAP_SVG;
-		return Math.min(cap, Math.max(64 << 20, nativeHost.cacheBytes));
+	if (Number.isFinite(nativeHost?.cacheBytes) && nativeHost.cacheBytes > 0) {
+		return Math.floor(nativeHost.cacheBytes);
 	}
 	const mem = engineLimits().memoryBytes || 0;
 	if (!rasterMode) return Math.max(48 << 20, Math.min(128 << 20, Math.floor(mem / 8)));
@@ -289,8 +286,6 @@ function getRuntimeState(state) {
 			imageDecodePending: new Set(),
 			imageDecodeActive: 0,
 			imageDecodeLRU: new Map(),
-			fontSlotsActive: 0,
-			fontSlotWaiters: [],
 			pendingFontAdds: [],
 			fontAddScheduled: false,
 			imageEntrySeq: 0,
@@ -517,8 +512,10 @@ function paintCanvasBitmap(canvas, decoded, page) {
 	}
 	const ctx = canvas.getContext("2d", { alpha: false });
 	if (ctx) {
-		ctx.fillStyle = "#ffffff";
-		ctx.fillRect(0, 0, w, h);
+		if (!page?.bitmapOpaque) {
+			ctx.fillStyle = "#ffffff";
+			ctx.fillRect(0, 0, w, h);
+		}
 		ctx.drawImage(src, 0, 0, w, h);
 	}
 	disposeDecodedBitmap(decoded);
@@ -3001,13 +2998,8 @@ export function createPageView(context) {
 	let lastHairlineDPR = window.devicePixelRatio || 1;
 	let hairlineSnapTimer = 0;
 	let hairlineSnapFrame = 0;
-	let hairlineSnapIdle = 0;
 	let hairlineSnapIdleRaf = 0;
 	const cancelHairlineIdle = () => {
-		if (hairlineSnapIdle && typeof cancelIdleCallback === "function") {
-			cancelIdleCallback(hairlineSnapIdle);
-			hairlineSnapIdle = 0;
-		}
 		if (hairlineSnapIdleRaf) {
 			cancelAnimationFrame(hairlineSnapIdleRaf);
 			hairlineSnapIdleRaf = 0;
@@ -3800,42 +3792,6 @@ export function createPageView(context) {
 			if (!t.preview && pageView.pageRenderPriority(t, state) <= 1) return 0;
 		}
 		return totalSlots <= 2 ? 1 : Math.max(1, totalSlots - 2);
-	};
-	const acquireFontSlot = (rt, limit, signal) => {
-		if (signal?.aborted) return Promise.resolve(false);
-		if (rt.fontSlotsActive < limit) {
-			rt.fontSlotsActive++;
-			return Promise.resolve(true);
-		}
-		return new Promise(resolve => {
-			let settled = false;
-			const onAbort = () => {
-				if (settled) return;
-				settled = true;
-				const idx = rt.fontSlotWaiters.indexOf(entry);
-				if (idx >= 0) rt.fontSlotWaiters.splice(idx, 1);
-				resolve(false);
-			};
-			const entry = {
-				grant: () => {
-					if (settled) return false;
-					settled = true;
-					if (signal) signal.removeEventListener("abort", onAbort);
-					rt.fontSlotsActive++;
-					resolve(true);
-					return true;
-				},
-			};
-			if (signal) signal.addEventListener("abort", onAbort, { once: true });
-			rt.fontSlotWaiters.push(entry);
-		});
-	};
-	const releaseFontSlot = rt => {
-		rt.fontSlotsActive = Math.max(0, rt.fontSlotsActive - 1);
-		while (rt.fontSlotWaiters.length) {
-			const next = rt.fontSlotWaiters.shift();
-			if (next.grant()) break;
-		}
 	};
 	const cancelThumbPresentation = rt => {
 		if (!rt) return;
@@ -6081,8 +6037,6 @@ export function createPageView(context) {
 				pendingRegister.length = 0;
 				pageView.flushPendingFontAdds(tab, state);
 			};
-			const poolLimit = Math.min(MAX_CONCURRENT_FONTS, Math.max(4, nativeHost?.parallelism || 4));
-			let cursor = 0;
 			let firstError = null;
 			const runOne = async font => {
 				if (!current()) return;
@@ -6094,29 +6048,13 @@ export function createPageView(context) {
 				let loading = state.svgFontLoads.get(key);
 				let owned = false;
 				if (!loading) {
-					const acquired = await acquireFontSlot(rt, poolLimit, signal);
-					if (!acquired || !current()) {
-						if (acquired) releaseFontSlot(rt);
-						return;
-					}
-					if (state.svgFonts.has(font.name)) {
-						releaseFontSlot(rt);
-						touchRetainedFont(rt, font.name);
-						return;
-					}
-					loading = state.svgFontLoads.get(key);
-					if (loading) {
-						releaseFontSlot(rt);
-					} else {
-						const controller = new AbortController();
-						loading = pageView.loadSVGFont(font, openSeq, loadSeq, tab, state, controller.signal, true).finally(() => {
-							fontLoadControllers.delete(loading);
-							releaseFontSlot(rt);
-						});
-						fontLoadControllers.set(loading, controller);
-						state.svgFontLoads.set(key, loading);
-						owned = true;
-					}
+					const controller = new AbortController();
+					loading = pageView.loadSVGFont(font, openSeq, loadSeq, tab, state, controller.signal, true).finally(() => {
+						fontLoadControllers.delete(loading);
+					});
+					fontLoadControllers.set(loading, controller);
+					state.svgFontLoads.set(key, loading);
+					owned = true;
 				}
 				let ready = null;
 				let settled = false;
@@ -6149,19 +6087,10 @@ export function createPageView(context) {
 					}
 				}
 			};
-			const workerCount = Math.min(poolLimit, fonts.length);
 			try {
-				await Promise.all(Array.from({ length: workerCount }, async () => {
-					while (current() && !firstError) {
-						const idx = cursor++;
-						if (idx >= fonts.length) break;
-						try {
-							await runOne(fonts[idx]);
-						} catch (err) {
-							if (err?.name !== "AbortError" && !firstError) firstError = err;
-						}
-					}
-				}));
+				await Promise.all(fonts.map(font => runOne(font).catch(err => {
+					if (err?.name !== "AbortError" && !firstError) firstError = err;
+				})));
 			} finally {
 				flushBatch();
 				releaseOwnedLoads();
@@ -8344,6 +8273,8 @@ export function createPageView(context) {
 			const current = pageSizeAt(doc, index);
 			if (current && Math.abs(current.width - width) <= 0.05 && Math.abs(current.height - height) <= 0.05) return false;
 			const sparse = getSparseSizes(doc);
+			docFitBuckets.delete(doc);
+			if (doc.pageSizeBuckets) delete doc.pageSizeBuckets;
 			if (sparse) {
 				if (Math.abs(width - sparse.base.width) <= 0.05 && Math.abs(height - sparse.base.height) <= 0.05) {
 					sparse.overrides.delete(index);
@@ -8938,20 +8869,9 @@ export function createPageView(context) {
 			}
 			if (!entries.length) return;
 			if (entries.length > 1) entries.sort((a, b) => a.dist - b.dist);
-			const syncPlans = [];
 			let cursor = 0;
-			const started = performance.now();
-			while (cursor < entries.length) {
-				const item = entries[cursor++];
-				const plan = computeSVGHairlineWrites(item.svg, dpr, item.hint);
-				if (plan) syncPlans.push(plan);
-				if (cursor >= HAIRLINE_SYNC_PAGE_BUDGET && performance.now() - started >= HAIRLINE_FRAME_BUDGET_MS) break;
-			}
-			for (let i = 0; i < syncPlans.length; i++) commitSVGHairlineWrites(syncPlans[i]);
-			if (cursor >= entries.length) return;
 			const openSeq = state.openSeq;
-			const runSlice = deadline => {
-				hairlineSnapIdle = 0;
+			const runSlice = () => {
 				hairlineSnapIdleRaf = 0;
 				if (context.state !== state || state.openSeq !== openSeq || pageView.displayMode() !== "svg" || stateRuntime.get(state)?.zoomSession) return;
 				const sliceStart = performance.now();
@@ -8961,21 +8881,14 @@ export function createPageView(context) {
 					if (!item.svg.isConnected) continue;
 					const plan = computeSVGHairlineWrites(item.svg, dpr, item.hint);
 					if (plan) batch.push(plan);
-					const elapsed = performance.now() - sliceStart;
-					const timeLeft = typeof deadline?.timeRemaining === "function" ? deadline.timeRemaining() : (HAIRLINE_FRAME_BUDGET_MS - elapsed);
-					if (elapsed >= HAIRLINE_FRAME_BUDGET_MS || timeLeft < 1) break;
+					if (batch.length >= HAIRLINE_SYNC_PAGE_BUDGET || performance.now() - sliceStart >= HAIRLINE_FRAME_BUDGET_MS) break;
 				}
 				for (let i = 0; i < batch.length; i++) commitSVGHairlineWrites(batch[i]);
-				if (cursor < entries.length) scheduleSlice();
-			};
-			const scheduleSlice = () => {
-				if (typeof requestIdleCallback === "function") {
-					hairlineSnapIdle = requestIdleCallback(runSlice, { timeout: 120 });
-				} else {
-					hairlineSnapIdleRaf = requestAnimationFrame(() => runSlice(null));
+				if (cursor < entries.length) {
+					hairlineSnapIdleRaf = requestAnimationFrame(runSlice);
 				}
 			};
-			scheduleSlice();
+			runSlice();
 		},
 
 		scheduleHairlineSnap(delay = 0) {
@@ -10328,66 +10241,106 @@ export function createPageView(context) {
 			const doc = context.state.doc;
 			const pageCount = doc?.pageCount || 0;
 			const layout = context.state.pageLayout;
+			const rotation = context.state.rotation || 0;
 			const size = layout > 1 ? pageView.pageGroupSize(page.index) : pageView.pageViewSize(page);
 			const width = Math.max(1, size.width * MM_TO_PX), height = Math.max(1, size.height * MM_TO_PX);
 			const space = pageView.pageSpace(), gap = layout > 1 && !context.state.continuous ? PAGE_LAYOUT_GAP : 0;
 			const singleMode = layout === 1;
-			const items = [];
-			let maxGroupWidth = 0, maxGroupGap = 0, maxGroupHeight = height, contentHeight = 0, rowCount = 0;
-			const sparse = getSparseSizes(doc);
-			if (sparse) {
-				const defSize = pageView.pageViewSize(sparse.base);
-				const defW = Math.max(1, defSize.width * MM_TO_PX), defH = Math.max(1, defSize.height * MM_TO_PX);
-				rowCount = Math.ceil(pageCount / layout);
-				const overrideStarts = new Set();
-				for (const idx of sparse.overrides.keys()) {
-					overrideStarts.add(Math.floor(idx / layout) * layout);
-				}
-				if (singleMode) {
-					const defaultCount = Math.max(0, pageCount - overrideStarts.size);
-					if (defaultCount > 0) items.push({ width: defW, height: defH, gap: 0, count: defaultCount });
+			let cacheByConfig = doc ? docFitBuckets.get(doc) : null;
+			const cacheKey = `${pageCount}|${layout}|${rotation}|${gap}`;
+			let summary = cacheByConfig?.get(cacheKey);
+			if (!summary) {
+				const bucketMap = new Map();
+				const addBucket = (itemWidth, itemHeight, itemGap, count) => {
+					if (!(count > 0)) return;
+					const key = `${Math.round(itemWidth * 100)}|${Math.round(itemHeight * 100)}|${itemGap}`;
+					const prev = bucketMap.get(key);
+					if (prev) prev.count += count;
+					else bucketMap.set(key, { width: itemWidth, height: itemHeight, gap: itemGap, count });
+				};
+				let maxGroupWidth = 0, maxGroupGap = 0, maxGroupHeight = 0, contentHeight = 0, rowCount = 0;
+				const sparse = getSparseSizes(doc);
+				const rawBuckets = singleMode && Array.isArray(doc?.pageSizeBuckets) && doc.pageSizeBuckets.length > 0 ? doc.pageSizeBuckets : null;
+				if (rawBuckets) {
+					rowCount = pageCount;
+					for (let i = 0; i < rawBuckets.length; i++) {
+						const b = rawBuckets[i];
+						if (!b || !(b.count > 0)) continue;
+						const viewSz = pageView.pageViewSize(b);
+						addBucket(Math.max(1, viewSz.width * MM_TO_PX), Math.max(1, viewSz.height * MM_TO_PX), 0, b.count);
+					}
+				} else if (sparse) {
+					const defSize = pageView.pageViewSize(sparse.base);
+					const defW = Math.max(1, defSize.width * MM_TO_PX), defH = Math.max(1, defSize.height * MM_TO_PX);
+					rowCount = Math.ceil(pageCount / layout);
+					if (singleMode) {
+						const defaultCount = Math.max(0, pageCount - sparse.overrides.size);
+						addBucket(defW, defH, 0, defaultCount);
+						for (const ov of sparse.overrides.values()) {
+							const item = pageView.pageViewSize(ov);
+							addBucket(Math.max(1, item.width * MM_TO_PX), Math.max(1, item.height * MM_TO_PX), 0, 1);
+						}
+					} else {
+						const overrideStarts = new Set();
+						for (const idx of sparse.overrides.keys()) {
+							overrideStarts.add(Math.floor(idx / layout) * layout);
+						}
+						const hasTrailingSingle = pageCount > 0 && pageCount % layout !== 0;
+						const lastRowStart = hasTrailingSingle ? (rowCount - 1) * layout : -1;
+						if (hasTrailingSingle && !overrideStarts.has(lastRowStart)) {
+							overrideStarts.add(lastRowStart);
+						}
+						const defaultRowCount = Math.max(0, rowCount - overrideStarts.size);
+						if (defaultRowCount > 0) {
+							const pairW = defW * 2, pairGap = gap;
+							maxGroupWidth = pairW;
+							maxGroupGap = pairGap;
+							maxGroupHeight = Math.max(maxGroupHeight, defH);
+							contentHeight = defH * defaultRowCount;
+							addBucket(pairW, defH, pairGap, defaultRowCount);
+						}
+						for (const start of overrideStarts) {
+							const item = pageView.pageGroupSize(start);
+							const itemWidth = Math.max(1, item.width * MM_TO_PX), itemHeight = Math.max(1, item.height * MM_TO_PX);
+							const itemGap = item.count > 1 ? gap : 0;
+							addBucket(itemWidth, itemHeight, itemGap, 1);
+							if (itemWidth + itemGap > maxGroupWidth + maxGroupGap) {
+								maxGroupWidth = itemWidth;
+								maxGroupGap = itemGap;
+							}
+							maxGroupHeight = Math.max(maxGroupHeight, itemHeight);
+							contentHeight += itemHeight;
+						}
+					}
 				} else {
-					const defaultRowCount = Math.max(0, rowCount - overrideStarts.size);
-					if (defaultRowCount > 0) {
-						const pairW = defW * (pageCount > 1 ? 2 : 1), pairGap = pageCount > 1 ? gap : 0;
-						maxGroupWidth = pairW;
-						maxGroupGap = pairGap;
-						maxGroupHeight = Math.max(maxGroupHeight, defH);
-						contentHeight = defH * defaultRowCount;
-						items.push({ width: pairW, height: defH, gap: pairGap, count: defaultRowCount });
+					for (let index = 0; index < pageCount; index += layout) {
+						const item = layout > 1 ? pageView.pageGroupSize(index) : pageView.pageViewSize(pageView.pageInfo(index));
+						const itemWidth = Math.max(1, item.width * MM_TO_PX), itemHeight = Math.max(1, item.height * MM_TO_PX);
+						const itemGap = layout > 1 && item.count > 1 ? gap : 0;
+						addBucket(itemWidth, itemHeight, itemGap, 1);
+						rowCount++;
+						if (!singleMode) {
+							if (itemWidth + itemGap > maxGroupWidth + maxGroupGap) {
+								maxGroupWidth = itemWidth;
+								maxGroupGap = itemGap;
+							}
+							maxGroupHeight = Math.max(maxGroupHeight, itemHeight);
+							contentHeight += itemHeight;
+						}
 					}
 				}
-				for (const start of overrideStarts) {
-					const item = layout > 1 ? pageView.pageGroupSize(start) : pageView.pageViewSize(pageSizeAt(doc, start));
-					const itemWidth = Math.max(1, item.width * MM_TO_PX), itemHeight = Math.max(1, item.height * MM_TO_PX);
-					const itemGap = layout > 1 && item.count > 1 ? gap : 0;
-					items.push({ width: itemWidth, height: itemHeight, gap: itemGap, count: 1 });
-					if (!singleMode) {
-						if (itemWidth + itemGap > maxGroupWidth + maxGroupGap) {
-							maxGroupWidth = itemWidth;
-							maxGroupGap = itemGap;
-						}
-						maxGroupHeight = Math.max(maxGroupHeight, itemHeight);
-						contentHeight += itemHeight;
+				summary = { items: [...bucketMap.values()], rowCount, maxGroupWidth, maxGroupGap, maxGroupHeight, contentHeight };
+				if (doc) {
+					if (!cacheByConfig) {
+						cacheByConfig = new Map();
+						docFitBuckets.set(doc, cacheByConfig);
 					}
-				}
-			} else {
-				for (let index = 0; index < pageCount; index += layout) {
-					const item = layout > 1 ? pageView.pageGroupSize(index) : pageView.pageViewSize(pageView.pageInfo(index));
-					const itemWidth = Math.max(1, item.width * MM_TO_PX), itemHeight = Math.max(1, item.height * MM_TO_PX);
-					const itemGap = layout > 1 && item.count > 1 ? gap : 0;
-					items.push({ width: itemWidth, height: itemHeight, gap: itemGap, count: 1 });
-					rowCount++;
-					if (!singleMode) {
-						if (itemWidth + itemGap > maxGroupWidth + maxGroupGap) {
-							maxGroupWidth = itemWidth;
-							maxGroupGap = itemGap;
-						}
-						maxGroupHeight = Math.max(maxGroupHeight, itemHeight);
-						contentHeight += itemHeight;
-					}
+					if (cacheByConfig.size >= 16) cacheByConfig.clear();
+					cacheByConfig.set(cacheKey, summary);
 				}
 			}
+			const { items, rowCount, maxGroupWidth, maxGroupGap, contentHeight } = summary;
+			const maxGroupHeight = Math.max(height, summary.maxGroupHeight);
 			const fitTargetHeight = !singleMode && context.state.continuous ? maxGroupHeight : height;
 			const scrollbar = pageView.scrollbarWidth();
 			const viewport = context.el.viewerPanel.getBoundingClientRect();
@@ -10401,7 +10354,8 @@ export function createPageView(context) {
 					if (mode === "height") scale = Math.min(scale, Math.max(1, availableHeight - space * 2) / height);
 				} else {
 					scale = 4;
-					for (const item of items) {
+					for (let i = 0; i < items.length; i++) {
+						const item = items[i];
 						scale = Math.min(scale, Math.max(1, availableWidth - space * 2 - item.gap) / item.width);
 					}
 					if (mode === "height") scale = Math.min(scale, Math.max(1, availableHeight - space * 2) / fitTargetHeight);
@@ -10412,9 +10366,10 @@ export function createPageView(context) {
 				let nextHorizontal = !singleMode && maxGroupWidth * scale + maxGroupGap + space * 2 > availableWidth + 0.5;
 				if (singleMode) {
 					totalHeight = 0;
-					for (const item of items) {
+					for (let i = 0; i < items.length; i++) {
+						const item = items[i];
 						const itemScale = mode === "width" ? Math.min(4, maxPageWidth / item.width) : Math.min(scale, maxPageWidth / item.width);
-						totalHeight += item.height * itemScale * (item.count || 1);
+						totalHeight += item.height * itemScale * item.count;
 					}
 					nextHorizontal = false;
 				}

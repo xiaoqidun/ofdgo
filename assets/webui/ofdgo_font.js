@@ -170,9 +170,11 @@ export class FontPicker {
 	}
 
 	setDisabled(disabled) {
-		if (this.input.disabled !== disabled) this.input.disabled = disabled;
-		if (this.toggle.disabled !== disabled) this.toggle.disabled = disabled;
-		if (disabled && this.open) this.close();
+		const next = Boolean(disabled);
+		if (this.input.disabled !== next) this.input.disabled = next;
+		if (this.toggle.disabled !== next) this.toggle.disabled = next;
+		this.input.parentElement?.classList.toggle("is-disabled", next);
+		if (next && this.open) this.close();
 	}
 
 	restore() {
@@ -531,9 +533,11 @@ export class SizePicker {
 	}
 
 	setDisabled(disabled) {
-		if (this.input.disabled !== disabled) this.input.disabled = disabled;
-		if (this.toggle.disabled !== disabled) this.toggle.disabled = disabled;
-		if (disabled && this.open) this.close();
+		const next = Boolean(disabled);
+		if (this.input.disabled !== next) this.input.disabled = next;
+		if (this.toggle.disabled !== next) this.toggle.disabled = next;
+		this.input.parentElement?.classList.toggle("is-disabled", next);
+		if (next && this.open) this.close();
 	}
 
 	setSize(points, reset = false) {

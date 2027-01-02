@@ -168,15 +168,12 @@ func invoiceSourceConflicts(report *InvoiceReport) {
 	}
 }
 
-// validateInvoiceExtensionTree 单遍校验扩展XML节点树的嵌套深度与属性唯一性
-// 入参: ctx 取消上下文, node 当前节点, depth 当前嵌套深度
-// 返回: error 限额、重复属性或取消错误
-func validateInvoiceExtensionTree(ctx context.Context, node *editorXML, depth int) error {
+// validateInvoiceExtensionTree 单遍校验扩展XML节点树的属性唯一性
+// 入参: ctx 取消上下文, node 当前节点
+// 返回: error 重复属性或取消错误
+func validateInvoiceExtensionTree(ctx context.Context, node *editorXML) error {
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if depth > structureMaxDepth {
-		return fmt.Errorf("custom tag structure limit exceeded")
 	}
 	if len(node.attrs) > 1 {
 		for i := 1; i < len(node.attrs); i++ {
@@ -189,7 +186,7 @@ func validateInvoiceExtensionTree(ctx context.Context, node *editorXML, depth in
 		}
 	}
 	for _, child := range node.children {
-		if err := validateInvoiceExtensionTree(ctx, child, depth+1); err != nil {
+		if err := validateInvoiceExtensionTree(ctx, child); err != nil {
 			return err
 		}
 	}
@@ -198,13 +195,13 @@ func validateInvoiceExtensionTree(ctx context.Context, node *editorXML, depth in
 
 // invoiceExtensionData 单遍解析并提取扩展Data直接子树，复用XML片段编码并保留继承的命名空间
 // 入参: ctx 取消上下文, data 扩展或文档XML, location 包内位置, consume 候选处理函数
-// 返回: error XML、限额或取消错误
+// 返回: error XML或取消错误
 func invoiceExtensionData(ctx context.Context, data []byte, location string, consume func(InvoiceSource, []byte, error) error) error {
 	root, err := parseEditorXMLContext(ctx, data)
 	if err != nil {
 		return err
 	}
-	if err := validateInvoiceExtensionTree(ctx, root, 1); err != nil {
+	if err := validateInvoiceExtensionTree(ctx, root); err != nil {
 		return err
 	}
 	if root.name.Local == "Document" {
@@ -375,9 +372,9 @@ func (r *Reader) Invoices() (InvoiceReport, error) {
 	return r.InvoicesContext(context.Background())
 }
 
-// InvoicesContext 按标引、扩展及附件入口提取发票，取消或整体限额失败时不返回部分结果
+// InvoicesContext 按标引、扩展及附件入口提取发票，取消失败时不返回部分结果
 // 入参: ctx 取消上下文
-// 返回: InvoiceReport 独立发票及诊断, error 文档、取消或限额错误
+// 返回: InvoiceReport 独立发票及诊断, error 文档或取消错误
 func (r *Reader) InvoicesContext(ctx context.Context) (InvoiceReport, error) {
 	if ctx == nil {
 		ctx = context.Background()

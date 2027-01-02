@@ -44,7 +44,6 @@ const (
 	pdf417LatchByte          = 901
 	pdf417LatchNumeric       = 902
 	pdf417LatchByte6         = 924
-	barcodeMaxDimension      = 1e6
 	qrMaxContentLen          = 7089
 	pdf417MaxContentLen      = 2800
 )
@@ -599,8 +598,8 @@ func normalizeBarcodeOptions(options BarcodeOptions) (BarcodeOptions, color.NRGB
 // 入参: options 条码选项, width 目标宽（毫米）, height 目标高（毫米）
 // 返回: barcodeVector 矢量几何, BarcodeOptions 归一化选项, error 校验或编码错误
 func buildBarcodeVector(options BarcodeOptions, width, height float64) (barcodeVector, BarcodeOptions, error) {
-	if !finite(width) || !finite(height) || width <= 0 || height <= 0 || width > barcodeMaxDimension || height > barcodeMaxDimension {
-		return barcodeVector{}, BarcodeOptions{}, fmt.Errorf("barcode dimensions must be positive and within %g mm", barcodeMaxDimension)
+	if !finite(width) || !finite(height) || width <= 0 || height <= 0 {
+		return barcodeVector{}, BarcodeOptions{}, fmt.Errorf("barcode dimensions must be positive")
 	}
 	norm, fg, bg, hasBG, err := normalizeBarcodeOptions(options)
 	if err != nil {

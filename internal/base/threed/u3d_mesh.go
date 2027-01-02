@@ -95,7 +95,7 @@ func (m *U3DMesh) primitive(index int) (uint32, []U3DCorner) {
 
 // meshDeclaration 读取完整基础网格声明，不将渐进网格当作完整模型
 // 入参: r 字段读取器, name 网格名
-// 返回: error 结构、能力或预算错误
+// 返回: error 结构或能力错误
 func (d *u3dDecoder) meshDeclaration(r *u3dValues, name string) error {
 	if _, exists := d.meshes[name]; exists {
 		return fmt.Errorf("duplicate U3D mesh %q", name)
@@ -147,7 +147,7 @@ func (d *u3dDecoder) meshDeclaration(r *u3dValues, name string) error {
 
 // meshShadings 读取三角面与线集共用的着色描述
 // 入参: r 字段读取器, decl 资源声明
-// 返回: error 结构或预算错误
+// 返回: error 结构或溢出错误
 func (d *u3dDecoder) meshShadings(r *u3dValues, decl *u3dMeshDeclaration) error {
 	if r.err != nil {
 		return r.err
@@ -188,7 +188,7 @@ func (d *u3dDecoder) meshShadings(r *u3dValues, decl *u3dMeshDeclaration) error 
 
 // baseMesh 读取基础顶点与压缩面索引，保留各角点的独立属性
 // 入参: r 字段读取器, name 网格名
-// 返回: error 结构、能力、预算或取消错误
+// 返回: error 结构、能力或取消错误
 func (d *u3dDecoder) baseMesh(r *u3dValues, name string) error {
 	decl := d.meshes[name]
 	if decl == nil || decl.line != nil || decl.decoded || decl.counts[1] == 0 || r.u32() != 0 {
@@ -255,15 +255,7 @@ func (d *u3dDecoder) baseMesh(r *u3dValues, name string) error {
 	var compressed *u3dBits
 	if !d.plain && counts[0] != 0 {
 		compressed = newU3DBits(r.data[r.pos:])
-		var charged uint64
-		compressed.reserve = func(count, size uint64) error {
-			if err := d.reserve(count, size); err != nil {
-				return err
-			}
-			charged += count * size
-			return nil
-		}
-		defer func() { d.remaining += charged }()
+		compressed.reserve = d.reserve
 	}
 	readIndex := func(count uint32) (uint32, error) {
 		var value uint32

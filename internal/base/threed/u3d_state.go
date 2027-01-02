@@ -33,9 +33,9 @@ type U3DNodeState struct {
 	Bones   []U3DBoneState
 }
 
-// nodeStates 建立有预算限制的覆盖索引，重复名称整体替换而不合并字段
+// nodeStates 建立节点状态覆盖索引，重复名称整体替换而不合并字段
 // 入参: groups 按优先级递增排列的节点覆盖分组
-// 返回: error 数值、预算或取消错误
+// 返回: error 数值或取消错误
 func (r *Renderer) nodeStates(groups ...[]U3DNodeState) error {
 	var count uint64
 	for _, states := range groups {
@@ -62,11 +62,6 @@ func (r *Renderer) nodeStates(groups ...[]U3DNodeState) error {
 		}
 	}
 	var samples map[U3DTrackState]*[16]float64
-	defer func() {
-		if samples != nil {
-			r.remaining += 1024 + uint64(len(samples))*192
-		}
-	}()
 	for name, state := range r.states {
 		if err := r.ctx.Err(); err != nil {
 			return err

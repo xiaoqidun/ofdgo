@@ -176,11 +176,12 @@ type outputCompressionBuffer struct {
 // zipPreparedKind 标识并行预压缩条目的最终写出方式
 type zipPreparedKind uint8
 
-// zipPreparedEntry 保存单个ZIP条目的预压缩输入、结果、池化输出缓冲与同步信号
+// zipPreparedEntry 保存单个ZIP条目的预压缩输入、结果、池化输入输出缓冲与同步信号
 type zipPreparedEntry struct {
 	kind       zipPreparedKind
 	header     zip.FileHeader
 	data       []byte
+	dataBuf    *bytes.Buffer
 	payload    []byte
 	payloadBuf *bytes.Buffer
 	file       *zip.File
@@ -2026,6 +2027,10 @@ func (w *zipParallelWriter) prepareEntry(entry *zipPreparedEntry, deflater *gfxg
 		entry.payload = payload
 		entry.payloadBuf = payloadBuf
 		entry.data = nil
+		if entry.dataBuf != nil && payloadBuf != nil {
+			releaseOutputBytesBuf(entry.dataBuf)
+			entry.dataBuf = nil
+		}
 		return
 	}
 	payload := data
@@ -2048,6 +2053,10 @@ func (w *zipParallelWriter) prepareEntry(entry *zipPreparedEntry, deflater *gfxg
 	entry.payload = payload
 	entry.payloadBuf = payloadBuf
 	entry.data = nil
+	if entry.dataBuf != nil && payloadBuf != nil {
+		releaseOutputBytesBuf(entry.dataBuf)
+		entry.dataBuf = nil
+	}
 }
 
 // pushRing 将待写出条目写入环形缓冲尾部
@@ -2247,6 +2256,61 @@ func (w *zipParallelWriter) submitStaged(header zip.FileHeader, staged *editorSt
 	return nil
 }
 
+// submitEntryBuf 接管池化输入缓冲并按序提交压缩写出，压缩或写出完成后自动归还对象池以消除bytes.Clone
+// 入参: header 条目属性, buf 池化输入缓冲
+// 返回: error 写出或取消错误
+func (w *zipParallelWriter) submitEntryBuf(header zip.FileHeader, buf *bytes.Buffer) error {
+	if buf == nil {
+		return w.submitEntry(header, nil)
+	}
+	data := buf.Bytes()
+	header.Extra = outputZIPExtra(header.Extra)
+	precompressed := isPrecompressedOutputData(header.Name, data)
+	if precompressed {
+		header.Method = zip.Store
+	}
+	if len(data) > outputOptimizationBufferLimit {
+		if w.syncDirect {
+			entry := zipPreparedEntry{kind: zipPreparedLargeEntry, header: header, data: data, dataBuf: buf}
+			return w.writePreparedEntry(&entry)
+		}
+		if err := w.waitCapacity(0); err != nil {
+			releaseOutputBytesBuf(buf)
+			return err
+		}
+		w.pushRing(&zipPreparedEntry{kind: zipPreparedLargeEntry, header: header, data: data, dataBuf: buf})
+		return nil
+	}
+	if w.syncDirect {
+		entry := zipPreparedEntry{kind: zipPreparedBytes, header: header, data: data, dataBuf: buf}
+		if (!w.optimize && header.Method == zip.Store) || (w.optimize && precompressed) {
+			prepareOutputHeader(&entry.header, zip.Store, uint64(len(data)), uint64(len(data)), crc32.ChecksumIEEE(data))
+			entry.payload = data
+			entry.data = nil
+		} else {
+			w.prepareEntry(&entry, w.ensureDeflater(), nil)
+		}
+		return w.writePreparedEntry(&entry)
+	}
+	est := int64(len(data)) + 4096
+	if err := w.waitCapacity(est); err != nil {
+		releaseOutputBytesBuf(buf)
+		return err
+	}
+	entry := &zipPreparedEntry{
+		kind:     zipPreparedBytes,
+		header:   header,
+		data:     data,
+		dataBuf:  buf,
+		estBytes: est,
+		done:     make(chan struct{}),
+	}
+	w.pushRing(entry)
+	w.inFlight += est
+	w.jobs <- entry
+	return nil
+}
+
 // submitEntry 按序提交内存条目，同步模式单线程复用池化压缩器直写，并行模式交由worker预压缩
 // 入参: header 条目属性, data 原始数据
 // 返回: error 写出或取消错误
@@ -2401,6 +2465,10 @@ func (e *zipPreparedEntry) release() {
 	}
 	e.payload = nil
 	e.data = nil
+	if e.dataBuf != nil {
+		releaseOutputBytesBuf(e.dataBuf)
+		e.dataBuf = nil
+	}
 	if e.payloadBuf != nil {
 		releaseOutputBytesBuf(e.payloadBuf)
 		e.payloadBuf = nil

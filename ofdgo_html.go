@@ -2242,7 +2242,8 @@ func htmlEncodeDirectSVGPaint(paint *ooxgo.ScenePaint, ox, oy float64, idPrefix 
 		hex, op := ooxFormatSVGColor(paint.Color)
 		return hex, op, true
 	case ooxgo.ScenePaintLinear:
-		if len(paint.Stops) == 0 {
+		ex := paint.Extra
+		if ex == nil || len(ex.Stops) == 0 {
 			return "none", 0, false
 		}
 		*defSeq++
@@ -2250,28 +2251,29 @@ func htmlEncodeDirectSVGPaint(paint *ooxgo.ScenePaint, ox, oy float64, idPrefix 
 		defs.WriteString(`<linearGradient id="`)
 		defs.WriteString(html.EscapeString(id))
 		defs.WriteString(`" gradientUnits="userSpaceOnUse" x1="`)
-		defs.WriteString(htmlFormatMM(paint.Start.X - ox))
+		defs.WriteString(htmlFormatMM(ex.Start.X - ox))
 		defs.WriteString(`" y1="`)
-		defs.WriteString(htmlFormatMM(paint.Start.Y - oy))
+		defs.WriteString(htmlFormatMM(ex.Start.Y - oy))
 		defs.WriteString(`" x2="`)
-		defs.WriteString(htmlFormatMM(paint.End.X - ox))
+		defs.WriteString(htmlFormatMM(ex.End.X - ox))
 		defs.WriteString(`" y2="`)
-		defs.WriteString(htmlFormatMM(paint.End.Y - oy))
+		defs.WriteString(htmlFormatMM(ex.End.Y - oy))
 		defs.WriteByte('"')
-		defs.WriteString(spreadAttr(paint.Spread))
+		defs.WriteString(spreadAttr(ex.Spread))
 		defs.WriteByte('>')
-		htmlAppendSVGGradientStops(defs, paint.Stops)
+		htmlAppendSVGGradientStops(defs, ex.Stops)
 		defs.WriteString(`</linearGradient>`)
 		return "url(#" + id + ")", 1.0, true
 	case ooxgo.ScenePaintRadial, ooxgo.ScenePaintPathGradient:
-		if len(paint.Stops) == 0 {
+		ex := paint.Extra
+		if ex == nil || len(ex.Stops) == 0 {
 			return "none", 0, false
 		}
-		cx, cy := paint.End.X-ox, paint.End.Y-oy
-		fx, fy := paint.Start.X-ox, paint.Start.Y-oy
-		r := paint.Radius
-		if paint.Kind == ooxgo.ScenePaintPathGradient && !paint.Bounds.Empty() {
-			center, pr := ooxPathGradientCenterRadius(paint.Bounds, paint.FillToRect)
+		cx, cy := ex.End.X-ox, ex.End.Y-oy
+		fx, fy := ex.Start.X-ox, ex.Start.Y-oy
+		r := ex.Radius
+		if paint.Kind == ooxgo.ScenePaintPathGradient && !ex.Bounds.Empty() {
+			center, pr := ooxPathGradientCenterRadius(ex.Bounds, ex.FillToRect)
 			cx, cy = center.X-ox, center.Y-oy
 			fx, fy = cx, cy
 			r = pr
@@ -2294,25 +2296,31 @@ func htmlEncodeDirectSVGPaint(paint *ooxgo.ScenePaint, ox, oy float64, idPrefix 
 		defs.WriteString(`" fy="`)
 		defs.WriteString(htmlFormatMM(fy))
 		defs.WriteByte('"')
-		if paint.StartRadius > 0 {
+		if ex.StartRadius > 0 {
 			defs.WriteString(` fr="`)
-			defs.WriteString(htmlFormatNonNegMM(paint.StartRadius))
+			defs.WriteString(htmlFormatNonNegMM(ex.StartRadius))
 			defs.WriteByte('"')
 		}
-		defs.WriteString(spreadAttr(paint.Spread))
+		defs.WriteString(spreadAttr(ex.Spread))
 		defs.WriteByte('>')
-		htmlAppendSVGGradientStops(defs, paint.Stops)
+		htmlAppendSVGGradientStops(defs, ex.Stops)
 		defs.WriteString(`</radialGradient>`)
 		return "url(#" + id + ")", 1.0, true
 	case ooxgo.ScenePaintPattern:
-		bits, ok := ooxgo.PatternBits(paint.Pattern)
+		var patName string
+		var bgColor gfxgo.Color
+		if ex := paint.Extra; ex != nil {
+			patName = ex.Pattern
+			bgColor = ex.BackgroundColor
+		}
+		bits, ok := ooxgo.PatternBits(patName)
 		if !ok {
 			bits, _ = ooxgo.PatternBits("pct50")
 		}
 		*defSeq++
 		id := idPrefix + "d" + strconv.Itoa(*defSeq)
 		fgHex, fgOp := ooxFormatSVGColor(paint.Color)
-		bgHex, bgOp := ooxFormatSVGColor(paint.BackgroundColor)
+		bgHex, bgOp := ooxFormatSVGColor(bgColor)
 		defs.WriteString(`<pattern id="`)
 		defs.WriteString(html.EscapeString(id))
 		defs.WriteString(`" width="6" height="6" patternUnits="userSpaceOnUse">`)
@@ -2352,20 +2360,21 @@ func htmlEncodeDirectSVGPaint(paint *ooxgo.ScenePaint, ox, oy float64, idPrefix 
 		defs.WriteString(`</pattern>`)
 		return "url(#" + id + ")", 1.0, true
 	case ooxgo.ScenePaintImage:
-		if len(paint.ImageData) == 0 {
+		ex := paint.Extra
+		if ex == nil || len(ex.ImageData) == 0 {
 			return "none", 0, false
 		}
-		w := max(paint.Bounds.Width(), 8.0)
-		h := max(paint.Bounds.Height(), 8.0)
+		w := max(ex.Bounds.Width(), 8.0)
+		h := max(ex.Bounds.Height(), 8.0)
 		*defSeq++
 		id := idPrefix + "d" + strconv.Itoa(*defSeq)
-		mime := htmlImageMIMEByFormat(paint.ImageFormat)
+		mime := htmlImageMIMEByFormat(ex.ImageFormat)
 		defs.WriteString(`<pattern id="`)
 		defs.WriteString(html.EscapeString(id))
 		defs.WriteString(`" patternUnits="userSpaceOnUse" x="`)
-		defs.WriteString(htmlFormatMM(paint.Bounds.Min.X - ox))
+		defs.WriteString(htmlFormatMM(ex.Bounds.Min.X - ox))
 		defs.WriteString(`" y="`)
-		defs.WriteString(htmlFormatMM(paint.Bounds.Min.Y - oy))
+		defs.WriteString(htmlFormatMM(ex.Bounds.Min.Y - oy))
 		defs.WriteString(`" width="`)
 		defs.WriteString(htmlFormatNonNegMM(w))
 		defs.WriteString(`" height="`)
@@ -2377,7 +2386,7 @@ func htmlEncodeDirectSVGPaint(paint *ooxgo.ScenePaint, ox, oy float64, idPrefix 
 		defs.WriteString(`" preserveAspectRatio="none" href="data:`)
 		defs.WriteString(mime)
 		defs.WriteString(`;base64,`)
-		defs.WriteString(base64.StdEncoding.EncodeToString(paint.ImageData))
+		defs.WriteString(base64.StdEncoding.EncodeToString(ex.ImageData))
 		defs.WriteString(`"/></pattern>`)
 		return "url(#" + id + ")", 1.0, true
 	default:
@@ -2488,9 +2497,9 @@ func htmlDirectPathsToSVGWithPrefix(paths []ooxExtractedPath, texts []ooxExtract
 				body.WriteString(` stroke-width="`)
 				body.WriteString(htmlFormatNonNegMM(sw))
 				body.WriteByte('"')
-				if len(p.stroke.Dash) > 0 {
+				if p.stroke.Extra != nil && len(p.stroke.Extra.Dash) > 0 {
 					body.WriteString(` stroke-dasharray="`)
-					for di, dv := range p.stroke.Dash {
+					for di, dv := range p.stroke.Extra.Dash {
 						if di > 0 {
 							body.WriteByte(' ')
 						}

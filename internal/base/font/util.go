@@ -149,7 +149,7 @@ func readFaceDirectoryRawAt(reader io.ReaderAt, size int64, index int) ([]sfntTa
 	case "ttcf":
 		version := binary.BigEndian.Uint32(header[4:])
 		count := uint64(binary.BigEndian.Uint32(header[8:]))
-		if (version != 0x00010000 && version != 0x00020000) || count == 0 || count > (fileSize-12)/4 || count > maxFaceCount {
+		if (version != 0x00010000 && version != 0x00020000) || count == 0 || count > (fileSize-12)/4 {
 			return nil, nil, false, fmt.Errorf("invalid font collection header")
 		}
 		if index < 0 || uint64(index) >= count {

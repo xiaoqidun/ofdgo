@@ -232,7 +232,7 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 		if len(batchIdx) >= ofdParallelPageMinCount {
 			preStaged = make([]*editorStagedPage, len(e.pages))
 			preScans = make([]*editorReferenceScan, len(e.pages))
-			workers := min(conversionWorkers(ctx), ofdParallelPageMaxWorkers, len(batchIdx))
+			workers := min(conversionWorkers(ctx), len(batchIdx))
 			storeOnly := e.output != nil && e.output.storeOnly
 			optimize := e.output != nil && e.output.options.Mode != CompressionUnchanged
 			runCtx, cancel := context.WithCancel(ctx)

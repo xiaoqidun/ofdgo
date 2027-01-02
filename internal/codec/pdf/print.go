@@ -22,6 +22,7 @@ import (
 	"image"
 	"io"
 	"maps"
+	"reflect"
 	"strconv"
 
 	"github.com/xiaoqidun/gfxgo"
@@ -44,25 +45,33 @@ type PrintSheet struct {
 	LabelX, LabelY float64
 }
 
+// printVisitKey 标识当前递归复制路径上正在展开的复合PDF对象，用于无深度上限的环路检测
+type printVisitKey struct {
+	kind uint8
+	ptr  uintptr
+	len  int
+}
+
 // printStreamCopier 将源PDF实际引用的对象流式复制到目标StreamWriter，避免全量驻留内存
 type printStreamCopier struct {
 	ctx    context.Context
 	source *pdfgo.Reader
 	writer *pdfgo.StreamWriter
 	copied map[pdfgo.Reference]pdfgo.Reference
+	active map[printVisitKey]bool
 }
 
-// WritePrintPDFWithLimit 从随机读取源组装打印纸面并将单流解压上限透传至pdfgo阅读器
-// 入参: ctx 输出上下文, writer 输出流, source 源PDF, size 源数据长度, sheets 有序纸面, info 文档信息字典, maxStreamBytes 单流最大解压字节数（0默认，负值不限）
+// WritePrintPDF 从随机读取源组装打印纸面
+// 入参: ctx 输出上下文, writer 输出流, source 源PDF, size 源数据长度, sheets 有序纸面, info 文档信息字典
 // 返回: error 资源、编码、写入或取消错误
-func WritePrintPDFWithLimit(ctx context.Context, writer io.Writer, source io.ReaderAt, size int64, sheets []PrintSheet, info pdfgo.Dictionary, maxStreamBytes int64) error {
+func WritePrintPDF(ctx context.Context, writer io.Writer, source io.ReaderAt, size int64, sheets []PrintSheet, info pdfgo.Dictionary) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	var reader *pdfgo.Reader
 	if size > 0 {
 		var err error
-		reader, err = pdfgo.NewReaderWithOptions(source, size, pdfgo.ReaderOptions{MaxStreamBytes: maxStreamBytes})
+		reader, err = pdfgo.NewReaderWithOptions(source, size, pdfgo.ReaderOptions{})
 		if err != nil {
 			return err
 		}
@@ -121,7 +130,7 @@ func WritePrintPDFWithLimit(ctx context.Context, writer io.Writer, source io.Rea
 				var resources pdfgo.Object = pdfgo.Dictionary{}
 				if len(page.Resources) > 0 {
 					var err error
-					resources, err = copier.copy(page.Resources, 0)
+					resources, err = copier.copy(page.Resources)
 					if err != nil {
 						return err
 					}
@@ -145,7 +154,7 @@ func WritePrintPDFWithLimit(ctx context.Context, writer io.Writer, source io.Rea
 					"Resources": resources,
 				}
 				if group := page.Dictionary["Group"]; group != nil {
-					copied, err := copier.copy(group, 0)
+					copied, err := copier.copy(group)
 					if err != nil {
 						return err
 					}
@@ -381,15 +390,12 @@ func isCryptDecodeParms(dict pdfgo.Dictionary) bool {
 	return true
 }
 
-// copy 递归复制资源并立即流式写出间接对象，保留流编码、资源共享并安全处理循环引用
-// 入参: object 待复制对象, depth 当前递归深度
-// 返回: pdfgo.Object 改写引用后的对象, error 资源、嵌套、类型或取消错误
-func (p *printStreamCopier) copy(object pdfgo.Object, depth int) (pdfgo.Object, error) {
+// copy 递归复制资源并立即流式写出间接对象，保留流编码、资源共享并基于已访问集合防环
+// 入参: object 待复制对象
+// 返回: pdfgo.Object 改写引用后的对象, error 资源、环路、类型或取消错误
+func (p *printStreamCopier) copy(object pdfgo.Object) (pdfgo.Object, error) {
 	if err := p.ctx.Err(); err != nil {
 		return nil, err
-	}
-	if depth > 256 {
-		return nil, fmt.Errorf("print PDF resource nesting too deep")
 	}
 	switch value := object.(type) {
 	case nil, pdfgo.Boolean, pdfgo.Integer, pdfgo.Name, pdfgo.String:
@@ -413,12 +419,12 @@ func (p *printStreamCopier) copy(object pdfgo.Object, depth int) (pdfgo.Object, 
 			return nil, err
 		}
 		if stream, ok := resolved.(*pdfgo.Stream); ok {
-			if err := p.copyStream(next, stream, depth); err != nil {
+			if err := p.copyStream(next, stream); err != nil {
 				return nil, err
 			}
 			return next, nil
 		}
-		copied, err := p.copy(resolved, depth+1)
+		copied, err := p.copy(resolved)
 		if err != nil {
 			return nil, err
 		}
@@ -427,19 +433,46 @@ func (p *printStreamCopier) copy(object pdfgo.Object, depth int) (pdfgo.Object, 
 		}
 		return next, nil
 	case pdfgo.Dictionary:
+		ptr := reflect.ValueOf(value).Pointer()
+		var key printVisitKey
+		if ptr != 0 {
+			key = printVisitKey{kind: 1, ptr: ptr}
+			if p.active[key] {
+				return nil, fmt.Errorf("print PDF cyclic resource")
+			}
+			if p.active == nil {
+				p.active = make(map[printVisitKey]bool)
+			}
+			p.active[key] = true
+			defer delete(p.active, key)
+		}
 		result := make(pdfgo.Dictionary, len(value))
-		for key, item := range value {
-			copied, err := p.copy(item, depth+1)
+		for k, item := range value {
+			copied, err := p.copy(item)
 			if err != nil {
 				return nil, err
 			}
-			result[key] = copied
+			result[k] = copied
 		}
 		return result, nil
 	case pdfgo.Array:
+		var key printVisitKey
+		if len(value) > 0 {
+			if ptr := reflect.ValueOf(value).Pointer(); ptr != 0 {
+				key = printVisitKey{kind: 2, ptr: ptr, len: len(value)}
+				if p.active[key] {
+					return nil, fmt.Errorf("print PDF cyclic resource")
+				}
+				if p.active == nil {
+					p.active = make(map[printVisitKey]bool)
+				}
+				p.active[key] = true
+				defer delete(p.active, key)
+			}
+		}
 		result := make(pdfgo.Array, len(value))
 		for i, item := range value {
-			copied, err := p.copy(item, depth+1)
+			copied, err := p.copy(item)
 			if err != nil {
 				return nil, err
 			}
@@ -448,7 +481,7 @@ func (p *printStreamCopier) copy(object pdfgo.Object, depth int) (pdfgo.Object, 
 		return result, nil
 	case *pdfgo.Stream:
 		ref := p.writer.AllocRef()
-		if err := p.copyStream(ref, value, depth); err != nil {
+		if err := p.copyStream(ref, value); err != nil {
 			return nil, err
 		}
 		return ref, nil
@@ -458,18 +491,29 @@ func (p *printStreamCopier) copy(object pdfgo.Object, depth int) (pdfgo.Object, 
 }
 
 // copyStream 克隆流字典、剥离Crypt过滤器并流式写出已编码流对象
-// 入参: ref 目标流引用, stream 源流对象, depth 当前递归深度
+// 入参: ref 目标流引用, stream 源流对象
 // 返回: error 复制或写入错误
-func (p *printStreamCopier) copyStream(ref pdfgo.Reference, stream *pdfgo.Stream, depth int) error {
+func (p *printStreamCopier) copyStream(ref pdfgo.Reference, stream *pdfgo.Stream) error {
+	if ptr := reflect.ValueOf(stream).Pointer(); ptr != 0 {
+		key := printVisitKey{kind: 3, ptr: ptr}
+		if p.active[key] {
+			return fmt.Errorf("print PDF cyclic resource")
+		}
+		if p.active == nil {
+			p.active = make(map[printVisitKey]bool)
+		}
+		p.active[key] = true
+		defer delete(p.active, key)
+	}
 	dict := maps.Clone(stream.Dictionary)
 	if dict == nil {
 		dict = pdfgo.Dictionary{}
 	}
 	delete(dict, "Length")
-	if err := p.stripCryptFilter(dict, depth+1); err != nil {
+	if err := p.stripCryptFilter(dict); err != nil {
 		return err
 	}
-	copiedDict, err := p.copy(dict, depth+1)
+	copiedDict, err := p.copy(dict)
 	if err != nil {
 		return err
 	}
@@ -477,14 +521,14 @@ func (p *printStreamCopier) copyStream(ref pdfgo.Reference, stream *pdfgo.Stream
 }
 
 // stripCryptFilter 剥离流字典中的Crypt过滤器及其对应解码参数，避免未加密目标PDF残留无效过滤器
-// 入参: dict 克隆后的流字典, depth 当前递归深度
-// 返回: error 引用解析或嵌套错误
-func (p *printStreamCopier) stripCryptFilter(dict pdfgo.Dictionary, depth int) error {
+// 入参: dict 克隆后的流字典
+// 返回: error 引用解析或环路错误
+func (p *printStreamCopier) stripCryptFilter(dict pdfgo.Dictionary) error {
 	filterObj, exists := dict["Filter"]
 	if !exists || filterObj == nil {
 		return nil
 	}
-	resolvedFilter, err := p.resolve(filterObj, depth)
+	resolvedFilter, err := p.resolve(filterObj)
 	if err != nil {
 		return err
 	}
@@ -500,7 +544,7 @@ func (p *printStreamCopier) stripCryptFilter(dict pdfgo.Dictionary, depth int) e
 		var keptIndices []int
 		stripped := false
 		for i, item := range filter {
-			resolvedItem, err := p.resolve(item, depth+1)
+			resolvedItem, err := p.resolve(item)
 			if err != nil {
 				return err
 			}
@@ -528,7 +572,7 @@ func (p *printStreamCopier) stripCryptFilter(dict pdfgo.Dictionary, depth int) e
 		if !hasParms || parmsObj == nil {
 			return nil
 		}
-		resolvedParms, err := p.resolve(parmsObj, depth)
+		resolvedParms, err := p.resolve(parmsObj)
 		if err != nil {
 			return err
 		}
@@ -539,7 +583,7 @@ func (p *printStreamCopier) stripCryptFilter(dict pdfgo.Dictionary, depth int) e
 			if len(keptFilters) == 1 {
 				idx := keptIndices[0]
 				if idx < len(parms) {
-					resolvedItem, err := p.resolve(parms[idx], depth+1)
+					resolvedItem, err := p.resolve(parms[idx])
 					if err != nil {
 						return err
 					}
@@ -557,7 +601,7 @@ func (p *printStreamCopier) stripCryptFilter(dict pdfgo.Dictionary, depth int) e
 				if idx >= len(parms) {
 					continue
 				}
-				resolvedItem, err := p.resolve(parms[idx], depth+1)
+				resolvedItem, err := p.resolve(parms[idx])
 				if err != nil {
 					return err
 				}
@@ -584,20 +628,34 @@ func (p *printStreamCopier) stripCryptFilter(dict pdfgo.Dictionary, depth int) e
 	}
 }
 
-// resolve 沿间接引用链解析PDF对象，限制嵌套深度并响应上下文取消
-// 入参: object 待解析对象, depth 当前递归深度
-// 返回: pdfgo.Object 最终对象, error 嵌套、来源或取消错误
-func (p *printStreamCopier) resolve(object pdfgo.Object, depth int) (pdfgo.Object, error) {
+// resolve 沿间接引用链解析PDF对象，检测循环引用并响应上下文取消
+// 入参: object 待解析对象
+// 返回: pdfgo.Object 最终对象, error 环路、来源或取消错误
+func (p *printStreamCopier) resolve(object pdfgo.Object) (pdfgo.Object, error) {
+	var first pdfgo.Reference
+	hasFirst := false
+	var visited map[pdfgo.Reference]bool
 	for {
 		if err := p.ctx.Err(); err != nil {
 			return nil, err
 		}
-		if depth > 256 {
-			return nil, fmt.Errorf("print PDF resource nesting too deep")
-		}
 		ref, ok := object.(pdfgo.Reference)
 		if !ok {
 			return object, nil
+		}
+		if !hasFirst {
+			first = ref
+			hasFirst = true
+		} else if ref == first {
+			return nil, fmt.Errorf("print PDF cyclic reference")
+		} else {
+			if visited == nil {
+				visited = map[pdfgo.Reference]bool{first: true}
+			}
+			if visited[ref] {
+				return nil, fmt.Errorf("print PDF cyclic reference")
+			}
+			visited[ref] = true
 		}
 		if p.source == nil {
 			return nil, fmt.Errorf("print PDF missing source reader")
@@ -607,6 +665,5 @@ func (p *printStreamCopier) resolve(object pdfgo.Object, depth int) (pdfgo.Objec
 			return nil, err
 		}
 		object = next
-		depth++
 	}
 }

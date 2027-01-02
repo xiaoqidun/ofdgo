@@ -507,6 +507,7 @@ function buildTableControllerOptions() {
 		getDocumentDialogs: () => documentDialogs,
 		formDialogOpen,
 		closePopovers: () => { fontPicker.close(); sizePicker.close(); selectPicker.close(); },
+		setDisabled,
 	};
 }
 
@@ -535,6 +536,7 @@ function buildHeaderFooterOptions() {
 		updatePendingChanges,
 		syncColorIndicator,
 		displayPoints,
+		setDisabled,
 	};
 }
 
@@ -2080,7 +2082,7 @@ el.objectLinkKind.addEventListener("change", updateObjectLinkFields);
 el.gradientKind.addEventListener("change", () => {
 	const hasGradient = el.gradientKind.value === "linear" || el.gradientKind.value === "radial";
 	el.gradientControls.hidden = !hasGradient;
-	el.gradientAngle.disabled = el.gradientKind.value !== "linear";
+	setDisabled(el.gradientAngle, el.gradientKind.value !== "linear");
 	for (const input of el.gradientStops.querySelectorAll("input")) input.disabled = !hasGradient;
 });
 el.gradientTarget.addEventListener("change", () => {
@@ -2590,7 +2592,7 @@ el.signButton.addEventListener("click", async () => {
 	if (!isForegroundDocument(tab) || !state.doc || document.body.hasAttribute("data-busy")) return;
 	releaseFormFiles(el.signForm);
 	el.signForm.reset();
-	el.signForm.querySelectorAll("input, select, button[type=submit]").forEach(input => { input.disabled = false; });
+	el.signForm.querySelectorAll("input, select, button[type=submit]").forEach(input => { setDisabled(input, false); });
 	el.signCancel.disabled = false;
 	el.signPages.value = state.editing && hasPageSelection() ? selectedPageRange() : String(state.pageIndex + 1);
 	el.signStatus.textContent = "";
@@ -3712,12 +3714,14 @@ async function openObjectBounds() {
 	el.objectAngle.value = String(baseAngle);
 	el.objectSkewX.value = "0";
 	el.objectSkewY.value = "0";
-	el.objectAngle.disabled = el.objectSkewX.disabled = el.objectSkewY.disabled = !rotatable;
+	setDisabled(el.objectAngle, !rotatable);
+	setDisabled(el.objectSkewX, !rotatable);
+	setDisabled(el.objectSkewY, !rotatable);
 	const degenerate = !(state.boundsOriginal.width > 1e-6 && state.boundsOriginal.height > 1e-6);
 	el.objectAspect.checked = !degenerate;
 	el.objectAspect.disabled = degenerate || !item.shape && !item.oriented && !canEditObject(item, "stretch") || lineShape(item.shape) && (!box.width || !box.height);
-	el.objectWidth.disabled = lineShape(item.shape) && !box.width;
-	el.objectHeight.disabled = lineShape(item.shape) && !box.height;
+	setDisabled(el.objectWidth, lineShape(item.shape) && !box.width);
+	setDisabled(el.objectHeight, lineShape(item.shape) && !box.height);
 	el.objectBoundsStatus.textContent = "";
 	el.objectBoundsPanel.showModal();
 }
@@ -3817,7 +3821,7 @@ async function openObjectStyle() {
 	const alpha = items.some(item => item.alphaMixed) ? null : shared("alpha", 255), dash = shared("dashPattern", "");
 	const opacityRow = el.objectOpacity.closest(".form-row");
 	if (opacityRow) opacityRow.hidden = hasSignature;
-	el.objectOpacity.disabled = hasSignature;
+	setDisabled(el.objectOpacity, hasSignature);
 	el.objectOpacity.value = alpha === null ? "" : String(Math.round((1 - alpha / 255) * 10000) / 100);
 	el.objectOpacity.placeholder = alpha === null ? "混合" : "";
 	const styleSubmit = el.objectStyleForm.querySelector('[type="submit"]');
@@ -3948,7 +3952,7 @@ function loadGradientForm(target) {
 	el.gradientAngle.value = form.angle;
 	const hasGradient = form.kind === "linear" || form.kind === "radial";
 	el.gradientControls.hidden = !hasGradient;
-	el.gradientAngle.disabled = form.kind !== "linear";
+	setDisabled(el.gradientAngle, form.kind !== "linear");
 	el.gradientStops.replaceChildren();
 	for (const stop of form.stops) addGradientStop(stop.position, stop.color, stop.transparency, stop.source);
 }
@@ -3962,7 +3966,7 @@ function loadPatternForm(target) {
 	const pattern = state.patternForms[target];
 	for (const [input, key] of [[el.patternWidth, "width"], [el.patternHeight, "height"], [el.patternXStep, "xStep"], [el.patternYStep, "yStep"], [el.patternCTM, "ctm"]]) {
 		input.value = pattern?.[key] ?? "";
-		input.disabled = !pattern;
+		setDisabled(input, !pattern);
 	}
 }
 
@@ -4589,6 +4593,7 @@ async function waitSilentEditSwitch(tab = documentTab()) {
 
 function clearTabPageCaches(targetState = state, options = null) {
 	pageView.clearPageCaches(targetState, options);
+	editModule?.clearDistributeGlyphWidthCache?.();
 }
 
 function readTabFontData(tab, font) {
@@ -5306,6 +5311,7 @@ async function releaseDocumentTab(tab) {
 	tab.invoice.views.clear();
 	tab.invoice.drafts.clear();
 	const nativeResources = [tab.state.ofdBytes, tab.state.pendingSourceRelease, tab.state.saveHandle, tab.state.importFile, openingFiles];
+	const tempDirs = tab.tempDirs ? tab.tempDirs.splice(0) : null;
 	tab.state.ofdBytes = null;
 	tab.state.pendingSourceRelease = null;
 	tab.state.sourceFile = null;
@@ -5313,6 +5319,9 @@ async function releaseDocumentTab(tab) {
 	tab.state.saveHandle = null;
 	tab.state.importFile = null;
 	await releaseNative(nativeResources, tab);
+	if (tempDirs?.length && nativeHost) {
+		await Promise.all(tempDirs.map(dir => nativeHost.removeTempDirectory(dir).catch(() => {})));
+	}
 	tab.state.doc = null;
 	tab.state.versionCache = null;
 	tab.state.documentCache = null;
@@ -5834,7 +5843,7 @@ async function exportManagedVersion() {
 		state.exporting = false;
 		state.exportRequestID = 0;
 		setBusy(false, "", 0, "", tab);
-		if (isForegroundDocument(tab)) { el.cancelExportButton.hidden = !state.saving; updateControls(); }
+		if (isForegroundDocument(tab)) { setHidden(el.cancelExportButton, !state.saving); updateControls(); }
 	}
 }
 
@@ -6899,7 +6908,7 @@ function updateCreateOptions() {
 	el.createMode.disabled = busy;
 	for (const [id, input] of [["createImagesRow", el.createImages], ["createMarginRow", el.createMargin]]) {
 		toggle(id, images);
-		input.disabled = busy || !images;
+		setDisabled(input, busy || !images);
 	}
 	el.createSize.disabled = busy;
 	el.createSize.querySelector('[value="image"]').hidden = !images;
@@ -6910,7 +6919,8 @@ function updateCreateOptions() {
 	const dimensions = !images || el.createSize.value !== "image";
 	toggle("createDimensions", dimensions);
 	toggle("createDirectionRow", dimensions);
-	el.createWidth.disabled = el.createHeight.disabled = busy || !dimensions;
+	setDisabled(el.createWidth, busy || !dimensions);
+	setDisabled(el.createHeight, busy || !dimensions);
 	toggle("createPositionRow", Boolean(state.createInsert));
 	el.createPosition.disabled = busy || !state.createInsert;
 	el.createSubmit.disabled = busy || images && !state.createImageQueue?.entries.length;
@@ -7252,7 +7262,7 @@ async function createDocument(event) {
 		if (!tab.closed && !loading) setBusy(false, "", 0, "", tab);
 		if (isForegroundDocument(tab)) {
 			el.createCancel.disabled = false;
-			el.cancelExportButton.hidden = !(tab.state.saving || tab.state.exporting);
+			setHidden(el.cancelExportButton, !(tab.state.saving || tab.state.exporting));
 			el.cancelExportButton.disabled = false;
 			if (!loading) updateControls();
 		}
@@ -7492,7 +7502,7 @@ function updateAnnotationFields() {
 		for (const key of ["X", "Y", "Width", "Height", "Pages", "Author"]) annotationFields[key].closest(".form-row").hidden = true;
 	}
 	for (const input of annotationFields.CreateForm.querySelectorAll("input,select,textarea")) {
-		input.disabled = Boolean(input.closest("[hidden]")) || image && input === annotationFields.Height;
+		setDisabled(input, Boolean(input.closest("[hidden]")) || image && input === annotationFields.Height);
 	}
 }
 
@@ -9163,6 +9173,7 @@ function shapePaintMixed(button) {
 
 function setShapePaintState(button, state) {
 	button.setAttribute("data-pressed", state);
+	syncControlContainerState(button);
 }
 
 function syncColorIndicator(input) {
@@ -9176,6 +9187,7 @@ function syncColorIndicator(input) {
 		if (tableContext && input.dataset.mixed) el.shapeStroke.style.removeProperty("--paint-color");
 		else el.shapeStroke.style.setProperty("--paint-color", input.dataset.mixed ? shapeStrokeColorChoice : input.value);
 	}
+	syncControlContainerState(input);
 }
 
 function shapeStyle() {
@@ -9327,13 +9339,17 @@ function updateDrawingControls() {
 	setDisabled(el.eraseMode, disabled);
 	setAttr(el.eraseButton, "data-pressed", tool.startsWith("erase-"));
 	setAttr(el.selectObjectButton, "data-pressed", canvasEditor.enabled && !tool);
-	if (isTable || isHF) return;
+	if (isTable || isHF) {
+		syncToolbarContainers();
+		return;
+	}
 	const styleDisabled = disabled || (selected ? !path || !canEditObject(path, "paint") : !pageCan("insert"));
 	setDisabled(el.shapeFill, styleDisabled || open);
 	setDisabled(el.shapeStroke, styleDisabled || open);
 	setDisabled(el.shapeFillColor, styleDisabled || open);
 	setDisabled(el.shapeStrokeColor, styleDisabled);
 	setDisabled(el.shapeWidth, styleDisabled || !open && !shapePaintPressed(el.shapeStroke) && !shapePaintMixed(el.shapeStroke));
+	syncToolbarContainers();
 }
 
 async function runLightTask(tab, openSeq, task) {
@@ -10114,7 +10130,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			state.exportRequestID = 0;
 			if (isForegroundDocument(tab)) {
 				el.createCancel.disabled = false;
-				el.cancelExportButton.hidden = !state.saving && !state.exporting;
+				setHidden(el.cancelExportButton, !state.saving && !state.exporting);
 				el.importCancel.disabled = false;
 			}
 		}
@@ -11989,7 +12005,7 @@ async function downloadRemoteDocument(options, tab = documentTab(), controller =
 	tab.download = controller;
 	if (isForegroundDocument(tab)) {
 		remoteDownload = controller;
-		el.cancelExportButton.hidden = false;
+		setHidden(el.cancelExportButton, false);
 		el.cancelExportButton.disabled = false;
 	}
 	setProgress("正在下载文档", null, "", tab);
@@ -12026,7 +12042,7 @@ async function downloadRemoteDocument(options, tab = documentTab(), controller =
 		tab.download = null;
 		if (isForegroundDocument(tab) && remoteDownload === controller) {
 			remoteDownload = null;
-			el.cancelExportButton.hidden = true;
+			setHidden(el.cancelExportButton, true);
 		}
 	}
 }
@@ -12053,18 +12069,22 @@ async function quickDetectPDFFormat(source) {
 
 async function openOFD(file, remote = null, handle = file?.handle, options = null) {
 	const background = Boolean(options?.background);
+	const tempDir = options?.tempDir || null;
 	if (workspace.closing || !file) {
 		await releaseNative([file, handle]);
+		if (tempDir && nativeHost) await nativeHost.removeTempDirectory(tempDir).catch(() => {});
 		return;
 	}
 	if (!remote && !isDocumentFile(file)) {
 		el.ofdInput.value = "";
 		await releaseNative([file, handle]);
+		if (tempDir && nativeHost) await nativeHost.removeTempDirectory(tempDir).catch(() => {});
 		showError(new Error(STATUS.ready), !state.doc);
 		return;
 	}
 	const previous = documentTab();
 	const tab = createDocumentTab();
+	if (tempDir) tab.tempDirs = [tempDir];
 	copyApplicationPreferences(tab.state);
 	const request = {controller: new AbortController(), files: [file, handle]};
 	tab.opening = request;
@@ -12149,7 +12169,7 @@ async function openOFD(file, remote = null, handle = file?.handle, options = nul
 			} finally {
 				if (current()) {
 					tab.state.exportRequestID = 0;
-					if (isForegroundDocument(tab)) el.cancelExportButton.hidden = true;
+					if (isForegroundDocument(tab)) setHidden(el.cancelExportButton, true);
 				}
 			}
 			if (!current()) return;
@@ -12213,6 +12233,10 @@ async function openOFD(file, remote = null, handle = file?.handle, options = nul
 			tab.state.sourceFile = null;
 			tab.state.sourceHandle = null;
 			await releaseNative([source, file, handle], tab);
+			if (tab.tempDirs?.length && nativeHost) {
+				const dirs = tab.tempDirs.splice(0);
+				await Promise.all(dirs.map(dir => nativeHost.removeTempDirectory(dir).catch(() => {})));
+			}
 		} else if (handle && handle !== tab.state.saveHandle) {
 			await releaseNative(handle);
 		}
@@ -12377,7 +12401,9 @@ async function autoLoadDocumentLocalFonts(openSeq, tab = documentTab(), append =
 	if (!state.doc?.fonts?.some((font) => !font.embedded) || !fontManager.canReadLocal() || fontManager.permission === "denied") {
 		return false;
 	}
-	if (!silent) setProgress("正在匹配字体", 62, STATUS.fonts, tab);
+	const currentLocal = isForegroundDocument(tab) ? fontManager.localFonts : tab.localFonts;
+	const preApplied = Boolean(nativeHost && !append && !currentLocal.some(font => !font.enabled) && state.doc?.matchedNativeFonts?.applied === true);
+	if (!silent && !preApplied) setProgress("正在匹配字体", 62, STATUS.fonts, tab);
 	try {
 		if (nativeHost) {
 			return await loadDocumentLocalFonts(null, openSeq, tab, append, silent);
@@ -12416,6 +12442,7 @@ async function applySilentAutoFontChange(tab, openSeq) {
 		return false;
 	}
 	const nextDoc = normalizeDocument(await callTabWASM(tab, "ofdgoConfigure", fonts, state.renderAnnotations, wasmCallOptions({ priority: 7, background: true })));
+	editModule?.clearDistributeGlyphWidthCache?.();
 	if (!isForegroundDocument(tab) || openSeq !== state.openSeq || state.editing || hasPendingCanvasEdit(tab)) {
 		if (!tab.closed) tab.configurePending = true;
 		return false;
@@ -12606,7 +12633,7 @@ async function loadDocumentLocalFonts(available, openSeq, tab = documentTab(), a
 			if (!current()) return;
 			loaded[idx] = fontManager.record(item.name || fontManager.localName(item), data, "browser");
 			completed++;
-			if (!silent) {
+			if (!silent && !alreadyApplied) {
 				setProgress(`正在读取字体 · ${completed} / ${pending.length}`, 20 + Math.round(completed / pending.length * 60), "", tab);
 			}
 		}
@@ -12614,10 +12641,10 @@ async function loadDocumentLocalFonts(available, openSeq, tab = documentTab(), a
 	if (!current()) return false;
 	const fonts = [...baseFonts, ...loaded.filter(Boolean)];
 	tab.localFonts = fonts;
-	if (!silent) tab.status = fonts.length ? `已加载${fonts.length}种字体` : emptyStatus;
+	if (!silent && !alreadyApplied) tab.status = fonts.length ? `已加载${fonts.length}种字体` : emptyStatus;
 	if (isForegroundDocument(tab)) {
 		fontManager.localFonts = fonts;
-		if (!silent) setStatus(tab.status);
+		if (!silent && !alreadyApplied) setStatus(tab.status);
 		updateFontSummary();
 		renderFontList();
 	} else if (!alreadyApplied) tab.configurePending = true;
@@ -12714,6 +12741,7 @@ async function applyFontChange(tab = documentTab()) {
 		const fonts = await fontManager.sessionFiles(true);
 		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) { if (!tab.closed) tab.configurePending = true; return; }
 		await callTabWASM(tab, "ofdgoConfigure", fonts, state.renderAnnotations);
+		editModule?.clearDistributeGlyphWidthCache?.();
 		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) { if (!tab.closed) tab.configurePending = true; return; }
 		state.fontRenderPending = true;
 		setStatus(pageStatus(state.pageIndex, state.doc.pageCount));
@@ -12756,6 +12784,7 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 		if (fontsChanged) {
 			const previousFonts = new Map((state.doc?.fonts || []).map(f => [f.id, `${f.status || ""}:${f.matched || ""}`]));
 			const doc = normalizeDocument(await callTabWASM(tab, "ofdgoConfigure", fonts, state.renderAnnotations));
+			editModule?.clearDistributeGlyphWidthCache?.();
 			if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
 			const sameGeometry = samePagesGeometry(state.doc, doc);
 			if (Array.isArray(doc?.updatedFonts) && doc.updatedFonts.length) {
@@ -13785,7 +13814,7 @@ async function openDocument(options = {}) {
 			}
 			if (options.restoreTab && !options.resetScroll) {
 				el.pageListTitle.hidden = Boolean(state.doc);
-				el.navigationTabs.hidden = !state.doc;
+				setHidden(el.navigationTabs, !state.doc);
 				el.outlinesTab.hidden = (state.doc?.outlines?.length || 0) === 0 && !state.editing;
 				state.outlinesDirty = true;
 			} else if (options.resetScroll || state.outlinesDirty || el.outlineList.childElementCount === 0) {
@@ -14110,7 +14139,7 @@ function settingsField(container, label, id, value = "", type = "text", unit = "
 	row.append(title, field);
 	if (unit) {
 		const wrapper = document.createElement("span"), suffix = document.createElement("span");
-		wrapper.className = "form-unit";
+		wrapper.className = type !== "checkbox" && type !== "radio" && type !== "file" && type !== "color" ? "form-unit is-input-unit" : "form-unit";
 		suffix.textContent = unit;
 		wrapper.append(field, suffix);
 		row.append(wrapper);
@@ -14314,7 +14343,7 @@ function restoreSettingsDraft() {
 	if (zoomField) {
 		const custom = settingsValue("ZoomMode") === "Custom";
 		zoomField.closest("label").hidden = !custom;
-		zoomField.disabled = !custom || !state.editing;
+		setDisabled(zoomField, !custom || !state.editing);
 	}
 	const body = document.querySelector("#settingsBody");
 	for (const [index, node] of [...settingsElements.Content.querySelectorAll("details")].entries()) node.open = draft.expanded?.[index] || false;
@@ -14330,8 +14359,8 @@ async function closeDocumentSettings() {
 
 function renderReadonlySettings() {
 	for (const field of settingsElements.Content.querySelectorAll("input,select,textarea")) {
-		field.disabled = true;
-		if (field.id === "settingsTemplateReference") { field.disabled = false; continue; }
+		if (field.id === "settingsTemplateReference") { setDisabled(field, false); continue; }
+		setDisabled(field, true);
 		const row = field.closest(".form-row");
 		if (!row || row.hidden || field.type === "file") { if (field.type === "file" && row) row.hidden = true; continue; }
 		const value = document.createElement("span");
@@ -14614,7 +14643,7 @@ function invoiceDirty(draft, section) {
 
 function invoiceInput(container, label, id, value, change, disabled = false, type = "text", unit = "") {
 	const field = settingsField(container, label, `Invoice${id}`, value, type, unit);
-	field.disabled = disabled;
+	setDisabled(field, disabled);
 	field.addEventListener("input", () => change(type === "checkbox" ? field.checked : field.value));
 	if (!state.editing && type !== "textarea") {
 		const text = document.createElement("span");
@@ -14626,7 +14655,7 @@ function invoiceInput(container, label, id, value, change, disabled = false, typ
 		return text;
 	}
 	if (!state.editing && type === "textarea") {
-		field.disabled = false;
+		setDisabled(field, false);
 		field.readOnly = true;
 	}
 	return field;
@@ -14956,7 +14985,7 @@ function renderInvoiceItems(container, draft) {
 			input.value = item[key] || "";
 			input.id = `settingsInvoiceItem_${index}_${key}`;
 			const descriptor = draft.detail.fields?.find(field => field.field === `items.${key}` && field.item === index);
-			input.disabled = !editable || !descriptor?.editable;
+			setDisabled(input, !editable || !descriptor?.editable);
 			input.addEventListener("input", () => {
 				item[key] = input.value;
 				invoiceDirty(draft, "model");
@@ -15639,7 +15668,7 @@ function updateDestinationFields() {
 	for (const id of ["Left", "Top", "Right", "Bottom", "Zoom"]) {
 		const field = document.querySelector(`#settings${id}`);
 		field.closest("label").hidden = !required.includes(id);
-		field.disabled = !state.editing || !required.includes(id);
+		setDisabled(field, !state.editing || !required.includes(id));
 	}
 }
 
@@ -15791,7 +15820,7 @@ function renderStyleResourceSettings(kind) {
 			document.querySelector(`#settings${key}Mode`).addEventListener("change", event => { field.closest("label").hidden = event.target.value !== "solid"; });
 		}
 	}
-	content.querySelectorAll("input,select,textarea").forEach(field => { field.disabled = !state.editing; });
+	content.querySelectorAll("input,select,textarea").forEach(field => { setDisabled(field, !state.editing); });
 	if (!state.editing) return;
 	settingsButton(existing ? "修改" : "添加", () => writeStyleResource(kind), false, "Save", properties.actions);
 	content.append(properties.actions);
@@ -15943,7 +15972,7 @@ function renderTemplateSettings() {
 	settingsField(content, "名称", "Name", entry?.Name);
 	settingsSelect(content, "层次", "TemplateOrder", [["Background", "背景"], ["Foreground", "前景"]], entry?.ZOrder || "Background");
 	if (entry) appendInfoLine(content, "文件", entry.BaseLoc);
-	content.querySelectorAll("input,select").forEach(field => { field.disabled = !state.editing; });
+	content.querySelectorAll("input,select").forEach(field => { setDisabled(field, !state.editing); });
 	const bound = entry ? bindings.findIndex(binding => referenceIDKey(binding.TemplateID) === referenceIDKey(entry.ID)) : -1;
 	const references = (settings.data.page.templateReferences || []).filter(reference => referenceIDKey(reference.TemplateID) === referenceIDKey(entry?.ID));
 	if (references.length) {
@@ -15998,7 +16027,7 @@ function renderBookmarkSettings() {
 	const entry = entries[settings.selected];
 	settingsField(settingsElements.Content, "名称", "Name", entry?.Name).required = true;
 	renderDestinationFields(settingsElements.Content, entry?.Dest);
-	settingsElements.Content.querySelectorAll("input,select").forEach(field => { field.disabled = !state.editing; });
+	settingsElements.Content.querySelectorAll("input,select").forEach(field => { setDisabled(field, !state.editing); });
 	updateDestinationFields();
 	settingsButton("定位", () => {
 		settingsElements.Panel.close();
@@ -16048,7 +16077,7 @@ function renderPermissionsSettings() {
 		startDate.placeholder = "YYYY-MM-DD 或 YYYY-MM-DDTHH:MM:SS";
 		endDate.placeholder = "YYYY-MM-DD 或 YYYY-MM-DDTHH:MM:SS";
 	}
-	group.section.querySelectorAll("input,select").forEach(field => { field.disabled = !state.editing; });
+	group.section.querySelectorAll("input,select").forEach(field => { setDisabled(field, !state.editing); });
 	group.section.append(group.actions);
 	if (!state.editing) return;
 	settingsButton("应用", async () => {
@@ -16087,7 +16116,7 @@ function renderVPreferencesSettings() {
 		if (!zoomInput) return;
 		const custom = value === "Custom";
 		zoomInput.closest("label").hidden = !custom;
-		zoomInput.disabled = !custom || !state.editing;
+		setDisabled(zoomInput, !custom || !state.editing);
 	});
 	const zoomField = settingsField(group.section, "缩放比例", "Zoom", prefs?.zoom != null ? String(prefs.zoom) : "1", "number");
 	zoomField.min = "0.01";
@@ -16100,8 +16129,8 @@ function renderVPreferencesSettings() {
 	settingsField(group.section, "隐藏工具", "HideToolbar", Boolean(prefs?.hideToolbar), "checkbox");
 	settingsField(group.section, "隐藏菜单", "HideMenubar", Boolean(prefs?.hideMenubar), "checkbox");
 	settingsField(group.section, "隐藏组件", "HideWindowUI", Boolean(prefs?.hideWindowUI), "checkbox");
-	group.section.querySelectorAll("input,select").forEach(field => { field.disabled = !state.editing; });
-	if (!customZoom) zoomField.disabled = true;
+	group.section.querySelectorAll("input,select").forEach(field => { setDisabled(field, !state.editing); });
+	if (!customZoom) setDisabled(zoomField, true);
 	group.section.append(group.actions);
 	if (!state.editing) return;
 	settingsButton("应用", async () => {
@@ -16761,7 +16790,7 @@ async function previewManagedResource() {
 	} finally {
 		if (requestID && state.exportRequestID === requestID) {
 			state.exportRequestID = 0;
-			if (isForegroundDocument(tab)) el.cancelExportButton.hidden = !(state.saving || state.exporting);
+			if (isForegroundDocument(tab)) setHidden(el.cancelExportButton, !(state.saving || state.exporting));
 		}
 	}
 	if (!isForegroundDocument(tab) || previewSequence !== resourceManager.sequence || openSeq !== state.openSeq || !resourceElements.Panel.open) return;
@@ -16901,7 +16930,7 @@ async function downloadResource(attachment, api, label) {
 		state.exportRequestID = 0;
 		setBusy(false, "", 0, "", tab);
 		if (isForegroundDocument(tab)) {
-			el.cancelExportButton.hidden = !state.saving;
+			setHidden(el.cancelExportButton, !state.saving);
 			updateControls();
 		}
 	}
@@ -17256,9 +17285,9 @@ async function confirmSealPosition(event) {
 function updateSignPlacement() {
 	const stamp = Boolean(el.signSeal.files?.length);
 	el.signPlacementFields.hidden = !stamp;
-	el.signPlacement.disabled = !stamp;
+	setDisabled(el.signPlacement, !stamp);
 	for (const input of [el.signPages, el.signX, el.signY, el.signWidth, el.signHeight]) {
-		input.disabled = !stamp;
+		setDisabled(input, !stamp);
 		input.required = stamp;
 	}
 	document.querySelector('label[for="signX"]').textContent = el.signPlacement.value === "seam" ? "右侧内缩" : "横向";
@@ -17346,7 +17375,7 @@ async function signDocument(event) {
 	state.signCanceled = false;
 	el.signCancel.disabled = false;
 	setBusy(true, "正在签署文档", null, "正在签署文档", tab);
-	el.signForm.querySelectorAll("input, select, button[type=submit]").forEach(input => { input.disabled = true; });
+	el.signForm.querySelectorAll("input, select, button[type=submit]").forEach(input => { setDisabled(input, true); });
 	try {
 		file = nativeHost || window.showSaveFilePicker ? await saveFilePicker({suggestedName:name, types:[{description:"OFD",accept:{"application/ofd":[".ofd"]}}]}) : null;
 		if (!valid() || state.signCanceled) return;
@@ -17397,13 +17426,13 @@ async function signDocument(event) {
 		state.exportRequestID = 0;
 		update(() => {
 			if (credentialsConsumed) el.signKey.value = "";
-			el.signForm.querySelectorAll("input, select, button[type=submit]").forEach(input => { input.disabled = false; });
+			el.signForm.querySelectorAll("input, select, button[type=submit]").forEach(input => { setDisabled(input, false); });
 			el.signCancel.disabled = false;
 			if (state.signCanceled) el.signStatus.textContent = "签署已取消";
 			updateSignPlacement();
 			updateSignPrepareAll();
 			updateSignEncryption();
-			el.cancelExportButton.hidden = true;
+			setHidden(el.cancelExportButton, true);
 		});
 		if (valid()) {
 			setBusy(false, "", 0, "", tab);
@@ -18629,7 +18658,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 				abortWriter();
 			};
 			if (active()) {
-				el.cancelExportButton.hidden = false;
+				setHidden(el.cancelExportButton, false);
 				el.cancelExportButton.disabled = false;
 			}
 			const abortPromise = new Promise((_, reject) => {
@@ -18735,7 +18764,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 				if (!backgroundTarget && wasmSeq === state.wasmSeq) setBusy(false, "", 0, "", tab);
 			}
 			if (active()) {
-				el.cancelExportButton.hidden = !state.exportRequestID && !state.exportCancel;
+				setHidden(el.cancelExportButton, !state.exportRequestID && !state.exportCancel);
 				if (!document.body.hasAttribute("data-busy")) {
 					el.progressPanel.hidden = true;
 					cancelPendingProgressPaint();
@@ -20216,7 +20245,7 @@ function renderOutlines(reset = true) {
 	const savedOutlineTop = reset ? 0 : (state.navigationScroll.get(el.outlinesTab) ?? state.outlineView?.top ?? 0);
 	const outlines = state.doc?.outlines || [];
 	el.pageListTitle.hidden = Boolean(state.doc);
-	el.navigationTabs.hidden = !state.doc;
+	setHidden(el.navigationTabs, !state.doc);
 	el.outlinesTab.hidden = outlines.length === 0 && !state.editing;
 	outlineList.set(null);
 	if (!reset && state.outlineView) state.outlineView.top = savedOutlineTop;
@@ -20569,7 +20598,7 @@ async function searchDocument() {
 		? (pageCount >= 4000 ? 512 : pageCount >= 1000 ? 256 : pageCount >= 256 ? 128 : 64)
 		: (pageCount >= 256 ? 32 : 16);
 	const batchSizeFor = batchNo => Math.min(maxBatchSize, 8 << Math.min(batchNo, nativeHost ? 6 : 2));
-	const maxWorkers = nativeHost ? Math.max(2, Math.min(4, nativeHost.parallelism || 2)) : 1;
+	const maxWorkers = nativeHost ? Math.max(1, nativeHost.parallelism || 2) : 1;
 	const concurrency = nativeHost ? (pageCount - target.searchScanned > 8 ? maxWorkers : 1) : 1;
 	const active = () => target === state && seq === target.searchSeq && openSeq === target.openSeq && !controller.signal.aborted;
 	let nextOffset = target.searchScanned;
@@ -21056,10 +21085,13 @@ function createOutlineRow(entry) {
 		row.append(spacer);
 	}
 	const interactive = Boolean(outline.actionCount || outline.page || state.editing);
+	const selected = state.editing && sameOutlinePath(path, state.outlineSelection);
+	row.classList.toggle("is-link", interactive);
+	row.classList.toggle("is-selected", selected);
 	const link = document.createElement(interactive ? "button" : "span");
 	link.className = "outline-link";
 	if (interactive) link.type = "button";
-	link.classList.toggle("selected", state.editing && sameOutlinePath(path, state.outlineSelection));
+	link.classList.toggle("selected", selected);
 	const title = document.createElement("span");
 	title.textContent = outline.title;
 	link.append(title);
@@ -21114,7 +21146,11 @@ async function handleOutlineClick(event) {
 	if (!isForegroundDocument(tab) || document.body.hasAttribute("data-busy")) return;
 	if (state.editing) {
 		state.outlineSelection = entry.path;
-		for (const node of outlineVirtualHost.querySelectorAll(".outline-link")) node.classList.toggle("selected", node === link);
+		for (const node of outlineVirtualHost.querySelectorAll(".outline-row")) {
+			const active = node === row;
+			node.classList.toggle("is-selected", active);
+			node.querySelector(".outline-link")?.classList.toggle("selected", active);
+		}
 		for (const button of el.outlineList.querySelectorAll("[data-outline-action]")) button.disabled = false;
 		if (entry.outline.page) pageView.renderPage(entry.outline.page - 1);
 		return;
@@ -23169,6 +23205,7 @@ async function processAllFonts(mode) {
 						const fonts = await fontManager.sessionFiles(true);
 						if (!tab.closed && isForegroundDocument(tab) && openSeq === state.openSeq && state.editing && state.doc) {
 							await callTabWASM(tab, "ofdgoConfigure", fonts, state.renderAnnotations);
+							editModule?.clearDistributeGlyphWidthCache?.();
 							tab.configurePending = false;
 						} else if (!tab.closed) {
 							tab.configurePending = true;
@@ -23258,6 +23295,7 @@ function renderDocumentFonts() {
 				const current = state.doc?.fonts?.find(value => value.id === id) || row.font;
 				if (isForegroundDocument(tab) && current) openFontBinding(current);
 			});
+			head.classList.add("has-binding-action");
 			head.append(action);
 		}
 		row.append(head);
@@ -23976,7 +24014,7 @@ function finishOperation(request) {
 		if (!request.tab.closed) setBusy(false, "", 0, "", request.tab);
 	}
 	if (request.cancellable && isForegroundDocument(request.tab) && !operationRequest(request.tab)) {
-		el.cancelExportButton.hidden = !request.tab.state.saving && !request.tab.state.exporting;
+		setHidden(el.cancelExportButton, !request.tab.state.saving && !request.tab.state.exporting);
 	}
 }
 
@@ -24003,7 +24041,7 @@ async function prepareOperation(id, request) {
 		if (!tab.busy) tab.preparationBusy = true;
 		setBusy(true, tab.progress?.text || "正在准备文档", null, "", tab);
 		if (isForegroundDocument(tab)) {
-			el.cancelExportButton.hidden = false;
+			setHidden(el.cancelExportButton, false);
 			el.cancelExportButton.disabled = false;
 		}
 	}
@@ -24050,7 +24088,7 @@ async function callTabWASM(tab, name, ...args) {
 		if (name === "ofdgoPrepareSave" || name === "ofdgoSaveSnapshot") {
 			state.saveRequestID = id;
 			if (visible) {
-				el.cancelExportButton.hidden = false;
+				setHidden(el.cancelExportButton, false);
 				el.cancelExportButton.disabled = false;
 			}
 		}
@@ -24059,7 +24097,7 @@ async function callTabWASM(tab, name, ...args) {
 			resolve:value => { cleanupSignal(); finishOperation(request); resolve(mergeEditorSummary(tab, value, doc, editor)); }, reject:err => { cleanupSignal(); finishOperation(request); reject(err); }};
 		wasmRequests.set(id, request);
 		if (signal && onAbort) signal.addEventListener("abort", onAbort, { once: true });
-		if (request.cancellable && visible) { el.cancelExportButton.hidden = false; el.cancelExportButton.disabled = false; }
+		if (request.cancellable && visible) { setHidden(el.cancelExportButton, false); el.cancelExportButton.disabled = false; }
 		if (name === "ofdgoExportMedia") wasmRequests.get(id).mediaID = args[0];
 		if (nativeHost) {
 			if (name === "ofdgoOpenSource") args.push([]);
@@ -24070,7 +24108,7 @@ async function callTabWASM(tab, name, ...args) {
 		if (!callOptions?.silent && (name === "ofdgoImportDocuments" || name === "ofdgoImportImages" || name === "ofdgoExportImages" || name === "ofdgoOpenSource" || name === "ofdgoExportPage" || name === "ofdgoExportDocument" || name === "ofdgoExportAttachment" || name === "ofdgoExportResource" || name === "ofdgoExportVersion" || name === "ofdgoSaveDocument" || name === "ofdgoSaveSigned" || name === "ofdgoImportPages")) {
 			state.exportRequestID = id;
 			if (visible) {
-				el.cancelExportButton.hidden = false;
+				setHidden(el.cancelExportButton, false);
 				el.cancelExportButton.disabled = false;
 			}
 		}
@@ -24473,14 +24511,85 @@ function resolveSaveDocumentFormat(file, formats) {
 	return formats[0];
 }
 
+function syncControlContainerState(node) {
+	const parent = node?.parentElement;
+	if (!parent) return;
+	const cls = parent.classList;
+	if (cls.contains("editor-number") || cls.contains("page-control") || cls.contains("toolbar-select") || cls.contains("compatibility-unit") || cls.contains("font-picker") || cls.contains("size-picker")) {
+		cls.toggle("is-disabled", Boolean(node.disabled));
+		return;
+	}
+	if (cls.contains("is-input-unit")) {
+		cls.toggle("is-disabled", Boolean(node.disabled));
+		cls.toggle("is-invalid", node.getAttribute("data-invalid") === "true");
+		return;
+	}
+	if (cls.contains("editor-erase")) {
+		cls.toggle("is-pressed", !el.eraseButton.disabled && el.eraseButton.getAttribute("data-pressed") === "true");
+		return;
+	}
+	if (cls.contains("text-highlight")) {
+		const btn = el.textHighlight;
+		const pressed = btn.getAttribute("data-pressed");
+		cls.toggle("is-pressed", !btn.disabled && pressed === "true");
+		cls.toggle("is-mixed", !btn.disabled && pressed === "mixed");
+		cls.toggle("is-mixed-color", !textBackground.disabled && textBackground.classList.contains("mixed-color"));
+		return;
+	}
+	if (cls.contains("text-color")) {
+		cls.toggle("is-mixed-color", !el.textColor.disabled && el.textColor.classList.contains("mixed-color"));
+		return;
+	}
+	if (cls.contains("shape-paint")) {
+		const btn = parent.firstElementChild;
+		const color = btn?.nextElementSibling;
+		if (!btn || !color) return;
+		const pressed = btn.getAttribute("data-pressed");
+		cls.toggle("is-pressed", pressed === "true");
+		cls.toggle("is-mixed", !btn.disabled && pressed === "mixed");
+		cls.toggle("is-all-disabled", Boolean(btn.disabled && color.disabled));
+		cls.toggle("is-color-enabled", !color.disabled);
+		cls.toggle("is-mixed-color", !color.disabled && color.classList.contains("mixed-color"));
+		return;
+	}
+	if (cls.contains("tool-split")) {
+		const btn = parent.firstElementChild;
+		const select = btn?.nextElementSibling;
+		if (!btn || !select) return;
+		cls.toggle("is-pressed", !btn.disabled && btn.getAttribute("data-pressed") === "true");
+		cls.toggle("is-all-disabled", Boolean(btn.disabled && select.disabled));
+	}
+}
+
+function syncToolbarContainers() {
+	for (const node of [el.pageInput, el.imageDPI, el.outputCompression, el.textFont, el.textSize, el.textLineHeight, el.textSpacing, el.shapeWidth, el.eraseButton, el.textHighlight, el.textColor, el.shapeFill, el.shapeStroke, el.shapeButton, el.lineButton, el.barcodeButton, el.penButton, el.compatibilityStampOpacity]) {
+		if (node) syncControlContainerState(node);
+	}
+}
+
+function markFormInputUnits(root = document) {
+	for (const unit of root.querySelectorAll(".form-unit")) {
+		const first = unit.firstElementChild;
+		const last = unit.lastElementChild;
+		if (!first || first.tagName !== "INPUT" || first.nextElementSibling !== last || last.tagName !== "SPAN" || last.classList.contains("settings-readonly")) continue;
+		if (first.type === "checkbox" || first.type === "radio" || first.type === "file" || first.type === "color") continue;
+		unit.classList.add("is-input-unit");
+		unit.classList.toggle("is-disabled", Boolean(first.disabled));
+		unit.classList.toggle("is-invalid", first.getAttribute("data-invalid") === "true");
+	}
+}
+
 function setDisabled(node, value) {
 	const next = Boolean(value);
 	if (node && node.disabled !== next) node.disabled = next;
+	if (node) syncControlContainerState(node);
 }
 
 function setHidden(node, value) {
 	const next = Boolean(value);
 	if (node && node.hidden !== next) node.hidden = next;
+	if (node === el.cancelExportButton) el.progressPanel?.classList.toggle("has-action", !next);
+	else if (node === el.navigationTabs) el.pageListPanel?.classList.toggle("has-tabs", !next);
 }
 
 function setInert(node, value) {
@@ -24497,6 +24606,7 @@ function setAttr(node, name, value) {
 	if (!node) return;
 	const next = String(value);
 	if (node.getAttribute(name) !== next) node.setAttribute(name, next);
+	if (name === "data-pressed" || name === "data-invalid") syncControlContainerState(node);
 }
 
 function setToggleAttr(node, name, enabled) {
@@ -24873,7 +24983,7 @@ function switchStampTab(name) {
 		view.hidden = !active;
 	}
 	for (const field of el.stampGeneratorView.querySelectorAll("input, select, textarea")) {
-		field.disabled = draft.activeTab !== "generator";
+		setDisabled(field, draft.activeTab !== "generator");
 	}
 	el.stampGeneratorActions.hidden = draft.activeTab !== "generator";
 	el.stampSignatureActions.hidden = draft.activeTab !== "signature";
@@ -25509,12 +25619,30 @@ async function getTabDocumentFile(targetTab = documentTab(), options = null) {
 		if (targetTab.closed || !targetTab.state?.doc) return null;
 		const docName = targetState.fileName || targetState.doc?.title || "未命名";
 		const outName = `${baseFileName(docName)}.ofd`;
+		const tempDir = nativeHost && options?.tempDir ? options.tempDir : null;
+		const saveSnapshotFile = async saveOpts => {
+			if (tempDir) {
+				const tempName = `tab-${targetTab.id}-${randomID()}.ofd`;
+				const handle = await tempDir.getFileHandle(tempName, { create: true });
+				try {
+					await callTabWASM(targetTab, "ofdgoSaveDocument", null, saveOpts, handle, wasmCallOptions({ silent: true, background: true, priority: 6, signal: saveSignal }));
+					const nativeFile = await handle.getFile();
+					nativeFile.name = outName;
+					return nativeFile;
+				} catch (err) {
+					await tempDir.removeEntry(tempName).catch(() => {});
+					throw err;
+				}
+			}
+			const saved = await callTabWASM(targetTab, "ofdgoSaveDocument", null, saveOpts, null, wasmCallOptions({ silent: true, background: true, priority: 6, signal: saveSignal }));
+			const blob = saved?.blob || saved?.bytes;
+			return blob ? new File([blob], outName, { type: "application/ofd" }) : null;
+		};
 		if (isEncrypted) {
 			if (preserveEncrypted) {
 				try {
-					const saved = await callTabWASM(targetTab, "ofdgoSaveDocument", null, { mode: 0, keepPassword: true }, null, wasmCallOptions({ silent: true, background: true, priority: 6, signal: saveSignal }));
-					const blob = saved?.blob || saved?.bytes;
-					if (blob) return new File([blob], outName, { type: "application/ofd" });
+					const file = await saveSnapshotFile({ mode: 0, keepPassword: true });
+					if (file) return file;
 				} catch (err) {
 					if (err?.code !== "encryptionPolicyRequired" && !/owner-only|cannot preserve|请设置加密方式/i.test(String(err?.message || ""))) throw err;
 				}
@@ -25527,10 +25655,7 @@ async function getTabDocumentFile(targetTab = documentTab(), options = null) {
 			}
 		}
 		const saveOpts = isEncrypted ? { mode: 0, keepPassword: false } : { mode: 0 };
-		const saved = await callTabWASM(targetTab, "ofdgoSaveDocument", null, saveOpts, null, wasmCallOptions({ silent: true, background: true, priority: 6, signal: saveSignal }));
-		const blob = saved?.blob || saved?.bytes;
-		if (!blob) return null;
-		return new File([blob], outName, { type: "application/ofd" });
+		return await saveSnapshotFile(saveOpts);
 	}
 	const raw = targetState.ofdBytes;
 	if (!raw) return null;
@@ -25576,6 +25701,16 @@ async function openBytesInTab(bytes, mime, name, options = null) {
 	if (!bytes?.byteLength) throw new Error("输出内容为空");
 	const file = new File([bytes], name || "未命名.ofd", { type: mime || "application/ofd" });
 	await openOFD(file, null, undefined, options);
+}
+
+async function openFileInTab(file, name, options = null) {
+	if (!file) throw new Error("输出内容为空");
+	if (file.nativeFile) {
+		if (name) file.name = name;
+		await openOFD(file, null, undefined, options);
+		return;
+	}
+	await openOFD(file instanceof File ? file : new File([file], name || "未命名.ofd", { type: file.type || "application/ofd" }), null, undefined, options);
 }
 
 function mountAssistantFeature(createAssistantFeatureFn) {
@@ -25632,12 +25767,22 @@ function mountAssistantFeature(createAssistantFeatureFn) {
 		},
 		getTabDocumentFile: (t = documentTab(), opts = null) => getTabDocumentFile(t, opts),
 		getAllOpenDocumentFiles: (opts = null) => getAllOpenDocumentFiles(opts),
+		createTempDirectory: nativeHost ? () => nativeHost.createTempDirectory() : null,
+		removeTempDirectory: nativeHost ? dir => nativeHost.removeTempDirectory(dir) : null,
 		downloadBytes: async (bytes, mime, name, signal) => {
 			if (!bytes?.byteLength) throw new Error("导出内容为空");
 			if (nativeHost) return await nativeHost.download(bytes, mime, name, signal);
 			downloadBytes(bytes, mime, name);
 		},
+		downloadFile: async (file, mime, name, signal) => {
+			if (!file) throw new Error("导出内容为空");
+			if (nativeHost && file.nativeFile) return await nativeHost.download(file, mime, name, signal);
+			if (!file?.byteLength && !file?.size) throw new Error("导出内容为空");
+			if (nativeHost) return await nativeHost.download(file, mime, name, signal);
+			downloadBytes(file, mime, name);
+		},
 		openBytesInTab,
+		openFileInTab,
 		onInfoVisible: () => {
 			if (fontListDirty && isFontListVisible()) renderFontList(true);
 			const tab = documentTab();
@@ -26017,3 +26162,8 @@ el.spliceButton?.addEventListener("click", async () => {
 		showError(err, false);
 	}
 });
+
+markFormInputUnits();
+syncToolbarContainers();
+el.pageListPanel?.classList.toggle("has-tabs", !el.navigationTabs?.hidden);
+el.progressPanel?.classList.toggle("has-action", !el.cancelExportButton?.hidden);

@@ -308,6 +308,7 @@ type pdfImporter struct {
 	fonts                   map[*pdfgo.Font]*pdfImportedFont
 	fontsByRef              map[pdfSharedFontRefKey]pdfWorkerRefFont
 	fontPrograms            map[pdfFontProgramKey]*pdfImportedFont
+	fontEmptyUnicode        map[*pdfgo.Font]map[uint64]struct{}
 	symbolFonts             map[*pdfgo.Font]*pdfImportedFont
 	externalFonts           map[string]*Font
 	glyphUnitBounds         map[pdfGlyphBoundsKey]pdfCachedGlyphBounds
@@ -324,6 +325,7 @@ type pdfImporter struct {
 	mergedColorSpaces       map[[32]byte]string
 	pageBodyCounts          map[int][3]int
 	objects                 *pdfObjectBuffer
+	deferObjects            *pdfObjectBuffer
 	structureBindings       *pdfStructureBindings
 	annotationBindings      []pdfStructureObjectBinding
 	formResources           *pdfFormCache
@@ -355,6 +357,7 @@ type pdfImporter struct {
 	activePageWorkers       *atomic.Int32
 	textItemsScratch        []pdfTextGlyphItem
 	recentTexts             []pdfRecentTextRecord
+	recentTextRows          map[int64][]int
 	pageBox                 pdfgo.Rectangle
 	pageWidth               float64
 	pageHeight              float64
@@ -415,11 +418,12 @@ type pdfImporter struct {
 	undoLog                 *pdfPageUndoLog
 }
 
-// pdfObjectBuffer 分块收集导入对象，提交前只整理一次连续数据
+// pdfObjectBuffer 分块收集导入对象，提交前只整理一次连续数据并支持结构化文本一次成型合并
 type pdfObjectBuffer struct {
-	parts     [][]GraphicObject
-	sequences []pdfObjectSequence
-	size      int
+	parts        [][]GraphicObject
+	sequences    []pdfObjectSequence
+	pendingTexts []pdfPendingText
+	size         int
 }
 
 // pdfObjectSequence 记录连续对象的来源区段，仅在区段变化时追加
@@ -725,7 +729,7 @@ func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
 	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, fastPreview: options.FastPreview, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}, sharedImages: newPDFSharedImageCacheWithRuntime(options.Runtime), sharedFonts: newPDFSharedFontCache(), sharedThreeD: newPDFSharedThreeDCache(), compositePool: newPDFCompositePool(options.Runtime), localBuf: &pdfCompositeLocalBuf{}, nodeArena: acquirePDFNodeArena(), inParallelTiles: &atomic.Int32{}}
-	readOptions := pdfgo.ReaderOptions{Password: options.Password, PasswordUTF8: options.PasswordUTF8, ShapeText: importer.shapePDFText, Workers: conversionWorkers(ctx), CachePolicy: pdfgo.CacheStreaming, MaxStreamBytes: options.Runtime.pdfMaxStreamBytes()}
+	readOptions := pdfgo.ReaderOptions{Password: options.Password, PasswordUTF8: options.PasswordUTF8, ShapeText: importer.shapePDFText, Workers: conversionWorkers(ctx), CachePolicy: pdfgo.CacheStreaming}
 	if !options.Strict {
 		importer.warning = func(warning pdfgo.Diagnostic) {
 			warning.Page = importer.page + 1
@@ -773,7 +777,7 @@ func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	importer.resolveFile = adaptPDFFileResolver(options.ResolveFile)
 	importer.resolveReference = adaptPDFReferenceResolver(options.ResolveReference)
 	importer.compression = options.Compression
-	importer.references = &codecpdf.ReferenceCache{MaxStreamBytes: importer.runtime.pdfMaxStreamBytes()}
+	importer.references = &codecpdf.ReferenceCache{}
 	defer func() {
 		if !keep {
 			importer.references.Close()
@@ -2215,6 +2219,7 @@ func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page
 	p.pageHeight = height
 	p.localCoords = false
 	p.objects = nil
+	p.deferObjects = nil
 	p.maskClips = make(map[*pdfgo.SoftMask]pdfgo.Path)
 	p.maskClipFailed = nil
 	p.clipTexts = make(map[*pdfgo.TextClip]pdfClipTextEntry)
@@ -2235,6 +2240,9 @@ func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page
 	p.patternOrigins = nil
 	p.textOrigins = nil
 	p.recentTexts = p.recentTexts[:0]
+	if p.recentTextRows != nil {
+		clear(p.recentTextRows)
+	}
 	p.clipPaths = nil
 	p.localFormCounts = nil
 	p.neighborFormRefs = nil
@@ -2256,6 +2264,9 @@ func (p *pdfImporter) clearPageState() {
 	p.movieBounds = nil
 	p.objects = nil
 	p.recentTexts = p.recentTexts[:0]
+	if p.recentTextRows != nil {
+		clear(p.recentTextRows)
+	}
 	p.annotationData = nil
 	p.annotationBindings = nil
 	p.collectAnnotations = false
@@ -2283,6 +2294,9 @@ func (p *pdfImporter) clearPageState() {
 	p.clipTexts = nil
 	p.textOrigins = nil
 	p.recentTexts = p.recentTexts[:0]
+	if p.recentTextRows != nil {
+		clear(p.recentTextRows)
+	}
 	p.clipPaths = nil
 	p.localFormCounts = nil
 	p.neighborFormRefs = nil
@@ -2304,7 +2318,7 @@ func (p *pdfImporter) hasReferenceDocuments() bool {
 // 返回: *pdfgo.Page 目标页面，不可用时为空, error 取消或调用方解析错误
 func (p *pdfImporter) referencePage(ctx context.Context, source *pdfgo.Reader, reference pdfgo.ReferenceXObject) (*pdfgo.Page, error) {
 	if p.references == nil {
-		p.references = &codecpdf.ReferenceCache{MaxStreamBytes: p.runtime.pdfMaxStreamBytes()}
+		p.references = &codecpdf.ReferenceCache{}
 	}
 	page, err := p.references.Resolve(ctx, source, reference, p.resolveFile, p.resolveReference, p.warning)
 	if page != nil {
@@ -2442,7 +2456,8 @@ func (p *pdfImporter) commitObjects() error {
 	if err != nil {
 		return err
 	}
-	objects, mergedText, err := p.mergeAdjacentTextObjects(objects)
+	objects, mergedText, err := p.finalizeTextObjects(objects)
+	p.deferObjects = nil
 	if err != nil {
 		return err
 	}
@@ -3453,6 +3468,9 @@ func (p *pdfImport) ConvertPage(ctx context.Context, index int) (err error) {
 	if err := importer.pageOpenActions(ctx, page); err != nil {
 		return fmt.Errorf("import PDF page %d actions: %w", index+1, err)
 	}
+	pageBuf := &pdfObjectBuffer{}
+	importer.objects = pageBuf
+	importer.deferObjects = pageBuf
 	baseT, baseP, baseI := importer.report.TextObjects, importer.report.PathObjects, importer.report.ImageObjects
 	if err := importer.compositePage(nil, func(visitor pdfgo.Visitor) error { return importer.reader.WalkPage(ctx, page, visitor) }); err != nil {
 		return fmt.Errorf("import PDF page %d: %w", index+1, err)
@@ -4346,6 +4364,9 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 		workerImporter.structureBindings = nil
 	}
 	resStart := len(workerEditor.resources)
+	pageBuf := &pdfObjectBuffer{}
+	workerImporter.objects = pageBuf
+	workerImporter.deferObjects = pageBuf
 	if err := workerImporter.compositePage(nil, func(visitor pdfgo.Visitor) error {
 		return workerReader.WalkPage(ctx, page, visitor)
 	}); err != nil {
@@ -4384,7 +4405,8 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 			return res
 		}
 		var mergedText int
-		objects, mergedText, err = workerImporter.mergeAdjacentTextObjects(objects)
+		objects, mergedText, err = workerImporter.finalizeTextObjects(objects)
+		workerImporter.deferObjects = nil
 		if err != nil {
 			if len(workerEditor.resources) > resStart {
 				worker.dirty.Store(true)
@@ -4577,6 +4599,7 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 		var clearedIDs map[string]bool
 		clearedImage := false
 		clearedSpace := false
+		clearedForm := false
 		writeIdx := resStart
 		for i := resStart; i < len(workerEditor.resources); i++ {
 			resItem := workerEditor.resources[i]
@@ -4625,6 +4648,7 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 					clearedIDs = make(map[string]bool)
 				}
 				clearedIDs[id] = true
+				clearedForm = true
 				delete(workerImporter.formRecords, id)
 				drop = true
 			} else if resItem.draw == nil && len(resItem.data) != 0 {
@@ -4664,9 +4688,15 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 				clear(workerEditor.optimizedImages)
 			}
 			if clearedSpace {
-				clear(workerImporter.iccSpaces)
+				for k, id := range workerImporter.iccSpaces {
+					if clearedIDs[id] {
+						delete(workerImporter.iccSpaces, k)
+					}
+				}
 			}
-			workerImporter.formResources = nil
+			if clearedForm {
+				workerImporter.formResources = nil
+			}
 		}
 	}
 	res.objects = objects
@@ -6093,6 +6123,11 @@ func (b *pdfObjectBuffer) truncate(size int) {
 		last := len(b.sequences) - 1
 		b.sequences[last] = pdfObjectSequence{}
 		b.sequences = b.sequences[:last]
+	}
+	for len(b.pendingTexts) > 0 && b.pendingTexts[len(b.pendingTexts)-1].objIdx >= size {
+		last := len(b.pendingTexts) - 1
+		b.pendingTexts[last] = pdfPendingText{}
+		b.pendingTexts = b.pendingTexts[:last]
 	}
 	remaining := size
 	for index, part := range b.parts {

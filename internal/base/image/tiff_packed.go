@@ -27,12 +27,6 @@ import (
 	tifflzw "golang.org/x/image/tiff/lzw"
 )
 
-// maxTIFFPackedTilePixels与maxTIFFPackedTileBytes限制单个紧凑瓦片的像素数与字节数上限，防止超大瓦片触发OOM或整型溢出
-const (
-	maxTIFFPackedTilePixels uint64 = 64 << 20
-	maxTIFFPackedTileBytes  uint64 = 128 << 20
-)
-
 // packed2BitTo16与packed2BitTo8将2位像素值快速扩展为16位或8位灰度值
 var (
 	packed2BitTo16 = [4]uint16{0x0000, 0x5555, 0xaaaa, 0xffff}
@@ -107,15 +101,11 @@ func decodeTIFFPackedPlane(ctx context.Context, data []byte, order binary.ByteOr
 			return nil, fmt.Errorf("invalid TIFF packed tile dimensions")
 		}
 		uTileW, uTileH := uint64(spec.tileWidth), uint64(spec.tileHeight)
-		if uTileW > maxTIFFPackedTilePixels/uTileH {
-			return nil, fmt.Errorf("TIFF packed tile dimensions exceed capacity")
-		}
 		if uTileW > maxInt/uSamples || uTileW*uSamples > (maxInt-7)/uBits {
 			return nil, fmt.Errorf("TIFF packed tile dimensions exceed capacity")
 		}
 		uTileRowBytes := (uTileW*uSamples*uBits + 7) / 8
-		tileLimit := min(maxTIFFPackedTileBytes, maxInt)
-		if uTileRowBytes == 0 || uTileRowBytes > tileLimit/uTileH {
+		if uTileRowBytes == 0 || uTileRowBytes > maxInt/uTileH {
 			return nil, fmt.Errorf("TIFF packed tile dimensions exceed capacity")
 		}
 		uTilesAcross := (uWidth-1)/uTileW + 1
@@ -124,7 +114,7 @@ func decodeTIFFPackedPlane(ctx context.Context, data []byte, order binary.ByteOr
 		}
 		tileRowBytes := int(uTileRowBytes)
 		tileBytes := int(uTileRowBytes * uTileH)
-		blockBuf := make([]byte, tileBytes)
+		var blockBuf []byte
 		for i := uint32(0); i < spec.blockCount; i++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -132,6 +122,12 @@ func decodeTIFFPackedPlane(ctx context.Context, data []byte, order binary.ByteOr
 			raw, err := tiffPackedBlockData(data, order, spec.locEntry, spec.lenEntry, spec.blockStart+i)
 			if err != nil {
 				return nil, err
+			}
+			if spec.compression == 1 && len(raw) < tileBytes {
+				return nil, fmt.Errorf("truncated TIFF packed block")
+			}
+			if blockBuf == nil {
+				blockBuf = make([]byte, tileBytes)
 			}
 			decoded, err := decompressTIFFBlock(ctx, raw, spec.compression, blockBuf[:tileBytes])
 			if err != nil {

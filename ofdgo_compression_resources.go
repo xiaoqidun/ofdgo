@@ -2589,7 +2589,6 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 		e.output.references = cache
 	}
 	sourceCache := e.source.scanCache
-	entryLimit := reader.entryLimit()
 	workers := min(conversionWorkers(ctx), 4)
 	queue := []string{reader.resolvePackagePath("OFD.xml")}
 	if reader.documentIndex >= 0 && reader.documentIndex < len(reader.ofd.DocBody) && reader.ofd.DocBody[reader.documentIndex].versioned {
@@ -2624,10 +2623,10 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 		if fastIdx >= 0 {
 			m := reader.fastZip.entry(fastIdx).method
 			if m == zip.Deflate || m == zip.Store {
-				return readFastZipInternal(ctx, reader.fastZip, fastIdx, name, entryLimit, true)
+				return readFastZipInternal(ctx, reader.fastZip, fastIdx, true)
 			}
 		} else if zf != nil && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
-			return readZipFilePooledContext(ctx, zf, name, entryLimit)
+			return readZipFilePooledContext(ctx, zf)
 		}
 		return reader.readFileViewPooledContext(ctx, name)
 	}

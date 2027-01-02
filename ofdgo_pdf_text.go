@@ -38,9 +38,9 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// pdfRecentTextWindowLimit与文本解析保护阈值定义滑动窗口、OCR语义标签及字宽分组容差
+// 文本解析行分桶粒度、OCR语义标签及字宽分组容差常量
 const (
-	pdfRecentTextWindowLimit         = 8
+	pdfMicroOffsetRowBucketMM        = 1.0
 	pdfOCRTextObjectName             = "PDF.OCR"
 	pdfSimpleFontScaleThreshold      = 0.08
 	pdfSimpleFontScaleGroupTolerance = 0.05
@@ -84,11 +84,23 @@ type pdfRecentTextRecord struct {
 	fillRGB    [3]float64
 	fillAlpha  float64
 	fontBold   bool
+	box        Box
 	obj        *TextObject
 	objIndex   int
 	mark       pdfgo.TextMark
 	widthScale float64
 	fauxBold   bool
+}
+
+// pdfPendingText 保存尚未格式化OFD字符串的候选同行文本结构化状态，用于页尾零反序列化单遍合并
+type pdfPendingText struct {
+	objIdx       int
+	obj          *TextObject
+	box          Box
+	m            pdfgo.Matrix
+	items        []pdfTextGlyphItem
+	clips        *pdfgo.ClipNode
+	materialized bool
 }
 
 // pdfBoundedTableCache 按字体摘要有界缓存只读OpenType映射表，避免长期运行进程内存无界增长
@@ -98,17 +110,21 @@ type pdfBoundedTableCache[V any] struct {
 	items map[[32]byte]V
 }
 
-// pdfImportedFont 保存单次导入共用的字体资源、度量及源字形映射，不保存文档标识
+// pdfImportedFont 保存单次导入共用的字体资源、度量、源字形映射及跨工作协程共享的边界与Hinting诊断缓存
 type pdfImportedFont struct {
-	resource      *FontResource
-	checksum      [32]byte
-	metrics       FontMetrics
-	type1Glyphs   map[string]uint16
-	repairLimit   uint16
-	revOnce       sync.Once
-	revCmap       map[uint16]rune
-	outlinesMu    sync.Mutex
-	glyphOutlines map[pdfGlyphOutlineKey]GeometryPath
+	resource        *FontResource
+	checksum        [32]byte
+	metrics         FontMetrics
+	type1Glyphs     map[string]uint16
+	repairLimit     uint16
+	revOnce         sync.Once
+	revCmap         map[uint16]rune
+	outlinesMu      sync.Mutex
+	glyphOutlines   map[pdfGlyphOutlineKey]GeometryPath
+	boundsMu        sync.RWMutex
+	glyphUnitBounds map[uint16]pdfCachedGlyphBounds
+	warnMu          sync.RWMutex
+	glyphWarnings   map[uint16]error
 }
 
 // pdfGlyphOutlineKey 区分字形编号及精确毫米字号
@@ -304,25 +320,6 @@ type pdfClipTextEntry struct {
 	paths []PathObject
 }
 
-// pdfMergedTextState 跟踪正在连续合并的同层同行文本对象可变状态，避免重复解析与二次方字符串拼接
-type pdfMergedTextState struct {
-	base             *TextObject
-	box              Box
-	initBox          Box
-	ctm              Matrix
-	pageOriginX      float64
-	pageOriginY      float64
-	lastX            float64
-	lastY            float64
-	totalRunes       int
-	lastDeltas       []float64
-	lastVal          strings.Builder
-	transforms       []CGTransform
-	lastGlyphs       strings.Builder
-	lastGlyphsActive bool
-	dirty            bool
-}
-
 // newPDFSharedFontCache 创建跨工作Goroutine字体解析缓存
 // 返回: *pdfSharedFontCache 并发安全的字体缓存
 func newPDFSharedFontCache() *pdfSharedFontCache {
@@ -387,6 +384,187 @@ func pdfGlyphExplicitEmpty(font *pdfgo.Font, glyph pdfgo.Glyph) bool {
 		}
 	}
 	return false
+}
+
+// pdfStripIntraMarkMicroOffset 剥离单个TextMark内部由TJ负步进产生的极微偏移同字重绘并返回保留与重绘分片
+// 入参: mark 源文本图元, m 毫米变换矩阵, pageMatrix 页面变换矩阵
+// 返回: pdfgo.TextMark 去重后文本图元, pdfgo.TextMark 被剥离的重绘字形图元, bool 是否检出重绘, bool 是否构成微偏移加粗
+func pdfStripIntraMarkMicroOffset(mark pdfgo.TextMark, m, pageMatrix pdfgo.Matrix) (pdfgo.TextMark, pdfgo.TextMark, bool, bool) {
+	n := len(mark.Glyphs)
+	if n < 2 || n != len(mark.Positions) {
+		return mark, pdfgo.TextMark{}, false, false
+	}
+	if mark.Font != nil && len(mark.Font.Unicode) > 0 {
+		for _, g := range mark.Glyphs {
+			if pdfGlyphExplicitEmpty(mark.Font, g) {
+				return mark, pdfgo.TextMark{}, false, false
+			}
+		}
+	}
+	const unit = 25.4 / 72
+	effSize := math.Abs(mark.Size*unit) * math.Hypot(m[2], m[3])
+	if effSize <= 0 || !finite(effSize) {
+		return mark, pdfgo.TextMark{}, false, false
+	}
+	maxOffset := 0.08 * effSize
+	tm := pageMatrix.Mul(mark.Matrix)
+	var ptsArr [32]pdfgo.Point
+	var pts []pdfgo.Point
+	if n <= len(ptsArr) {
+		pts = ptsArr[:n]
+	} else {
+		pts = make([]pdfgo.Point, n)
+	}
+	needCheck := false
+	for i := range n {
+		pts[i] = tm.Apply(mark.Positions[i])
+		if i > 0 && !needCheck {
+			dx := pts[i].X - pts[i-1].X
+			dy := pts[i].Y - pts[i-1].Y
+			if dx < maxOffset || math.Hypot(dx, dy) < maxOffset {
+				needCheck = true
+			}
+		}
+	}
+	if !needCheck {
+		return mark, pdfgo.TextMark{}, false, false
+	}
+	sameGlyph := func(a, b pdfgo.Glyph) bool {
+		if a.Text != "" || b.Text != "" {
+			return a.Text == b.Text && a.Name == b.Name
+		}
+		return a.HasID && b.HasID && a.ID == b.ID && a.Name == b.Name
+	}
+	var keptIdx []int
+	var dupIdx []int
+	fauxBold := false
+	for i := range n {
+		gi := mark.Glyphs[i]
+		isDup := false
+		for k := len(keptIdx) - 1; k >= 0; k-- {
+			j := keptIdx[k]
+			if !sameGlyph(gi, mark.Glyphs[j]) {
+				continue
+			}
+			d := math.Hypot(pts[i].X-pts[j].X, pts[i].Y-pts[j].Y)
+			if d < maxOffset {
+				isDup = true
+				if d > 1e-4*effSize {
+					fauxBold = true
+				}
+				break
+			}
+		}
+		if isDup {
+			dupIdx = append(dupIdx, i)
+		} else {
+			keptIdx = append(keptIdx, i)
+		}
+	}
+	if len(dupIdx) == 0 || len(keptIdx) == 0 {
+		return mark, pdfgo.TextMark{}, false, false
+	}
+	kept := mark
+	kept.Glyphs = make([]pdfgo.Glyph, len(keptIdx))
+	kept.Positions = make([]pdfgo.Point, len(keptIdx))
+	for out, idx := range keptIdx {
+		kept.Glyphs[out] = mark.Glyphs[idx]
+		kept.Positions[out] = mark.Positions[idx]
+	}
+	dup := mark
+	dup.Glyphs = make([]pdfgo.Glyph, len(dupIdx))
+	dup.Positions = make([]pdfgo.Point, len(dupIdx))
+	for out, idx := range dupIdx {
+		dup.Glyphs[out] = mark.Glyphs[idx]
+		dup.Positions[out] = mark.Positions[idx]
+	}
+	return kept, dup, true, fauxBold
+}
+
+// pdfItemsCanDeferMerge 判断结构化字形项与变换矩阵是否满足页尾零反序列化单行合并前提
+// 入参: items 结构化字形项, m 毫米变换矩阵, obj 候选文字对象
+// 返回: bool 是否可延迟格式化参与页尾结构化合并
+func pdfItemsCanDeferMerge(items []pdfTextGlyphItem, m pdfgo.Matrix, obj *TextObject) bool {
+	if len(items) == 0 || obj == nil || obj.Font == "" || obj.Size <= 0 || obj.ReadDirection != 0 || obj.CharDirection != 0 || len(obj.Actions) != 0 {
+		return false
+	}
+	if obj.Alpha != nil && *obj.Alpha != 255 {
+		return false
+	}
+	if math.Abs(m[1]) > 1e-9 || math.Abs(m[2]) > 1e-9 || m[0] <= 0 || m[3] <= 0 || !finite(m[0]) || !finite(m[3]) || !finite(m[4]) || !finite(m[5]) {
+		return false
+	}
+	y0 := items[0].y
+	for i := range items {
+		if !pdfItemFlat(items[i]) || math.Abs(items[i].y-y0) > 1e-5 {
+			return false
+		}
+	}
+	last := items[len(items)-1]
+	return last.text != "" && !strings.HasSuffix(last.text, "\\")
+}
+
+// pdfPendingLastX 返回单行平直字形项切片最后一个字形的局部X坐标
+// 入参: items 字形项切片
+// 返回: float64 末字形局部X坐标
+func pdfPendingLastX(items []pdfTextGlyphItem) float64 {
+	last := items[len(items)-1]
+	if len(last.xs) > 0 {
+		return last.xs[len(last.xs)-1]
+	}
+	return last.x
+}
+
+// pdfPendingFirstX 返回单行平直字形项切片首个字形的局部X坐标
+// 入参: items 字形项切片
+// 返回: float64 首字形局部X坐标
+func pdfPendingFirstX(items []pdfTextGlyphItem) float64 {
+	first := items[0]
+	if len(first.xs) > 0 {
+		return first.xs[0]
+	}
+	return first.x
+}
+
+// pdfPendingCanMergePair 按原生浮点坐标判断两个紧邻待格式化文本对象能否无损合并
+// 入参: base 首段状态, curBox 当前合并包围盒, curLastX 当前末字局部X, curLastText 当前末段文本, next 待并入段
+// 返回: float64 目标段平移到首段局部坐标的X偏移, bool 是否可无损合并
+func pdfPendingCanMergePair(base *pdfPendingText, curBox Box, curLastX float64, curLastText string, next *pdfPendingText) (float64, bool) {
+	if !pdfTextStylesMatch(base.obj, next.obj) || !sameClipChain(base.clips, next.clips) {
+		return 0, false
+	}
+	if math.Abs(next.m[0]-base.m[0]) > 1e-6 || math.Abs(next.m[3]-base.m[3]) > 1e-6 {
+		return 0, false
+	}
+	pageLastYA := base.m[5] + base.m[3]*base.items[0].y
+	pageFirstYB := next.m[5] + next.m[3]*next.items[0].y
+	if math.Abs(pageFirstYB-pageLastYA) > 1e-4 {
+		return 0, false
+	}
+	pageLastXA := base.m[4] + base.m[0]*curLastX
+	firstXB := pdfPendingFirstX(next.items)
+	pageFirstXB := next.m[4] + next.m[0]*firstXB
+	hscale := base.obj.HScale
+	if hscale <= 0 {
+		hscale = 1
+	}
+	effSizeMM := base.obj.Size * base.m[0] * hscale
+	stepMM := pageFirstXB - pageLastXA
+	gapMM := next.box.X - (curBox.X + curBox.W)
+	minStep := -0.05 * effSizeMM
+	minBoxX := curBox.X - 0.05*effSizeMM
+	if pdfIsKerningPair(curLastText, next.items[0].text) {
+		minStep = -0.25 * effSizeMM
+		minBoxX = curBox.X - 0.15*effSizeMM
+	}
+	if stepMM < minStep || pageFirstXB < minBoxX || stepMM > 4.0*effSizeMM || gapMM > 2.5*effSizeMM {
+		return 0, false
+	}
+	shiftX := (next.m[4] - base.m[4]) / base.m[0]
+	if !finite(shiftX) {
+		return 0, false
+	}
+	return shiftX, true
 }
 
 // pdfParseGSUBVertical 解析OpenType字体GSUB表的vert与vrt2单字形竖排替换映射
@@ -1058,15 +1236,11 @@ func pdfExtractEmbeddedTables(data []byte, recoverProgram bool) (map[string][]by
 		recovered = true
 	}
 	if len(tbls["CFF "]) != 0 && len(tbls["head"]) == 0 && len(tbls["maxp"]) == 0 && len(tbls["hhea"]) == 0 && len(tbls["hmtx"]) == 0 {
-		wrapped, _, wErr := basefont.WrapCFFToOTF(tbls["CFF "])
+		rebuilt, _, wErr := basefont.WrapCFFToOTFTables(tbls["CFF "])
 		if wErr != nil {
 			return nil, nil, false, false, wErr
 		}
-		rebuilt, rErr := basefont.FileTables(wrapped, 0)
-		if rErr != nil {
-			return nil, nil, false, false, rErr
-		}
-		return rebuilt, wrapped, true, true, nil
+		return rebuilt, nil, true, true, nil
 	}
 	if maxp := tbls["maxp"]; len(tbls["CFF "]) != 0 && tbls["glyf"] == nil && len(maxp) >= 6 && (binary.BigEndian.Uint32(maxp) == 0x00010000 || binary.BigEndian.Uint32(maxp) == 0x00005000 && len(maxp) != 6) {
 		normData, normRec, normErr := basefont.NormalizePDFProgram(data)
@@ -1182,26 +1356,19 @@ func pdfBuildEmbeddedFontProgram(ctx context.Context, source *pdfgo.Font, descWe
 		if err != nil {
 			return nil, repair, nil, false, fmt.Errorf("PDF font %s program: %w", source.Name, err)
 		}
-		wrapped, _, err := basefont.WrapCFFToOTF(cffData)
+		tbls, _, err = basefont.WrapCFFToOTFTables(cffData)
 		if err != nil {
 			return nil, repair, nil, false, fmt.Errorf("PDF font %s program: %w", source.Name, err)
 		}
-		tbls, err = basefont.FileTables(wrapped, 0)
-		if err != nil {
-			return nil, repair, nil, false, fmt.Errorf("PDF font %s program: %w", source.Name, err)
-		}
-		baseData = wrapped
+		baseData = nil
 		wrappedCFF = true
 	} else if source.ProgramType == "Type1C" || source.ProgramType == "CIDFontType0C" || pdfIsBareCFF(program) {
-		wrapped, _, err := basefont.WrapCFFToOTF(program)
+		var err error
+		tbls, _, err = basefont.WrapCFFToOTFTables(program)
 		if err != nil {
 			return nil, repair, nil, false, fmt.Errorf("PDF font %s program: %w", source.Name, err)
 		}
-		tbls, err = basefont.FileTables(wrapped, 0)
-		if err != nil {
-			return nil, repair, nil, false, fmt.Errorf("PDF font %s program: %w", source.Name, err)
-		}
-		baseData = wrapped
+		baseData = nil
 		wrappedCFF = true
 	} else if tbls == nil {
 		var err error
@@ -1350,7 +1517,7 @@ func pdfBuildEmbeddedFontProgram(ctx context.Context, source *pdfgo.Font, descWe
 	if pdfApplyStyleToTables(tbls, descWeight, descBold, descItalic) {
 		changed = true
 	}
-	if !changed && !pdfSFNTMissingPadding(baseData) {
+	if !changed && len(baseData) > 0 && !pdfSFNTMissingPadding(baseData) {
 		return baseData, repair, type1Glyphs, programRecovered, nil
 	}
 	out, err := basefont.SerializeOTF(tbls)
@@ -1879,133 +2046,6 @@ func pdfSameSolidOFDColor(a, b *FillColor) bool {
 	return a.ColorSpace == b.ColorSpace && a.Value == b.Value
 }
 
-// pdfParseTextDeltasInto 将OFD文本步进属性解析追加至指定切片缓冲，避免反复扩容分配
-// 入参: out 复用的目标浮点切片, raw DeltaX或DeltaY属性字符串
-// 返回: []float64 展开后的步进切片, bool 解析是否成功
-func pdfParseTextDeltasInto(out []float64, raw string) ([]float64, bool) {
-	if raw == "" {
-		return out, true
-	}
-	pos := 0
-	for {
-		tok, next := nextField(raw, pos, false)
-		if tok == "" {
-			break
-		}
-		pos = next
-		if tok == "g" {
-			cntTok, next2 := nextField(raw, pos, false)
-			if cntTok == "" {
-				return nil, false
-			}
-			pos = next2
-			valTok, next3 := nextField(raw, pos, false)
-			if valTok == "" {
-				return nil, false
-			}
-			pos = next3
-			cnt, err1 := strconv.Atoi(cntTok)
-			val, err2 := strconv.ParseFloat(valTok, 64)
-			if err1 != nil || err2 != nil || cnt < 0 || !finite(val) {
-				return nil, false
-			}
-			for range cnt {
-				out = append(out, val)
-			}
-			continue
-		}
-		val, err := strconv.ParseFloat(tok, 64)
-		if err != nil || !finite(val) {
-			return nil, false
-		}
-		out = append(out, val)
-	}
-	return out, true
-}
-
-// pdfTextCodeGlyphCount 计算单条TextCode对应的字形数与字符数，若CGTransform跨边界返回-1
-// 入参: tc 目标文本编码, codeStart 该条编码在TextObject内的起始字符偏移, transforms 字形变换列表
-// 返回: int 字形数量（异常返回-1）, int 字符数量
-func pdfTextCodeGlyphCount(tc TextCode, codeStart int, transforms []CGTransform) (int, int) {
-	runes := textCodeRuneCount(tc.Value)
-	if runes <= 0 {
-		return -1, 0
-	}
-	codeEnd := codeStart + runes
-	glyphs := runes
-	for _, tr := range transforms {
-		cc := tr.CodeCount
-		if cc <= 0 {
-			cc = 1
-		}
-		gc := tr.GlyphCount
-		if gc <= 0 {
-			gc = 1
-		}
-		trEnd := tr.CodePosition + cc
-		if trEnd <= codeStart || tr.CodePosition >= codeEnd {
-			continue
-		}
-		if tr.CodePosition < codeStart || trEnd > codeEnd {
-			return -1, runes
-		}
-		glyphs += gc - cc
-	}
-	if glyphs <= 0 {
-		return -1, runes
-	}
-	return glyphs, runes
-}
-
-// pdfTextClipsEquivalent 校验两个文本对象在页面坐标系下的裁剪区是否完全等价
-// 入参: a 首裁剪, b 次裁剪, boxA 首对象边界, boxB 次对象边界
-// 返回: bool 裁剪是否页面坐标等价
-func pdfTextClipsEquivalent(a, b *Clips, boxA, boxB Box) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil || a.usesObjectMatrix() || b.usesObjectMatrix() || len(a.Clip) != len(b.Clip) {
-		return false
-	}
-	transA, transB := "", ""
-	if boxA.X != 0 || boxA.Y != 0 {
-		transA = pdfNumbers(1, 0, 0, 1, -boxA.X, -boxA.Y)
-	}
-	if boxB.X != 0 || boxB.Y != 0 {
-		transB = pdfNumbers(1, 0, 0, 1, -boxB.X, -boxB.Y)
-	}
-	for i := range a.Clip {
-		if len(a.Clip[i].Area) != 1 || len(b.Clip[i].Area) != 1 {
-			return false
-		}
-		aa, ba := a.Clip[i].Area[0], b.Clip[i].Area[0]
-		if aa.CTM != transA || ba.CTM != transB || aa.DrawParam != ba.DrawParam || !pdfPathObjectsEqual(aa.Path, ba.Path) || !pdfTextObjectsEqual(aa.Text, ba.Text) {
-			return false
-		}
-	}
-	return true
-}
-
-// pdfRebaseTextClips 克隆文本裁剪并将各裁剪区域平移矩阵更新至新的合并边界原点
-// 入参: clips 原裁剪区, newBox 合并后新边界
-// 返回: *Clips 更新平移后的独立裁剪区
-func pdfRebaseTextClips(clips *Clips, newBox Box) *Clips {
-	if clips == nil {
-		return nil
-	}
-	trans := ""
-	if newBox.X != 0 || newBox.Y != 0 {
-		trans = pdfNumbers(1, 0, 0, 1, -newBox.X, -newBox.Y)
-	}
-	out := &Clips{Clip: make([]Clip, len(clips.Clip))}
-	for i, c := range clips.Clip {
-		area := c.Area[0]
-		area.CTM = trans
-		out.Clip[i].Area = []ClipArea{area}
-	}
-	return out
-}
-
 // pdfTextStylesMatch 校验两个TextObject在字体、字号、语义名称、颜色、描边、不透明度及阅读方向上是否完全一致
 // 入参: a 首文字对象, b 次文字对象
 // 返回: bool 是否满足同样式合并前提
@@ -2039,75 +2079,6 @@ func pdfTextStylesMatch(a, b *TextObject) bool {
 	return true
 }
 
-// pdfInitMergedTextState 从首个候选TextObject初始化可变同行合并状态
-// 入参: to 候选文字对象
-// 返回: pdfMergedTextState 合并状态, bool 是否具备合并起始条件
-func pdfInitMergedTextState(to *TextObject) (pdfMergedTextState, bool) {
-	if to == nil || len(to.TextCode) == 0 || to.Font == "" || to.Size <= 0 || to.ReadDirection != 0 || to.CharDirection != 0 || len(to.Actions) != 0 {
-		return pdfMergedTextState{}, false
-	}
-	if to.Alpha != nil && *to.Alpha != 255 {
-		return pdfMergedTextState{}, false
-	}
-	lastTC := to.TextCode[len(to.TextCode)-1]
-	if lastTC.Index != "" || lastTC.DeltaY != "" || lastTC.Value == "" || strings.HasSuffix(lastTC.Value, "\\") {
-		return pdfMergedTextState{}, false
-	}
-	box, err := ParseBox(to.Boundary)
-	if err != nil {
-		return pdfMergedTextState{}, false
-	}
-	ctm := IdentityMatrix()
-	if to.CTM != "" {
-		ctm = NewMatrix(to.CTM)
-	}
-	if math.Abs(ctm.b) > 1e-9 || math.Abs(ctm.c) > 1e-9 || ctm.a <= 0 || ctm.d <= 0 || !finite(ctm.a) || !finite(ctm.d) || !finite(ctm.e) || !finite(ctm.f) {
-		return pdfMergedTextState{}, false
-	}
-	x0, err1 := strconv.ParseFloat(lastTC.X, 64)
-	y0, err2 := strconv.ParseFloat(lastTC.Y, 64)
-	if err1 != nil || err2 != nil || !finite(x0) || !finite(y0) {
-		return pdfMergedTextState{}, false
-	}
-	codeStart := 0
-	for i := 0; i < len(to.TextCode)-1; i++ {
-		codeStart += textCodeRuneCount(to.TextCode[i].Value)
-	}
-	glyphCount, lastRunes := pdfTextCodeGlyphCount(lastTC, codeStart, to.CGTransform)
-	if glyphCount <= 0 {
-		return pdfMergedTextState{}, false
-	}
-	var deltas []float64
-	if lastTC.DeltaX != "" {
-		var ok bool
-		deltas, ok = pdfParseTextDeltasInto(make([]float64, 0, max(1, glyphCount-1)), lastTC.DeltaX)
-		if !ok {
-			return pdfMergedTextState{}, false
-		}
-	}
-	if len(deltas) == 0 && glyphCount > 1 && lastTC.DeltaX == "" {
-		deltas = make([]float64, glyphCount-1)
-	} else if len(deltas) != glyphCount-1 {
-		return pdfMergedTextState{}, false
-	}
-	lastX := x0
-	for _, d := range deltas {
-		lastX += d
-	}
-	return pdfMergedTextState{
-		base:        to,
-		box:         box,
-		initBox:     box,
-		ctm:         ctm,
-		pageOriginX: box.X + ctm.e,
-		pageOriginY: box.Y + ctm.f,
-		lastX:       lastX,
-		lastY:       y0,
-		totalRunes:  codeStart + lastRunes,
-		lastDeltas:  deltas,
-	}, true
-}
-
 // pdfIsKerningLeadRune 判断字符是否为西文常见宽字头或斜边悬垂字偶距引导字符
 // 入参: r Unicode码点
 // 返回: bool 是否为字偶距引导字符
@@ -2129,134 +2100,6 @@ func pdfIsKerningPair(prevText, nextText string) bool {
 		return false
 	}
 	return unicode.IsLetter(nextFirst) || nextFirst == '.' || nextFirst == ',' || nextFirst == '-' || nextFirst == '\''
-}
-
-// pdfTryAppendTextObject 尝试将紧邻的同行同样式TextObject无损并入当前合并状态
-// 入参: state 当前合并状态, src 待并入文字对象
-// 返回: bool 是否成功并入
-func pdfTryAppendTextObject(state *pdfMergedTextState, src *TextObject) bool {
-	if !pdfTextStylesMatch(state.base, src) || len(src.TextCode) != 1 {
-		return false
-	}
-	tcB := src.TextCode[0]
-	if tcB.Index != "" || tcB.DeltaY != "" || tcB.Value == "" || strings.HasSuffix(tcB.Value, "\\") {
-		return false
-	}
-	boxB, err := ParseBox(src.Boundary)
-	if err != nil {
-		return false
-	}
-	if !pdfTextClipsEquivalent(state.base.Clips, src.Clips, state.initBox, boxB) {
-		return false
-	}
-	ctmB := IdentityMatrix()
-	if src.CTM != "" {
-		ctmB = NewMatrix(src.CTM)
-	}
-	if math.Abs(ctmB.b) > 1e-9 || math.Abs(ctmB.c) > 1e-9 || math.Abs(ctmB.a-state.ctm.a) > 1e-6 || math.Abs(ctmB.d-state.ctm.d) > 1e-6 || !finite(ctmB.e) || !finite(ctmB.f) {
-		return false
-	}
-	xB, err1 := strconv.ParseFloat(tcB.X, 64)
-	yB, err2 := strconv.ParseFloat(tcB.Y, 64)
-	if err1 != nil || err2 != nil || !finite(xB) || !finite(yB) {
-		return false
-	}
-	pageLastXA := state.pageOriginX + state.ctm.a*state.lastX
-	pageLastYA := state.pageOriginY + state.ctm.d*state.lastY
-	pageFirstXB := boxB.X + ctmB.a*xB + ctmB.e
-	pageFirstYB := boxB.Y + ctmB.d*yB + ctmB.f
-	if math.Abs(pageFirstYB-pageLastYA) > 1e-4 {
-		return false
-	}
-	hscale := state.base.HScale
-	if hscale <= 0 {
-		hscale = 1
-	}
-	effSizeMM := state.base.Size * state.ctm.a * hscale
-	stepMM := pageFirstXB - pageLastXA
-	gapMM := boxB.X - (state.box.X + state.box.W)
-	minStep := -0.05 * effSizeMM
-	minBoxX := state.box.X - 0.05*effSizeMM
-	prevText := state.base.TextCode[len(state.base.TextCode)-1].Value
-	if state.dirty {
-		prevText = state.lastVal.String()
-	}
-	if pdfIsKerningPair(prevText, tcB.Value) {
-		minStep = -0.25 * effSizeMM
-		minBoxX = state.box.X - 0.15*effSizeMM
-	}
-	if stepMM < minStep || pageFirstXB < minBoxX || stepMM > 4.0*effSizeMM || gapMM > 2.5*effSizeMM {
-		return false
-	}
-	xBInA := (pageFirstXB - state.pageOriginX) / state.ctm.a
-	bridgeDX := xBInA - state.lastX
-	if !finite(bridgeDX) {
-		return false
-	}
-	gB, runesB := pdfTextCodeGlyphCount(tcB, 0, src.CGTransform)
-	if gB <= 0 {
-		return false
-	}
-	var deltasBArr [32]float64
-	deltasB, ok := pdfParseTextDeltasInto(deltasBArr[:0], tcB.DeltaX)
-	if !ok {
-		return false
-	}
-	if len(deltasB) == 0 && gB > 1 && tcB.DeltaX == "" {
-		if gB-1 <= len(deltasBArr) {
-			deltasB = deltasBArr[:gB-1]
-			clear(deltasB)
-		} else {
-			deltasB = make([]float64, gB-1)
-		}
-	} else if len(deltasB) != gB-1 {
-		return false
-	}
-	if !state.dirty {
-		state.lastVal.Reset()
-		state.lastVal.WriteString(state.base.TextCode[len(state.base.TextCode)-1].Value)
-		if len(state.base.CGTransform) != 0 {
-			state.transforms = slices.Clone(state.base.CGTransform)
-		}
-		state.dirty = true
-	}
-	if math.Abs(bridgeDX) < 1e9 {
-		bridgeDX = math.Round(bridgeDX*1e6) / 1e6
-	}
-	state.lastDeltas = append(state.lastDeltas, bridgeDX)
-	state.lastX += bridgeDX
-	for _, d := range deltasB {
-		if math.Abs(d) < 1e9 {
-			d = math.Round(d*1e6) / 1e6
-		}
-		state.lastDeltas = append(state.lastDeltas, d)
-		state.lastX += d
-	}
-	state.lastVal.WriteString(tcB.Value)
-	for _, tr := range src.CGTransform {
-		shifted := tr
-		shifted.CodePosition += state.totalRunes
-		if n := len(state.transforms); n > 0 {
-			prev := &state.transforms[n-1]
-			if prev.CodeCount > 0 && prev.CodeCount == prev.GlyphCount && shifted.CodeCount > 0 && shifted.CodeCount == shifted.GlyphCount && prev.CodePosition+prev.CodeCount == shifted.CodePosition {
-				if !state.lastGlyphsActive {
-					state.lastGlyphs.Reset()
-					state.lastGlyphs.WriteString(prev.Glyphs)
-					state.lastGlyphsActive = true
-				}
-				state.lastGlyphs.WriteByte(' ')
-				state.lastGlyphs.WriteString(shifted.Glyphs)
-				prev.CodeCount += shifted.CodeCount
-				prev.GlyphCount += shifted.GlyphCount
-				continue
-			}
-		}
-		state.flushLastGlyphs()
-		state.transforms = append(state.transforms, shifted)
-	}
-	state.totalRunes += runesB
-	state.box = geometryBoxUnion(state.box, boxB, true)
-	return true
 }
 
 // reverseCmap 惰性返回内嵌字体的确定性GID到Unicode反向映射表
@@ -2521,6 +2364,73 @@ func (r *pdfTextReplacements) apply(nodes []pdfCompositeNode) ([]pdfCompositeNod
 	return r.mergeEmptyLigatures(nodes)
 }
 
+// isGlyphExplicitEmpty 判断PDF字形在ToUnicode映射中是否显式映射为空串，兼容pdfgo延迟解析ToUnicode的零分配快路径
+// 入参: font 源PDF字体, glyph 待检查字形
+// 返回: bool 是否为显式空串映射
+func (p *pdfImporter) isGlyphExplicitEmpty(font *pdfgo.Font, glyph pdfgo.Glyph) bool {
+	if glyph.Text != "" || glyph.Name == ".notdef" || font == nil {
+		return false
+	}
+	if len(font.Unicode) > 0 {
+		return pdfGlyphExplicitEmpty(font, glyph)
+	}
+	if font.Dictionary == nil || font.Dictionary["ToUnicode"] == nil || p == nil || p.reader == nil {
+		return false
+	}
+	emptySet, cached := p.fontEmptyUnicode[font]
+	if !cached {
+		if p.fontEmptyUnicode == nil {
+			p.fontEmptyUnicode = make(map[*pdfgo.Font]map[uint64]struct{}, 8)
+		}
+		if resolved, err := p.reader.Resolve(font.Dictionary["ToUnicode"]); err == nil {
+			if stream, ok := resolved.(*pdfgo.Stream); ok && stream != nil && len(stream.Data) > 0 {
+				if parsed, pErr := pdfgo.ParseUnicodeMapContext(p.ctx, stream.Data); pErr == nil {
+					for k, v := range parsed {
+						if v != "" || len(k) == 0 || len(k) > 4 {
+							continue
+						}
+						var code uint32
+						for i := range len(k) {
+							code = code<<8 | uint32(k[i])
+						}
+						if emptySet == nil {
+							emptySet = make(map[uint64]struct{}, 8)
+						}
+						emptySet[uint64(len(k))<<32|uint64(code)] = struct{}{}
+					}
+				}
+			}
+		}
+		p.fontEmptyUnicode[font] = emptySet
+	}
+	if len(emptySet) == 0 {
+		return false
+	}
+	code := glyph.Code
+	if font.Subtype == "Type0" || code > 0xff {
+		if code <= 0xffff {
+			if _, ok := emptySet[2<<32|uint64(code)]; ok {
+				return true
+			}
+		} else {
+			if code <= 0xffffff {
+				if _, ok := emptySet[3<<32|uint64(code)]; ok {
+					return true
+				}
+			}
+			if _, ok := emptySet[4<<32|uint64(code)]; ok {
+				return true
+			}
+		}
+	}
+	if code <= 0xff {
+		if _, ok := emptySet[1<<32|uint64(code)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // mergeEmptyLigatures 将同对象同样式的显式空串连字图元并入相邻含文本文字图元，消除占位符污染
 // 入参: nodes 同层图元列表
 // 返回: []pdfCompositeNode 合并后的图元列表, error 取消错误
@@ -2539,7 +2449,7 @@ func (r *pdfTextReplacements) mergeEmptyLigatures(nodes []pdfCompositeNode) ([]p
 		if err != nil {
 			return nil, err
 		}
-		if node.text == nil || len(node.forms) != 0 || node.text.Font == nil || len(node.text.Font.Program) == 0 || len(node.text.Font.Unicode) == 0 {
+		if node.text == nil || len(node.forms) != 0 || node.text.Font == nil || len(node.text.Font.Program) == 0 || (len(node.text.Font.Unicode) == 0 && (node.text.Font.Dictionary == nil || node.text.Font.Dictionary["ToUnicode"] == nil)) {
 			result = append(result, node)
 			i++
 			continue
@@ -2552,7 +2462,7 @@ func (r *pdfTextReplacements) mergeEmptyLigatures(nodes []pdfCompositeNode) ([]p
 			hasEmpty, hasText := false, false
 			for k := i; k < end; k++ {
 				for _, g := range nodes[k].text.Glyphs {
-					if pdfGlyphExplicitEmpty(nodes[k].text.Font, g) {
+					if r.importer.isGlyphExplicitEmpty(nodes[k].text.Font, g) {
 						hasEmpty = true
 					} else if g.Text != "" {
 						hasText = true
@@ -2976,7 +2886,70 @@ func (p *pdfImporter) fallbackExternalFont(id string) (FontMetrics, map[uint16]u
 	return entry.metrics, vert
 }
 
-// detectMicroOffsetDuplicate 判断当前文本绘制是否为前序文本的极微偏移模拟粗体或阴影叠加遍
+// cachedGlyphBounds 跨工作协程并发安全缓存单位字号字形设计包围盒
+// 入参: provider 字形边界接口, metrics 字体度量, gid 字形编号, size 毫米字号
+// 返回: Box 缩放后字形包围盒, error 轮廓错误
+func (f *pdfImportedFont) cachedGlyphBounds(provider FontGlyphBounds, metrics FontMetrics, gid uint16, size float64) (Box, error) {
+	if f == nil || metrics == nil || metrics.UnitsPerEm() <= 0 || size <= 0 {
+		return provider.GlyphBounds(gid, size)
+	}
+	if sfnt, ok := asSFNTFontMetrics(metrics); ok && sfnt.SFNT != nil {
+		if cached, hit := sfnt.cachedGlyphBounds(gid, size); hit {
+			return cached, nil
+		}
+	}
+	f.boundsMu.RLock()
+	cached, ok := f.glyphUnitBounds[gid]
+	f.boundsMu.RUnlock()
+	if ok {
+		if cached.err != nil {
+			return Box{}, cached.err
+		}
+		if cached.unitBox == (Box{}) {
+			return Box{}, nil
+		}
+		scale := size / cached.upem
+		return Box{X: cached.unitBox.X * scale, Y: cached.unitBox.Y * scale, W: cached.unitBox.W * scale, H: cached.unitBox.H * scale}, nil
+	}
+	upem := float64(metrics.UnitsPerEm())
+	unitBox, err := provider.GlyphBounds(gid, upem)
+	f.boundsMu.Lock()
+	if f.glyphUnitBounds == nil {
+		f.glyphUnitBounds = make(map[uint16]pdfCachedGlyphBounds, 64)
+	}
+	f.glyphUnitBounds[gid] = pdfCachedGlyphBounds{unitBox: unitBox, upem: upem, err: err}
+	f.boundsMu.Unlock()
+	if err != nil || unitBox == (Box{}) {
+		return Box{}, err
+	}
+	scale := size / upem
+	return Box{X: unitBox.X * scale, Y: unitBox.Y * scale, W: unitBox.W * scale, H: unitBox.H * scale}, nil
+}
+
+// cachedGlyphWarning 跨工作协程并发安全缓存字形Hinting诊断结果，消除多核重复诊断开销
+// 入参: diag 字形诊断接口, gid 字形编号
+// 返回: error 诊断错误，无告警时为nil
+func (f *pdfImportedFont) cachedGlyphWarning(diag FontGlyphDiagnostics, gid uint16) error {
+	if f == nil {
+		return diag.GlyphWarning(gid)
+	}
+	f.warnMu.RLock()
+	err, ok := f.glyphWarnings[gid]
+	f.warnMu.RUnlock()
+	if ok {
+		return err
+	}
+	err = diag.GlyphWarning(gid)
+	f.warnMu.Lock()
+	if f.glyphWarnings == nil {
+		f.glyphWarnings = make(map[uint16]error, 64)
+	}
+	f.glyphWarnings[gid] = err
+	f.warnMu.Unlock()
+	return err
+}
+
+// detectMicroOffsetDuplicate 通过页级量化Y行分桶索引判断当前文本绘制是否为前序文本的极微偏移模拟粗体或阴影叠加遍
 // 入参: mark 文本图元, m 毫米变换矩阵, fill 是否填充, stroke 是否描边
 // 返回: pdfRecentTextRecord 当前记录, bool 是否命中极微偏移叠加
 func (p *pdfImporter) detectMicroOffsetDuplicate(mark pdfgo.TextMark, m pdfgo.Matrix, fill, stroke bool) (pdfRecentTextRecord, bool) {
@@ -3014,47 +2987,107 @@ func (p *pdfImporter) detectMicroOffsetDuplicate(mark pdfgo.TextMark, m pdfgo.Ma
 		fillRGB:   mark.Style.Fill.RGB,
 		fillAlpha: mark.Style.Fill.Alpha,
 	}
+	if len(p.recentTexts) == 0 {
+		return rec, false
+	}
 	maxOffset := 0.08 * effSize
-	for i := len(p.recentTexts) - 1; i >= 0; i-- {
-		prev := &p.recentTexts[i]
+	matchCandidate := func(idx int) (float64, bool) {
+		prev := &p.recentTexts[idx]
 		if math.Abs(first.Y-prev.first.Y) >= maxOffset || math.Abs(first.X-prev.first.X) >= maxOffset {
-			continue
+			return 0, false
 		}
 		if prev.text != plain {
-			continue
+			return 0, false
 		}
 		if !sameClipChain(prev.clips, mark.Style.Clips) || !prev.origin.equal(origin) {
-			continue
+			return 0, false
 		}
 		if math.Abs(effSize-prev.effSize) > 0.02*math.Max(effSize, prev.effSize) {
-			continue
+			return 0, false
 		}
 		if math.Abs(m[0]-prev.m0) > 1e-3*math.Max(1, math.Abs(prev.m0)) ||
 			math.Abs(m[1]-prev.m1) > 1e-3*math.Max(1, math.Abs(prev.m1)) ||
 			math.Abs(m[2]-prev.m2) > 1e-3*math.Max(1, math.Abs(prev.m2)) ||
 			math.Abs(m[3]-prev.m3) > 1e-3*math.Max(1, math.Abs(prev.m3)) {
-			continue
+			return 0, false
 		}
 		d1 := math.Hypot(first.X-prev.first.X, first.Y-prev.first.Y)
 		d2 := math.Hypot(last.X-prev.last.X, last.Y-prev.last.Y)
 		if d1 < maxOffset && d2 < maxOffset {
+			return math.Max(d1, d2), true
+		}
+		return 0, false
+	}
+	yMin := int64(math.Floor((first.Y - maxOffset) / pdfMicroOffsetRowBucketMM))
+	yMax := int64(math.Floor((first.Y + maxOffset) / pdfMicroOffsetRowBucketMM))
+	if len(p.recentTextRows) > 0 && yMax >= yMin && yMax-yMin <= 16 {
+		bestIdx := -1
+		bestOff := 0.0
+		for bucket := yMin; bucket <= yMax; bucket++ {
+			ids := p.recentTextRows[bucket]
+			for j := len(ids) - 1; j >= 0; j-- {
+				idx := ids[j]
+				if idx <= bestIdx {
+					break
+				}
+				if off, ok := matchCandidate(idx); ok {
+					bestIdx = idx
+					bestOff = off
+					break
+				}
+			}
+		}
+		if bestIdx >= 0 {
+			rec.matched = bestIdx
+			rec.offset = bestOff
+			return rec, true
+		}
+		return rec, false
+	}
+	for i := len(p.recentTexts) - 1; i >= 0; i-- {
+		if off, ok := matchCandidate(i); ok {
 			rec.matched = i
-			rec.offset = math.Max(d1, d2)
+			rec.offset = off
 			return rec, true
 		}
 	}
 	return rec, false
 }
 
-// canPromoteMicroOffsetFirstPass 检查首次绘制文本之后是否存在可能改变叠放次序的遮挡对象
-// 入参: firstIdx 首次绘制对象索引, firstBoundary 首次绘制对象边界属性
-// 返回: bool 是否可安全将首次绘制文本切换为矢量轮廓加粗体伴生层
-func (p *pdfImporter) canPromoteMicroOffsetFirstPass(firstIdx int, firstBoundary string) bool {
-	if p.objects == nil || firstIdx < 0 || firstIdx >= p.objects.len() {
+// skipCompositeDuplicateText 为光栅化透明组或混合模式的伴生文本层接入页级微偏移去重并登记未重复记录
+// 入参: mark 原始文本图元, fill 原始填充标志, stroke 原始描边标志
+// 返回: bool 是否命中重复应跳过输出
+func (p *pdfImporter) skipCompositeDuplicateText(mark pdfgo.TextMark, fill, stroke bool) bool {
+	if mark.Font == nil || mark.Font.Subtype == pdfgo.Name("Type3") || mark.Size == 0 || mark.HorizontalScale == 0 {
 		return false
 	}
-	firstBox, err := ParseBox(firstBoundary)
-	if err != nil {
+	if mark.Size < 0 || mark.HorizontalScale < 0 {
+		x, y := math.Copysign(1, mark.Size*mark.HorizontalScale), math.Copysign(1, mark.Size)
+		mark.Matrix = mark.Matrix.Mul(pdfgo.Matrix{x, 0, 0, y, 0, 0})
+		mark.Size, mark.HorizontalScale = math.Abs(mark.Size), math.Abs(mark.HorizontalScale)
+		positions := make([]pdfgo.Point, len(mark.Positions))
+		for index, position := range mark.Positions {
+			positions[index] = pdfgo.Point{X: position.X * x, Y: position.Y * y}
+		}
+		mark.Positions = positions
+	}
+	const unit = 25.4 / 72
+	m := p.matrix.Mul(mark.Matrix).Mul(pdfgo.Matrix{1 / unit, 0, 0, -1 / unit, 0, 0})
+	rec, dup := p.detectMicroOffsetDuplicate(mark, m, fill, stroke)
+	if dup {
+		return true
+	}
+	if rec.text != "" {
+		p.recordRecentText(rec)
+	}
+	return false
+}
+
+// canPromoteMicroOffsetFirstPass 检查首次绘制文本之后是否存在可能改变叠放次序的遮挡对象
+// 入参: firstIdx 首次绘制对象索引, firstBox 首次绘制对象边界框
+// 返回: bool 是否可安全将首次绘制文本切换为矢量轮廓加粗体伴生层
+func (p *pdfImporter) canPromoteMicroOffsetFirstPass(firstIdx int, firstBox Box) bool {
+	if p.objects == nil || firstIdx < 0 || firstIdx >= p.objects.len() {
 		return false
 	}
 	idx := 0
@@ -3091,18 +3124,19 @@ func (p *pdfImporter) canPromoteMicroOffsetFirstPass(firstIdx int, firstBoundary
 	return true
 }
 
-// recordRecentText 将已输出的可见文本写入定长滑动窗口供后续极微偏移检测使用
+// recordRecentText 将已输出的可见文本写入页级全量记录表与量化Y行分桶索引供极微偏移检测使用
 // 入参: rec 文本记录
 func (p *pdfImporter) recordRecentText(rec pdfRecentTextRecord) {
 	if rec.text == "" {
 		return
 	}
-	if len(p.recentTexts) >= pdfRecentTextWindowLimit {
-		copy(p.recentTexts, p.recentTexts[1:])
-		p.recentTexts[len(p.recentTexts)-1] = rec
-		return
-	}
+	idx := len(p.recentTexts)
 	p.recentTexts = append(p.recentTexts, rec)
+	if p.recentTextRows == nil {
+		p.recentTextRows = make(map[int64][]int, 32)
+	}
+	bucket := int64(math.Floor(rec.first.Y / pdfMicroOffsetRowBucketMM))
+	p.recentTextRows[bucket] = append(p.recentTextRows[bucket], idx)
 }
 
 // exactExternalCIDFont 解析与非内嵌CID字体精确同名的外部字体及确定性GID到Unicode反向映射
@@ -3747,6 +3781,62 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		forceOutlineFill = false
 		microDup = false
 	}
+	var intraDupMark pdfgo.TextMark
+	hasIntraDup, intraFauxBold := false, false
+	if !ocrHidden && !microDup && mark.Clip == nil && mark.Replacement == nil && (fill || stroke) && len(mark.Glyphs) >= 2 && len(mark.Positions) == len(mark.Glyphs) {
+		hasExplicitEmpty := false
+		for _, g := range mark.Glyphs {
+			if p.isGlyphExplicitEmpty(font, g) {
+				hasExplicitEmpty = true
+				break
+			}
+		}
+		if !hasExplicitEmpty {
+			var keptMark pdfgo.TextMark
+			keptMark, intraDupMark, hasIntraDup, intraFauxBold = pdfStripIntraMarkMicroOffset(mark, m, p.matrix)
+			if hasIntraDup {
+				mark = keptMark
+				if !embedded && outline == nil {
+					resolved := p.fallbackExternalFontMetrics(id)
+					if resolved == nil {
+						resolved, _ = p.exactExternalCIDFont(id)
+					}
+					if provider, ok := resolved.(FontOutlines); ok && provider != nil {
+						canOutline := true
+						for _, glyph := range intraDupMark.Glyphs {
+							if glyph.Name == ".notdef" || glyph.HasID {
+								continue
+							}
+							if utf8.RuneCountInString(glyph.Text) != 1 {
+								canOutline = false
+								break
+							}
+							ch, _ := utf8.DecodeRuneInString(glyph.Text)
+							if !unicode.IsSpace(ch) && resolved.GlyphIndex(ch) == 0 && ch != 0 {
+								canOutline = false
+								break
+							}
+						}
+						if canOutline {
+							metrics, outline = resolved, provider
+						}
+					}
+				}
+			}
+		}
+	}
+	if microDup && outline == nil && microRec.matched >= 0 && microRec.matched < len(p.recentTexts) {
+		prev := &p.recentTexts[microRec.matched]
+		if pdfIsMicroOffsetFauxBold(prev, microRec) {
+			prev.obj.Weight = 700
+			prev.obj.WeightSet = true
+			prev.fauxBold = true
+			return nil
+		}
+		if microRec.offset <= 1e-4*microRec.effSize && prev.fill == microRec.fill && prev.stroke == microRec.stroke && prev.solidFill == microRec.solidFill && math.Abs(prev.fillAlpha-microRec.fillAlpha) <= 1e-3 && math.Abs(prev.fillRGB[0]-microRec.fillRGB[0]) <= 1e-3 && math.Abs(prev.fillRGB[1]-microRec.fillRGB[1]) <= 1e-3 && math.Abs(prev.fillRGB[2]-microRec.fillRGB[2]) <= 1e-3 {
+			return nil
+		}
+	}
 	skipTextObject := false
 	nativeStroke := pdfCanNativeStrokeText(mark, p.matrix, m, widthScale, embedded, fill, stroke, forceOutlineFill, verticalRotateText, verticalFallbackOutline, hasExternalCIDGlyph, hasNotdef)
 	if microDup && outline != nil {
@@ -3755,6 +3845,44 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			forceOutlineFill = true
 		}
 		skipTextObject = true
+	}
+	mergeEmptyCluster := false
+	allExplicitEmpty := false
+	if embedded && mark.Replacement == nil && len(mark.Glyphs) > 0 {
+		hasEmpty, hasText := false, false
+		allEmpty := true
+		for _, g := range mark.Glyphs {
+			if p.isGlyphExplicitEmpty(font, g) {
+				hasEmpty = true
+			} else {
+				allEmpty = false
+				if g.Text != "" {
+					hasText = true
+				}
+			}
+		}
+		mergeEmptyCluster = len(mark.Glyphs) > 1 && hasEmpty && hasText
+		allExplicitEmpty = allEmpty
+	}
+	if allExplicitEmpty {
+		if paintMode == 3 && mark.Clip == nil {
+			return nil
+		}
+		if outline != nil && (fill || mark.Clip != nil) && !stroke {
+			forceOutlineFill = true
+		}
+		skipTextObject = true
+	}
+	var intraDupPaths []pdfgo.Path
+	intraDupOutlineBold := false
+	if hasIntraDup && outline != nil && (fill || stroke) && len(intraDupMark.Glyphs) > 0 {
+		if paths, ok := pdfExtractTextOutlinePaths(intraDupMark, widthScale, embedded, reused, imported, metrics, outline, verticalFallbackOutline, vertMap); ok && len(paths) > 0 {
+			intraDupPaths = paths
+			if intraFauxBold && fill && !stroke {
+				forceOutlineFill = true
+				intraDupOutlineBold = true
+			}
+		}
 	}
 	outlineStroke := stroke && !nativeStroke && outline != nil
 	outlineFill := forceOutlineFill && (fill || mark.Clip != nil) && !stroke && outline != nil
@@ -3785,21 +3913,12 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			object.Weight = 600
 		}
 		object.WeightSet = true
+	} else if hasIntraDup && intraFauxBold && fill && !stroke && (intraDupOutlineBold || (outline == nil && pdfSolidPaint(mark.Style.Fill))) {
+		object.Weight = 700
+		object.WeightSet = true
 	}
 	if verticalRotateText {
 		object.CharDirection = 90
-	}
-	mergeEmptyCluster := false
-	if embedded && mark.Replacement == nil && len(mark.Glyphs) > 1 {
-		hasEmpty, hasText := false, false
-		for _, g := range mark.Glyphs {
-			if pdfGlyphExplicitEmpty(font, g) {
-				hasEmpty = true
-			} else if g.Text != "" {
-				hasText = true
-			}
-		}
-		mergeEmptyCluster = hasEmpty && hasText
 	}
 	if cap(p.textItemsScratch) < len(mark.Glyphs) {
 		p.textItemsScratch = make([]pdfTextGlyphItem, 0, max(16, len(mark.Glyphs)))
@@ -3848,7 +3967,8 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		}
 		gid := glyph.ID
 		undefined := glyph.Name == ".notdef"
-		explicitEmpty := mergeEmptyCluster && pdfGlyphExplicitEmpty(font, glyph)
+		isExplicitEmpty := embedded && mark.Replacement == nil && p.isGlyphExplicitEmpty(font, glyph)
+		explicitEmpty := mergeEmptyCluster && isExplicitEmpty
 		if !embedded && undefined {
 			gid = 0
 		}
@@ -3856,12 +3976,12 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			gid = imported.type1Glyphs[glyph.Name]
 			glyph.HasID = true
 		}
-		if embedded && !explicitEmpty && !undefined && glyph.Text == "" && glyph.HasID && gid != 0 {
+		if embedded && !isExplicitEmpty && !undefined && glyph.Text == "" && glyph.HasID && gid != 0 {
 			if ch, ok := imported.reverseCmap()[gid]; ok {
 				glyph.Text = string(ch)
 			}
 		}
-		if !explicitEmpty && glyph.Text == "" && (glyph.HasID || undefined) {
+		if !isExplicitEmpty && glyph.Text == "" && (glyph.HasID || undefined) {
 			glyph.Text = "\u00a4"
 		}
 		if embedded && !glyph.HasID {
@@ -3920,7 +4040,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			} else {
 				pendingEmpty = append(pendingEmpty, pdfEmptyLigatureGlyph{x: itemX, y: itemY, gid: gid})
 			}
-		} else {
+		} else if !isExplicitEmpty {
 			escaped := pdfEscapeOFDText(glyph.Text)
 			count := utf8.RuneCountInString(glyph.Text)
 			hasTransform := undefined || count != 1 || (embedded && gid == 0)
@@ -3961,7 +4081,11 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			var bounds Box
 			var err error
 			if provider, ok := outline.(FontGlyphBounds); ok && !outlineDraw {
-				bounds, err = p.cachedGlyphBounds(provider, metrics, gid, object.Size)
+				if embedded && imported != nil {
+					bounds, err = imported.cachedGlyphBounds(provider, metrics, gid, object.Size)
+				} else {
+					bounds, err = p.cachedGlyphBounds(provider, metrics, gid, object.Size)
+				}
 			} else {
 				if embedded && imported != nil {
 					path, err = imported.cachedGlyphOutline(outline, gid, object.Size)
@@ -3979,9 +4103,15 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 				return fmt.Errorf("PDF font %s outline: %w", font.Name, err)
 			}
 			if diagnostics, ok := outline.(FontGlyphDiagnostics); ok && (p.warning == nil || !p.fontWarnings[id]) {
-				if err := p.cachedGlyphWarning(diagnostics, metrics, gid); err != nil {
+				var warnErr error
+				if embedded && imported != nil {
+					warnErr = imported.cachedGlyphWarning(diagnostics, gid)
+				} else {
+					warnErr = p.cachedGlyphWarning(diagnostics, metrics, gid)
+				}
+				if warnErr != nil {
 					if p.warning == nil {
-						return fmt.Errorf("PDF font %s glyph %d hinting: %w", font.Name, gid, err)
+						return fmt.Errorf("PDF font %s glyph %d hinting: %w", font.Name, gid, warnErr)
 					}
 					if p.fontWarnings == nil {
 						p.fontWarnings = make(map[string]bool)
@@ -4067,7 +4197,11 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			}
 		}
 	}
-	if mark.Replacement != nil {
+	deferMerge := p.deferObjects != nil && p.objects == p.deferObjects && !p.localCoords && !skipTextObject && !outlineDraw && mark.Clip == nil && mark.Replacement == nil && !verticalRotateText && len(items) > 0 && pdfItemsCanDeferMerge(items, m, &object)
+	var deferredItems []pdfTextGlyphItem
+	if deferMerge {
+		deferredItems = slices.Clone(items)
+	} else if mark.Replacement != nil {
 		pdfApplyReplacement(&object, mark.Replacement.Text, mark.Positions)
 	} else {
 		pdfCompactTextRuns(&object, items)
@@ -4147,7 +4281,9 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			}
 		}
 	}
-	object.Boundary = pdfBoundary(box)
+	if !deferMerge {
+		object.Boundary = pdfBoundary(box)
+	}
 	if stroke && !outlineStroke {
 		strokePaint, err := p.paintColor(mark.Style.Stroke, box, mark.Style.RenderingIntent)
 		if err != nil {
@@ -4160,7 +4296,9 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 	if outsidePage && mark.Clip == nil {
 		return nil
 	}
-	object.CTM = pdfMatrixNumbers(m[0], m[1], m[2], m[3], m[4]-box.X, m[5]-box.Y)
+	if !deferMerge {
+		object.CTM = pdfMatrixNumbers(m[0], m[1], m[2], m[3], m[4]-box.X, m[5]-box.Y)
+	}
 	object.Fill = &fill
 	object.Stroke = &stroke
 	object.Visible = &visible
@@ -4170,9 +4308,11 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			return err
 		}
 	}
-	object.Clips, err = p.clips(mark.Style.Clips, box)
-	if err != nil {
-		return err
+	if !deferMerge {
+		object.Clips, err = p.clips(mark.Style.Clips, box)
+		if err != nil {
+			return err
+		}
 	}
 	if mark.Clip != nil {
 		var entry pdfClipTextEntry
@@ -4212,7 +4352,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 				prev.obj.Weight = 700
 				prev.obj.WeightSet = true
 				prev.fauxBold = true
-			} else if outlineDraw && outline != nil && prev.mark.Font == mark.Font && p.canPromoteMicroOffsetFirstPass(prev.objIndex, prev.obj.Boundary) {
+			} else if outlineDraw && outline != nil && prev.mark.Font == mark.Font && p.canPromoteMicroOffsetFirstPass(prev.objIndex, prev.box) {
 				if firstPaths, ok := pdfExtractTextOutlinePaths(prev.mark, prev.widthScale, embedded, reused, imported, metrics, outline, verticalFallbackOutline, vertMap); ok && len(firstPaths) > 0 {
 					for _, path := range firstPaths {
 						if err := p.ctx.Err(); err != nil {
@@ -4272,9 +4412,27 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		}
 		object.Fill, object.Stroke = new(bool), new(bool)
 	}
+	if len(intraDupPaths) > 0 {
+		dupMatrix := intraDupMark.StrokeMatrix
+		if dupMatrix == (pdfgo.Matrix{}) {
+			dupMatrix = pdfgo.Identity()
+		}
+		for _, path := range intraDupPaths {
+			if len(path.Ops) == 0 {
+				continue
+			}
+			if err := p.ctx.Err(); err != nil {
+				return err
+			}
+			if err := p.appendPath(pdfgo.PathMark{Sequence: intraDupMark.Sequence, Path: path, Style: intraDupMark.Style, Fill: fill, Stroke: stroke, StrokeMatrix: dupMatrix}); err != nil {
+				return err
+			}
+		}
+	}
 	if skipTextObject {
 		return nil
 	}
+	objIdx := p.objects.len()
 	if !microDup && microRec.text != "" {
 		if !outlineDraw && fill && !stroke && !verticalRotateText {
 			firstFontBold := false
@@ -4292,8 +4450,9 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 					}
 				}
 			}
+			microRec.box = box
 			microRec.obj = &object
-			microRec.objIndex = p.objects.len()
+			microRec.objIndex = objIdx
 			microRec.mark = mark
 			microRec.widthScale = widthScale
 			microRec.fontBold = firstFontBold
@@ -4301,6 +4460,16 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		p.recordRecentText(microRec)
 	}
 	p.appendOriginObject(GraphicObject{Type: "TextObject", TextObject: &object}, p.textOrigin(mark))
+	if deferMerge {
+		p.objects.pendingTexts = append(p.objects.pendingTexts, pdfPendingText{
+			objIdx: objIdx,
+			obj:    &object,
+			box:    box,
+			m:      m,
+			items:  deferredItems,
+			clips:  mark.Style.Clips,
+		})
+	}
 	p.report.TextObjects++
 	return nil
 }
@@ -5327,24 +5496,46 @@ func (p *pdfImporter) textOrigin(mark pdfgo.TextMark) pdfObjectOrigin {
 	return pdfObjectOrigin{sequence: mark.Sequence, replacement: mark.Replacement != nil}
 }
 
-// mergeAdjacentTextObjects 在提交前严格无损合并同层相邻、同样式、同基线的TextObject并同步来源区段
+// materializePendingText 将结构化待合并文本对象一次性格式化为OFD字符串字段
+// 入参: pt 待格式化结构化文本, box 最终包围盒, items 最终字形项切片
+// 返回: error 裁剪转换错误
+func (p *pdfImporter) materializePendingText(pt *pdfPendingText, box Box, items []pdfTextGlyphItem) error {
+	obj := pt.obj
+	pdfCompactTextRuns(obj, items)
+	obj.Boundary = pdfBoundary(box)
+	obj.CTM = pdfMatrixNumbers(pt.m[0], pt.m[1], pt.m[2], pt.m[3], pt.m[4]-box.X, pt.m[5]-box.Y)
+	if pt.clips != nil {
+		clips, err := p.clips(pt.clips, box)
+		if err != nil {
+			return err
+		}
+		obj.Clips = clips
+	}
+	pt.materialized = true
+	return nil
+}
+
+// finalizeTextObjects 对页内延迟格式化的结构化文本执行零反序列化单遍同行合并与一次成型OFD字符串编码
 // 入参: objects 当前页面按绘制顺序排列的图形对象
-// 返回: []GraphicObject 合并后对象列表, int 合并减少的文本对象数量, error 取消错误
-func (p *pdfImporter) mergeAdjacentTextObjects(objects []GraphicObject) ([]GraphicObject, int, error) {
-	if len(objects) < 2 {
+// 返回: []GraphicObject 最终对象列表, int 合并减少的文本对象数量, error 裁剪或取消错误
+func (p *pdfImporter) finalizeTextObjects(objects []GraphicObject) ([]GraphicObject, int, error) {
+	if p.objects == nil || len(p.objects.pendingTexts) == 0 {
 		return objects, 0, nil
 	}
+	pending := p.objects.pendingTexts
 	hasDocStructure := p.structureBindings != nil && p.hasDocumentStructure()
 	var output []GraphicObject
 	var mapped pdfObjectBuffer
+	var mergedItems []pdfTextGlyphItem
 	mergedCount := 0
+	pIdx := 0
 	for i := 0; i < len(objects); {
 		if i&255 == 0 {
 			if err := p.ctx.Err(); err != nil {
 				return nil, 0, err
 			}
 		}
-		if objects[i].Type != "TextObject" || objects[i].TextObject == nil {
+		if pIdx >= len(pending) || pending[pIdx].objIdx != i {
 			if output != nil {
 				mapped.recordOrigin(len(output), p.objects.origin(i))
 				output = append(output, objects[i])
@@ -5352,71 +5543,91 @@ func (p *pdfImporter) mergeAdjacentTextObjects(objects []GraphicObject) ([]Graph
 			i++
 			continue
 		}
+		first := &pending[pIdx]
 		origA := p.objects.origin(i)
-		if origA.replacement || i+1 >= len(objects) || objects[i+1].Type != "TextObject" || objects[i+1].TextObject == nil {
-			if output != nil {
-				mapped.recordOrigin(len(output), origA)
-				output = append(output, objects[i])
-			}
-			i++
-			continue
-		}
-		state, ok := pdfInitMergedTextState(objects[i].TextObject)
-		if !ok {
-			if output != nil {
-				mapped.recordOrigin(len(output), origA)
-				output = append(output, objects[i])
-			}
-			i++
-			continue
-		}
 		origAHasStruct := hasDocStructure || pdfOriginHasStructure(origA)
-		j := i + 1
-		for j < len(objects) && objects[j].Type == "TextObject" && objects[j].TextObject != nil {
-			origB := p.objects.origin(j)
-			if origB.replacement {
-				break
+		curBox := first.box
+		curLastX := pdfPendingLastX(first.items)
+		curLastText := first.items[len(first.items)-1].text
+		y0 := first.items[0].y
+		endP := pIdx + 1
+		if !origA.replacement {
+			for endP < len(pending) && pending[endP].objIdx == i+(endP-pIdx) {
+				nextIdx := pending[endP].objIdx
+				origB := p.objects.origin(nextIdx)
+				if origB.replacement {
+					break
+				}
+				if !origA.equal(origB) && (origAHasStruct || pdfOriginHasStructure(origB)) {
+					break
+				}
+				next := &pending[endP]
+				shiftX, ok := pdfPendingCanMergePair(first, curBox, curLastX, curLastText, next)
+				if !ok {
+					break
+				}
+				if endP == pIdx+1 {
+					mergedItems = append(mergedItems[:0], first.items...)
+				}
+				for _, item := range next.items {
+					shifted := item
+					shifted.x += shiftX
+					shifted.y = y0
+					if len(item.xs) > 0 {
+						shifted.xs = make([]float64, len(item.xs))
+						shifted.ys = make([]float64, len(item.ys))
+						for k := range item.xs {
+							shifted.xs[k] = item.xs[k] + shiftX
+							shifted.ys[k] = y0
+						}
+					}
+					mergedItems = append(mergedItems, shifted)
+				}
+				curBox = geometryBoxUnion(curBox, next.box, true)
+				curLastX = pdfPendingLastX(mergedItems)
+				curLastText = mergedItems[len(mergedItems)-1].text
+				endP++
 			}
-			if !origA.equal(origB) && (origAHasStruct || pdfOriginHasStructure(origB)) {
-				break
-			}
-			if !pdfTryAppendTextObject(&state, objects[j].TextObject) {
-				break
-			}
-			j++
 		}
-		if !state.dirty {
+		if endP == pIdx+1 {
+			if err := p.materializePendingText(first, first.box, first.items); err != nil {
+				return nil, 0, err
+			}
 			if output != nil {
 				mapped.recordOrigin(len(output), origA)
 				output = append(output, objects[i])
 			}
+			pIdx++
 			i++
 			continue
+		}
+		if err := p.materializePendingText(first, curBox, mergedItems); err != nil {
+			return nil, 0, err
 		}
 		if output == nil {
 			output = append(make([]GraphicObject, 0, len(objects)), objects[:i]...)
-			if p.objects != nil {
-				for _, run := range p.objects.sequences {
-					if run.start >= i {
-						break
-					}
-					mapped.sequences = append(mapped.sequences, run)
+			for _, run := range p.objects.sequences {
+				if run.start >= i {
+					break
 				}
+				mapped.sequences = append(mapped.sequences, run)
 			}
 		}
 		mapped.recordOrigin(len(output), origA)
-		output = append(output, GraphicObject{Type: "TextObject", TextObject: state.finish()})
-		mergedCount += j - i - 1
-		i = j
+		output = append(output, objects[i])
+		span := endP - pIdx
+		mergedCount += span - 1
+		pIdx = endP
+		i += span
 	}
+	clear(pending)
+	p.objects.pendingTexts = pending[:0]
 	if output == nil {
 		return objects, 0, nil
 	}
-	if p.objects != nil {
-		mapped.parts = [][]GraphicObject{output}
-		mapped.size = len(output)
-		*p.objects = mapped
-	}
+	mapped.parts = [][]GraphicObject{output}
+	mapped.size = len(output)
+	*p.objects = mapped
 	return output, mergedCount, nil
 }
 
@@ -5615,32 +5826,4 @@ func (p *pdfImporter) pdfFontDescriptorInfo(font *pdfgo.Font) (string, uint16, b
 		family = meta.family
 	}
 	return family, meta.weight, bold || meta.bold, italic || meta.italic, embBold || meta.embBold, embItalic || meta.embItalic, nil
-}
-
-// flushLastGlyphs 将缓冲的末尾连续字形编号序列一次性写回CGTransform
-func (s *pdfMergedTextState) flushLastGlyphs() {
-	if s.lastGlyphsActive && len(s.transforms) > 0 {
-		s.transforms[len(s.transforms)-1].Glyphs = s.lastGlyphs.String()
-		s.lastGlyphs.Reset()
-		s.lastGlyphsActive = false
-	}
-}
-
-// finish 将累计合并状态写回独立TextObject，精确更新Boundary、CTM、TextCode、CGTransform及Clips
-// 返回: *TextObject 更新后的独立文本对象
-func (s *pdfMergedTextState) finish() *TextObject {
-	s.flushLastGlyphs()
-	merged := *s.base
-	merged.Boundary = pdfBoundary(s.box)
-	merged.CTM = pdfMatrixNumbers(s.ctm.a, s.ctm.b, s.ctm.c, s.ctm.d, s.pageOriginX-s.box.X, s.pageOriginY-s.box.Y)
-	codes := slices.Clone(s.base.TextCode)
-	last := &codes[len(codes)-1]
-	last.Value = s.lastVal.String()
-	last.DeltaX = pdfNumbers(s.lastDeltas...)
-	merged.TextCode = codes
-	merged.CGTransform = s.transforms
-	if s.base.Clips != nil {
-		merged.Clips = pdfRebaseTextClips(s.base.Clips, s.box)
-	}
-	return &merged
 }

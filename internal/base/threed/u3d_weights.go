@@ -36,10 +36,9 @@ type U3DBoneWeights struct {
 
 // boneWeights 读取ECMA-363第9.7.4节权重修饰器，末项权重由其余各项之和确定
 // 入参: values 字段读取器, name 所属链名, chain 链类型, index 链内位置
-// 返回: error 结构、数值、预算或取消错误
+// 返回: error 结构、数值或取消错误
 func (d *u3dDecoder) boneWeights(values *u3dValues, name string, chain int, index uint32) error {
 	r := u3dResourceReader{values: values, decoder: d}
-	defer r.release()
 	weights := U3DBoneWeights{Index: index, Attributes: r.u32(), InverseQuantization: r.f32()}
 	positions := r.u32()
 	if err := r.err(); err != nil {
@@ -72,7 +71,6 @@ func (d *u3dDecoder) boneWeights(values *u3dValues, name string, chain int, inde
 			}
 			grown := make([]U3DBoneWeight, int(needed), int(capacity))
 			copy(grown, weights.Weights)
-			d.remaining += uint64(cap(weights.Weights)) * 8
 			weights.Weights = grown
 		} else {
 			weights.Weights = weights.Weights[:int(needed)]

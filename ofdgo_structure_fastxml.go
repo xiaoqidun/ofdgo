@@ -26,8 +26,8 @@ import (
 	"unicode/utf8"
 )
 
-// structureMaxDepth 限制标引XML树的最大嵌套深度
-const structureMaxDepth = 128
+// structureStackInlineCap 定义标引XML解析栈初始内联容量，深嵌套时自动动态扩容
+const structureStackInlineCap = 32
 
 // 流式校验模式枚举
 const (
@@ -140,8 +140,8 @@ func parseStructureFast(ctx context.Context, data []byte, tag CustomTag) (*Struc
 		seenNames: make([]xml.Name, 0, 8),
 		intern:    make(map[string]string, 16),
 	}
-	var stack [structureMaxDepth]structureBuildFrame
-	depth := 0
+	var stackBuf [structureStackInlineCap]structureBuildFrame
+	stack := stackBuf[:0]
 	var root *StructureNode
 	var rootNS string
 	var rootOfficial bool
@@ -168,7 +168,7 @@ func parseStructureFast(ctx context.Context, data []byte, tag CustomTag) (*Struc
 			if bytes.Contains(chunk, []byte("]]>")) {
 				return nil, true, fmt.Errorf("XML syntax error: invalid ]]> in character data")
 			}
-			if depth == 0 {
+			if len(stack) == 0 {
 				if !structureChunkAllWS(chunk, &s.fallback) {
 					if s.fallback {
 						return nil, false, nil
@@ -177,7 +177,7 @@ func parseStructureFast(ctx context.Context, data []byte, tag CustomTag) (*Struc
 				}
 				continue
 			}
-			if !s.appendBuildText(&stack[depth-1], textStart, textEnd, false) {
+			if !s.appendBuildText(&stack[len(stack)-1], textStart, textEnd, false) {
 				if s.fallback {
 					return nil, false, nil
 				}
@@ -190,21 +190,22 @@ func parseStructureFast(ctx context.Context, data []byte, tag CustomTag) (*Struc
 		}
 		next := data[s.pos+1]
 		if next == '/' {
-			if depth == 0 {
+			if len(stack) == 0 {
 				return nil, true, fmt.Errorf("XML syntax error: unexpected end element")
 			}
-			if !s.consumeEndTag(stack[depth-1].fullName) {
+			if !s.consumeEndTag(stack[len(stack)-1].fullName) {
 				if s.fallback {
 					return nil, false, nil
 				}
 				return nil, true, s.err
 			}
-			node, err := s.finishBuildFrame(&stack[depth-1], &pendingChildren)
+			node, err := s.finishBuildFrame(&stack[len(stack)-1], &pendingChildren)
 			if err != nil {
 				return nil, true, err
 			}
-			depth--
-			if depth == 0 {
+			stack[len(stack)-1] = structureBuildFrame{}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
 				root = &node
 			} else {
 				pendingChildren = append(pendingChildren, node)
@@ -230,13 +231,13 @@ func parseStructureFast(ctx context.Context, data []byte, tag CustomTag) (*Struc
 				}
 				cdStart, cdEnd := s.pos, s.pos+rel
 				s.pos = cdEnd + 3
-				if depth == 0 {
+				if len(stack) == 0 {
 					if !structureRawAllWS(data[cdStart:cdEnd]) {
 						return nil, true, fmt.Errorf("text outside custom tag root")
 					}
 					continue
 				}
-				if !s.appendBuildText(&stack[depth-1], cdStart, cdEnd, true) {
+				if !s.appendBuildText(&stack[len(stack)-1], cdStart, cdEnd, true) {
 					if s.fallback {
 						return nil, false, nil
 					}
@@ -256,10 +257,7 @@ func parseStructureFast(ctx context.Context, data []byte, tag CustomTag) (*Struc
 			}
 			continue
 		}
-		if depth >= structureMaxDepth {
-			return nil, true, fmt.Errorf("custom tag structure limit exceeded")
-		}
-		if depth == 0 && root != nil {
+		if len(stack) == 0 && root != nil {
 			return nil, true, fmt.Errorf("multiple custom tag roots")
 		}
 		fullName, local, space, attrs, nsMark, selfEnd, ok := s.parseStartTagBuild()
@@ -270,43 +268,40 @@ func parseStructureFast(ctx context.Context, data []byte, tag CustomTag) (*Struc
 			return nil, true, s.err
 		}
 		var official bool
-		if depth == 0 {
+		if len(stack) == 0 {
 			rootNS = space
 			rootOfficial = structureOfficial(tag, rootNS)
 			official = rootOfficial
 		} else {
-			official = stack[depth-1].official && space == rootNS
+			official = stack[len(stack)-1].official && space == rootNS
 		}
-		frame := &stack[depth]
-		frame.fullName = fullName
-		frame.name = local
-		frame.namespace = space
-		frame.attrs = attrs
-		frame.nsMark = nsMark
-		frame.childStart = len(pendingChildren)
-		frame.official = official
-		frame.hasText = false
-		frame.useTextBuf = false
-		frame.textStart = 0
-		frame.textEnd = 0
+		frameVal := structureBuildFrame{
+			fullName:   fullName,
+			name:       local,
+			namespace:  space,
+			attrs:      attrs,
+			nsMark:     nsMark,
+			childStart: len(pendingChildren),
+			official:   official,
+		}
 		if selfEnd {
-			node, err := s.finishBuildFrame(frame, &pendingChildren)
+			node, err := s.finishBuildFrame(&frameVal, &pendingChildren)
 			if err != nil {
 				return nil, true, err
 			}
-			if depth == 0 {
+			if len(stack) == 0 {
 				root = &node
 			} else {
 				pendingChildren = append(pendingChildren, node)
 			}
 			continue
 		}
-		depth++
+		stack = append(stack, frameVal)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
 	}
-	if depth != 0 {
+	if len(stack) != 0 {
 		return nil, true, fmt.Errorf("XML syntax error: unexpected EOF")
 	}
 	if root == nil {
@@ -333,7 +328,7 @@ func parseStructureFast(ctx context.Context, data []byte, tag CustomTag) (*Struc
 
 // collectStructureReferencesStream 零建树单遍流式校验标引XML并提取可绑定ObjectRef列表
 // 入参: ctx 取消Context, data 标引XML字节, tag 标引入口
-// 返回: []StructureReference 提取的图元引用, error 解析、限额、非法ObjectRef或取消错误
+// 返回: []StructureReference 提取的图元引用, error 解析、非法ObjectRef或取消错误
 func collectStructureReferencesStream(ctx context.Context, data []byte, tag CustomTag) ([]StructureReference, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -403,8 +398,8 @@ func collectStructureReferencesFast(ctx context.Context, data []byte, tag Custom
 		seenNames: make([]xml.Name, 0, 8),
 		intern:    make(map[string]string, 16),
 	}
-	var stack [structureMaxDepth]structureVerifyFrame
-	depth := 0
+	var stackBuf [structureStackInlineCap]structureVerifyFrame
+	stack := stackBuf[:0]
 	rootSeen := false
 	var rootName, rootNS string
 	var checkInvoice bool
@@ -435,7 +430,7 @@ func collectStructureReferencesFast(ctx context.Context, data []byte, tag Custom
 			if bytes.Contains(chunk, []byte("]]>")) {
 				return nil, true, fmt.Errorf("XML syntax error: invalid ]]> in character data")
 			}
-			if depth == 0 {
+			if len(stack) == 0 {
 				if !structureChunkAllWS(chunk, &s.fallback) {
 					if s.fallback {
 						return nil, false, nil
@@ -444,7 +439,7 @@ func collectStructureReferencesFast(ctx context.Context, data []byte, tag Custom
 				}
 				continue
 			}
-			if !s.appendVerifyText(&stack[depth-1], depth, textStart, textEnd, false, structureVerifyCanBind) {
+			if !s.appendVerifyText(&stack[len(stack)-1], len(stack), textStart, textEnd, false, structureVerifyCanBind) {
 				if s.fallback {
 					return nil, false, nil
 				}
@@ -457,10 +452,10 @@ func collectStructureReferencesFast(ctx context.Context, data []byte, tag Custom
 		}
 		next := data[s.pos+1]
 		if next == '/' {
-			if depth == 0 {
+			if len(stack) == 0 {
 				return nil, true, fmt.Errorf("XML syntax error: unexpected end element")
 			}
-			frame := &stack[depth-1]
+			frame := &stack[len(stack)-1]
 			if !s.consumeEndTag(frame.fullName) {
 				if s.fallback {
 					return nil, false, nil
@@ -470,7 +465,8 @@ func collectStructureReferencesFast(ctx context.Context, data []byte, tag Custom
 			if err := s.finishCollectFrame(frame, rootNS, checkInvoice, &invoiceValid, &invoiceRefs, &officialRefs, &invRefs); err != nil {
 				return nil, true, err
 			}
-			depth--
+			stack[len(stack)-1] = structureVerifyFrame{}
+			stack = stack[:len(stack)-1]
 			continue
 		}
 		if next == '!' {
@@ -492,13 +488,13 @@ func collectStructureReferencesFast(ctx context.Context, data []byte, tag Custom
 				}
 				cdStart, cdEnd := s.pos, s.pos+rel
 				s.pos = cdEnd + 3
-				if depth == 0 {
+				if len(stack) == 0 {
 					if !structureRawAllWS(data[cdStart:cdEnd]) {
 						return nil, true, fmt.Errorf("text outside custom tag root")
 					}
 					continue
 				}
-				if !s.appendVerifyText(&stack[depth-1], depth, cdStart, cdEnd, true, structureVerifyCanBind) {
+				if !s.appendVerifyText(&stack[len(stack)-1], len(stack), cdStart, cdEnd, true, structureVerifyCanBind) {
 					if s.fallback {
 						return nil, false, nil
 					}
@@ -518,10 +514,7 @@ func collectStructureReferencesFast(ctx context.Context, data []byte, tag Custom
 			}
 			continue
 		}
-		if depth >= structureMaxDepth {
-			return nil, true, fmt.Errorf("custom tag structure limit exceeded")
-		}
-		if depth == 0 && rootSeen {
+		if len(stack) == 0 && rootSeen {
 			return nil, true, fmt.Errorf("multiple custom tag roots")
 		}
 		fullName, local, space, attrCount, pageRef, hasPageRef, nsMark, selfEnd, ok := s.parseStartTagVerify()
@@ -532,7 +525,7 @@ func collectStructureReferencesFast(ctx context.Context, data []byte, tag Custom
 			return nil, true, s.err
 		}
 		var official bool
-		if depth == 0 {
+		if len(stack) == 0 {
 			rootSeen = true
 			rootName, rootNS = local, space
 			official = structureOfficial(tag, rootNS)
@@ -543,48 +536,43 @@ func collectStructureReferencesFast(ctx context.Context, data []byte, tag Custom
 				invoiceKnown = rootName == "eInvoice"
 			}
 		} else {
-			stack[depth-1].childCount++
-			official = stack[depth-1].official && space == rootNS
-			if checkInvoice && depth == 1 && local == "InvoiceNo" && space == rootNS {
+			stack[len(stack)-1].childCount++
+			official = stack[len(stack)-1].official && space == rootNS
+			if checkInvoice && len(stack) == 1 && local == "InvoiceNo" && space == rootNS {
 				invoiceKnown = true
 			}
 		}
 		isObjRef := official && local == "ObjectRef"
 		invObjRef := checkInvoice && local == "ObjectRef" && (space == rootNS || space == ofdNamespace2016)
 		capture := isObjRef || invObjRef
-		frame := &stack[depth]
-		frame.fullName = fullName
-		frame.local = local
-		frame.namespace = space
-		frame.nsMark = nsMark
-		frame.childCount = 0
-		frame.official = official
-		frame.isObjectRef = isObjRef
-		frame.pageRef = pageRef
-		frame.hasPageRef = hasPageRef
-		frame.attrCount = attrCount
-		frame.hasNonWS = false
-		frame.captureText = capture
-		frame.textStart = 0
-		frame.textEnd = 0
-		frame.hasText = false
-		frame.useTextBuf = false
-		frame.invoiceObjRef = invObjRef
+		frameVal := structureVerifyFrame{
+			fullName:      fullName,
+			local:         local,
+			namespace:     space,
+			nsMark:        nsMark,
+			official:      official,
+			isObjectRef:   isObjRef,
+			pageRef:       pageRef,
+			hasPageRef:    hasPageRef,
+			attrCount:     attrCount,
+			captureText:   capture,
+			invoiceObjRef: invObjRef,
+		}
 		if capture {
 			s.streamBuf.Reset()
 		}
 		if selfEnd {
-			if err := s.finishCollectFrame(frame, rootNS, checkInvoice, &invoiceValid, &invoiceRefs, &officialRefs, &invRefs); err != nil {
+			if err := s.finishCollectFrame(&frameVal, rootNS, checkInvoice, &invoiceValid, &invoiceRefs, &officialRefs, &invRefs); err != nil {
 				return nil, true, err
 			}
 			continue
 		}
-		depth++
+		stack = append(stack, frameVal)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
 	}
-	if depth != 0 {
+	if len(stack) != 0 {
 		return nil, true, fmt.Errorf("XML syntax error: unexpected EOF")
 	}
 	if !rootSeen {
@@ -598,7 +586,7 @@ func collectStructureReferencesFast(ctx context.Context, data []byte, tag Custom
 
 // encodeStructureNodeFast 零反射直写标引树为标准XML字节，语义与encodeStructureNodeContext完全一致
 // 入参: ctx 取消Context, node 根节点
-// 返回: []byte XML字节, error 校验、深度或取消错误
+// 返回: []byte XML字节, error 校验或取消错误
 func encodeStructureNodeFast(ctx context.Context, node StructureNode) ([]byte, error) {
 	var buf bytes.Buffer
 	buf.Grow(256)
@@ -606,9 +594,6 @@ func encodeStructureNodeFast(ctx context.Context, node StructureNode) ([]byte, e
 	write = func(cur StructureNode, depth int, parentDefaultNS string) error {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if depth > structureMaxDepth {
-			return fmt.Errorf("custom tag structure limit exceeded")
 		}
 		if err := validateStructureNode(cur); err != nil {
 			return err
@@ -893,8 +878,8 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 		seenNames: make([]xml.Name, 0, 8),
 		intern:    make(map[string]string, 16),
 	}
-	var stack [structureMaxDepth]structureVerifyFrame
-	depth := 0
+	var stackBuf [structureStackInlineCap]structureVerifyFrame
+	stack := stackBuf[:0]
 	rootSeen := false
 	var rootName, rootNS string
 	var rootAttrCount, rootChildCount int
@@ -928,7 +913,7 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 			if bytes.Contains(chunk, []byte("]]>")) {
 				return false, true, fmt.Errorf("XML syntax error: invalid ]]> in character data")
 			}
-			if depth == 0 {
+			if len(stack) == 0 {
 				if !structureChunkAllWS(chunk, &s.fallback) {
 					if s.fallback {
 						return false, false, nil
@@ -937,7 +922,7 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 				}
 				continue
 			}
-			if !s.appendVerifyText(&stack[depth-1], depth, textStart, textEnd, false, mode) {
+			if !s.appendVerifyText(&stack[len(stack)-1], len(stack), textStart, textEnd, false, mode) {
 				if s.fallback {
 					return false, false, nil
 				}
@@ -950,20 +935,21 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 		}
 		next := data[s.pos+1]
 		if next == '/' {
-			if depth == 0 {
+			if len(stack) == 0 {
 				return false, true, fmt.Errorf("XML syntax error: unexpected end element")
 			}
-			frame := &stack[depth-1]
+			frame := &stack[len(stack)-1]
 			if !s.consumeEndTag(frame.fullName) {
 				if s.fallback {
 					return false, false, nil
 				}
 				return false, true, s.err
 			}
-			if err := s.finishVerifyFrame(frame, depth, rootNS, mode, checkInvoice, &invoiceValid, &invoiceRefs, &safe, &rootNonWS); err != nil {
+			if err := s.finishVerifyFrame(frame, len(stack), rootNS, mode, checkInvoice, &invoiceValid, &invoiceRefs, &safe, &rootNonWS); err != nil {
 				return false, true, err
 			}
-			depth--
+			stack[len(stack)-1] = structureVerifyFrame{}
+			stack = stack[:len(stack)-1]
 			continue
 		}
 		if next == '!' {
@@ -985,13 +971,13 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 				}
 				cdStart, cdEnd := s.pos, s.pos+rel
 				s.pos = cdEnd + 3
-				if depth == 0 {
+				if len(stack) == 0 {
 					if !structureRawAllWS(data[cdStart:cdEnd]) {
 						return false, true, fmt.Errorf("text outside custom tag root")
 					}
 					continue
 				}
-				if !s.appendVerifyText(&stack[depth-1], depth, cdStart, cdEnd, true, mode) {
+				if !s.appendVerifyText(&stack[len(stack)-1], len(stack), cdStart, cdEnd, true, mode) {
 					if s.fallback {
 						return false, false, nil
 					}
@@ -1011,10 +997,7 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 			}
 			continue
 		}
-		if depth >= structureMaxDepth {
-			return false, true, fmt.Errorf("custom tag structure limit exceeded")
-		}
-		if depth == 0 && rootSeen {
+		if len(stack) == 0 && rootSeen {
 			return false, true, fmt.Errorf("multiple custom tag roots")
 		}
 		fullName, local, space, attrCount, pageRef, hasPageRef, nsMark, selfEnd, ok := s.parseStartTagVerify()
@@ -1024,6 +1007,7 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 			}
 			return false, true, s.err
 		}
+		depth := len(stack)
 		var official bool
 		if depth == 0 {
 			rootSeen = true
@@ -1164,24 +1148,19 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 		isObjRef := official && local == "ObjectRef"
 		invObjRef := checkInvoice && local == "ObjectRef" && (space == rootNS || space == ofdNamespace2016)
 		capture := isObjRef || invObjRef || mode == structureVerifyTextTag && depth == 0 || mode == structureVerifyRichTextTag && (depth == 0 || depth == 1 && local == "Entry") || (mode == structureVerifyTableTag || mode == structureVerifyHeaderFooterTag || mode == structureVerifyBarcodeTag) && depth == 1 && local == "Entry"
-		frame := &stack[depth]
-		frame.fullName = fullName
-		frame.local = local
-		frame.namespace = space
-		frame.nsMark = nsMark
-		frame.childCount = 0
-		frame.official = official
-		frame.isObjectRef = isObjRef
-		frame.pageRef = pageRef
-		frame.hasPageRef = hasPageRef
-		frame.attrCount = attrCount
-		frame.hasNonWS = false
-		frame.captureText = capture
-		frame.textStart = 0
-		frame.textEnd = 0
-		frame.hasText = false
-		frame.useTextBuf = false
-		frame.invoiceObjRef = invObjRef
+		frameVal := structureVerifyFrame{
+			fullName:      fullName,
+			local:         local,
+			namespace:     space,
+			nsMark:        nsMark,
+			official:      official,
+			isObjectRef:   isObjRef,
+			pageRef:       pageRef,
+			hasPageRef:    hasPageRef,
+			attrCount:     attrCount,
+			captureText:   capture,
+			invoiceObjRef: invObjRef,
+		}
 		if capture {
 			if (mode == structureVerifyRichTextTag || mode == structureVerifyTableTag || mode == structureVerifyHeaderFooterTag || mode == structureVerifyBarcodeTag) && depth == 1 && local == "Entry" {
 				s.entryBuf.Reset()
@@ -1190,17 +1169,17 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 			}
 		}
 		if selfEnd {
-			if err := s.finishVerifyFrame(frame, depth+1, rootNS, mode, checkInvoice, &invoiceValid, &invoiceRefs, &safe, &rootNonWS); err != nil {
+			if err := s.finishVerifyFrame(&frameVal, depth+1, rootNS, mode, checkInvoice, &invoiceValid, &invoiceRefs, &safe, &rootNonWS); err != nil {
 				return false, true, err
 			}
 			continue
 		}
-		depth++
+		stack = append(stack, frameVal)
 	}
 	if err := ctx.Err(); err != nil {
 		return false, true, err
 	}
-	if depth != 0 {
+	if len(stack) != 0 {
 		return false, true, fmt.Errorf("XML syntax error: unexpected EOF")
 	}
 	if !rootSeen {
@@ -1438,7 +1417,7 @@ func validateStructureObjectIDsString(value string) error {
 
 // parseStructureStd 使用标准encoding/xml回退解析非UTF-8或含DTD的标引XML
 // 入参: ctx 取消Context, data 标引XML, tag 标引入口
-// 返回: *StructureNode 根节点, error 解析、限额或取消错误
+// 返回: *StructureNode 根节点, error 解析或取消错误
 func parseStructureStd(ctx context.Context, data []byte, tag CustomTag) (*StructureNode, error) {
 	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
 	d := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
@@ -1458,9 +1437,6 @@ func parseStructureStd(ctx context.Context, data []byte, tag CustomTag) (*Struct
 		}
 		switch token := token.(type) {
 		case xml.StartElement:
-			if len(stack) >= structureMaxDepth {
-				return nil, fmt.Errorf("custom tag structure limit exceeded")
-			}
 			if len(stack) == len(text) {
 				text = append(text, new(strings.Builder))
 			}

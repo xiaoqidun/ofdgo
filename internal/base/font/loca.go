@@ -254,12 +254,9 @@ func trueTypeGlyphSize(data []byte, count int) (int, []uint16, error) {
 }
 
 // trueTypePointCount 按完整轮廓计算虚拟点编号，局部复用分量计数，不执行字形指令
-// 入参: tables 字体表, id 字形编号, counts 本次计数缓存, active 递归访问集合, depth 当前嵌套深度
+// 入参: tables 字体表, id 字形编号, counts 本次计数缓存, active 递归访问集合
 // 返回: int 不含虚拟点的轮廓点数, error 结构或循环引用错误
-func trueTypePointCount(tables map[string][]byte, id uint16, counts map[uint16]int, active map[uint16]bool, depth int) (int, error) {
-	if depth > maxTTCompositeDepth {
-		return 0, fmt.Errorf("TrueType composite depth limit exceeded")
-	}
+func trueTypePointCount(tables map[string][]byte, id uint16, counts map[uint16]int, active map[uint16]bool) (int, error) {
 	if count, ok := counts[id]; ok {
 		return count, nil
 	}
@@ -287,7 +284,7 @@ func trueTypePointCount(tables map[string][]byte, id uint16, counts map[uint16]i
 		count = int(binary.BigEndian.Uint16(data[10+2*(contours-1):])) + 1
 	} else {
 		for _, ref := range refs {
-			points, err := trueTypePointCount(tables, ref, counts, active, depth+1)
+			points, err := trueTypePointCount(tables, ref, counts, active)
 			if err != nil {
 				return 0, err
 			}
@@ -302,12 +299,9 @@ func trueTypePointCount(tables map[string][]byte, id uint16, counts map[uint16]i
 }
 
 // trueTypePointCount 按完整轮廓计算虚拟点编号，支持按需读取单字形且不执行字形指令
-// 入参: id 字形编号, counts 本次计数缓存, active 递归访问集合, depth 当前嵌套深度
+// 入参: id 字形编号, counts 本次计数缓存, active 递归访问集合
 // 返回: int 不含虚拟点的轮廓点数, error 结构或循环引用错误
-func (f *SFNT) trueTypePointCount(id uint16, counts map[uint16]int, active map[uint16]bool, depth int) (int, error) {
-	if depth > maxTTCompositeDepth {
-		return 0, fmt.Errorf("TrueType composite depth limit exceeded")
-	}
+func (f *SFNT) trueTypePointCount(id uint16, counts map[uint16]int, active map[uint16]bool) (int, error) {
 	if count, ok := counts[id]; ok {
 		return count, nil
 	}
@@ -334,7 +328,7 @@ func (f *SFNT) trueTypePointCount(id uint16, counts map[uint16]int, active map[u
 		count = int(binary.BigEndian.Uint16(data[10+2*(contours-1):])) + 1
 	} else {
 		for _, ref := range refs {
-			points, err := f.trueTypePointCount(ref, counts, active, depth+1)
+			points, err := f.trueTypePointCount(ref, counts, active)
 			if err != nil {
 				return 0, err
 			}

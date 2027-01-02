@@ -2191,9 +2191,9 @@ export function mountSpliceFeature(deps) {
 			<div class="splice-opt" id="coMDPIRow"${isRaster ? "" : " hidden"}><label>精度</label><select id="coMDPI"><option value="96"${state.mergeOpts.dpi === 96 ? " selected" : ""}>96 DPI</option><option value="150"${state.mergeOpts.dpi === 150 ? " selected" : ""}>150 DPI</option><option value="300"${state.mergeOpts.dpi === 300 ? " selected" : ""}>300 DPI</option><option value="600"${state.mergeOpts.dpi === 600 ? " selected" : ""}>600 DPI</option></select></div>
 			${showPaper ? `
 			<div class="splice-opt"><label>方向</label><select id="coMPDir"><option value="auto"${state.mergeOpts.paperDir === "auto" ? " selected" : ""}>自动</option><option value="portrait"${state.mergeOpts.paperDir === "portrait" ? " selected" : ""}>竖向</option><option value="landscape"${state.mergeOpts.paperDir === "landscape" ? " selected" : ""}>横向</option></select></div>
-			<div class="splice-opt"><label>边距</label><div class="form-unit"><input id="coMPMargin" type="number" min="0" step="any" value="${state.mergeOpts.paperMargin}"><span>mm</span></div></div>
-			<div class="splice-opt"><label>宽度</label><div class="form-unit"><input id="coMPW" type="number" min="1" step="any" value="${state.mergeOpts.paperW}"${customPaper ? "" : " readonly"}><span>mm</span></div></div>
-			<div class="splice-opt"><label>高度</label><div class="form-unit"><input id="coMPH" type="number" min="1" step="any" value="${state.mergeOpts.paperH}"${customPaper ? "" : " readonly"}><span>mm</span></div></div>` : ""}
+			<div class="splice-opt"><label>边距</label><div class="form-unit is-input-unit"><input id="coMPMargin" type="number" min="0" step="any" value="${state.mergeOpts.paperMargin}"><span>mm</span></div></div>
+			<div class="splice-opt"><label>宽度</label><div class="form-unit is-input-unit"><input id="coMPW" type="number" min="1" step="any" value="${state.mergeOpts.paperW}"${customPaper ? "" : " readonly"}><span>mm</span></div></div>
+			<div class="splice-opt"><label>高度</label><div class="form-unit is-input-unit"><input id="coMPH" type="number" min="1" step="any" value="${state.mergeOpts.paperH}"${customPaper ? "" : " readonly"}><span>mm</span></div></div>` : ""}
 		</div>`;
 		panelOptions.querySelector("#coMFmt").onchange = e => { state.mergeOpts.format = e.target.value; syncMergeOptionControls(); };
 		panelOptions.querySelector("#coMComp").onchange = e => { state.mergeOpts.compression = Number(e.target.value) || 0; };
@@ -2250,11 +2250,11 @@ export function mountSpliceFeature(deps) {
 		const plans = state.splitPlans;
 		let paramBox = "";
 		if (state.splitMode === "pages") {
-			paramBox = `<label>每份</label><div class="form-unit"><input id="csStep" type="number" min="1" value="${state.splitStep}"><span>页</span></div>`;
+			paramBox = `<label>每份</label><div class="form-unit is-input-unit"><input id="csStep" type="number" min="1" value="${state.splitStep}"><span>页</span></div>`;
 		} else if (state.splitMode === "parts") {
-			paramBox = `<label>份数</label><div class="form-unit"><input id="csParts" type="number" min="1" value="${state.splitPartsCount}"><span>份</span></div>`;
+			paramBox = `<label>份数</label><div class="form-unit is-input-unit"><input id="csParts" type="number" min="1" value="${state.splitPartsCount}"><span>份</span></div>`;
 		} else if (state.splitMode === "size") {
-			paramBox = `<label>上限</label><div class="form-unit"><input id="csMaxMB" type="number" min="0.1" step="any" value="${state.splitMaxMB}"><span>MB</span></div>`;
+			paramBox = `<label>上限</label><div class="form-unit is-input-unit"><input id="csMaxMB" type="number" min="0.1" step="any" value="${state.splitMaxMB}"><span>MB</span></div>`;
 		} else if (state.splitMode === "outline") {
 			paramBox = `<label>层级</label><select id="csLevel"><option value="1"${state.splitOutlineLevel === 1 ? " selected" : ""}>一级</option><option value="2"${state.splitOutlineLevel === 2 ? " selected" : ""}>二级</option><option value="3"${state.splitOutlineLevel === 3 ? " selected" : ""}>三级</option></select>`;
 		} else if (state.splitMode === "tile") {
@@ -2507,16 +2507,16 @@ export function mountSpliceFeature(deps) {
 			: `<button type="button" class="button splice-preset" data-selected="${state.stitchLongPreset === "first"}" data-lpreset="first">首图</button><button type="button" class="button splice-preset" data-selected="${state.stitchLongPreset === "max"}" data-lpreset="max">最大</button><button type="button" class="button splice-preset" data-selected="${state.stitchLongPreset === "min"}" data-lpreset="min">最小</button><button type="button" class="button splice-preset" data-selected="${state.stitchLongPreset === "custom"}" data-lpreset="custom">指定</button>`;
 
 		const params = state.stitchLayout === "grid"
-			? `<div class="splice-opt"><label>列数</label><div class="form-unit"><input id="cstCols" type="number" min="1" value="${state.stitchCols}"><span>列</span></div></div>
-			   <div class="splice-opt"><label>行数</label><div class="form-unit"><input id="cstRows" type="number" min="1" value="${state.stitchRows}"><span>行</span></div></div>
-			   <div class="splice-opt"><label>间距</label><div class="form-unit"><input id="cstGap" type="number" min="0" value="${state.stitchGap}"><span>px</span></div></div>
-			   <div class="splice-opt"><label>边距</label><div class="form-unit"><input id="cstMargin" type="number" min="0" value="${state.stitchMargin}"><span>px</span></div></div>
+			? `<div class="splice-opt"><label>列数</label><div class="form-unit is-input-unit"><input id="cstCols" type="number" min="1" value="${state.stitchCols}"><span>列</span></div></div>
+			   <div class="splice-opt"><label>行数</label><div class="form-unit is-input-unit"><input id="cstRows" type="number" min="1" value="${state.stitchRows}"><span>行</span></div></div>
+			   <div class="splice-opt"><label>间距</label><div class="form-unit is-input-unit"><input id="cstGap" type="number" min="0" value="${state.stitchGap}"><span>px</span></div></div>
+			   <div class="splice-opt"><label>边距</label><div class="form-unit is-input-unit"><input id="cstMargin" type="number" min="0" value="${state.stitchMargin}"><span>px</span></div></div>
 			   <div class="splice-opt"><label>底色</label><select id="cstBg"><option value="#ffffff"${state.stitchBg === "#ffffff" ? " selected" : ""}>纯白</option><option value="#f4f6f8"${state.stitchBg === "#f4f6f8" ? " selected" : ""}>浅灰</option><option value="transparent"${state.stitchBg === "transparent" ? " selected" : ""}>透明</option></select></div>
 			   <div class="splice-opt"><label>裁线</label><select id="cstCut"><option value="none"${state.stitchCutMode === "none" ? " selected" : ""}>关闭</option><option value="dashed"${state.stitchCutMode === "dashed" ? " selected" : ""}>虚线</option><option value="border"${state.stitchCutMode === "border" ? " selected" : ""}>边框</option></select></div>`
-			: `<div class="splice-opt"><label>${state.stitchLayout === "vertical" ? "定宽" : "定高"}</label><div class="form-unit"><input id="cstLongSz" type="number" min="100" value="${state.stitchLongSize}"><span>px</span></div></div>
-			   <div class="splice-opt"><label>分段</label><div class="form-unit"><input id="cstSegH" type="number" min="0" value="${state.stitchSegHeight}"><span>px</span></div></div>
-			   <div class="splice-opt"><label>间距</label><div class="form-unit"><input id="cstGap" type="number" min="0" value="${state.stitchGap}"><span>px</span></div></div>
-			   <div class="splice-opt"><label>边距</label><div class="form-unit"><input id="cstMargin" type="number" min="0" value="${state.stitchMargin}"><span>px</span></div></div>
+			: `<div class="splice-opt"><label>${state.stitchLayout === "vertical" ? "定宽" : "定高"}</label><div class="form-unit is-input-unit"><input id="cstLongSz" type="number" min="100" value="${state.stitchLongSize}"><span>px</span></div></div>
+			   <div class="splice-opt"><label>分段</label><div class="form-unit is-input-unit"><input id="cstSegH" type="number" min="0" value="${state.stitchSegHeight}"><span>px</span></div></div>
+			   <div class="splice-opt"><label>间距</label><div class="form-unit is-input-unit"><input id="cstGap" type="number" min="0" value="${state.stitchGap}"><span>px</span></div></div>
+			   <div class="splice-opt"><label>边距</label><div class="form-unit is-input-unit"><input id="cstMargin" type="number" min="0" value="${state.stitchMargin}"><span>px</span></div></div>
 			   <div class="splice-opt"><label>底色</label><select id="cstBg"><option value="#ffffff"${state.stitchBg === "#ffffff" ? " selected" : ""}>纯白</option><option value="#f4f6f8"${state.stitchBg === "#f4f6f8" ? " selected" : ""}>浅灰</option><option value="transparent"${state.stitchBg === "transparent" ? " selected" : ""}>透明</option></select></div>
 			   <div class="splice-opt"><label>对齐</label><select id="cstAlign"><option value="start"${state.stitchAlign === "start" ? " selected" : ""}>靠前</option><option value="center"${state.stitchAlign === "center" ? " selected" : ""}>居中</option><option value="end"${state.stitchAlign === "end" ? " selected" : ""}>靠后</option></select></div>`;
 
@@ -2626,8 +2626,8 @@ export function mountSpliceFeature(deps) {
 			${showPaper ? `
 			<div class="splice-opt"><label>方向</label><select id="coStDir"><option value="portrait"${state.stitchPaperDir === "portrait" ? " selected" : ""}>竖向</option><option value="landscape"${state.stitchPaperDir === "landscape" ? " selected" : ""}>横向</option></select></div>
 			<div class="splice-opt"><label>缩放</label><select id="coStFit"><option value="contain"${state.stitchPaperFit === "contain" ? " selected" : ""}>适应</option><option value="cover"${state.stitchPaperFit === "cover" ? " selected" : ""}>铺满</option></select></div>
-			<div class="splice-opt"><label>宽度</label><div class="form-unit"><input id="coStW" type="number" min="1" step="any" value="${state.stitchPaperW}"${customPaper ? "" : " readonly"}><span>mm</span></div></div>
-			<div class="splice-opt"><label>高度</label><div class="form-unit"><input id="coStH" type="number" min="1" step="any" value="${state.stitchPaperH}"${customPaper ? "" : " readonly"}><span>mm</span></div></div>` : ""}
+			<div class="splice-opt"><label>宽度</label><div class="form-unit is-input-unit"><input id="coStW" type="number" min="1" step="any" value="${state.stitchPaperW}"${customPaper ? "" : " readonly"}><span>mm</span></div></div>
+			<div class="splice-opt"><label>高度</label><div class="form-unit is-input-unit"><input id="coStH" type="number" min="1" step="any" value="${state.stitchPaperH}"${customPaper ? "" : " readonly"}><span>mm</span></div></div>` : ""}
 		</div>`;
 		panelOptions.querySelector("#coStFmt").onchange = e => { state.stitchFormat = e.target.value; syncStitchOptionControls(); };
 		panelOptions.querySelector("#coStDPI").onchange = e => { state.stitchDPI = Number(e.target.value) || 300; };

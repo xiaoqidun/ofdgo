@@ -34,6 +34,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
@@ -491,14 +492,14 @@ func newPDFFormRenderer(session *pdfStreamSession, ctx context.Context, r *Rende
 	}
 }
 
-// pdfCanJoinTextBatch 判断下一字形是否满足紧邻同基线且无大词距或反向回跳的TJ批合并条件
+// pdfCanJoinTextBatch 判断下一字形是否满足紧邻同基线且在合理步进窗口内的TJ批合并条件
 // 入参: fontSrc 字体来源, batch 当前批字形, batchY 批基线纵坐标, posX/posY 候选字形局部坐标, sizeMM 毫米字号, hScale 水平缩放, mmPerEm 单位EM毫米数, gid 候选字形号, isCFF 是否CFF字体, batchIDs CFF批内字形去重表
 // 返回: bool 是否允许并入当前TJ批
 func pdfCanJoinTextBatch(fontSrc *codecpdf.FontSource, batch []pdfGlyphItem, batchY, posX, posY, sizeMM, hScale, mmPerEm float64, gid uint16, isCFF bool, batchIDs map[uint16]bool) bool {
 	if len(batch) == 0 {
 		return true
 	}
-	if math.Abs(posY-batchY) > 1e-9 {
+	if math.Abs(posY-batchY) > 1e-4*math.Max(1, sizeMM) {
 		return false
 	}
 	if isCFF && !batchIDs[gid] && len(batchIDs) >= 228 {
@@ -510,18 +511,33 @@ func pdfCanJoinTextBatch(fontSrc *codecpdf.FontSource, batch []pdfGlyphItem, bat
 	}
 	prev := batch[len(batch)-1]
 	stepMM := posX - prev.x
-	if stepMM < -1e-6 {
+	emMM := sizeMM * hScale
+	if stepMM < -0.25*emMM {
 		return false
 	}
 	prevAdvMM := float64(fontSrc.SFNT.GlyphAdvance(prev.id)) * unitScale
 	extraGapMM := stepMM - prevAdvMM
-	emMM := sizeMM * hScale
-	if extraGapMM > 0.35*emMM || extraGapMM < -0.35*emMM {
+	if extraGapMM > 2.0*emMM || extraGapMM < -0.5*emMM {
 		return false
 	}
 	delta := posX - batch[0].x
 	target := math.Round(delta / unitScale)
 	return math.Abs(target) < 1e7 && math.Abs(target*unitScale-delta) <= 1e-3
+}
+
+// pdfIsWhitespaceText 判断字符片段是否全为无需绘制轮廓的纯空白字符
+// 入参: s 字符片段
+// 返回: bool 是否非空且全部为空白符
+func pdfIsWhitespaceText(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // pdfIsBaselineJump 判断单TextCode内相邻两字形在垂直于阅读方向上是否发生超半字号折行跃变
@@ -4454,7 +4470,7 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 		}
 	}
 	if prepared.available() {
-		bold := object.Weight >= 700
+		bold := object.Weight >= 600 && !textObjectSameColorStroke(p.renderer, object)
 		italic := object.Italic
 		if def != nil {
 			if bold && basefont.NoSyntheticBold(def.FontName, def.FamilyName) {
@@ -4468,7 +4484,7 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 			}
 		}
 		if bold && !p.lastFontBold {
-			fauxBold = 0.015
+			fauxBold = 0.02
 		}
 		if italic && !p.lastFontItalic {
 			fauxItalic = 0.3
@@ -4863,6 +4879,21 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 				prevPosX, prevPosY = pos.X, pos.Y
 				gid := fontSrc.SFNT.GlyphIndex(ch)
 				if gid == 0 || int(gid) >= numGlyphs {
+					if unicode.IsSpace(ch) {
+						needsActual = true
+						prepared = append(prepared, pdfTextPreparedGlyph{
+							rawText:    string(ch),
+							bindRune:   ch,
+							posX:       pos.X,
+							posY:       pos.Y,
+							px:         px,
+							py:         py,
+							breakBatch: false,
+							lineBreak:  (idx == 0 && tcLineBreak) || lineJump,
+						})
+						idx++
+						continue
+					}
 					hasMissing = true
 					prepared = append(prepared, pdfTextPreparedGlyph{
 						rawText:    string(ch),
@@ -4952,11 +4983,25 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 				}
 			}
 			if glyphMissing {
-				hasMissing = true
 				rawText := glyph.Text
 				if rawText == "" && len(runes) == len(glyphs) {
 					rawText = string(runes[idx])
 				}
+				if pdfIsWhitespaceText(rawText) {
+					needsActual = true
+					prepared = append(prepared, pdfTextPreparedGlyph{
+						rawText:       rawText,
+						posX:          pos.X,
+						posY:          pos.Y,
+						px:            px,
+						py:            py,
+						breakBatch:    false,
+						lineBreak:     (idx == 0 && tcLineBreak) || lineJump,
+						fromTransform: tc.Index == "",
+					})
+					continue
+				}
+				hasMissing = true
 				prepared = append(prepared, pdfTextPreparedGlyph{
 					rawText:       rawText,
 					posX:          pos.X,
@@ -5252,20 +5297,38 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 		p.content.EndNativeTextScope(scopeMark, p.content.SpanCount() > firstBT)
 		scopeOpen = false
 	}
+	makeTextMat := func(px, py float64) gfxgo.Matrix {
+		return gfxgo.Affine(gMat.a, -gMat.b, -gMat.c, gMat.d, px, p.height-py)
+	}
+	segStart := 0
+	flushPendingUnmapped := func(end int) {
+		if !hasMissing || scopeOpen || segStart >= end {
+			return
+		}
+		text := segmentActualText(segStart)
+		if text == "" {
+			return
+		}
+		first := prepared[segStart]
+		m := makeTextMat(first.px, first.py)
+		if fauxItalic != 0 {
+			m = m.Mul(gfxgo.Skew(fauxItalic, 0))
+		}
+		p.content.WriteInvisibleActualText(m, sizeMM, text, pdfClip)
+	}
 	if !hasMissing {
 		openScope(0)
 	}
 	for i := range prepared {
 		item := prepared[i]
 		if item.missing {
+			flushPendingUnmapped(i)
 			closeScope()
-			makeTextMat := func(px, py float64) gfxgo.Matrix {
-				return gfxgo.Affine(gMat.a, -gMat.b, -gMat.c, gMat.d, px, p.height-py)
-			}
 			if err := p.emitFallbackGlyphItem(obj, item, sizeMM, makeTextMat, fauxItalic, fillPaint, strokePaint, shouldFill, shouldStroke, pdfClip, fb); err != nil {
 				p.textBatchBuf = batch[:0]
 				return true, err
 			}
+			segStart = i + 1
 			continue
 		}
 		if item.breakBatch {
@@ -5274,7 +5337,7 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 		if item.id == 0 {
 			continue
 		}
-		openScope(i)
+		openScope(segStart)
 		if obj.CharDirection == 0 && mmPerEm > 0 && hScale != 0 {
 			if !pdfCanJoinTextBatch(fontSrc, batch, batchY, item.posX, item.posY, sizeMM, hScale, mmPerEm, item.id, isCFF, batchIDs) {
 				flushBatch()
@@ -5291,8 +5354,9 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 		flushBatch()
 		adv := int32(fontSrc.SFNT.GlyphAdvance(item.id))
 		textGlyphsBuf[0] = codecpdf.TextGlyph{ID: item.id, Text: item.text, XAdvance: adv}
-		p.content.RenderGlyphs(fontSrc, sizeMM, false, gfxFill, gfxgo.Affine(gMat.a, -gMat.b, -gMat.c, gMat.d, item.px, p.height-item.py), inlineFauxBold, fauxItalic, textGlyphsBuf[:1])
+		p.content.RenderGlyphs(fontSrc, sizeMM, false, gfxFill, makeTextMat(item.px, item.py), inlineFauxBold, fauxItalic, textGlyphsBuf[:1])
 	}
+	flushPendingUnmapped(len(prepared))
 	closeScope()
 	p.textBatchBuf = batch[:0]
 	return true, nil

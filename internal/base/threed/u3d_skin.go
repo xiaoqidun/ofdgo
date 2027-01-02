@@ -55,14 +55,12 @@ func (r *Renderer) nodeMesh(node *U3DNode) *U3DMesh {
 }
 
 // poseNodes 应用动画和显式骨骼姿态，同源同姿态的节点及父路径共用变形几何
-// 返回: error 骨架、权重、预算或取消错误
+// 返回: error 骨架、权重或取消错误
 func (r *Renderer) poseNodes() error {
 	if len(r.states) == 0 && len(r.animated) == 0 {
 		return r.ctx.Err()
 	}
 	var cache map[*U3DMesh]u3dSkinPose
-	var cacheBytes uint64
-	defer func() { r.remaining += cacheBytes }()
 	for i := range r.model.Nodes {
 		if err := r.ctx.Err(); err != nil {
 			return err
@@ -89,7 +87,6 @@ func (r *Renderer) poseNodes() error {
 		if err := r.Reserve(1, 128); err != nil {
 			return err
 		}
-		var temporary uint64
 		if len(animation.bones) != 0 {
 			if len(states) == 0 {
 				states = animation.bones
@@ -98,7 +95,6 @@ func (r *Renderer) poseNodes() error {
 				if err := r.Reserve(count, 64); err != nil {
 					return err
 				}
-				temporary = count * 64
 				combined := make([]U3DBoneState, len(animation.bones), int(count))
 				copy(combined, animation.bones)
 				states = append(combined, states...)
@@ -109,7 +105,6 @@ func (r *Renderer) poseNodes() error {
 			var err error
 			weights, err = r.skinWeightSource(mesh, node.BoneWeights, math.MaxUint64, math.MaxUint64)
 			if err != nil {
-				r.remaining += temporary
 				return err
 			}
 		}
@@ -119,7 +114,6 @@ func (r *Renderer) poseNodes() error {
 			for j := range states {
 				if j%256 == 0 {
 					if err := r.ctx.Err(); err != nil {
-						r.remaining += temporary
 						return err
 					}
 				}
@@ -131,7 +125,6 @@ func (r *Renderer) poseNodes() error {
 		}
 		if shared {
 			r.posed[node.Name] = previous.mesh
-			r.remaining += temporary
 			continue
 		}
 		source, sets := mesh, node.BoneWeights
@@ -142,7 +135,6 @@ func (r *Renderer) poseNodes() error {
 		}
 		posed, err := r.skinMesh(mesh, sets, states)
 		if err != nil {
-			r.remaining += temporary
 			return err
 		}
 		r.posed[node.Name] = posed
@@ -151,27 +143,20 @@ func (r *Renderer) poseNodes() error {
 				if err := r.Reserve(1, 1024); err != nil {
 					return err
 				}
-				cacheBytes += 1024
 				cache = make(map[*U3DMesh]u3dSkinPose)
 			}
 			if !exists {
 				if err := r.Reserve(1, 128); err != nil {
 					return err
 				}
-				cacheBytes += 128
 			}
 			if err := r.Reserve(uint64(len(states)), 64); err != nil {
 				return err
 			}
-			cacheBytes += uint64(len(states)) * 64
 			saved := make([]U3DBoneState, len(states))
 			copy(saved, states)
 			cache[source] = u3dSkinPose{weights: weights, states: saved, mesh: posed}
-			released := uint64(len(previous.states)) * 64
-			r.remaining += released
-			cacheBytes -= released
 		}
-		r.remaining += temporary
 	}
 	return r.ctx.Err()
 }
@@ -407,7 +392,7 @@ func (r *Renderer) skinVector(value [3]float32, weights []U3DBoneWeight, bones [
 
 // skinMesh 复制受变形影响的属性，按位置与法线的组合保留独立法线索引
 // 入参: mesh 原始几何, sets 节点权重, states 显式骨骼姿态
-// 返回: *U3DMesh 独立姿态几何, error 结构、能力、预算或取消错误
+// 返回: *U3DMesh 独立姿态几何, error 结构、能力或取消错误
 func (r *Renderer) skinMesh(mesh *U3DMesh, sets []U3DBoneWeights, states []U3DBoneState) (*U3DMesh, error) {
 	weights, err := r.skinWeights(mesh, sets)
 	if err != nil {
@@ -417,11 +402,8 @@ func (r *Renderer) skinMesh(mesh *U3DMesh, sets []U3DBoneWeights, states []U3DBo
 		return nil, err
 	}
 	if err := r.Reserve(uint64(len(states)), 128); err != nil {
-		r.remaining += uint64(len(mesh.Bones)) * 768
 		return nil, err
 	}
-	temporary := uint64(len(mesh.Bones))*768 + uint64(len(states))*128
-	defer func() { r.remaining += temporary }()
 	bones, err := r.boneTransforms(mesh.Bones, states)
 	if err != nil {
 		return nil, err
@@ -458,7 +440,6 @@ func (r *Renderer) skinMesh(mesh *U3DMesh, sets []U3DBoneWeights, states []U3DBo
 		return nil, err
 	}
 	index := make(map[[2]uint32]uint32)
-	defer func() { r.remaining += 1024 + uint64(len(index))*96 }()
 	for i := range len(result.Faces) + len(result.Lines) + len(result.Points) {
 		if i%256 == 0 {
 			if err := r.ctx.Err(); err != nil {
@@ -487,7 +468,6 @@ func (r *Renderer) skinMesh(mesh *U3DMesh, sets []U3DBoneWeights, states []U3DBo
 					}
 					grown := make([][3]float32, len(result.Normals), int(capacity))
 					copy(grown, result.Normals)
-					r.remaining += uint64(cap(result.Normals)) * 12
 					result.Normals = grown
 				}
 				value, err := r.skinVector(mesh.Normals[corner.Normal], weights.influence(corner.Position), bones, true)

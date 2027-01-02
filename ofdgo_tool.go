@@ -2026,18 +2026,11 @@ func resolveToolImageEncodeOptions(format string, comp CompressionOptions, quali
 	return opts
 }
 
-// jxrEncodeOptionsForTool 将通用图像编码选项映射为jxrgo无损或有损编码参数、物理DPI与无限额配置
+// jxrEncodeOptionsForTool 将通用图像编码选项映射为jxrgo无损或有损编码参数与物理DPI
 // 入参: opts 通用图像编码选项
 // 返回: *jxrgo.EncodeOptions JPEG XR编码参数
 func jxrEncodeOptionsForTool(opts imageEncodeOptions) *jxrgo.EncodeOptions {
-	const unlimited = ^uint64(0)
-	out := &jxrgo.EncodeOptions{
-		Limits: jxrgo.Limits{
-			MaxInputBytes:  unlimited,
-			MaxPixels:      unlimited,
-			MaxMemoryBytes: unlimited,
-		},
-	}
+	out := &jxrgo.EncodeOptions{}
 	if opts.DPI > 0 && finite(opts.DPI) {
 		out.Resolution = &jxrgo.Resolution{X: opts.DPI, Y: opts.DPI}
 	}
@@ -2055,21 +2048,14 @@ func jxrEncodeOptionsForTool(opts imageEncodeOptions) *jxrgo.EncodeOptions {
 	return out
 }
 
-// j2kEncodeOptionsForTool 将通用图像编码选项映射为j2kgo无损5/3或有损9/7码率分层编码参数与无限额配置
+// j2kEncodeOptionsForTool 将通用图像编码选项映射为j2kgo无损5/3或有损9/7码率分层编码参数
 // 入参: opts 通用图像编码选项
 // 返回: *j2kgo.EncodeOptions JPEG 2000编码参数
 func j2kEncodeOptionsForTool(opts imageEncodeOptions) *j2kgo.EncodeOptions {
-	const unlimited = ^uint64(0)
-	limits := j2kgo.Limits{
-		MaxInputBytes:  unlimited,
-		MaxSamples:     unlimited,
-		MaxMemoryBytes: unlimited,
-	}
 	if opts.Lossless || opts.Quality >= 100 {
 		return &j2kgo.EncodeOptions{
 			Format:  j2kgo.FormatJP2,
 			Wavelet: j2kgo.Wavelet53,
-			Limits:  limits,
 		}
 	}
 	q := opts.Quality
@@ -2089,19 +2075,14 @@ func j2kEncodeOptionsForTool(opts imageEncodeOptions) *j2kgo.EncodeOptions {
 		Format:  j2kgo.FormatJP2,
 		Wavelet: j2kgo.Wavelet97,
 		Layers:  []j2kgo.Layer{{BitsPerPixel: bpp}},
-		Limits:  limits,
 	}
 }
 
-// jbig2EncodeOptionsForTool 将DPI转换为jbig2编码器所需的像素每米物理密度与无限额配置
+// jbig2EncodeOptionsForTool 将DPI转换为jbig2编码器所需的像素每米物理密度
 // 入参: dpi 物理DPI
 // 返回: *jbig2.Options JBIG2编码参数
 func jbig2EncodeOptionsForTool(dpi float64) *jbig2.Options {
-	const unlimited = ^uint64(0)
-	out := &jbig2.Options{
-		MaxPixels:    unlimited,
-		MaxPageBytes: unlimited,
-	}
+	out := &jbig2.Options{}
 	if dpi > 0 && finite(dpi) {
 		ppmFloat := math.Round(dpi / 0.0254)
 		if ppmFloat >= 1 && ppmFloat <= math.MaxUint32 {
@@ -2273,13 +2254,7 @@ func encodeToolImageContext(ctx context.Context, w io.Writer, src image.Image, o
 	case FormatJP2:
 		return j2kgo.EncodeContext(ctx, w, img, j2kEncodeOptionsForTool(opts))
 	case FormatJXL:
-		jxlOpts := &jxlgo.EncodeOptions{
-			Limits: jxlgo.Limits{
-				MaxInputBytes:  jxlgo.LimitsUnlimited,
-				MaxPixels:      jxlgo.LimitsUnlimited,
-				MaxMemoryBytes: jxlgo.LimitsUnlimited,
-			},
-		}
+		jxlOpts := &jxlgo.EncodeOptions{}
 		if opts.Lossless || quality >= 100 {
 			jxlOpts.Lossless = true
 			jxlOpts.Modular = true
@@ -3292,7 +3267,7 @@ func ProbeSource(ctx context.Context, input *Input, options ProbeOptions) (Sourc
 		}
 		return info, ctx.Err()
 	case FormatPDF:
-		pdfOpts := pdfgo.ReaderOptions{MaxStreamBytes: options.Runtime.pdfMaxStreamBytes()}
+		var pdfOpts pdfgo.ReaderOptions
 		if len(password) > 0 {
 			pdfOpts.Password = slices.Clone(password)
 			defer clear(pdfOpts.Password)
@@ -3358,7 +3333,6 @@ func ProbeSource(ctx context.Context, input *Input, options ProbeOptions) (Sourc
 		return info, ctx.Err()
 	case FormatXPS, FormatOXPS:
 		xpsOpts := xpsgo.DefaultReaderOptions()
-		options.Runtime.applyXPSLimits(&xpsOpts.Limits)
 		pkg, err := xpsgo.NewReader(ctx, input, input.Size(), &xpsOpts)
 		if err != nil {
 			return SourceInfo{}, err
@@ -3657,13 +3631,24 @@ func renderOFDReaderPagesOrdered(ctx context.Context, rd *Reader, indices []int,
 	renOpts = append(renOpts, WithDPI(dpi))
 	ren := NewRenderer(rd, renOpts...)
 	defer ren.Close()
-	workers := min(conversionWorkers(ctx), 8, len(indices))
+	totalWorkers := conversionWorkers(ctx)
+	var doc *Document
+	if rd != nil {
+		doc, _ = rd.docStructureContext(ctx)
+	}
+	pool, _ := ctx.Value(conversionPoolKey{}).(*ConversionPool)
+	workers, innerWorkers := planRasterParallelWorkersMode(ctx, ren, doc, indices, totalWorkers, pool, false)
+	renderCtx := withBatchRasterExport(withRenderWorkerQuota(ctx, renderWorkerQuota{
+		tileWorkers: innerWorkers,
+		pngWorkers:  innerWorkers,
+		jpegWorkers: innerWorkers,
+	}))
 	if workers <= 1 {
 		for pos, pi := range indices {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			img, rErr := ren.RenderPageToImageContext(ctx, pi)
+			img, rErr := ren.RenderPageToImageContext(renderCtx, pi)
 			if rErr != nil {
 				return rErr
 			}
@@ -3677,9 +3662,14 @@ func renderOFDReaderPagesOrdered(ctx context.Context, rd *Reader, indices []int,
 		img image.Image
 		err error
 	}
-	window := min(len(indices), workers*2)
+	window := min(len(indices), workers+1)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	workerCtx := withBatchRasterExport(withRenderWorkerQuota(runCtx, renderWorkerQuota{
+		tileWorkers: innerWorkers,
+		pngWorkers:  innerWorkers,
+		jpegWorkers: innerWorkers,
+	}))
 	forks := make([]*Renderer, 0, workers)
 	for range workers {
 		f, fErr := ren.Fork(runCtx)
@@ -3691,7 +3681,7 @@ func renderOFDReaderPagesOrdered(ctx context.Context, rd *Reader, indices []int,
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				img, rErr := ren.RenderPageToImageContext(ctx, pi)
+				img, rErr := ren.RenderPageToImageContext(renderCtx, pi)
 				if rErr != nil {
 					return rErr
 				}
@@ -3723,7 +3713,7 @@ func renderOFDReaderPagesOrdered(ctx context.Context, rd *Reader, indices []int,
 					slots[pos%window] <- renderSlot{err: err}
 					continue
 				}
-				img, err := wRen.RenderPageToImageContext(runCtx, indices[pos])
+				img, err := wRen.RenderPageToImageContext(workerCtx, indices[pos])
 				slots[pos%window] <- renderSlot{img: img, err: err}
 			}
 		}(workerRen)
@@ -3795,7 +3785,7 @@ func renderToolDocumentPagesContext(ctx context.Context, input *Input, format st
 				maxPage = pi
 			}
 		}
-		pdfOpts := pdfgo.ReaderOptions{MaxStreamBytes: effRuntime.pdfMaxStreamBytes()}
+		var pdfOpts pdfgo.ReaderOptions
 		if len(password) > 0 {
 			pdfOpts.Password = slices.Clone(password)
 			defer clear(pdfOpts.Password)
@@ -4706,14 +4696,14 @@ func prepareMergeSource(ctx context.Context, item MergeItem, options MergeOption
 		return src, nil
 	}
 	if !allowDecrypted {
-		effRuntime, _, password, decrypter, cleanupCred, credErr := resolveToolExecutionOptions(options.Runtime, options.Compatibility, item.Credentials, options.ReaderOptions)
+		_, _, password, decrypter, cleanupCred, credErr := resolveToolExecutionOptions(options.Runtime, options.Compatibility, item.Credentials, options.ReaderOptions)
 		if credErr != nil {
 			return nil, credErr
 		}
 		defer cleanupCred()
 		switch format {
 		case FormatPDF:
-			if pdfEnc, encErr := pdfInputEncrypted(item.Input, item.Input.Size(), effRuntime, password, item.PasswordUTF8); encErr != nil {
+			if pdfEnc, encErr := pdfInputEncrypted(item.Input, item.Input.Size(), password, item.PasswordUTF8); encErr != nil {
 				return nil, encErr
 			} else if pdfEnc {
 				return nil, ErrEncryptionPolicyRequired
@@ -6065,7 +6055,6 @@ func executeSplitByDocument(ctx context.Context, input *Input, info SourceInfo, 
 		}
 	case FormatXPS, FormatOXPS:
 		xpsOpts := xpsgo.DefaultReaderOptions()
-		options.Runtime.applyXPSLimits(&xpsOpts.Limits)
 		if pkg, pErr := xpsgo.NewReader(ctx, input, input.Size(), &xpsOpts); pErr == nil {
 			for d := range docCount {
 				if doc, dErr := pkg.Document(d); dErr == nil && len(doc.Pages) > 0 {
@@ -6274,7 +6263,7 @@ func executeSplitPlans(ctx context.Context, input *Input, info SourceInfo, outFm
 // 入参: ctx 取消上下文, input 源PDF输入, plans 分卷计划, options 配置, password 汇总解密口令, emitPart 写出回调, emitProgress 进度回调, report 报告指针
 // 返回: error 执行错误
 func executeSplitPDFDirect(ctx context.Context, input *Input, plans []SplitPlan, options SplitOptions, password []byte, emitPart func(SplitPartInfo, func(io.Writer) error) error, emitProgress func(string, int, int) error, report *SplitReport) error {
-	pdfOpts := pdfgo.ReaderOptions{MaxStreamBytes: options.Runtime.pdfMaxStreamBytes()}
+	var pdfOpts pdfgo.ReaderOptions
 	if len(password) > 0 {
 		pdfOpts.Password = slices.Clone(password)
 		defer clear(pdfOpts.Password)
@@ -6819,7 +6808,7 @@ func executeSplitByMaxBytes(ctx context.Context, input *Input, info SourceInfo, 
 		}
 		imageFrames = frames
 	} else if usePDFDirect {
-		pdfOpts := pdfgo.ReaderOptions{MaxStreamBytes: options.Runtime.pdfMaxStreamBytes()}
+		var pdfOpts pdfgo.ReaderOptions
 		if len(password) > 0 {
 			pdfOpts.Password = slices.Clone(password)
 			defer clear(pdfOpts.Password)
@@ -7126,7 +7115,7 @@ func resolveSplitEncryptionPolicy(ctx context.Context, input *Input, info Source
 		}
 		return slices.Clone(password), nil
 	case FormatPDF:
-		pdfEnc, err := pdfInputEncrypted(input, input.Size(), effRuntime, password, options.PasswordUTF8)
+		pdfEnc, err := pdfInputEncrypted(input, input.Size(), password, options.PasswordUTF8)
 		if err != nil {
 			return nil, err
 		}
@@ -9638,7 +9627,7 @@ func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 // 入参: ctx 取消上下文, input PDF输入, options 扫描选项, password 汇总解密口令, allowDecrypted 是否允许从加密源明文提取, keepBytes 是否保留原图字节
 // 返回: []embeddedImageEntry 原始条目列表, error 读取错误
 func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageInspectOptions, password []byte, allowDecrypted, keepBytes bool) ([]embeddedImageEntry, error) {
-	pdfOpts := pdfgo.ReaderOptions{MaxStreamBytes: options.Runtime.pdfMaxStreamBytes()}
+	var pdfOpts pdfgo.ReaderOptions
 	if len(password) > 0 {
 		pdfOpts.Password = slices.Clone(password)
 		defer clear(pdfOpts.Password)
@@ -9786,36 +9775,21 @@ func extractPDFImageNativeBytes(ctx context.Context, img *pdfgo.Image) ([]byte, 
 	return nil, "", nil
 }
 
-// toolEntryByteLimit 返回运行时单条目读取字节上限，负值表示不限，未配置时采用defaultMaxEntryBytes
-// 入参: rt 运行时策略，可为nil
-// 返回: int64 字节上限
-func toolEntryByteLimit(rt *Runtime) int64 {
-	if rt == nil || rt.options.MaxEntryBytes == 0 {
-		return defaultMaxEntryBytes
-	}
-	return rt.options.MaxEntryBytes
-}
-
-// readToolBoundedContext 按单条目字节上限分块读取流并响应上下文取消
-// 入参: ctx 取消上下文, r 输入流, limit 字节上限（负值表示不限）
-// 返回: []byte 完整内容, error 超限、读取或取消错误
-func readToolBoundedContext(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
+// readToolStreamContext 分块读取输入流并响应上下文取消
+// 入参: ctx 取消上下文, r 输入流
+// 返回: []byte 完整内容, error 读取或取消错误
+func readToolStreamContext(ctx context.Context, r io.Reader) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	var buf bytes.Buffer
 	chunk := make([]byte, 32*1024)
-	var total int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		n, err := r.Read(chunk)
 		if n > 0 {
-			total += int64(n)
-			if limit > 0 && total > limit {
-				return nil, fmt.Errorf("embedded image exceeds entry size limit (%d bytes): %w", limit, ErrEntryTooLarge)
-			}
 			buf.Write(chunk[:n])
 		}
 		if err == io.EOF {
@@ -9845,7 +9819,6 @@ func isIgnoredZipEmbeddedImagePath(rawName string) bool {
 // 入参: ctx 取消上下文, input 包输入源, format 包格式, options 扫描选项, password 汇总解密口令, decrypter 汇总证书解密器, allowDecrypted 是否允许从加密源明文提取, keepBytes 是否保留原图字节
 // 返回: []embeddedImageEntry 原始条目列表, error 读取错误
 func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format string, options ImageInspectOptions, password []byte, decrypter crypto.Decrypter, allowDecrypted, keepBytes bool) ([]embeddedImageEntry, error) {
-	limit := toolEntryByteLimit(options.Runtime)
 	var out []embeddedImageEntry
 	appendMedia := func(partName, fallbackExt string, data []byte) error {
 		if len(data) == 0 {
@@ -9889,9 +9862,6 @@ func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format s
 			return nil, zipErr
 		}
 		var ooxOpts []ooxgo.ReaderOption
-		if limits, ok := ooxContainerLimitsFromRuntime(options.Runtime); ok {
-			ooxOpts = append(ooxOpts, ooxgo.WithContainerLimits(limits))
-		}
 		if len(password) > 0 {
 			ooxOpts = append(ooxOpts, ooxgo.WithPassword(password))
 		}
@@ -9931,14 +9901,11 @@ func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format s
 				}
 				continue
 			}
-			data, rErr := readToolBoundedContext(ctx, rc, limit)
+			data, rErr := readToolStreamContext(ctx, rc)
 			_ = rc.Close()
 			if rErr != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
-				}
-				if errors.Is(rErr, ErrEntryTooLarge) {
-					return nil, rErr
 				}
 				continue
 			}
@@ -9947,9 +9914,6 @@ func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format s
 			}
 		}
 		return out, ctx.Err()
-	}
-	if limits, ok := ooxContainerLimitsFromRuntime(options.Runtime); ok && limits.MaxEntries > 0 && len(zr.File) > limits.MaxEntries {
-		return nil, fmt.Errorf("archive entry count %d exceeds limit %d: %w", len(zr.File), limits.MaxEntries, ErrEntryTooLarge)
 	}
 	for _, f := range zr.File {
 		if err := ctx.Err(); err != nil {
@@ -9962,9 +9926,6 @@ func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format s
 		if !isToolImageFormat(ext) {
 			continue
 		}
-		if limit > 0 && f.UncompressedSize64 > uint64(limit) {
-			return nil, fmt.Errorf("embedded image %q exceeds entry size limit (%d bytes): %w", f.Name, limit, ErrEntryTooLarge)
-		}
 		rc, err := f.Open()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -9972,14 +9933,11 @@ func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format s
 			}
 			continue
 		}
-		data, rErr := readToolBoundedContext(ctx, rc, limit)
+		data, rErr := readToolStreamContext(ctx, rc)
 		_ = rc.Close()
 		if rErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
-			}
-			if errors.Is(rErr, ErrEntryTooLarge) {
-				return nil, rErr
 			}
 			continue
 		}
@@ -10236,13 +10194,13 @@ func (l *stitchFrameLoader) ensureActive(ctx context.Context, itemIdx int) error
 		return nil
 	}
 	if meta.format == FormatPDF {
-		effRuntime, _, password, _, cleanupOpts, err := resolveToolExecutionOptions(l.options.Runtime, l.options.Compatibility, meta.item.Credentials, l.options.ReaderOptions)
+		_, _, password, _, cleanupOpts, err := resolveToolExecutionOptions(l.options.Runtime, l.options.Compatibility, meta.item.Credentials, l.options.ReaderOptions)
 		if err != nil {
 			l.releaseActive()
 			return err
 		}
 		defer cleanupOpts()
-		pdfOpts := pdfgo.ReaderOptions{MaxStreamBytes: effRuntime.pdfMaxStreamBytes()}
+		var pdfOpts pdfgo.ReaderOptions
 		if len(password) > 0 {
 			pdfOpts.Password = slices.Clone(password)
 			defer clear(pdfOpts.Password)

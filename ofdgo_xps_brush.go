@@ -216,9 +216,9 @@ func (p *xpsImporter) resolvedColorToFill(ctx context.Context, basePart string, 
 	}, nil
 }
 
-// registerICCColorSpace 按色彩模型与ICC内容哈希去重注册OFD颜色空间，并发模式下写入页级暂存区
+// registerICCColorSpace 按色彩模型与ICC内容哈希去重注册OFD颜色空间，并发模式下直取共享中心最终ID
 // 入参: model 颜色空间模型GRAY/RGB/CMYK, icc ICC配置字节
-// 返回: string 颜色空间资源ID或占位标识, error 注册错误
+// 返回: string 颜色空间资源ID, error 注册错误
 func (p *xpsImporter) registerICCColorSpace(model string, icc []byte) (string, error) {
 	h := sha256.New()
 	_, _ = h.Write([]byte(model))
@@ -229,10 +229,14 @@ func (p *xpsImporter) registerICCColorSpace(model string, icc []byte) (string, e
 	if id, ok := p.colorSpaces[key]; ok {
 		return id, nil
 	}
-	if p.stage != nil {
-		placeholder := p.stage.addColorSpace(key, model, icc)
-		p.colorSpaces[key] = placeholder
-		return placeholder, nil
+	if p.hub != nil && p.stage != nil {
+		entry, err := p.hub.registerColorSpace(key, model, icc)
+		if err != nil {
+			return "", err
+		}
+		p.stage.addColorSpace(entry)
+		p.colorSpaces[key] = entry.id
+		return entry.id, nil
 	}
 	id, err := p.editor.AddColorSpace(ColorSpace{Type: model, BitsPerComponent: 8}, icc)
 	if err != nil {
@@ -443,7 +447,7 @@ func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, 
 	}
 	tileBrush := *brush
 	tileBrush.Opacity = 1
-	tileImg, _, err := p.source.RenderBrushTileWithState(ctx, &tileBrush, basePart, state, &xpsgo.RenderOptions{DPI: p.rasterDPI, Limits: xpsgo.RenderLimits{MaxImagePixels: xpsMaxImagePixels}})
+	tileImg, _, err := p.source.RenderBrushTileWithState(ctx, &tileBrush, basePart, state, &xpsgo.RenderOptions{DPI: p.rasterDPI})
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()

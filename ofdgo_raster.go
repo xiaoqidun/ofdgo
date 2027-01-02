@@ -59,14 +59,11 @@ const (
 	RasterMesh
 )
 
-// renderRGBAPoolLimit 限制池化复用的单张RGBA画布最大字节数，避免超大页常驻堆内存
+// renderRGBAPoolLimit 限制池化复用的单张RGBA画布最大字节数，超大画布精确分配用完直交GC不滞留池中
 const renderRGBAPoolLimit = 64 << 20
 
 // transientImageSurfaceThreshold 定义启用临时解码与池化Surface的单张图像解码像素字节阈值
 const transientImageSurfaceThreshold = 8 << 20
-
-// renderRGBAPool 跨单页PNG与JPEG导出并发安全复用临时RGBA画布
-var renderRGBAPool = sync.Pool{}
 
 // gfxRecorderPool与gfxPathBuilderPool复用gfxgo场景录制器与路径构造器以降低页级分配
 var (
@@ -210,7 +207,7 @@ type rasterContextScene interface {
 
 // rasterPooledScene 包内可选的复用持久化或池化RGBA画布绘制接口，调用方用毕须执行归还回调
 type rasterPooledScene interface {
-	renderPooledContext(ctx context.Context, scratch **image.RGBA) (*image.RGBA, func(), error)
+	renderPooledContext(ctx context.Context) (*image.RGBA, bool, func(), error)
 }
 
 // rasterContextPreparer 包内可选的带上下文取消场景预编译接口
@@ -277,34 +274,6 @@ func defaultRasterBackend(backend RasterBackend) (DefaultBackend, bool) {
 		}
 	}
 	return DefaultBackend{}, false
-}
-
-// acquireRenderRGBA 从画布池获取指定尺寸的紧密RGBA缓冲并返回归还回调
-// 入参: w 图像宽度, h 图像高度
-// 返回: *image.RGBA 目标画布, func() 归还函数
-func acquireRenderRGBA(w, h int) (*image.RGBA, func()) {
-	need := 4 * w * h
-	var buf *image.RGBA
-	if v := renderRGBAPool.Get(); v != nil {
-		buf = v.(*image.RGBA)
-	}
-	if buf == nil || cap(buf.Pix) < need {
-		buf = image.NewRGBA(image.Rect(0, 0, w, h))
-	} else {
-		buf.Pix = buf.Pix[:need]
-		buf.Stride = 4 * w
-		buf.Rect = image.Rect(0, 0, w, h)
-	}
-	released := false
-	return buf, func() {
-		if released {
-			return
-		}
-		released = true
-		if cap(buf.Pix) <= renderRGBAPoolLimit {
-			renderRGBAPool.Put(buf)
-		}
-	}
 }
 
 // LinearColorSpace 返回线性光栅色彩空间
@@ -1456,34 +1425,10 @@ func (b DefaultBackend) renderTransientImage(ctx context.Context, page *RasterPa
 	return img, nil
 }
 
-// renderCompiledImage 将已预编译的gfxCompiledScene光栅化为独立RGBA图像并释放临时池化表面
+// renderCompiledImage 将已预编译的gfxCompiledScene光栅化为独立RGBA图像、返回不透明标志并释放临时池化表面
 // 入参: ctx 取消上下文, rt 可选共享运行时, compiled 已编译场景
-// 返回: image.Image 独立图像, error 绘制或取消错误
-func (b DefaultBackend) renderCompiledImage(ctx context.Context, rt *Runtime, compiled *gfxCompiledScene) (image.Image, error) {
-	defer compiled.release()
-	if rt != nil {
-		defer rt.beginRender()()
-	}
-	workers := renderTileWorkers(ctx)
-	if workers <= 0 && rt != nil {
-		workers = rt.renderWorkers(0)
-	}
-	img := image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
-	if err := gfxgo.RenderInto(ctx, compiled.scene, img, gfxgo.RenderOptions{
-		ColorSpace: b.ColorSpace.gfxSpace(),
-		Background: compiled.background,
-		Workers:    workers,
-		GlyphCache: gfxgo.DefaultGlyphCache(),
-	}); err != nil {
-		return nil, err
-	}
-	return img, nil
-}
-
-// renderCompiledPooled 将已预编译的gfxCompiledScene光栅化至调用方持久画布或池化Surface并返回精确不透明标记
-// 入参: ctx 取消上下文, rt 可选共享运行时, compiled 已编译场景, scratch 可选调用方独占持久画布指针
-// 返回: *image.RGBA 目标画布, bool 是否全画布不透明, func() 画布归还回调, error 绘制或取消错误
-func (b DefaultBackend) renderCompiledPooled(ctx context.Context, rt *Runtime, compiled *gfxCompiledScene, scratch **image.RGBA) (*image.RGBA, bool, func(), error) {
+// 返回: *image.RGBA 独立图像, bool 是否全画布不透明, error 绘制或取消错误
+func (b DefaultBackend) renderCompiledImage(ctx context.Context, rt *Runtime, compiled *gfxCompiledScene) (*image.RGBA, bool, error) {
 	defer compiled.release()
 	if rt != nil {
 		defer rt.beginRender()()
@@ -1497,19 +1442,46 @@ func (b DefaultBackend) renderCompiledPooled(ctx context.Context, rt *Runtime, c
 	if bg == nil {
 		bg = &gfxgo.Transparent
 	}
-	if scratch != nil {
-		need := 4 * compiled.w * compiled.h
-		buf := *scratch
-		if buf == nil || cap(buf.Pix) < need {
-			buf = image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
-			if cap(buf.Pix) <= renderRGBAPoolLimit {
-				*scratch = buf
-			}
-		} else {
-			buf.Pix = buf.Pix[:need]
-			buf.Stride = 4 * compiled.w
-			buf.Rect = image.Rect(0, 0, compiled.w, compiled.h)
-		}
+	img := image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
+	dstSurf := gfxgo.Surface{
+		Width:    compiled.w,
+		Height:   compiled.h,
+		Stride:   img.Stride,
+		Channels: 4,
+		Format:   gfxgo.PixelRGBA8Premul,
+		Space:    space,
+		Data:     img.Pix,
+	}
+	if err := gfxgo.Render(ctx, compiled.scene, &dstSurf, gfxgo.RenderOptions{
+		ColorSpace: space,
+		Background: bg,
+		Workers:    workers,
+		GlyphCache: gfxgo.DefaultGlyphCache(),
+	}); err != nil {
+		return nil, false, err
+	}
+	return img, dstSurf.Opaque, nil
+}
+
+// renderCompiledPooled 将已预编译的gfxCompiledScene光栅化至共享gfxgo.Surface池（超大画布按需精确分配用完直交GC）并返回不透明标志
+// 入参: ctx 取消上下文, rt 可选共享运行时, compiled 已编译场景
+// 返回: *image.RGBA 目标画布, bool 是否全画布不透明, func() 画布归还回调, error 绘制或取消错误
+func (b DefaultBackend) renderCompiledPooled(ctx context.Context, rt *Runtime, compiled *gfxCompiledScene) (*image.RGBA, bool, func(), error) {
+	defer compiled.release()
+	if rt != nil {
+		defer rt.beginRender()()
+	}
+	workers := renderTileWorkers(ctx)
+	if workers <= 0 && rt != nil {
+		workers = rt.renderWorkers(0)
+	}
+	space := b.ColorSpace.gfxSpace()
+	bg := compiled.background
+	if bg == nil {
+		bg = &gfxgo.Transparent
+	}
+	if int64(compiled.w) > renderRGBAPoolLimit/4/int64(max(1, compiled.h)) {
+		buf := image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
 		dstSurf := gfxgo.Surface{
 			Width:    compiled.w,
 			Height:   compiled.h,
@@ -2159,51 +2131,56 @@ func (s *gfxRasterScene) renderContext(ctx context.Context) (image.Image, error)
 	return img, nil
 }
 
-// renderPooledContext 按取消上下文将预编译矢量场景光栅化至调用方持久化或池化RGBA画布，供编码后即时归还
-// 入参: ctx 取消上下文, scratch 可选调用方独占持久画布指针
-// 返回: *image.RGBA 临时画布, func() 归还回调, error 绘制或取消错误
-func (s *gfxRasterScene) renderPooledContext(ctx context.Context, scratch **image.RGBA) (*image.RGBA, func(), error) {
+// renderPooledContext 按取消上下文将预编译矢量场景光栅化至共享gfxgo.Surface池（超大画布用完直交GC）并返回不透明标志
+// 入参: ctx 取消上下文
+// 返回: *image.RGBA 临时画布, bool 是否全画布不透明, func() 归还回调, error 绘制或取消错误
+func (s *gfxRasterScene) renderPooledContext(ctx context.Context) (*image.RGBA, bool, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
 	cur := s.current.Load()
-	var img *image.RGBA
-	var release func()
-	if scratch != nil {
-		need := 4 * cur.w * cur.h
-		buf := *scratch
-		if buf == nil || cap(buf.Pix) < need {
-			buf = image.NewRGBA(image.Rect(0, 0, cur.w, cur.h))
-			if cap(buf.Pix) <= renderRGBAPoolLimit {
-				*scratch = buf
-			}
-		} else {
-			buf.Pix = buf.Pix[:need]
-			buf.Stride = 4 * cur.w
-			buf.Rect = image.Rect(0, 0, cur.w, cur.h)
-		}
-		img = buf
-		release = noopRenderRelease
-	} else {
-		img, release = acquireRenderRGBA(cur.w, cur.h)
-	}
 	bg := cur.background
 	if bg == nil {
 		bg = &gfxgo.Transparent
 	}
-	if err := gfxgo.RenderInto(ctx, cur.scene, img, gfxgo.RenderOptions{
+	if int64(cur.w) > renderRGBAPoolLimit/4/int64(max(1, cur.h)) {
+		buf := image.NewRGBA(image.Rect(0, 0, cur.w, cur.h))
+		dstSurf := gfxgo.Surface{
+			Width:    cur.w,
+			Height:   cur.h,
+			Stride:   buf.Stride,
+			Channels: 4,
+			Format:   gfxgo.PixelRGBA8Premul,
+			Space:    s.space,
+			Data:     buf.Pix,
+		}
+		if err := gfxgo.Render(ctx, cur.scene, &dstSurf, gfxgo.RenderOptions{
+			ColorSpace: s.space,
+			Background: bg,
+			Workers:    renderTileWorkers(ctx),
+			GlyphCache: gfxgo.DefaultGlyphCache(),
+		}); err != nil {
+			return nil, false, nil, err
+		}
+		return buf, dstSurf.Opaque, noopRenderRelease, nil
+	}
+	dstSurf, err := gfxgo.AcquireSurface(cur.w, cur.h, gfxgo.PixelRGBA8Premul, s.space)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	if err := gfxgo.Render(ctx, cur.scene, dstSurf, gfxgo.RenderOptions{
 		ColorSpace: s.space,
 		Background: bg,
 		Workers:    renderTileWorkers(ctx),
 		GlyphCache: gfxgo.DefaultGlyphCache(),
 	}); err != nil {
-		release()
-		return nil, nil, err
+		dstSurf.Release()
+		return nil, false, nil, err
 	}
-	return img, release, nil
+	return dstSurf.AsRGBA(), dstSurf.Opaque, dstSurf.Release, nil
 }
 
 // gfxSpace 转换为gfxgo光栅色彩空间：默认与Linear对应编码值直接混合（gfxgo.SRGB），SRGB对应线性光混合（gfxgo.LinearSRGB）

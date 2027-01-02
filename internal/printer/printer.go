@@ -34,7 +34,7 @@ import (
 	"github.com/xiaoqidun/ofdgo"
 )
 
-// 虚拟打印服务默认监听地址、名称、端点路径、运行模式与协议头上限
+// 虚拟打印服务默认监听地址、名称、端点路径、运行模式与内部缓冲参数
 const (
 	DefaultListenAddr   = "127.0.0.1:8631"
 	DefaultName         = "OFDGo Virtual Printer"
@@ -43,9 +43,7 @@ const (
 	ModeDesktop         = "desktop"
 	headerPrinterMode   = "X-OFDGo-Printer"
 	maxRetainedJobs     = 64
-	maxConvertWorkers   = 16
 	staleJobAgeSec      = 600
-	maxIPPHeaderBytes   = 1 << 20
 	spoolCopyBufSize    = 128 << 10
 	maxSaveNameAttempts = 10000
 )
@@ -57,7 +55,6 @@ type Options struct {
 	Mode           string
 	Runtime        *ofdgo.Runtime
 	ConvertWorkers int
-	MaxSpoolBytes  int64
 	OnPrepare      func(context.Context, Job) (func(context.Context, Output) error, error)
 	OnOutput       func(context.Context, Output) error
 	OnError        func(error)
@@ -355,9 +352,6 @@ func Start(parent context.Context, options Options) (*Server, error) {
 	workers := options.ConvertWorkers
 	if workers <= 0 {
 		workers = min(max(runtime.GOMAXPROCS(0), 2), 4)
-	}
-	if workers > maxConvertWorkers {
-		workers = maxConvertWorkers
 	}
 	ctx, cancel := context.WithCancel(parent)
 	s := &Server{

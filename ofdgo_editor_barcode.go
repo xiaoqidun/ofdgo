@@ -101,15 +101,12 @@ func cloneBarcodeOptions(options BarcodeOptions) BarcodeOptions {
 	return out
 }
 
-// barcodeValidBox 校验条码边界框坐标有限、尺寸为正且未超过安全上限
+// barcodeValidBox 校验条码边界框坐标有限且尺寸为正
 // 入参: box 目标边界框
 // 返回: error 校验错误
 func barcodeValidBox(box Box) error {
 	if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || !finite(box.X+box.W) || !finite(box.Y+box.H) || box.W <= 0 || box.H <= 0 {
 		return fmt.Errorf("barcode bounds must be finite with positive dimensions")
-	}
-	if box.W > barcodeMaxDimension || box.H > barcodeMaxDimension {
-		return fmt.Errorf("barcode bounds exceed maximum dimensions")
 	}
 	return nil
 }

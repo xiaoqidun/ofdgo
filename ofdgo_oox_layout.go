@@ -1982,34 +1982,44 @@ func ooxBuildPPTXSharedLayout(pres *ooxgo.Presentation) {
 				_, _ = h.Write([]byte{0})
 				return
 			}
-			_, _ = h.Write([]byte{1, byte(p.Kind), byte(p.Spread)})
+			ex := p.Extra
+			var spread byte
+			if ex != nil {
+				spread = byte(ex.Spread)
+			}
+			_, _ = h.Write([]byte{1, byte(p.Kind), spread})
 			writeColor(p.Color)
-			writeColor(p.BackgroundColor)
-			writeF(p.Start.X)
-			writeF(p.Start.Y)
-			writeF(p.End.X)
-			writeF(p.End.Y)
-			writeF(p.StartRadius)
-			writeF(p.Radius)
-			writeF(p.StartAngle)
-			writeF(p.EndAngle)
-			writeStr(p.Pattern)
-			writeStr(p.PathType)
-			writeB(p.Tile)
-			writeF(p.Bounds.Min.X)
-			writeF(p.Bounds.Min.Y)
-			writeF(p.Bounds.Max.X)
-			writeF(p.Bounds.Max.Y)
-			binary.LittleEndian.PutUint64(buf[:], uint64(len(p.Stops)))
+			if ex == nil {
+				_, _ = h.Write([]byte{0})
+				return
+			}
+			_, _ = h.Write([]byte{1})
+			writeColor(ex.BackgroundColor)
+			writeF(ex.Start.X)
+			writeF(ex.Start.Y)
+			writeF(ex.End.X)
+			writeF(ex.End.Y)
+			writeF(ex.StartRadius)
+			writeF(ex.Radius)
+			writeF(ex.StartAngle)
+			writeF(ex.EndAngle)
+			writeStr(ex.Pattern)
+			writeStr(ex.PathType)
+			writeB(ex.Tile)
+			writeF(ex.Bounds.Min.X)
+			writeF(ex.Bounds.Min.Y)
+			writeF(ex.Bounds.Max.X)
+			writeF(ex.Bounds.Max.Y)
+			binary.LittleEndian.PutUint64(buf[:], uint64(len(ex.Stops)))
 			_, _ = h.Write(buf[:])
-			for _, st := range p.Stops {
+			for _, st := range ex.Stops {
 				writeF(st.Offset * 1000)
 				writeColor(st.Color)
 			}
-			if len(p.ImageData) > 0 {
-				sum := sha256.Sum256(p.ImageData)
+			if len(ex.ImageData) > 0 {
+				sum := sha256.Sum256(ex.ImageData)
 				_, _ = h.Write(sum[:])
-				writeStr(p.ImageFormat)
+				writeStr(ex.ImageFormat)
 			}
 		}
 		writeStr(el.Kind)
@@ -2064,11 +2074,17 @@ func ooxBuildPPTXSharedLayout(pres *ooxgo.Presentation) {
 			_, _ = h.Write([]byte{1, byte(el.Stroke.Cap), byte(el.Stroke.Join)})
 			writeF(el.Stroke.Width)
 			writeF(el.Stroke.MiterLimit)
-			writeF(el.Stroke.DashOffset)
+			var dashOffset float64
+			var dash []float64
+			if el.Stroke.Extra != nil {
+				dashOffset = el.Stroke.Extra.DashOffset
+				dash = el.Stroke.Extra.Dash
+			}
+			writeF(dashOffset)
 			writePaint(&el.Stroke.Paint)
-			binary.LittleEndian.PutUint64(buf[:], uint64(len(el.Stroke.Dash)))
+			binary.LittleEndian.PutUint64(buf[:], uint64(len(dash)))
 			_, _ = h.Write(buf[:])
-			for _, d := range el.Stroke.Dash {
+			for _, d := range dash {
 				writeF(d)
 			}
 		} else {
@@ -2293,8 +2309,8 @@ func ooxPaintPrimaryColor(p *ooxgo.ScenePaint) *gfxgo.Color {
 		c := p.Color
 		return &c
 	}
-	if len(p.Stops) > 0 {
-		mid := p.Stops[len(p.Stops)/2].Color
+	if p.Extra != nil && len(p.Extra.Stops) > 0 {
+		mid := p.Extra.Stops[len(p.Extra.Stops)/2].Color
 		if mid.A > 0.02 {
 			return &mid
 		}
@@ -4990,18 +5006,26 @@ func ooxWriteSheetToStream(wb *ooxgo.WorkbookStreamWriter, sheetName string, sh 
 		}
 		sparse := make(map[int]ooxgo.SheetStreamCell, len(colMap))
 		for cIdx, cell := range colMap {
+			var formula, linkURI, linkTooltip string
+			var richText []ooxgo.CellRichRun
+			if cell.Extra != nil {
+				formula = cell.Extra.Formula
+				richText = cell.Extra.RichText
+				linkURI = cell.Extra.LinkURI
+				linkTooltip = cell.Extra.LinkTooltip
+			}
 			sc := ooxgo.SheetStreamCell{
-				Formula:     cell.Formula,
+				Formula:     formula,
 				StyleID:     resolveStyle(cell.Style),
-				RichText:    cell.RichText,
-				LinkURI:     cell.LinkURI,
-				LinkTooltip: cell.LinkTooltip,
+				RichText:    richText,
+				LinkURI:     linkURI,
+				LinkTooltip: linkTooltip,
 			}
 			switch cell.Type {
 			case ooxgo.CellNumber:
 				if fv, pErr := strconv.ParseFloat(cell.Raw, 64); pErr == nil {
 					sc.Value = fv
-				} else if cell.Formula == "" {
+				} else if formula == "" {
 					if cell.Text != "" {
 						sc.Value = cell.Text
 					} else {
@@ -5013,7 +5037,7 @@ func ooxWriteSheetToStream(wb *ooxgo.WorkbookStreamWriter, sheetName string, sh 
 			case ooxgo.CellEmpty:
 				sc.Value = nil
 			default:
-				if len(cell.RichText) == 0 {
+				if len(richText) == 0 {
 					if cell.Text != "" {
 						sc.Value = cell.Text
 					} else if cell.Raw != "" {

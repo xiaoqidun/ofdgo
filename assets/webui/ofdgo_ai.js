@@ -1402,59 +1402,67 @@ async function renderSVGToPNG(rawSVG, widthMM = 0, heightMM = 0, preferredFont =
 			el.onerror = () => reject(new Error("SVG渲染失败"));
 			el.src = url;
 		});
-		const canvas = document.createElement("canvas");
-		canvas.width = pxW;
-		canvas.height = pxH;
-		const c2d = canvas.getContext("2d");
-		c2d.drawImage(img, 0, 0, pxW, pxH);
-		const pngBlob = await new Promise((resolve, reject) => {
-			canvas.toBlob(b => b ? resolve(b) : reject(new Error("PNG编码失败")), "image/png");
-		});
+		const pngBlob = await encodeImageBlob(img, pxW, pxH, "image/png");
 		return { bytes: new Uint8Array(await pngBlob.arrayBuffer()), widthMM: wMM, heightMM: hMM };
 	} finally {
 		URL.revokeObjectURL(url);
 	}
 }
 
-async function optimizeVisionImageBytes(bytes, maxBytes = VISION_IMAGE_COMPRESS_THRESHOLD, maxSide = VISION_IMAGE_MAX_SIDE, sourceMime = "image/png") {
+async function optimizeVisionImageBytes(input, maxBytes = VISION_IMAGE_COMPRESS_THRESHOLD, maxSide = VISION_IMAGE_MAX_SIDE, sourceMime = "image/png") {
 	const mime = sourceMime === "image/jpg" ? "image/jpeg" : (sourceMime || "image/png");
-	if (!bytes?.byteLength) return { bytes, mime };
-	if (bytes.byteLength <= maxBytes && (mime === "image/jpeg" || mime === "image/png")) return { bytes, mime };
-	const blob = new Blob([bytes], { type: mime });
-	const url = URL.createObjectURL(blob);
+	const isBlob = input instanceof Blob;
+	const srcSize = isBlob ? input.size : (input?.byteLength || 0);
+	if (!srcSize) return { blob: isBlob ? input : null, bytes: isBlob ? null : input, mime };
+	const srcBlob = isBlob ? input : new Blob([input], { type: mime });
+	if (srcSize <= maxBytes && (mime === "image/jpeg" || mime === "image/png")) {
+		return { blob: srcBlob, bytes: isBlob ? null : input, mime };
+	}
+	let bitmap = null;
+	let fallbackURL = "";
+	let source = null;
 	try {
-		const img = await new Promise((resolve, reject) => {
-			const el = new Image();
-			el.onload = () => resolve(el);
-			el.onerror = () => reject(new Error("图像解码失败"));
-			el.src = url;
-		});
-		const srcW = img.naturalWidth || img.width || 0;
-		const srcH = img.naturalHeight || img.height || 0;
-		if (!srcW || !srcH) return { bytes, mime };
+		if (typeof createImageBitmap === "function") {
+			try {
+				bitmap = await createImageBitmap(srcBlob);
+				source = bitmap;
+			} catch {}
+		}
+		if (!source) {
+			fallbackURL = URL.createObjectURL(srcBlob);
+			source = await new Promise((resolve, reject) => {
+				const el = new Image();
+				el.onload = () => resolve(el);
+				el.onerror = () => reject(new Error("图像解码失败"));
+				el.src = fallbackURL;
+			});
+		}
+		const srcW = source.naturalWidth || source.width || 0;
+		const srcH = source.naturalHeight || source.height || 0;
+		if (!srcW || !srcH) return { blob: srcBlob, bytes: isBlob ? null : input, mime };
 		const scale = Math.min(1, maxSide / Math.max(srcW, srcH));
 		const dstW = Math.max(1, Math.round(srcW * scale));
 		const dstH = Math.max(1, Math.round(srcH * scale));
-		const canvas = document.createElement("canvas");
-		canvas.width = dstW;
-		canvas.height = dstH;
-		const c2d = canvas.getContext("2d");
-		c2d.fillStyle = "#ffffff";
-		c2d.fillRect(0, 0, dstW, dstH);
-		c2d.drawImage(img, 0, 0, dstW, dstH);
-		const jpegBlob = await new Promise((resolve, reject) => {
-			canvas.toBlob(b => b ? resolve(b) : reject(new Error("JPEG编码失败")), "image/jpeg", 0.85);
-		});
-		const jpegBytes = new Uint8Array(await jpegBlob.arrayBuffer());
-		if (jpegBytes.byteLength > 0 && jpegBytes.byteLength < bytes.byteLength) {
-			return { bytes: jpegBytes, mime: "image/jpeg" };
+		const jpegBlob = await encodeImageBlob(source, dstW, dstH, "image/jpeg", 0.85);
+		if (jpegBlob?.size > 0 && jpegBlob.size < srcSize) {
+			return { blob: jpegBlob, mime: "image/jpeg" };
 		}
-		return { bytes, mime };
+		return { blob: srcBlob, bytes: isBlob ? null : input, mime };
 	} catch {
-		return { bytes, mime };
+		return { blob: srcBlob, bytes: isBlob ? null : input, mime };
 	} finally {
-		URL.revokeObjectURL(url);
+		bitmap?.close?.();
+		if (fallbackURL) URL.revokeObjectURL(fallbackURL);
 	}
+}
+
+async function readStreamedToolFile(tempDir, res, fallbackName = "") {
+	const name = res?.name || res?.files?.[0]?.name || "";
+	if (!tempDir || !name) return null;
+	const fh = await tempDir.getFileHandle(name);
+	const nf = await fh.getFile();
+	if (fallbackName) nf.name = fallbackName;
+	return nf;
 }
 
 function formatMissingGlyphError(err) {
@@ -3380,13 +3388,14 @@ const AI_TOOLS = [
 					allowJpegFallback: true,
 				});
 				const data = inspected?.data || inspected;
-				const rawBytes = data?.bytes ? new Uint8Array(data.bytes) : null;
-				if (!rawBytes?.length) throw new Error("读取图片失败");
+				const rawBytes = data?.bytes;
+				if (!rawBytes?.byteLength) throw new Error("读取图片失败");
 				const srcMime = data?.mime === "image/jpg" ? "image/jpeg" : (data?.mime || "image/png");
-				const fitsBudget = rawBytes.byteLength <= VISION_IMAGE_COMPRESS_THRESHOLD && (srcMime === "image/jpeg" || srcMime === "image/png");
+				const rawBlob = new Blob([rawBytes], { type: srcMime });
+				const fitsBudget = rawBlob.size <= VISION_IMAGE_COMPRESS_THRESHOLD && (srcMime === "image/jpeg" || srcMime === "image/png");
 				const optimized = fitsBudget
-					? { bytes: rawBytes, mime: srcMime }
-					: await optimizeVisionImageBytes(rawBytes, VISION_IMAGE_COMPRESS_THRESHOLD, VISION_IMAGE_MAX_SIDE, srcMime);
+					? { blob: rawBlob, mime: srcMime }
+					: await optimizeVisionImageBytes(rawBlob, VISION_IMAGE_COMPRESS_THRESHOLD, VISION_IMAGE_MAX_SIDE, srcMime);
 				return {
 					detail: resourceID ? `资源${resourceID}` : `第${pageIdx + 1}页`,
 					result: {
@@ -3398,7 +3407,7 @@ const AI_TOOLS = [
 						pixelWidth: Number(data.outputWidth || data.pixelWidth) || 0,
 						pixelHeight: Number(data.outputHeight || data.pixelHeight) || 0,
 					},
-					imageBase64: await bytesToBase64Async(optimized.bytes, optimized.mime),
+					imageBase64: await bytesToBase64Async(optimized.blob, optimized.mime),
 					imageMime: optimized.mime,
 				};
 			}
@@ -3413,18 +3422,18 @@ const AI_TOOLS = [
 				maxBytes: VISION_IMAGE_COMPRESS_THRESHOLD,
 				allowJpegFallback: true,
 			}, null);
-			const rawBytes = exported?.blob ? new Uint8Array(await exported.blob.arrayBuffer()) : null;
-			if (!rawBytes?.length) throw new Error("截页失败");
 			const rawMime = exported?.mime || exported?.blob?.type || "image/jpeg";
 			const srcMime = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
-			const fitsBudget = rawBytes.byteLength <= VISION_IMAGE_COMPRESS_THRESHOLD && (srcMime === "image/jpeg" || srcMime === "image/png");
+			const rawBlob = exported?.blob instanceof Blob ? exported.blob : (exported?.bytes?.byteLength ? new Blob([exported.bytes], { type: srcMime }) : null);
+			if (!rawBlob?.size) throw new Error("截页失败");
+			const fitsBudget = rawBlob.size <= VISION_IMAGE_COMPRESS_THRESHOLD && (srcMime === "image/jpeg" || srcMime === "image/png");
 			const optimized = fitsBudget
-				? { bytes: rawBytes, mime: srcMime }
-				: await optimizeVisionImageBytes(rawBytes, VISION_IMAGE_COMPRESS_THRESHOLD, VISION_IMAGE_MAX_SIDE, srcMime);
+				? { blob: rawBlob, mime: srcMime }
+				: await optimizeVisionImageBytes(rawBlob, VISION_IMAGE_COMPRESS_THRESHOLD, VISION_IMAGE_MAX_SIDE, srcMime);
 			return {
 				detail: `第${pageIdx + 1}页`,
 				result: { mode: "page", page: pageIdx + 1, dpi, width: pageInfo.width, height: pageInfo.height },
-				imageBase64: await bytesToBase64Async(optimized.bytes, optimized.mime),
+				imageBase64: await bytesToBase64Async(optimized.blob, optimized.mime),
 				imageMime: optimized.mime,
 			};
 		},
@@ -6241,58 +6250,82 @@ const AI_TOOLS = [
 					if (!Number.isInteger(id) || id < 1) throw new Error(`标签ID无效：${raw}`);
 				}
 			}
-			const tabs = await ctx.getAllOpenDocumentFiles({
-				...(reqTabIds ? { tabIds: reqTabIds } : {}),
-				...(outPwd ? { allowDecryptedSnapshot: true } : { confirmDecrypt: true }),
-			});
-			if (!tabs.length) throw new Error("未打开文档");
-			let selected = tabs;
-			if (reqTabIds) {
-				selected = [];
-				const byId = new Map(tabs.map(t => [t.id, t]));
-				for (const raw of reqTabIds) {
-					const hit = byId.get(Number(raw));
-					if (!hit) throw new Error(`目标标签不存在或已关闭：#${raw}`);
-					selected.push(hit);
-				}
-			}
-			const items = selected.map(t => ({
-				name: t.name,
-				input: t.file,
-				...(Number(t.documentIndex) > 0 ? { documentIndex: Math.trunc(Number(t.documentIndex)) } : {}),
-			}));
-			const pwdBytes = outPwd ? new TextEncoder().encode(outPwd) : null;
-			let res;
+			let inputTempDir = null;
+			let outTempDir = null;
 			try {
-				res = await ctx.callTool("ofdgoToolMerge", [items, {
-					format,
-					structure,
-					outlineMode,
-					paper: { preset: paper },
-					padEvenPages: Boolean(args.padEvenPages),
-					continuousPageNumbers: Boolean(args.continuousPageNumbers),
-					...(pwdBytes ? { outputPassword: pwdBytes } : {}),
-					allowDecrypted: true,
-				}]);
+				if (ctx.createTempDirectory) inputTempDir = await ctx.createTempDirectory();
+				const tabs = await ctx.getAllOpenDocumentFiles({
+					...(reqTabIds ? { tabIds: reqTabIds } : {}),
+					...(outPwd ? { allowDecryptedSnapshot: true } : { confirmDecrypt: true }),
+					...(inputTempDir ? { tempDir: inputTempDir } : {}),
+				});
+				if (!tabs.length) throw new Error("未打开文档");
+				let selected = tabs;
+				if (reqTabIds) {
+					selected = [];
+					const byId = new Map(tabs.map(t => [t.id, t]));
+					for (const raw of reqTabIds) {
+						const hit = byId.get(Number(raw));
+						if (!hit) throw new Error(`目标标签不存在或已关闭：#${raw}`);
+						selected.push(hit);
+					}
+				}
+				const items = selected.map(t => ({
+					name: t.name,
+					input: t.file,
+					...(Number(t.documentIndex) > 0 ? { documentIndex: Math.trunc(Number(t.documentIndex)) } : {}),
+				}));
+				const baseName = String(selected[0].name || "合并文档").replace(/\.[^.]+$/, "");
+				if (ctx.createTempDirectory) outTempDir = await ctx.createTempDirectory();
+				const pwdBytes = outPwd ? new TextEncoder().encode(outPwd) : null;
+				let res;
+				try {
+					res = await ctx.callTool("ofdgoToolMerge", [items, {
+						name: `${baseName}_合并`,
+						format,
+						structure,
+						outlineMode,
+						paper: { preset: paper },
+						padEvenPages: Boolean(args.padEvenPages),
+						continuousPageNumbers: Boolean(args.continuousPageNumbers),
+						...(pwdBytes ? { outputPassword: pwdBytes } : {}),
+						...(outTempDir ? { outputDirHandle: outTempDir.nativeHandle } : {}),
+						allowDecrypted: true,
+					}]);
+				} finally {
+					pwdBytes?.fill(0);
+				}
+				const fileName = `${baseName}_合并.${res?.extension || format}`;
+				const wantOpen = outPwd ? args.openInTab === true : args.openInTab !== false;
+				const openInTab = wantOpen && ["ofd", "pdf", "xps", "oxps"].includes(res?.format || format);
+				if (res?.streamedToDisk && outTempDir) {
+					const outFile = await readStreamedToolFile(outTempDir, res, fileName);
+					if (!outFile?.size) throw new Error("合并输出为空");
+					if (openInTab) {
+						const dir = outTempDir;
+						await ctx.openFileInTab(outFile, fileName, { foreground: Boolean(outPwd), tempDir: dir, onHandOff: () => { outTempDir = null; } });
+						outTempDir = null;
+					} else {
+						await ctx.downloadFile(outFile, res.mime, fileName);
+					}
+				} else {
+					if (!res?.bytes?.byteLength) throw new Error("合并输出为空");
+					if (openInTab) await ctx.openBytesInTab(res.bytes, res.mime, fileName, { foreground: Boolean(outPwd) });
+					else await ctx.downloadBytes(res.bytes, res.mime, fileName);
+				}
+				const outFmt = String(res.format || format).toUpperCase();
+				const detailParts = [outFmt];
+				if (res.documents > 1) detailParts.push(`${res.documents}卷`);
+				if (outPwd) detailParts.push("加密");
+				detailParts.push(`共${res.pages || 0}页`);
+				return {
+					detail: detailParts.join("、"),
+					result: { ok: true, format: res.format || format, documents: res.documents || 1, pages: res.pages || 0, sources: selected.map(t => t.name), fileName, openedInTab: openInTab },
+				};
 			} finally {
-				pwdBytes?.fill(0);
+				if (inputTempDir) await ctx.removeTempDirectory?.(inputTempDir).catch(() => {});
+				if (outTempDir) await ctx.removeTempDirectory?.(outTempDir).catch(() => {});
 			}
-			if (!res?.bytes?.byteLength) throw new Error("合并输出为空");
-			const baseName = String(selected[0].name || "合并文档").replace(/\.[^.]+$/, "");
-			const fileName = `${baseName}_合并.${res.extension || format}`;
-			const wantOpen = outPwd ? args.openInTab === true : args.openInTab !== false;
-			const openInTab = wantOpen && ["ofd", "pdf", "xps", "oxps"].includes(res.format || format);
-			if (openInTab) await ctx.openBytesInTab(res.bytes, res.mime, fileName, { foreground: Boolean(outPwd) });
-			else await ctx.downloadBytes(res.bytes, res.mime, fileName);
-			const outFmt = String(res.format || format).toUpperCase();
-			const detailParts = [outFmt];
-			if (res.documents > 1) detailParts.push(`${res.documents}卷`);
-			if (outPwd) detailParts.push("加密");
-			detailParts.push(`共${res.pages || 0}页`);
-			return {
-				detail: detailParts.join("、"),
-				result: { ok: true, format: res.format || format, documents: res.documents || 1, pages: res.pages || 0, sources: selected.map(t => t.name), fileName, openedInTab: openInTab },
-			};
 		},
 	},
 	{
@@ -6323,42 +6356,58 @@ const AI_TOOLS = [
 			const tilePreset = String(args.tilePreset || "2x1").trim().toLowerCase();
 			if (mode === "tile" && !["2x1", "1x2", "2x2", "3x3", "a4", "a3"].includes(tilePreset)) throw new Error(`无效的切片规格：${tilePreset}`);
 			const planOnly = Boolean(args.planOnly);
-			const file = await ctx.getTabDocumentFile(planOnly ? { allowDecryptedSnapshot: true } : { confirmDecrypt: true });
-			if (!file) throw new Error("未打开文档");
-			const rawPageCount = Number(args.pageCount);
-			const pageCount = Number.isFinite(rawPageCount) && rawPageCount > 0 ? Math.max(1, Math.trunc(rawPageCount)) : 1;
-			const rawPartCount = Number(args.partCount);
-			const partCount = Number.isFinite(rawPartCount) && rawPartCount > 0 ? Math.max(1, Math.trunc(rawPartCount)) : 2;
-			const rawOutlineLevel = Number(args.outlineLevel);
-			const outlineLevel = Number.isFinite(rawOutlineLevel) && rawOutlineLevel > 0 ? Math.min(3, Math.max(1, Math.trunc(rawOutlineLevel))) : 1;
-			const rawMaxMB = Number(args.maxMB);
-			const maxMB = Number.isFinite(rawMaxMB) && rawMaxMB > 0 ? rawMaxMB : 10;
-			const docIndex = Number.isInteger(Number(st.doc?.documentIndex)) && Number(st.doc?.documentIndex) > 0 ? Number(st.doc.documentIndex) : 0;
-			const res = await ctx.callTool("ofdgoToolSplit", [file, {
-				mode,
-				name: file.name,
-				format,
-				rangeExpr: typeof args.rangeExpr === "string" ? args.rangeExpr : "",
-				pageCount,
-				partCount,
-				outlineLevel,
-				maxMB,
-				tilePreset,
-				naming: typeof args.naming === "string" && args.naming.trim() ? args.naming.trim() : "{名称}_{序号}",
-				...(docIndex > 0 ? { documentIndex: docIndex } : {}),
-				planOnly,
-				archive: !planOnly,
-				allowDecrypted: true,
-			}]);
-			if (planOnly) {
-				const plans = Array.isArray(res?.plans) ? res.plans : [];
-				return { detail: `共${plans.length}份`, result: { ok: true, mode, count: plans.length, plans } };
+			let tempDir = null;
+			try {
+				if (ctx.createTempDirectory) tempDir = await ctx.createTempDirectory();
+				const file = await ctx.getTabDocumentFile({
+					...(planOnly ? { allowDecryptedSnapshot: true } : { confirmDecrypt: true }),
+					...(tempDir ? { tempDir } : {}),
+				});
+				if (!file) throw new Error("未打开文档");
+				const rawPageCount = Number(args.pageCount);
+				const pageCount = Number.isFinite(rawPageCount) && rawPageCount > 0 ? Math.max(1, Math.trunc(rawPageCount)) : 1;
+				const rawPartCount = Number(args.partCount);
+				const partCount = Number.isFinite(rawPartCount) && rawPartCount > 0 ? Math.max(1, Math.trunc(rawPartCount)) : 2;
+				const rawOutlineLevel = Number(args.outlineLevel);
+				const outlineLevel = Number.isFinite(rawOutlineLevel) && rawOutlineLevel > 0 ? Math.min(3, Math.max(1, Math.trunc(rawOutlineLevel))) : 1;
+				const rawMaxMB = Number(args.maxMB);
+				const maxMB = Number.isFinite(rawMaxMB) && rawMaxMB > 0 ? rawMaxMB : 10;
+				const docIndex = Number.isInteger(Number(st.doc?.documentIndex)) && Number(st.doc?.documentIndex) > 0 ? Number(st.doc.documentIndex) : 0;
+				const res = await ctx.callTool("ofdgoToolSplit", [file, {
+					mode,
+					name: file.name,
+					format,
+					rangeExpr: typeof args.rangeExpr === "string" ? args.rangeExpr : "",
+					pageCount,
+					partCount,
+					outlineLevel,
+					maxMB,
+					tilePreset,
+					naming: typeof args.naming === "string" && args.naming.trim() ? args.naming.trim() : "{名称}_{序号}",
+					...(docIndex > 0 ? { documentIndex: docIndex } : {}),
+					planOnly,
+					archive: !planOnly,
+					...(!planOnly && tempDir ? { outputDirHandle: tempDir.nativeHandle } : {}),
+					allowDecrypted: true,
+				}]);
+				if (planOnly) {
+					const plans = Array.isArray(res?.plans) ? res.plans : [];
+					return { detail: `共${plans.length}份`, result: { ok: true, mode, count: plans.length, plans } };
+				}
+				const baseName = String(file.name || "文档").replace(/\.[^.]+$/, "");
+				const zipName = `${baseName}_拆分.zip`;
+				if (res?.streamedToDisk && tempDir) {
+					const outFile = await readStreamedToolFile(tempDir, res, zipName);
+					if (!outFile?.size) throw new Error("未生成可保存的拆分文件");
+					await ctx.downloadFile(outFile, "application/zip", zipName);
+				} else {
+					if (!res?.bytes?.byteLength) throw new Error("未生成可保存的拆分文件");
+					await ctx.downloadBytes(res.bytes, "application/zip", zipName);
+				}
+				return { detail: `共${res?.count || 0}份`, result: { ok: true, mode, count: res?.count || 0, fileName: zipName } };
+			} finally {
+				if (tempDir) await ctx.removeTempDirectory?.(tempDir).catch(() => {});
 			}
-			if (!res?.bytes?.byteLength) throw new Error("未生成可保存的拆分文件");
-			const baseName = String(file.name || "文档").replace(/\.[^.]+$/, "");
-			const zipName = `${baseName}_拆分.zip`;
-			await ctx.downloadBytes(res.bytes, "application/zip", zipName);
-			return { detail: `共${res?.count || 0}份`, result: { ok: true, mode, count: res?.count || 0, fileName: zipName } };
 		},
 	},
 	{
@@ -6392,37 +6441,59 @@ const AI_TOOLS = [
 			const cols = args.columns !== undefined ? Number(args.columns) : 2;
 			const rows = args.rows !== undefined ? Number(args.rows) : 2;
 			if (!Number.isFinite(cols) || !Number.isInteger(cols) || cols <= 0 || cols > 24 || !Number.isFinite(rows) || !Number.isInteger(rows) || rows <= 0 || rows > 24) throw new Error("行列数须为1至24的整数");
-			const file = await ctx.getTabDocumentFile({ confirmDecrypt: true });
-			if (!file) throw new Error("未打开文档");
-			const rawDPI = Number(args.dpi);
-			const dpi = Number.isFinite(rawDPI) && rawDPI > 0 ? rawDPI : 300;
-			const docIndex = Number.isInteger(Number(st.doc?.documentIndex)) && Number(st.doc?.documentIndex) > 0 ? Number(st.doc.documentIndex) : 0;
-			const baseName = String(file.name || "拼图").replace(/\.[^.]+$/, "");
-			const res = await ctx.callTool("ofdgoToolStitch", [[{
-				name: file.name,
-				input: file,
-				...(docIndex > 0 ? { documentIndex: docIndex } : {}),
-				pageRange: typeof args.pages === "string" ? args.pages.trim() : "",
-			}], {
-				name: baseName,
-				layout,
-				format,
-				columns: cols,
-				rows,
-				cutLine,
-				dpi,
-				paper: { preset: paper },
-				allowDecrypted: true,
-			}]);
-			if (!res?.bytes?.byteLength) throw new Error("拼图输出为空");
-			const outName = `${baseName}_拼图.${res.extension || format}`;
-			const openInTab = Boolean(args.openInTab) && !res.archive && ["ofd", "pdf"].includes(res.format || format);
-			if (openInTab) await ctx.openBytesInTab(res.bytes, res.mime, outName);
-			else await ctx.downloadBytes(res.bytes, res.mime, outName);
-			return {
-				detail: `${String(res.format || format).toUpperCase()}、共${res.pages || 1}页`,
-				result: { ok: true, layout, format: res.format || format, archive: Boolean(res.archive), pages: res.pages || 1, fileName: outName, openedInTab: openInTab },
-			};
+			let inputTempDir = null;
+			let outTempDir = null;
+			try {
+				if (ctx.createTempDirectory) inputTempDir = await ctx.createTempDirectory();
+				const file = await ctx.getTabDocumentFile({ confirmDecrypt: true, ...(inputTempDir ? { tempDir: inputTempDir } : {}) });
+				if (!file) throw new Error("未打开文档");
+				const rawDPI = Number(args.dpi);
+				const dpi = Number.isFinite(rawDPI) && rawDPI > 0 ? rawDPI : 300;
+				const docIndex = Number.isInteger(Number(st.doc?.documentIndex)) && Number(st.doc?.documentIndex) > 0 ? Number(st.doc.documentIndex) : 0;
+				const baseName = String(file.name || "拼图").replace(/\.[^.]+$/, "");
+				if (ctx.createTempDirectory) outTempDir = await ctx.createTempDirectory();
+				const res = await ctx.callTool("ofdgoToolStitch", [[{
+					name: file.name,
+					input: file,
+					...(docIndex > 0 ? { documentIndex: docIndex } : {}),
+					pageRange: typeof args.pages === "string" ? args.pages.trim() : "",
+				}], {
+					name: baseName,
+					layout,
+					format,
+					columns: cols,
+					rows,
+					cutLine,
+					dpi,
+					paper: { preset: paper },
+					...(outTempDir ? { archive: true, outputDirHandle: outTempDir.nativeHandle } : {}),
+					allowDecrypted: true,
+				}]);
+				const outName = `${baseName}_拼图.${res?.extension || format}`;
+				const openInTab = Boolean(args.openInTab) && !res?.archive && ["ofd", "pdf"].includes(res?.format || format);
+				if (res?.streamedToDisk && outTempDir) {
+					const outFile = await readStreamedToolFile(outTempDir, res, outName);
+					if (!outFile?.size) throw new Error("拼图输出为空");
+					if (openInTab) {
+						const dir = outTempDir;
+						await ctx.openFileInTab(outFile, outName, { tempDir: dir, onHandOff: () => { outTempDir = null; } });
+						outTempDir = null;
+					} else {
+						await ctx.downloadFile(outFile, res.mime, outName);
+					}
+				} else {
+					if (!res?.bytes?.byteLength) throw new Error("拼图输出为空");
+					if (openInTab) await ctx.openBytesInTab(res.bytes, res.mime, outName);
+					else await ctx.downloadBytes(res.bytes, res.mime, outName);
+				}
+				return {
+					detail: `${String(res.format || format).toUpperCase()}、共${res.pages || 1}页`,
+					result: { ok: true, layout, format: res.format || format, archive: Boolean(res.archive), pages: res.pages || 1, fileName: outName, openedInTab: openInTab },
+				};
+			} finally {
+				if (inputTempDir) await ctx.removeTempDirectory?.(inputTempDir).catch(() => {});
+				if (outTempDir) await ctx.removeTempDirectory?.(outTempDir).catch(() => {});
+			}
 		},
 	},
 	{
@@ -6454,49 +6525,65 @@ const AI_TOOLS = [
 			if (!allowedFormats.includes(format)) throw new Error(`不支持的目标格式：${format}`);
 			const rawColorMode = String(args.colorMode || "color").trim().toLowerCase();
 			if (!["color", "gray", "mono", "alpha"].includes(rawColorMode)) throw new Error(`无效的色彩模式：${rawColorMode}`);
-			const file = await ctx.getTabDocumentFile(inspectOnly ? { allowDecryptedSnapshot: true } : { confirmDecrypt: true });
-			if (!file) throw new Error("未打开文档");
-			const colorMode = format === "jb2" ? "mono" : ((format === "jpg" || format === "bmp") && rawColorMode === "alpha" ? "color" : rawColorMode);
-			const rawMinPx = Number(args.minPx);
-			const minPx = Number.isFinite(rawMinPx) && rawMinPx > 0 ? Math.trunc(rawMinPx) : 0;
-			const rawDPI = Number(args.dpi);
-			const dpi = Number.isFinite(rawDPI) && rawDPI > 0 ? rawDPI : 300;
-			const docIndex = Number.isInteger(Number(st.doc?.documentIndex)) && Number(st.doc?.documentIndex) > 0 ? Number(st.doc.documentIndex) : 0;
-			const res = await ctx.callTool("ofdgoToolExtract", [file, {
-				mode,
-				inspectOnly,
-				name: file.name,
-				format,
-				pageRange: typeof args.pages === "string" ? args.pages.trim() : "",
-				deduplicate: args.deduplicate !== false,
-				minPx,
-				dpi,
-				colorMode,
-				...(docIndex > 0 ? { documentIndex: docIndex } : {}),
-				archive: !inspectOnly,
-				...(!inspectOnly ? { allowDecrypted: true } : {}),
-			}]);
-			if (inspectOnly) {
-				const images = (Array.isArray(res?.images) ? res.images : []).map(it => ({
-					id: it.id,
-					name: it.name,
-					format: it.format,
-					width: it.width,
-					height: it.height,
-					bytes: it.bytes,
-					pages: it.pages,
-					occurrences: it.occurrences,
-				}));
-				return { detail: `共${images.length}张`, result: { ok: true, mode, count: images.length, images } };
+			let tempDir = null;
+			try {
+				if (ctx.createTempDirectory) tempDir = await ctx.createTempDirectory();
+				const file = await ctx.getTabDocumentFile({
+					...(inspectOnly ? { allowDecryptedSnapshot: true } : { confirmDecrypt: true }),
+					...(tempDir ? { tempDir } : {}),
+				});
+				if (!file) throw new Error("未打开文档");
+				const colorMode = format === "jb2" ? "mono" : ((format === "jpg" || format === "bmp") && rawColorMode === "alpha" ? "color" : rawColorMode);
+				const rawMinPx = Number(args.minPx);
+				const minPx = Number.isFinite(rawMinPx) && rawMinPx > 0 ? Math.trunc(rawMinPx) : 0;
+				const rawDPI = Number(args.dpi);
+				const dpi = Number.isFinite(rawDPI) && rawDPI > 0 ? rawDPI : 300;
+				const docIndex = Number.isInteger(Number(st.doc?.documentIndex)) && Number(st.doc?.documentIndex) > 0 ? Number(st.doc.documentIndex) : 0;
+				const res = await ctx.callTool("ofdgoToolExtract", [file, {
+					mode,
+					inspectOnly,
+					name: file.name,
+					format,
+					pageRange: typeof args.pages === "string" ? args.pages.trim() : "",
+					deduplicate: args.deduplicate !== false,
+					minPx,
+					dpi,
+					colorMode,
+					...(docIndex > 0 ? { documentIndex: docIndex } : {}),
+					archive: !inspectOnly,
+					...(!inspectOnly && tempDir ? { outputDirHandle: tempDir.nativeHandle } : {}),
+					...(!inspectOnly ? { allowDecrypted: true } : {}),
+				}]);
+				if (inspectOnly) {
+					const images = (Array.isArray(res?.images) ? res.images : []).map(it => ({
+						id: it.id,
+						name: it.name,
+						format: it.format,
+						width: it.width,
+						height: it.height,
+						bytes: it.bytes,
+						pages: it.pages,
+						occurrences: it.occurrences,
+					}));
+					return { detail: `共${images.length}张`, result: { ok: true, mode, count: images.length, images } };
+				}
+				const count = Number(res?.count) || 0;
+				const baseName = String(file.name || "图片").replace(/\.[^.]+$/, "");
+				const zipName = `${baseName}_${mode === "embedded" ? "原图" : "出图"}.zip`;
+				if (count > 0) {
+					if (res?.streamedToDisk && tempDir) {
+						const outFile = await readStreamedToolFile(tempDir, res, zipName);
+						if (!outFile?.size) throw new Error("提取图片输出为空");
+						await ctx.downloadFile(outFile, "application/zip", zipName);
+					} else {
+						if (!res?.bytes?.byteLength) throw new Error("提取图片输出为空");
+						await ctx.downloadBytes(res.bytes, "application/zip", zipName);
+					}
+				}
+				return { detail: `共${count}张`, result: { ok: true, mode, count, ...(count > 0 ? { fileName: zipName } : {}) } };
+			} finally {
+				if (tempDir) await ctx.removeTempDirectory?.(tempDir).catch(() => {});
 			}
-			const count = Number(res?.count) || 0;
-			const baseName = String(file.name || "图片").replace(/\.[^.]+$/, "");
-			const zipName = `${baseName}_${mode === "embedded" ? "原图" : "出图"}.zip`;
-			if (count > 0) {
-				if (!res?.bytes?.byteLength) throw new Error("提取图片输出为空");
-				await ctx.downloadBytes(res.bytes, "application/zip", zipName);
-			}
-			return { detail: `共${count}张`, result: { ok: true, mode, count, ...(count > 0 ? { fileName: zipName } : {}) } };
 		},
 	},
 	{
@@ -6532,44 +6619,50 @@ const AI_TOOLS = [
 			const mode = String(args.mode || "").trim().toLowerCase();
 			if (!["pages", "objects", "image", "attachment"].includes(mode)) throw new Error(`无效的复制模式：${args.mode}`);
 			if (mode === "pages") {
-				const prepared = await ctx.withSourceTab(srcTabId, async sourceCtx => {
-					const srcSt = sourceCtx.requireDoc();
-					const rawRange = String(args.pages || "").trim();
-					let pageIndices = null;
-					if (rawRange) {
-						pageIndices = await sourceCtx.callWASM("ofdgoParsePageRange", rawRange);
-						if (!Array.isArray(pageIndices) || !pageIndices.length) throw new Error("页码范围无效");
-					} else {
-						pageIndices = Array.from({ length: srcSt.doc.pageCount }, (_, i) => i);
+				let tempDir = null;
+				try {
+					if (ctx.createTempDirectory) tempDir = await ctx.createTempDirectory();
+					const prepared = await ctx.withSourceTab(srcTabId, async sourceCtx => {
+						const srcSt = sourceCtx.requireDoc();
+						const rawRange = String(args.pages || "").trim();
+						let pageIndices = null;
+						if (rawRange) {
+							pageIndices = await sourceCtx.callWASM("ofdgoParsePageRange", rawRange);
+							if (!Array.isArray(pageIndices) || !pageIndices.length) throw new Error("页码范围无效");
+						} else {
+							pageIndices = Array.from({ length: srcSt.doc.pageCount }, (_, i) => i);
+						}
+						const file = await sourceCtx.getTabDocumentFile({ confirmDecrypt: true, ...(tempDir ? { tempDir } : {}) });
+						if (!file) throw new Error("来源标签文档不可用");
+						const docIndex = Number.isInteger(Number(srcSt.doc?.documentIndex)) && Number(srcSt.doc?.documentIndex) > 0 ? Number(srcSt.doc.documentIndex) : 0;
+						return { file, pageIndices, docIndex, sourceName: sourceCtx.tabName };
+					});
+					const hadDoc = Boolean(ctx.getState().doc);
+					if (!hadDoc) await ctx.createBlankDocument("", 210, 297);
+					await ctx.ensureEditing();
+					const dstSt = ctx.getState();
+					const totalBefore = dstSt.doc?.pageCount || 0;
+					const insertAt = !hadDoc
+						? 0
+						: (Number(args.position) > 0 ? Math.max(0, Math.min(totalBefore, Math.trunc(Number(args.position)) - 1)) : totalBefore);
+					const ok = await ctx.changeDocument("ofdgoImportPagesFromInput", prepared.file, prepared.pageIndices, insertAt, {
+						...(prepared.docIndex > 0 ? { documentIndex: prepared.docIndex } : {}),
+						outlines: Boolean(args.outlines),
+						allowDecrypted: true,
+					});
+					if (!ok) throw new Error("复制页面失败");
+					if (!hadDoc && ctx.getState().doc?.pageCount > prepared.pageIndices.length) {
+						await ctx.changeDocument("ofdgoDeletePage", ctx.getState().doc.pageCount - 1).catch(() => {});
 					}
-					const file = await sourceCtx.getTabDocumentFile({ confirmDecrypt: true });
-					if (!file) throw new Error("来源标签文档不可用");
-					const docIndex = Number.isInteger(Number(srcSt.doc?.documentIndex)) && Number(srcSt.doc?.documentIndex) > 0 ? Number(srcSt.doc.documentIndex) : 0;
-					return { file, pageIndices, docIndex, sourceName: sourceCtx.tabName };
-				});
-				const hadDoc = Boolean(ctx.getState().doc);
-				if (!hadDoc) await ctx.createBlankDocument("", 210, 297);
-				await ctx.ensureEditing();
-				const dstSt = ctx.getState();
-				const totalBefore = dstSt.doc?.pageCount || 0;
-				const insertAt = !hadDoc
-					? 0
-					: (Number(args.position) > 0 ? Math.max(0, Math.min(totalBefore, Math.trunc(Number(args.position)) - 1)) : totalBefore);
-				const ok = await ctx.changeDocument("ofdgoImportPagesFromInput", prepared.file, prepared.pageIndices, insertAt, {
-					...(prepared.docIndex > 0 ? { documentIndex: prepared.docIndex } : {}),
-					outlines: Boolean(args.outlines),
-					allowDecrypted: true,
-				});
-				if (!ok) throw new Error("复制页面失败");
-				if (!hadDoc && ctx.getState().doc?.pageCount > prepared.pageIndices.length) {
-					await ctx.changeDocument("ofdgoDeletePage", ctx.getState().doc.pageCount - 1).catch(() => {});
+					const targetPageIdx = Math.max(0, Math.min((ctx.getState().doc?.pageCount || 1) - 1, insertAt));
+					await ctx.navigatePage(targetPageIdx);
+					return {
+						detail: `标签${srcTabId}、共${prepared.pageIndices.length}页`,
+						result: { ok: true, mode, sourceTabId: srcTabId, sourceName: prepared.sourceName, copiedPages: prepared.pageIndices.map(i => i + 1), insertedAt: targetPageIdx + 1, pageCount: ctx.getState().doc?.pageCount || 0 },
+					};
+				} finally {
+					if (tempDir) await ctx.removeTempDirectory?.(tempDir).catch(() => {});
 				}
-				const targetPageIdx = Math.max(0, Math.min((ctx.getState().doc?.pageCount || 1) - 1, insertAt));
-				await ctx.navigatePage(targetPageIdx);
-				return {
-					detail: `标签${srcTabId}、共${prepared.pageIndices.length}页`,
-					result: { ok: true, mode, sourceTabId: srcTabId, sourceName: prepared.sourceName, copiedPages: prepared.pageIndices.map(i => i + 1), insertedAt: targetPageIdx + 1, pageCount: ctx.getState().doc?.pageCount || 0 },
-				};
 			}
 			if (mode === "objects") {
 				const rawIDs = Array.isArray(args.objectIDs) ? args.objectIDs.map(v => String(v || "").trim()).filter(Boolean) : [];
@@ -9676,6 +9769,7 @@ class AssistantController {
 		const enabled = Boolean(this.config.enabled);
 		const showAssistant = enabled && this.activeTab === "assistant";
 		metaTabs.hidden = !enabled;
+		metaTabs.parentElement?.classList.toggle("has-tabs", enabled);
 		infoTab.dataset.selected = String(!showAssistant);
 		infoTab.tabIndex = showAssistant ? -1 : 0;
 		assistantTab.dataset.selected = String(showAssistant);
@@ -10620,7 +10714,7 @@ class AssistantController {
 					|| (tc.name === "edit_paragraph" && tc.args?.action === "list")
 					|| (tc.name === "manage_annotations" && tc.args?.action === "list")
 					|| (tc.name === "manage_header_footer" && tc.args?.action === "list");
-				const maxReadConcurrency = nativeHost ? Math.min(4, Math.max(2, nativeHost.parallelism || 2)) : 2;
+				const maxReadConcurrency = nativeHost ? Math.max(2, nativeHost.parallelism || 2) : 2;
 				if (batchRefreshTools && ownerTab) this.options.beginToolBatch?.(ownerTab);
 				try {
 					const calls = result.toolCalls;
@@ -11078,6 +11172,7 @@ export function createAssistantFeature(api) {
 		const hasModel = Boolean(ui.model.value.trim());
 		const authReady = proto !== "gemini" || hasKey;
 		ui.providerName.disabled = busy || !hasActive;
+		ui.providerName.parentElement?.classList.toggle("is-disabled", ui.providerName.disabled);
 		ui.providerToggle.disabled = busy || !hasActive;
 		ui.protocol.disabled = busy || !hasActive;
 		ui.endpoint.disabled = busy || !hasActive;
@@ -11096,6 +11191,7 @@ export function createAssistantFeature(api) {
 		ui.state.textContent = cfg.enabled ? "已开启" : "已关闭";
 		ui.providerName.value = active ? active.name : "";
 		ui.providerName.disabled = !hasActive;
+		ui.providerName.parentElement?.classList.toggle("is-disabled", ui.providerName.disabled);
 		ui.providerToggle.hidden = !hasActive;
 		ui.protocol.value = active ? active.protocol : "gemini";
 		ui.protocol.disabled = !hasActive;
@@ -11106,6 +11202,7 @@ export function createAssistantFeature(api) {
 		ui.keyToggle.disabled = !hasActive;
 		ui.model.value = active ? active.model : "";
 		ui.model.disabled = !hasActive;
+		ui.model.parentElement?.classList.toggle("is-disabled", ui.model.disabled);
 		ui.modelToggle.hidden = !hasActive || (controller.cachedModels.get(active.name) || []).length === 0;
 		syncActionButtons();
 	};
@@ -11790,6 +11887,11 @@ export function createAssistantFeature(api) {
 						if (typeof api.getAllOpenDocumentFiles !== "function") throw new Error("当前环境暂不支持读取多标签文档");
 						return raceAbort(api.getAllOpenDocumentFiles({ ...options, signal }), signal);
 					},
+					createTempDirectory: typeof api.createTempDirectory === "function" ? () => {
+						assertOwnerAlive();
+						return raceAbort(api.createTempDirectory(), combined.signal);
+					} : null,
+					removeTempDirectory: typeof api.removeTempDirectory === "function" ? dir => api.removeTempDirectory(dir) : null,
 					downloadBytes: async (bytes, mime, fileName) => {
 						assertOwnerAlive();
 						if (typeof api.downloadBytes !== "function") throw new Error("当前环境暂不支持下载文件");
@@ -11801,11 +11903,31 @@ export function createAssistantFeature(api) {
 							throw err;
 						}
 					},
+					downloadFile: async (file, mime, fileName) => {
+						assertOwnerAlive();
+						if (typeof api.downloadFile !== "function") throw new Error("当前环境暂不支持下载文件");
+						if (!file) throw new Error("导出内容为空");
+						try {
+							await raceAbort(Promise.resolve(api.downloadFile(file, mime, fileName, signal)), signal);
+						} catch (err) {
+							if (err?.name === "AbortError" && !signal?.aborted) throw new Error("用户已取消保存");
+							throw err;
+						}
+					},
 					openBytesInTab: (bytes, mime, fileName, opts = null) => {
 						assertOwnerAlive();
 						if (typeof api.openBytesInTab !== "function") throw new Error("当前环境暂不支持打开文档");
 						if (!bytes?.byteLength) throw new Error("导出内容为空");
 						return raceAbort(api.openBytesInTab(bytes, mime, fileName, { background: !opts?.foreground && Boolean(controller.running) }), signal);
+					},
+					openFileInTab: (file, fileName, opts = null) => {
+						assertOwnerAlive();
+						if (typeof api.openFileInTab !== "function") throw new Error("当前环境暂不支持打开文档");
+						if (!file) throw new Error("导出内容为空");
+						const { onHandOff, ...rest } = opts || {};
+						const task = api.openFileInTab(file, fileName, { ...rest, background: !rest.foreground && Boolean(controller.running) });
+						onHandOff?.();
+						return raceAbort(task, signal);
 					},
 					getAttachment: ref => controller.getAttachment(ref, ownerTab?.id),
 					withSourceTab,
@@ -11949,6 +12071,11 @@ export function createAssistantFeature(api) {
 				if (typeof api.getAllOpenDocumentFiles !== "function") throw new Error("当前环境暂不支持读取多标签文档");
 				return raceAbort(api.getAllOpenDocumentFiles(options), signal);
 			},
+			createTempDirectory: typeof api.createTempDirectory === "function" ? () => {
+				assertOwnerAlive();
+				return raceAbort(api.createTempDirectory(), signal);
+			} : null,
+			removeTempDirectory: typeof api.removeTempDirectory === "function" ? dir => api.removeTempDirectory(dir) : null,
 			downloadBytes: async (bytes, mime, name) => {
 				assertOwnerAlive();
 				if (typeof api.downloadBytes !== "function") throw new Error("当前环境暂不支持下载文件");
@@ -11960,11 +12087,31 @@ export function createAssistantFeature(api) {
 					throw err;
 				}
 			},
+			downloadFile: async (file, mime, name) => {
+				assertOwnerAlive();
+				if (typeof api.downloadFile !== "function") throw new Error("当前环境暂不支持下载文件");
+				if (!file) throw new Error("导出内容为空");
+				try {
+					await raceAbort(Promise.resolve(api.downloadFile(file, mime, name, signal)), signal);
+				} catch (err) {
+					if (err?.name === "AbortError" && !signal?.aborted) throw new Error("用户已取消保存");
+					throw err;
+				}
+			},
 			openBytesInTab: (bytes, mime, name, opts = null) => {
 				assertOwnerAlive();
 				if (typeof api.openBytesInTab !== "function") throw new Error("当前环境暂不支持打开文档");
 				if (!bytes?.byteLength) throw new Error("导出内容为空");
 				return raceAbort(api.openBytesInTab(bytes, mime, name, { background: !opts?.foreground && Boolean(controller.running) }), signal);
+			},
+			openFileInTab: (file, name, opts = null) => {
+				assertOwnerAlive();
+				if (typeof api.openFileInTab !== "function") throw new Error("当前环境暂不支持打开文档");
+				if (!file) throw new Error("导出内容为空");
+				const { onHandOff, ...rest } = opts || {};
+				const task = api.openFileInTab(file, name, { ...rest, background: !rest.foreground && Boolean(controller.running) });
+				onHandOff?.();
+				return raceAbort(task, signal);
 			},
 			getAttachment: ref => controller.getAttachment(ref, ownerTab?.id),
 		};

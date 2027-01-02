@@ -206,7 +206,7 @@ func (r *u3dLineReader) attribute(pool *[][4]float32, limit uint32, prediction [
 
 // primitiveDeclaration 读取ECMA-363第9.6.2和9.6.3节的点集及线集声明
 // 入参: r 字段读取器, name 资源名, points 是否为点集
-// 返回: error 结构、能力或预算错误
+// 返回: error 结构或能力错误
 func (d *u3dDecoder) primitiveDeclaration(r *u3dValues, name string, points bool) error {
 	if _, exists := d.meshes[name]; exists {
 		return fmt.Errorf("duplicate U3D model resource %q", name)
@@ -300,7 +300,7 @@ func (d *u3dDecoder) primitiveDeclaration(r *u3dValues, name string, points bool
 
 // primitiveContinuation 按位置分段恢复点集及线集，预测状态跨续块保存
 // 入参: r 字段读取器, name 资源名, points 是否为点集
-// 返回: error 结构、数值、预算或取消错误
+// 返回: error 结构、数值或取消错误
 func (d *u3dDecoder) primitiveContinuation(r *u3dValues, name string, points bool) error {
 	decl := d.meshes[name]
 	if decl == nil || decl.line == nil || decl.points != points || decl.decoded || r.u32() != 0 {
@@ -315,17 +315,9 @@ func (d *u3dDecoder) primitiveContinuation(r *u3dValues, name string, points boo
 		return fmt.Errorf("invalid U3D primitive resolution range")
 	}
 	reader := &u3dLineReader{values: r}
-	var charged uint64
 	if !d.plain {
 		reader.bits = newU3DBits(r.data[r.pos:])
-		reader.bits.reserve = func(count, size uint64) error {
-			if err := d.reserve(count, size); err != nil {
-				return err
-			}
-			charged += count * size
-			return nil
-		}
-		defer func() { d.remaining += charged }()
+		reader.bits.reserve = d.reserve
 	}
 	for position := start; position < end; position++ {
 		if err := d.ctx.Err(); err != nil {
@@ -460,10 +452,8 @@ func (d *u3dDecoder) primitiveContinuation(r *u3dValues, name string, points boo
 			}
 		}
 		decl.decoded = true
-		d.remaining += uint64(len(decl.line.stats)) * 8
 		decl.line.stats = nil
 		if points {
-			d.remaining += uint64(cap(decl.line.pointOffsets))*4 + uint64(len(decl.line.pointPredicted))
 			decl.line.pointOffsets, decl.line.pointPredicted = nil, nil
 		}
 	}

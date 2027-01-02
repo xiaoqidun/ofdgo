@@ -39,7 +39,7 @@ type U3DAnimationMotion struct {
 
 // animation 读取动画参数及有序动作引用，不在解码时调度或求值
 // 入参: r 字段读取器, name 所属链名, chain 链类型, index 链内位置
-// 返回: error 结构、参数、预算或取消错误
+// 返回: error 结构、参数或取消错误
 func (d *u3dDecoder) animation(r *u3dValues, name string, chain int, index uint32) error {
 	animation := U3DAnimation{Index: index, Attributes: r.u32(), TimeScale: r.f32()}
 	count := r.u32()
@@ -141,7 +141,6 @@ func (r *Renderer) checkAnimations() error {
 		if err := r.Reserve(uint64(len(r.model.Meshes)), 1); err != nil {
 			return err
 		}
-		defer func() { r.remaining += uint64(len(active)) }()
 		active = make([]bool, len(r.model.Meshes))
 		for i, node := range r.model.Nodes {
 			if i%256 == 0 {

@@ -25,6 +25,7 @@ import (
 	"hash/crc32"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path"
 	"runtime"
@@ -69,9 +70,6 @@ var errResFileNotExist = errors.New("resource file not exist")
 
 // ErrIncompleteDocument 表示渐进阅读快照尚未包含请求的页面或完整文档
 var ErrIncompleteDocument = errors.New("document content is incomplete")
-
-// ErrEntryTooLarge 表示包内单条目解压后体积超出大小限制
-var ErrEntryTooLarge = errors.New("package entry exceeds size limit")
 
 // nextReaderArchiveID 为只读ZIP阅读器分配唯一缓存标识
 var nextReaderArchiveID atomic.Uint64
@@ -177,6 +175,9 @@ type Reader struct {
 	docPageIDs                map[uint32]uint32
 	docPageIDsDoc             *Document
 	docPageIDsLen             int
+	docPageIDBase             uint32
+	docPageIDStep             uint32
+	docPageIDContiguous       bool
 	pageAnnotCanon            map[string]string
 	annotCanon                map[string]string
 	annotCanonLen             int
@@ -224,14 +225,6 @@ type resLoadState struct {
 	idxFonts      map[string][]string
 	idxDrawParams map[string][]string
 	idxComposites map[string][]string
-}
-
-// limitedEntryReader 限制包内单条目解压字节数，超限时返回明确错误而非静默截断
-type limitedEntryReader struct {
-	io.ReadCloser
-	name      string
-	remaining int64
-	limit     int64
 }
 
 // pageHeaderEntry 保存页面头部LRU缓存节点及其对应的内存源切片标识
@@ -1140,20 +1133,20 @@ func acquireZipReadBuf(need int) *zipReadBufHandle {
 	return h
 }
 
-// readFastZipContext 复用池化解压器读取自研只读ZIP条目，严格校验CRC32、长度与entryLimit
-// 入参: ctx 取消Context, fz 只读ZIP索引器, idx 条目下标, name 条目路径, limit 最大解压字节上限
-// 返回: []byte 解压后的完整字节, error 读取、校验、超限或取消错误
-func readFastZipContext(ctx context.Context, fz *fastZipReader, idx int, name string, limit int64) ([]byte, error) {
-	data, _, err := readFastZipInternal(ctx, fz, idx, name, limit, false)
+// readFastZipContext 复用池化解压器读取自研只读ZIP条目，严格校验CRC32与长度
+// 入参: ctx 取消Context, fz 只读ZIP索引器, idx 条目下标
+// 返回: []byte 解压后的完整字节, error 读取、校验或取消错误
+func readFastZipContext(ctx context.Context, fz *fastZipReader, idx int) ([]byte, error) {
+	data, _, err := readFastZipInternal(ctx, fz, idx, false)
 	return data, err
 }
 
-// readFastZipPooledWithScratchContext 优先复用调用方独占池化缓冲与解压器读取只读ZIP条目，并发或超限时回退全局分档池
-// 入参: ctx 取消Context, fz 只读ZIP索引器, idx 条目下标, name 条目路径, limit 最大解压字节上限, scratch 独占缓冲指针, busy 原子占用标志指针, releaseFn 释放函数指针, flate 独占Flate解压器指针
-// 返回: []byte 只读解压字节, func() 缓冲归还回调, error 读取、校验、超限或取消错误
-func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader, idx int, name string, limit int64, scratch **zipReadBufHandle, busy *uint32, releaseFn *func(), flate **gfxgo.FlateReader) ([]byte, func(), error) {
+// readFastZipPooledWithScratchContext 优先复用调用方独占池化缓冲与解压器读取只读ZIP条目，并发或超出单档缓冲大小时回退全局分档池
+// 入参: ctx 取消Context, fz 只读ZIP索引器, idx 条目下标, scratch 独占缓冲指针, busy 原子占用标志指针, releaseFn 释放函数指针, flate 独占Flate解压器指针
+// 返回: []byte 只读解压字节, func() 缓冲归还回调, error 读取、校验或取消错误
+func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader, idx int, scratch **zipReadBufHandle, busy *uint32, releaseFn *func(), flate **gfxgo.FlateReader) ([]byte, func(), error) {
 	if scratch == nil || busy == nil || !atomic.CompareAndSwapUint32(busy, 0, 1) {
-		return readFastZipInternal(ctx, fz, idx, name, limit, true)
+		return readFastZipInternal(ctx, fz, idx, true)
 	}
 	keepBusy := false
 	defer func() {
@@ -1199,7 +1192,7 @@ func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader,
 		}
 	}
 	if method == zip.Store {
-		if compSize == uncompSize && uncompSize <= maxZipEntryPrealloc && (limit <= 0 || uncompSize <= uint64(limit)) {
+		if compSize == uncompSize && uncompSize <= maxZipEntryPrealloc {
 			size := int(uncompSize)
 			if size == 0 {
 				if _, err := fz.dataOffset(idx); err != nil {
@@ -1211,7 +1204,7 @@ func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader,
 				return nil, nopZipRelease, nil
 			}
 			if size > maxZipPooledBuf {
-				return readFastZipInternal(ctx, fz, idx, name, limit, true)
+				return readFastZipInternal(ctx, fz, idx, true)
 			}
 			buf := ensureScratch(size)
 			out := buf[:size]
@@ -1250,12 +1243,12 @@ func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader,
 		if err != nil {
 			return nil, nopZipRelease, err
 		}
-		return readStreamBoundedCore(ctx, raw, uncompSize, wantCRC, name, limit, true)
+		return readStreamBoundedCore(ctx, raw, uncompSize, wantCRC, true)
 	}
 	if method != zip.Deflate {
 		return nil, nopZipRelease, zip.ErrAlgorithm
 	}
-	if method == zip.Deflate && compSize <= fastZipInlineMaxCompSize && (uncompSize <= maxZipEntryPrealloc || (limit > 0 && limit <= maxZipEntryPrealloc)) {
+	if method == zip.Deflate && compSize <= fastZipInlineMaxCompSize && uncompSize <= maxZipEntryPrealloc {
 		bp := acquireZipSmallCompBuf()
 		rawComp, compBuf, ok, rerr := fz.readSmallEntryRaw(idx, *bp)
 		*bp = compBuf
@@ -1272,14 +1265,7 @@ func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader,
 			}
 			prealloc := 512
 			if uncompSize > 0 {
-				est := uncompSize
-				if limit > 0 && est > uint64(limit) {
-					est = uint64(limit)
-				}
-				if est > maxZipEntryPrealloc {
-					est = maxZipEntryPrealloc
-				}
-				prealloc = int(est)
+				prealloc = int(min(uncompSize, maxZipEntryPrealloc))
 			}
 			var base []byte
 			usingScratch := prealloc <= maxZipPooledBuf
@@ -1288,7 +1274,7 @@ func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader,
 			} else {
 				base = make([]byte, prealloc)
 			}
-			out, derr := decompressFastZipSmall(base[:0], rawComp, uncompSize, wantCRC, name, limit)
+			out, derr := decompressFastZipSmall(base[:0], rawComp, uncompSize, wantCRC)
 			releaseZipSmallCompBuf(bp)
 			if derr != nil {
 				return nil, nopZipRelease, derr
@@ -1322,17 +1308,10 @@ func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader,
 	}
 	prealloc := 512
 	if uncompSize > 0 {
-		est := uncompSize
-		if limit > 0 && est > uint64(limit) {
-			est = uint64(limit)
-		}
-		if est > maxZipEntryPrealloc {
-			est = maxZipEntryPrealloc
-		}
-		prealloc = int(est)
+		prealloc = int(min(uncompSize, maxZipEntryPrealloc))
 	}
 	if prealloc > maxZipPooledBuf {
-		return readStreamBoundedCore(ctx, fr, uncompSize, wantCRC, name, limit, true)
+		return readStreamBoundedCore(ctx, fr, uncompSize, wantCRC, true)
 	}
 	usingScratch := true
 	out := ensureScratch(prealloc)[:0]
@@ -1351,9 +1330,6 @@ func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader,
 					break
 				}
 				if pn > 0 {
-					if limit > 0 && int64(len(out))+int64(pn) > limit {
-						return nil, nopZipRelease, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
-					}
 					return nil, nopZipRelease, zip.ErrChecksum
 				}
 				if perr != nil {
@@ -1361,13 +1337,7 @@ func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader,
 				}
 				continue
 			}
-			nextCap := cap(out) * 2
-			if nextCap < 4096 {
-				nextCap = 4096
-			}
-			if limit > 0 && int64(nextCap)-1 > limit {
-				nextCap = int(limit) + 1
-			}
+			nextCap := max(cap(out)*2, 4096)
 			if usingScratch && nextCap <= maxZipPooledBuf {
 				next := acquireZipReadBuf(nextCap)
 				grown := next.buf[:len(out)]
@@ -1384,23 +1354,12 @@ func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader,
 				out = grown
 			}
 		}
-		readEnd := cap(out)
-		if readEnd-len(out) > 256<<10 {
-			readEnd = len(out) + 256<<10
-		}
-		if limit > 0 {
-			if rem := limit - int64(len(out)); rem < int64(readEnd-len(out)) {
-				readEnd = len(out) + int(rem) + 1
-			}
-		}
+		readEnd := min(cap(out), len(out)+256<<10)
 		n, readErr := fr.Read(out[len(out):readEnd])
 		if n > 0 {
 			chunk := out[len(out) : len(out)+n]
 			sum = crc32.Update(sum, crc32.IEEETable, chunk)
 			out = out[:len(out)+n]
-			if limit > 0 && int64(len(out)) > limit {
-				return nil, nopZipRelease, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
-			}
 		}
 		if readErr == io.EOF {
 			break
@@ -1442,33 +1401,12 @@ func releaseZipSmallCompBuf(bp *[]byte) {
 	}
 }
 
-// decompressFastZipSmall 使用有界切片快路解压已读入内存的小Deflate条目并校验长度与CRC32
-// 入参: dst 目标前缀缓冲, rawComp 原始压缩体, uncompSize 预期解压长度, wantCRC 预期CRC32, name 条目路径, limit 最大解压字节上限
-// 返回: []byte 解压结果切片, error 超限、校验或格式错误
-func decompressFastZipSmall(dst, rawComp []byte, uncompSize uint64, wantCRC uint32, name string, limit int64) ([]byte, error) {
-	var maxOut int64
-	limitIsSizeCap := false
-	if uncompSize > 0 {
-		if limit > 0 && uncompSize >= uint64(limit) {
-			maxOut = limit
-			limitIsSizeCap = true
-		} else {
-			maxOut = int64(uncompSize)
-		}
-	} else if limit > 0 {
-		maxOut = limit
-		limitIsSizeCap = true
-	} else {
-		maxOut = 1
-	}
-	out, err := gfxgo.DecompressFlateLimit(dst, rawComp, maxOut)
+// decompressFastZipSmall 使用无限制切片快路解压已读入内存的小Deflate条目并校验长度与CRC32
+// 入参: dst 目标前缀缓冲, rawComp 原始压缩体, uncompSize 预期解压长度, wantCRC 预期CRC32
+// 返回: []byte 解压结果切片, error 校验或格式错误
+func decompressFastZipSmall(dst, rawComp []byte, uncompSize uint64, wantCRC uint32) ([]byte, error) {
+	out, err := gfxgo.DecompressFlateAppend(dst, rawComp)
 	if err != nil {
-		if errors.Is(err, gfxgo.ErrLimit) {
-			if limitIsSizeCap {
-				return nil, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
-			}
-			return nil, zip.ErrChecksum
-		}
 		return nil, err
 	}
 	if uint64(len(out)) != uncompSize || crc32.ChecksumIEEE(out) != wantCRC {
@@ -1478,9 +1416,9 @@ func decompressFastZipSmall(dst, rawComp []byte, uncompSize uint64, wantCRC uint
 }
 
 // readFastZipInternal 统一读取自研只读ZIP的Store与Deflate条目，按需复用分档池化缓冲
-// 入参: ctx 取消Context, fz 只读ZIP索引器, idx 条目下标, name 条目路径, limit 最大解压字节上限, pooled 是否启用池化缓冲
-// 返回: []byte 解压字节, func() 归还回调, error 读取、校验、超限或取消错误
-func readFastZipInternal(ctx context.Context, fz *fastZipReader, idx int, name string, limit int64, pooled bool) ([]byte, func(), error) {
+// 入参: ctx 取消Context, fz 只读ZIP索引器, idx 条目下标, pooled 是否启用池化缓冲
+// 返回: []byte 解压字节, func() 归还回调, error 读取、校验或取消错误
+func readFastZipInternal(ctx context.Context, fz *fastZipReader, idx int, pooled bool) ([]byte, func(), error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, nopZipRelease, err
@@ -1492,7 +1430,7 @@ func readFastZipInternal(ctx context.Context, fz *fastZipReader, idx int, name s
 	uncompSize := ent.uncompSize
 	wantCRC := ent.crc32
 	if method == zip.Store {
-		if compSize == uncompSize && uncompSize <= maxZipEntryPrealloc && (limit <= 0 || uncompSize <= uint64(limit)) {
+		if compSize == uncompSize && uncompSize <= maxZipEntryPrealloc {
 			size := int(uncompSize)
 			var handle *zipReadBufHandle
 			var out []byte
@@ -1561,12 +1499,12 @@ func readFastZipInternal(ctx context.Context, fz *fastZipReader, idx int, name s
 		if err != nil {
 			return nil, nopZipRelease, err
 		}
-		return readStreamBoundedCore(ctx, raw, uncompSize, wantCRC, name, limit, pooled)
+		return readStreamBoundedCore(ctx, raw, uncompSize, wantCRC, pooled)
 	}
 	if method != zip.Deflate {
 		return nil, nopZipRelease, zip.ErrAlgorithm
 	}
-	if method == zip.Deflate && compSize <= fastZipInlineMaxCompSize && (uncompSize <= maxZipEntryPrealloc || (limit > 0 && limit <= maxZipEntryPrealloc)) {
+	if method == zip.Deflate && compSize <= fastZipInlineMaxCompSize && uncompSize <= maxZipEntryPrealloc {
 		bp := acquireZipSmallCompBuf()
 		rawComp, compBuf, ok, rerr := fz.readSmallEntryRaw(idx, *bp)
 		*bp = compBuf
@@ -1583,14 +1521,7 @@ func readFastZipInternal(ctx context.Context, fz *fastZipReader, idx int, name s
 			}
 			prealloc := 512
 			if uncompSize > 0 {
-				est := uncompSize
-				if limit > 0 && est > uint64(limit) {
-					est = uint64(limit)
-				}
-				if est > maxZipEntryPrealloc {
-					est = maxZipEntryPrealloc
-				}
-				prealloc = int(est)
+				prealloc = int(min(uncompSize, maxZipEntryPrealloc))
 			}
 			var handle *zipReadBufHandle
 			var base []byte
@@ -1600,7 +1531,7 @@ func readFastZipInternal(ctx context.Context, fz *fastZipReader, idx int, name s
 			} else {
 				base = make([]byte, prealloc)
 			}
-			out, derr := decompressFastZipSmall(base[:0], rawComp, uncompSize, wantCRC, name, limit)
+			out, derr := decompressFastZipSmall(base[:0], rawComp, uncompSize, wantCRC)
 			releaseZipSmallCompBuf(bp)
 			if derr != nil {
 				if handle != nil {
@@ -1630,7 +1561,7 @@ func readFastZipInternal(ctx context.Context, fz *fastZipReader, idx int, name s
 	}
 	fr := gfxgo.AcquireFlateReader(raw)
 	defer gfxgo.ReleaseFlateReader(fr)
-	return readStreamBoundedCore(ctx, fr, uncompSize, wantCRC, name, limit, pooled)
+	return readStreamBoundedCore(ctx, fr, uncompSize, wantCRC, pooled)
 }
 
 // readFastZipStoreFull 直接按偏移分块读取Store条目完整内容，跳过SectionReader分配
@@ -1667,19 +1598,12 @@ func readFastZipStoreFull(ctx context.Context, fz *fastZipReader, idx int, dst [
 }
 
 // readStreamBoundedCore 按有界预分配或分档池化缓冲读取数据流并校验长度与CRC32
-// 入参: ctx 取消Context, src 数据流, uncompSize 预期解压长度, wantCRC 预期CRC32, name 条目路径, limit 最大解压字节上限, pooled 是否启用池化缓冲
-// 返回: []byte 解压字节, func() 归还回调, error 读取、校验、超限或取消错误
-func readStreamBoundedCore(ctx context.Context, src io.Reader, uncompSize uint64, wantCRC uint32, name string, limit int64, pooled bool) ([]byte, func(), error) {
+// 入参: ctx 取消Context, src 数据流, uncompSize 预期解压长度, wantCRC 预期CRC32, pooled 是否启用池化缓冲
+// 返回: []byte 解压字节, func() 归还回调, error 读取、校验或取消错误
+func readStreamBoundedCore(ctx context.Context, src io.Reader, uncompSize uint64, wantCRC uint32, pooled bool) ([]byte, func(), error) {
 	prealloc := 512
 	if uncompSize > 0 {
-		est := uncompSize
-		if limit > 0 && est > uint64(limit) {
-			est = uint64(limit)
-		}
-		if est > maxZipEntryPrealloc {
-			est = maxZipEntryPrealloc
-		}
-		prealloc = int(est)
+		prealloc = int(min(uncompSize, maxZipEntryPrealloc))
 	}
 	var handle *zipReadBufHandle
 	var out []byte
@@ -1707,12 +1631,6 @@ func readStreamBoundedCore(ctx context.Context, src io.Reader, uncompSize uint64
 					break
 				}
 				if pn > 0 {
-					if limit > 0 && int64(len(out))+int64(pn) > limit {
-						if handle != nil {
-							handle.put()
-						}
-						return nil, nopZipRelease, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
-					}
 					if handle != nil {
 						handle.put()
 					}
@@ -1726,13 +1644,7 @@ func readStreamBoundedCore(ctx context.Context, src io.Reader, uncompSize uint64
 				}
 				continue
 			}
-			nextCap := cap(out) * 2
-			if nextCap < 4096 {
-				nextCap = 4096
-			}
-			if limit > 0 && int64(nextCap)-1 > limit {
-				nextCap = int(limit) + 1
-			}
+			nextCap := max(cap(out)*2, 4096)
 			var nextHandle *zipReadBufHandle
 			var grown []byte
 			if pooled && nextCap <= maxZipPooledBuf {
@@ -1748,26 +1660,12 @@ func readStreamBoundedCore(ctx context.Context, src io.Reader, uncompSize uint64
 			handle = nextHandle
 			out = grown
 		}
-		readEnd := cap(out)
-		if readEnd-len(out) > 256<<10 {
-			readEnd = len(out) + 256<<10
-		}
-		if limit > 0 {
-			if rem := limit - int64(len(out)); rem < int64(readEnd-len(out)) {
-				readEnd = len(out) + int(rem) + 1
-			}
-		}
+		readEnd := min(cap(out), len(out)+256<<10)
 		n, readErr := src.Read(out[len(out):readEnd])
 		if n > 0 {
 			chunk := out[len(out) : len(out)+n]
 			sum = crc32.Update(sum, crc32.IEEETable, chunk)
 			out = out[:len(out)+n]
-			if limit > 0 && int64(len(out)) > limit {
-				if handle != nil {
-					handle.put()
-				}
-				return nil, nopZipRelease, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
-			}
 		}
 		if readErr == io.EOF {
 			break
@@ -1799,20 +1697,20 @@ func readStreamBoundedCore(ctx context.Context, src io.Reader, uncompSize uint64
 	return out, nopZipRelease, nil
 }
 
-// readZipFileContext 复用池化解压器与有界预分配读取ZIP条目，严格校验CRC32、长度与entryLimit
-// 入参: ctx 取消Context, zf ZIP条目, name 条目路径, limit 最大解压字节上限
-// 返回: []byte 解压后的完整字节, error 读取、校验、超限或取消错误
-func readZipFileContext(ctx context.Context, zf *zip.File, name string, limit int64) ([]byte, error) {
-	data, _, err := readZipFileInternal(ctx, zf, name, limit, false)
+// readZipFileContext 复用池化解压器读取ZIP条目，严格校验CRC32与长度
+// 入参: ctx 取消Context, zf ZIP条目
+// 返回: []byte 解压后的完整字节, error 读取、校验或取消错误
+func readZipFileContext(ctx context.Context, zf *zip.File) ([]byte, error) {
+	data, _, err := readZipFileInternal(ctx, zf, false)
 	return data, err
 }
 
-// readZipFilePooledWithScratchContext 优先复用调用方独占池化缓冲与解压器读取只读ZIP条目，重入、并发或超限时回退全局分档池
-// 入参: ctx 取消Context, zf ZIP条目, name 条目路径, limit 最大解压字节上限, scratch 独占池化缓冲句柄指针, busy 原子占用标志指针, releaseFn 预绑定释放函数指针, flate 独占Flate解压器指针
-// 返回: []byte 只读解压字节, func() 缓冲归还回调, error 读取、校验、超限或取消错误
-func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, name string, limit int64, scratch **zipReadBufHandle, busy *uint32, releaseFn *func(), flate **gfxgo.FlateReader) ([]byte, func(), error) {
+// readZipFilePooledWithScratchContext 优先复用调用方独占池化缓冲与解压器读取只读ZIP条目，重入、并发或超出单档缓冲大小时回退全局分档池
+// 入参: ctx 取消Context, zf ZIP条目, scratch 独占池化缓冲句柄指针, busy 原子占用标志指针, releaseFn 预绑定释放函数指针, flate 独占Flate解压器指针
+// 返回: []byte 只读解压字节, func() 缓冲归还回调, error 读取、校验或取消错误
+func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, scratch **zipReadBufHandle, busy *uint32, releaseFn *func(), flate **gfxgo.FlateReader) ([]byte, func(), error) {
 	if scratch == nil || busy == nil || !atomic.CompareAndSwapUint32(busy, 0, 1) {
-		return readZipFileInternal(ctx, zf, name, limit, true)
+		return readZipFileInternal(ctx, zf, true)
 	}
 	keepBusy := false
 	defer func() {
@@ -1857,7 +1755,7 @@ func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, name
 		}
 	}
 	if zf.Method == zip.Store {
-		if zf.CompressedSize64 == zf.UncompressedSize64 && zf.UncompressedSize64 <= maxZipEntryPrealloc && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
+		if zf.CompressedSize64 == zf.UncompressedSize64 && zf.UncompressedSize64 <= maxZipEntryPrealloc {
 			size := int(zf.UncompressedSize64)
 			if size == 0 {
 				if crc32.ChecksumIEEE(nil) != zf.CRC32 {
@@ -1866,7 +1764,7 @@ func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, name
 				return nil, nopZipRelease, nil
 			}
 			if size > maxZipPooledBuf {
-				return readZipFileInternal(ctx, zf, name, limit, true)
+				return readZipFileInternal(ctx, zf, true)
 			}
 			buf := ensureScratch(size)
 			out := buf[:size]
@@ -1899,7 +1797,7 @@ func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, name
 			keepBusy = true
 			return out, getRelease(), nil
 		}
-		return readZipStreamBoundedInternal(ctx, raw, zf, name, limit, true)
+		return readZipStreamBoundedInternal(ctx, raw, zf, true)
 	}
 	var fr *gfxgo.FlateReader
 	if flate != nil {
@@ -1915,17 +1813,10 @@ func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, name
 	}
 	prealloc := 512
 	if zf.UncompressedSize64 > 0 {
-		est := zf.UncompressedSize64
-		if limit > 0 && est > uint64(limit) {
-			est = uint64(limit)
-		}
-		if est > maxZipEntryPrealloc {
-			est = maxZipEntryPrealloc
-		}
-		prealloc = int(est)
+		prealloc = int(min(zf.UncompressedSize64, maxZipEntryPrealloc))
 	}
 	if prealloc > maxZipPooledBuf {
-		return readZipStreamBoundedInternal(ctx, fr, zf, name, limit, true)
+		return readZipStreamBoundedInternal(ctx, fr, zf, true)
 	}
 	usingScratch := true
 	out := ensureScratch(prealloc)[:0]
@@ -1944,9 +1835,6 @@ func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, name
 					break
 				}
 				if pn > 0 {
-					if limit > 0 && int64(len(out))+int64(pn) > limit {
-						return nil, nopZipRelease, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
-					}
 					return nil, nopZipRelease, zip.ErrChecksum
 				}
 				if perr != nil {
@@ -1954,13 +1842,7 @@ func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, name
 				}
 				continue
 			}
-			nextCap := cap(out) * 2
-			if nextCap < 4096 {
-				nextCap = 4096
-			}
-			if limit > 0 && int64(nextCap)-1 > limit {
-				nextCap = int(limit) + 1
-			}
+			nextCap := max(cap(out)*2, 4096)
 			if usingScratch && nextCap <= maxZipPooledBuf {
 				next := acquireZipReadBuf(nextCap)
 				grown := next.buf[:len(out)]
@@ -1977,23 +1859,12 @@ func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, name
 				out = grown
 			}
 		}
-		readEnd := cap(out)
-		if readEnd-len(out) > 256<<10 {
-			readEnd = len(out) + 256<<10
-		}
-		if limit > 0 {
-			if rem := limit - int64(len(out)); rem < int64(readEnd-len(out)) {
-				readEnd = len(out) + int(rem) + 1
-			}
-		}
+		readEnd := min(cap(out), len(out)+256<<10)
 		n, readErr := fr.Read(out[len(out):readEnd])
 		if n > 0 {
 			chunk := out[len(out) : len(out)+n]
 			sum = crc32.Update(sum, crc32.IEEETable, chunk)
 			out = out[:len(out)+n]
-			if limit > 0 && int64(len(out)) > limit {
-				return nil, nopZipRelease, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
-			}
 		}
 		if readErr == io.EOF {
 			break
@@ -2018,16 +1889,16 @@ func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, name
 }
 
 // readZipFilePooledContext 复用池化解压器与分档缓冲读取只读ZIP条目，调用方须在解析后调用release
-// 入参: ctx 取消Context, zf ZIP条目, name 条目路径, limit 最大解压字节上限
-// 返回: []byte 只读解压字节, func() 缓冲归还回调, error 读取、校验、超限或取消错误
-func readZipFilePooledContext(ctx context.Context, zf *zip.File, name string, limit int64) ([]byte, func(), error) {
-	return readZipFileInternal(ctx, zf, name, limit, true)
+// 入参: ctx 取消Context, zf ZIP条目
+// 返回: []byte 只读解压字节, func() 缓冲归还回调, error 读取、校验或取消错误
+func readZipFilePooledContext(ctx context.Context, zf *zip.File) ([]byte, func(), error) {
+	return readZipFileInternal(ctx, zf, true)
 }
 
 // readZipFileInternal 统一执行Store与Deflate条目读取，按需使用分档池化缓冲以零GC压力复用内存
-// 入参: ctx 取消Context, zf ZIP条目, name 条目路径, limit 最大解压字节上限, pooled 是否启用池化缓冲
-// 返回: []byte 解压字节, func() 归还回调, error 读取、校验、超限或取消错误
-func readZipFileInternal(ctx context.Context, zf *zip.File, name string, limit int64, pooled bool) ([]byte, func(), error) {
+// 入参: ctx 取消Context, zf ZIP条目, pooled 是否启用池化缓冲
+// 返回: []byte 解压字节, func() 归还回调, error 读取、校验或取消错误
+func readZipFileInternal(ctx context.Context, zf *zip.File, pooled bool) ([]byte, func(), error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, nopZipRelease, err
@@ -2038,7 +1909,7 @@ func readZipFileInternal(ctx context.Context, zf *zip.File, name string, limit i
 		return nil, nopZipRelease, err
 	}
 	if zf.Method == zip.Store {
-		if zf.CompressedSize64 == zf.UncompressedSize64 && zf.UncompressedSize64 <= maxZipEntryPrealloc && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
+		if zf.CompressedSize64 == zf.UncompressedSize64 && zf.UncompressedSize64 <= maxZipEntryPrealloc {
 			size := int(zf.UncompressedSize64)
 			var handle *zipReadBufHandle
 			var out []byte
@@ -2096,27 +1967,20 @@ func readZipFileInternal(ctx context.Context, zf *zip.File, name string, limit i
 			}
 			return out, nopZipRelease, nil
 		}
-		return readZipStreamBoundedInternal(ctx, raw, zf, name, limit, pooled)
+		return readZipStreamBoundedInternal(ctx, raw, zf, pooled)
 	}
 	fr := gfxgo.AcquireFlateReader(raw)
 	defer gfxgo.ReleaseFlateReader(fr)
-	return readZipStreamBoundedInternal(ctx, fr, zf, name, limit, pooled)
+	return readZipStreamBoundedInternal(ctx, fr, zf, pooled)
 }
 
-// readZipStreamBoundedInternal 按有界精确预分配或分档池化缓冲流式读取条目，读满声明长度时以栈探测EOF避免无谓翻倍扩容
-// 入参: ctx 取消Context, src 数据流, zf ZIP条目, name 条目路径, limit 最大解压字节上限, pooled 是否启用池化缓冲
-// 返回: []byte 完整条目字节, func() 归还回调, error 读取、校验、超限或取消错误
-func readZipStreamBoundedInternal(ctx context.Context, src io.Reader, zf *zip.File, name string, limit int64, pooled bool) ([]byte, func(), error) {
+// readZipStreamBoundedInternal 流式读取条目并校验长度与CRC32，读满声明长度时以栈探测EOF避免无谓翻倍扩容
+// 入参: ctx 取消Context, src 数据流, zf ZIP条目, pooled 是否启用池化缓冲
+// 返回: []byte 完整条目字节, func() 归还回调, error 读取、校验或取消错误
+func readZipStreamBoundedInternal(ctx context.Context, src io.Reader, zf *zip.File, pooled bool) ([]byte, func(), error) {
 	prealloc := 512
 	if zf.UncompressedSize64 > 0 {
-		est := zf.UncompressedSize64
-		if limit > 0 && est > uint64(limit) {
-			est = uint64(limit)
-		}
-		if est > maxZipEntryPrealloc {
-			est = maxZipEntryPrealloc
-		}
-		prealloc = int(est)
+		prealloc = int(min(zf.UncompressedSize64, maxZipEntryPrealloc))
 	}
 	var handle *zipReadBufHandle
 	var out []byte
@@ -2144,12 +2008,6 @@ func readZipStreamBoundedInternal(ctx context.Context, src io.Reader, zf *zip.Fi
 					break
 				}
 				if pn > 0 {
-					if limit > 0 && int64(len(out))+int64(pn) > limit {
-						if handle != nil {
-							handle.put()
-						}
-						return nil, nopZipRelease, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
-					}
 					if handle != nil {
 						handle.put()
 					}
@@ -2163,13 +2021,7 @@ func readZipStreamBoundedInternal(ctx context.Context, src io.Reader, zf *zip.Fi
 				}
 				continue
 			}
-			nextCap := cap(out) * 2
-			if nextCap < 4096 {
-				nextCap = 4096
-			}
-			if limit > 0 && int64(nextCap)-1 > limit {
-				nextCap = int(limit) + 1
-			}
+			nextCap := max(cap(out)*2, 4096)
 			var nextHandle *zipReadBufHandle
 			var grown []byte
 			if pooled && nextCap <= maxZipPooledBuf {
@@ -2185,26 +2037,12 @@ func readZipStreamBoundedInternal(ctx context.Context, src io.Reader, zf *zip.Fi
 			handle = nextHandle
 			out = grown
 		}
-		readEnd := cap(out)
-		if readEnd-len(out) > 256<<10 {
-			readEnd = len(out) + 256<<10
-		}
-		if limit > 0 {
-			if rem := limit - int64(len(out)); rem < int64(readEnd-len(out)) {
-				readEnd = len(out) + int(rem) + 1
-			}
-		}
+		readEnd := min(cap(out), len(out)+256<<10)
 		n, readErr := src.Read(out[len(out):readEnd])
 		if n > 0 {
 			chunk := out[len(out) : len(out)+n]
 			sum = crc32.Update(sum, crc32.IEEETable, chunk)
 			out = out[:len(out)+n]
-			if limit > 0 && int64(len(out)) > limit {
-				if handle != nil {
-					handle.put()
-				}
-				return nil, nopZipRelease, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
-			}
 		}
 		if readErr == io.EOF {
 			break
@@ -2646,7 +2484,7 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 	next := *r
 	doc := *r.doc
 	next.doc = &doc
-	if next.docPageIDs != nil {
+	if next.docPageIDContiguous || next.docPageIDs != nil {
 		next.docPageIDsDoc = next.doc
 	} else {
 		next.docPageIDsDoc = nil
@@ -3901,16 +3739,63 @@ func (r *Reader) commitDocumentStructure(view *Reader) {
 	r.documentRoot, r.versionInfo, r.rootDir = view.documentRoot, view.versionInfo, view.rootDir
 	r.doc, r.relatedPending = view.doc, view.relatedPending
 	r.docPageIDs, r.docPageIDsDoc, r.docPageIDsLen = nil, nil, 0
+	r.docPageIDBase, r.docPageIDStep, r.docPageIDContiguous = 0, 0, false
 }
 
-// ensureDocPageIDs 构建无指针紧凑的文档页面规范标识到页索引映射，消除万页级GC指针扫描
+// ensureDocPageIDs 构建文档页面规范标识到页索引映射，连续递增页ID使用O(1)区间零分配存储
 func (r *Reader) ensureDocPageIDs() {
 	if r == nil || r.doc == nil {
 		return
 	}
 	pages := r.doc.Pages.Page
-	if r.docPageIDs != nil && r.docPageIDsDoc == r.doc && r.docPageIDsLen == len(pages) {
+	if (r.docPageIDContiguous || r.docPageIDs != nil) && r.docPageIDsDoc == r.doc && r.docPageIDsLen == len(pages) {
 		return
+	}
+	r.docPageIDs = nil
+	r.docPageIDBase = 0
+	r.docPageIDStep = 0
+	r.docPageIDContiguous = false
+	if len(pages) == 0 {
+		r.docPageIDStep = 1
+		r.docPageIDContiguous = true
+		r.docPageIDsDoc = r.doc
+		r.docPageIDsLen = 0
+		return
+	}
+	base, ok0 := parseDocPageIDUint32(pages[0].ID)
+	if ok0 {
+		if len(pages) == 1 {
+			r.docPageIDBase = base
+			r.docPageIDStep = 1
+			r.docPageIDContiguous = true
+			r.docPageIDsDoc = r.doc
+			r.docPageIDsLen = 1
+			return
+		}
+		if id1, ok1 := parseDocPageIDUint32(pages[1].ID); ok1 && id1 > base {
+			step := id1 - base
+			contiguous := true
+			expected := id1
+			for i := 2; i < len(pages); i++ {
+				if step > math.MaxUint32-expected {
+					contiguous = false
+					break
+				}
+				expected += step
+				if id, ok := parseDocPageIDUint32(pages[i].ID); !ok || id != expected {
+					contiguous = false
+					break
+				}
+			}
+			if contiguous {
+				r.docPageIDBase = base
+				r.docPageIDStep = step
+				r.docPageIDContiguous = true
+				r.docPageIDsDoc = r.doc
+				r.docPageIDsLen = len(pages)
+				return
+			}
+		}
 	}
 	index := make(map[uint32]uint32, len(pages))
 	for i, page := range pages {
@@ -3937,8 +3822,28 @@ func (r *Reader) resolveDocPageIDByCanon(key string) (string, bool) {
 		return "", false
 	}
 	r.ensureDocPageIDs()
-	if idx, exists := r.docPageIDs[id]; exists && int(idx) < len(r.doc.Pages.Page) {
-		return r.doc.Pages.Page[idx].ID, true
+	pages := r.doc.Pages.Page
+	if r.docPageIDContiguous {
+		if len(pages) == 0 || id < r.docPageIDBase {
+			return "", false
+		}
+		diff := id - r.docPageIDBase
+		if r.docPageIDStep == 1 {
+			if uint64(diff) < uint64(len(pages)) {
+				return pages[diff].ID, true
+			}
+			return "", false
+		}
+		if r.docPageIDStep > 0 && diff%r.docPageIDStep == 0 {
+			idx := diff / r.docPageIDStep
+			if uint64(idx) < uint64(len(pages)) {
+				return pages[idx].ID, true
+			}
+		}
+		return "", false
+	}
+	if idx, exists := r.docPageIDs[id]; exists && int(idx) < len(pages) {
+		return pages[idx].ID, true
 	}
 	return "", false
 }
@@ -4166,6 +4071,7 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 		r.maxIDCache = &archiveMaxIDCache{}
 	}
 	r.docPageIDs, r.docPageIDsDoc, r.docPageIDsLen = nil, nil, 0
+	r.docPageIDBase, r.docPageIDStep, r.docPageIDContiguous = 0, 0, false
 	r.pageAnnotCanon, r.annotCanon, r.annotCanonLen = nil, nil, 0
 	r.pendingStampKeys, r.stampCanon, r.stampCanonLen = nil, nil, 0
 	return nil
@@ -4804,16 +4710,16 @@ func (r *Reader) readFileViewPooled(ctx context.Context, name string, useScratch
 			m := r.fastZip.entry(idx).method
 			if m == zip.Deflate || m == zip.Store {
 				if useScratch {
-					return readFastZipPooledWithScratchContext(ctx, r.fastZip, idx, clean, r.entryLimit(), &r.zipReadScratch, &r.zipReadScratchBusy, &r.zipScratchRelease, &r.zipFlate)
+					return readFastZipPooledWithScratchContext(ctx, r.fastZip, idx, &r.zipReadScratch, &r.zipReadScratchBusy, &r.zipScratchRelease, &r.zipFlate)
 				}
-				return readFastZipInternal(ctx, r.fastZip, idx, clean, r.entryLimit(), true)
+				return readFastZipInternal(ctx, r.fastZip, idx, true)
 			}
 		}
 	} else if zf, ok := r.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
 		if useScratch {
-			return readZipFilePooledWithScratchContext(ctx, zf, clean, r.entryLimit(), &r.zipReadScratch, &r.zipReadScratchBusy, &r.zipScratchRelease, &r.zipFlate)
+			return readZipFilePooledWithScratchContext(ctx, zf, &r.zipReadScratch, &r.zipReadScratchBusy, &r.zipScratchRelease, &r.zipFlate)
 		}
-		return readZipFileInternal(ctx, zf, clean, r.entryLimit(), true)
+		return readZipFileInternal(ctx, zf, true)
 	}
 	input, err := r.openFile(clean)
 	if err != nil {
@@ -4852,11 +4758,11 @@ func (r *Reader) readFileViewContext(ctx context.Context, name string) ([]byte, 
 		if idx, ok := r.fastZip.lookup(clean); ok {
 			m := r.fastZip.entry(idx).method
 			if m == zip.Deflate || m == zip.Store {
-				return readFastZipContext(ctx, r.fastZip, idx, clean, r.entryLimit())
+				return readFastZipContext(ctx, r.fastZip, idx)
 			}
 		}
 	} else if zf, ok := r.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
-		return readZipFileContext(ctx, zf, clean, r.entryLimit())
+		return readZipFileContext(ctx, zf)
 	}
 	input, err := r.openFile(clean)
 	if err != nil {
@@ -4871,15 +4777,6 @@ func (r *Reader) readFileViewContext(ctx context.Context, name string) ([]byte, 
 		return nil, err
 	}
 	return data, nil
-}
-
-// entryLimit 返回单条目最大解压字节数，0或负值表示不限制
-// 返回: int64 字节上限
-func (r *Reader) entryLimit() int64 {
-	if r.runtime != nil {
-		return r.runtime.options.MaxEntryBytes
-	}
-	return defaultMaxEntryBytes
 }
 
 // readFileData 统一解析包内路径并区分缓存借用与独立读取
@@ -4902,7 +4799,7 @@ func (r *Reader) readFileData(name string) ([]byte, bool, error) {
 		if idx, ok := r.fastZip.lookup(name); ok {
 			m := r.fastZip.entry(idx).method
 			if m == zip.Deflate || m == zip.Store {
-				data, err := readFastZipContext(nil, r.fastZip, idx, name, r.entryLimit())
+				data, err := readFastZipContext(nil, r.fastZip, idx)
 				return data, false, err
 			}
 			input, err := r.openFile(name)
@@ -4915,7 +4812,7 @@ func (r *Reader) readFileData(name string) ([]byte, bool, error) {
 		}
 	} else if zf, ok := r.packageFile(name); ok {
 		if zf.Method == zip.Deflate || zf.Method == zip.Store {
-			data, err := readZipFileContext(nil, zf, name, r.entryLimit())
+			data, err := readZipFileContext(nil, zf)
 			return data, false, err
 		}
 		input, err := r.openFile(name)
@@ -4959,34 +4856,13 @@ func (r *Reader) openFile(name string) (io.ReadCloser, error) {
 	}
 	if r.fastZip != nil && r.zip == nil {
 		if idx, ok := r.fastZip.lookup(name); ok {
-			rc, err := r.fastZip.open(idx)
-			if err != nil {
-				return nil, err
-			}
-			if limit := r.entryLimit(); limit > 0 {
-				return &limitedEntryReader{ReadCloser: rc, name: name, remaining: limit, limit: limit}, nil
-			}
-			return rc, nil
+			return r.fastZip.open(idx)
 		}
 	} else if f, ok := r.packageFile(name); ok {
-		rc, err := f.Open()
-		if err != nil {
-			return nil, err
-		}
-		if limit := r.entryLimit(); limit > 0 {
-			return &limitedEntryReader{ReadCloser: rc, name: name, remaining: limit, limit: limit}, nil
-		}
-		return rc, nil
+		return f.Open()
 	}
 	if src := r.encryptedSource(); src != nil && src.has(name) {
-		rc, err := src.open(name)
-		if err != nil {
-			return nil, err
-		}
-		if limit := r.entryLimit(); limit > 0 {
-			return &limitedEntryReader{ReadCloser: rc, name: name, remaining: limit, limit: limit}, nil
-		}
-		return rc, nil
+		return src.open(name)
 	}
 	return nil, fmt.Errorf("file not found: %s: %w", name, os.ErrNotExist)
 }
@@ -6378,21 +6254,6 @@ func (list *documentPageList) UnmarshalXML(d *xml.Decoder, start xml.StartElemen
 	})
 }
 
-// Read 读取数据并累计单条目解压字节数
-// 入参: data 目标缓冲
-// 返回: int 读取字节数, error 读取或超限错误
-func (l *limitedEntryReader) Read(data []byte) (int, error) {
-	if int64(len(data)) > l.remaining+1 {
-		data = data[:l.remaining+1]
-	}
-	n, err := l.ReadCloser.Read(data)
-	l.remaining -= int64(n)
-	if l.remaining < 0 {
-		return n, fmt.Errorf("package entry %s (%d bytes): %w", l.name, l.limit, ErrEntryTooLarge)
-	}
-	return n, err
-}
-
 // initLocked 在持锁状态下初始化有界LRU底层表并校验上限
 // 入参: hint 初始容量提示
 func (s *pageHeaderStore) initLocked(hint int) {
@@ -6689,8 +6550,7 @@ func (s *pageHeaderScanner) parse(ctx context.Context, r *Reader, name string, c
 		}
 		if hasEntry {
 			if cacheRaw && r.pageRawCache != nil && uncompSize > 0 && uncompSize <= maxPageRawCacheEntryBytes {
-				limit := r.entryLimit()
-				if (limit <= 0 || uncompSize <= uint64(limit)) && r.pageRawCache.canFit(int(uncompSize)) && (method == zip.Deflate || compSize == uncompSize) {
+				if r.pageRawCache.canFit(int(uncompSize)) && (method == zip.Deflate || compSize == uncompSize) {
 					size := int(uncompSize)
 					handle := acquireZipReadBuf(size)
 					if handle != nil {

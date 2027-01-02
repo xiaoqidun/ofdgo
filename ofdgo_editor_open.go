@@ -3017,7 +3017,6 @@ func (s *editorMaxIDScanner) scan(reader *Reader, name string, progress editorPr
 	if reader.currentDeleted()[clean] {
 		return 0, fmt.Errorf("file not found: %s: %w", clean, os.ErrNotExist)
 	}
-	limit := reader.entryLimit()
 	var raw io.Reader
 	var rawMethod uint16
 	var openErr error
@@ -3027,13 +3026,13 @@ func (s *editorMaxIDScanner) scan(reader *Reader, name string, progress editorPr
 			ent := reader.fastZip.entry(idx)
 			m := ent.method
 			sz := ent.uncompSize
-			if (m == zip.Deflate || m == zip.Store) && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
+			if (m == zip.Deflate || m == zip.Store) && sz <= editorMaxIDFastLimit {
 				raw, openErr = reader.fastZip.openRaw(idx)
 				rawMethod = m
 				hasFastRaw = openErr == nil
 			}
 		}
-	} else if zf, ok := reader.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) && zf.UncompressedSize64 <= editorMaxIDFastLimit && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
+	} else if zf, ok := reader.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) && zf.UncompressedSize64 <= editorMaxIDFastLimit {
 		raw, openErr = zf.OpenRaw()
 		rawMethod = zf.Method
 		hasFastRaw = openErr == nil
@@ -3054,9 +3053,6 @@ func (s *editorMaxIDScanner) scan(reader *Reader, name string, progress editorPr
 			s.buf.Reset()
 		}
 		maxRead := int64(editorMaxIDFastLimit)
-		if limit > 0 && limit < maxRead {
-			maxRead = limit
-		}
 		n, copyErr := io.Copy(&s.buf, io.LimitReader(src, maxRead+1))
 		if copyErr == nil && n <= maxRead {
 			data := s.buf.Bytes()
@@ -3064,9 +3060,6 @@ func (s *editorMaxIDScanner) scan(reader *Reader, name string, progress editorPr
 				return id, nil
 			}
 			return editorXMLMaxID(bytes.NewReader(data))
-		}
-		if limit > 0 && n > limit {
-			return 0, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
 		}
 	}
 	input, err := reader.openFile(clean)
@@ -3076,16 +3069,13 @@ func (s *editorMaxIDScanner) scan(reader *Reader, name string, progress editorPr
 	defer input.Close()
 	var stream io.Reader = input
 	if src := reader.encryptedSource(); src != nil && src.has(clean) {
-		if sz, ok := src.size(clean); ok && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
+		if sz, ok := src.size(clean); ok && sz <= editorMaxIDFastLimit {
 			if s.buf.Cap() > 1<<20 {
 				s.buf = bytes.Buffer{}
 			} else {
 				s.buf.Reset()
 			}
 			maxRead := int64(editorMaxIDFastLimit)
-			if limit > 0 && limit < maxRead {
-				maxRead = limit
-			}
 			n, copyErr := io.Copy(&s.buf, io.LimitReader(input, maxRead+1))
 			if copyErr != nil {
 				return 0, copyErr
@@ -3096,9 +3086,6 @@ func (s *editorMaxIDScanner) scan(reader *Reader, name string, progress editorPr
 					return id, nil
 				}
 				return editorXMLMaxID(bytes.NewReader(data))
-			}
-			if limit > 0 && n > limit {
-				return 0, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
 			}
 			stream = io.MultiReader(bytes.NewReader(s.buf.Bytes()), input)
 		}
@@ -3145,7 +3132,6 @@ func (s *editorMaxIDScanner) scanDuplicateRefs(ctx context.Context, reader *Read
 	if reader.currentDeleted()[clean] {
 		return "", false, fmt.Errorf("file not found: %s: %w", clean, os.ErrNotExist)
 	}
-	limit := reader.entryLimit()
 	var raw io.Reader
 	var rawMethod uint16
 	var openErr error
@@ -3155,13 +3141,13 @@ func (s *editorMaxIDScanner) scanDuplicateRefs(ctx context.Context, reader *Read
 			ent := reader.fastZip.entry(idx)
 			m := ent.method
 			sz := ent.uncompSize
-			if (m == zip.Deflate || m == zip.Store) && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
+			if (m == zip.Deflate || m == zip.Store) && sz <= editorMaxIDFastLimit {
 				raw, openErr = reader.fastZip.openRaw(idx)
 				rawMethod = m
 				hasFastRaw = openErr == nil
 			}
 		}
-	} else if zf, ok := reader.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) && zf.UncompressedSize64 <= editorMaxIDFastLimit && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
+	} else if zf, ok := reader.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) && zf.UncompressedSize64 <= editorMaxIDFastLimit {
 		raw, openErr = zf.OpenRaw()
 		rawMethod = zf.Method
 		hasFastRaw = openErr == nil
@@ -3182,9 +3168,6 @@ func (s *editorMaxIDScanner) scanDuplicateRefs(ctx context.Context, reader *Read
 			s.buf.Reset()
 		}
 		maxRead := int64(editorMaxIDFastLimit)
-		if limit > 0 && limit < maxRead {
-			maxRead = limit
-		}
 		n, copyErr := io.Copy(&s.buf, io.LimitReader(src, maxRead+1))
 		if copyErr == nil && n <= maxRead {
 			data := s.buf.Bytes()
@@ -3193,9 +3176,6 @@ func (s *editorMaxIDScanner) scanDuplicateRefs(ctx context.Context, reader *Read
 			}
 			return fallbackScan(bytes.NewReader(data))
 		}
-		if limit > 0 && n > limit {
-			return "", false, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
-		}
 	}
 	input, err := reader.openFile(clean)
 	if err != nil {
@@ -3203,16 +3183,13 @@ func (s *editorMaxIDScanner) scanDuplicateRefs(ctx context.Context, reader *Read
 	}
 	defer input.Close()
 	if src := reader.encryptedSource(); src != nil && src.has(clean) {
-		if sz, ok := src.size(clean); ok && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
+		if sz, ok := src.size(clean); ok && sz <= editorMaxIDFastLimit {
 			if s.buf.Cap() > 1<<20 {
 				s.buf = bytes.Buffer{}
 			} else {
 				s.buf.Reset()
 			}
 			maxRead := int64(editorMaxIDFastLimit)
-			if limit > 0 && limit < maxRead {
-				maxRead = limit
-			}
 			n, copyErr := io.Copy(&s.buf, io.LimitReader(input, maxRead+1))
 			if copyErr != nil {
 				return "", false, copyErr
@@ -3223,9 +3200,6 @@ func (s *editorMaxIDScanner) scanDuplicateRefs(ctx context.Context, reader *Read
 					return val, found, nil
 				}
 				return fallbackScan(bytes.NewReader(data))
-			}
-			if limit > 0 && n > limit {
-				return "", false, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
 			}
 			return fallbackScan(io.MultiReader(bytes.NewReader(s.buf.Bytes()), input))
 		}

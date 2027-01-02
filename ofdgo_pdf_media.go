@@ -28,7 +28,6 @@ import (
 	"sync"
 	"unsafe"
 
-	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	basethreed "github.com/xiaoqidun/ofdgo/internal/base/threed"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
@@ -1274,7 +1273,7 @@ func (p *pdfImporter) decodeU3DModel(ctx context.Context, stream *pdfgo.Stream, 
 				return nil, err
 			}
 		}
-		return basethreed.DecodeU3D(ctx, raw, basethreed.U3DOptions{})
+		return basethreed.DecodeU3D(ctx, raw)
 	})
 }
 
@@ -1399,49 +1398,12 @@ func (p *pdfImporter) threeDPainter(ctx context.Context, page *pdfgo.Page, sourc
 		if !finite(w) || !finite(h) || w <= 0 || h <= 0 || w > 1<<30 || h > 1<<30 {
 			return nil, fmt.Errorf("invalid PDF 3D raster dimensions")
 		}
-		limits := baseimage.DecodeLimitsFromContext(ctx)
 		maxPixels := uint64(math.MaxInt) / 8
-		if limits.MaxPixels > 0 && limits.MaxPixels < maxPixels {
-			maxPixels = limits.MaxPixels
-		}
-		var maxMemBytes int64
-		if limits.MaxMemoryBytes > 0 {
-			memPixels := max(uint64(1), limits.MaxMemoryBytes/4)
-			if memPixels < maxPixels {
-				maxPixels = memPixels
-			}
-			if limits.MaxMemoryBytes <= math.MaxInt64 {
-				maxMemBytes = int64(limits.MaxMemoryBytes)
-			}
-		}
-		if p.runtime != nil && p.runtime.options.MemoryLimit > 0 {
-			memPixels := max(uint64(1), uint64(p.runtime.options.MemoryLimit)/4)
-			if memPixels < maxPixels {
-				maxPixels = memPixels
-			}
-			if maxMemBytes == 0 || p.runtime.options.MemoryLimit < maxMemBytes {
-				maxMemBytes = p.runtime.options.MemoryLimit
-			}
-		}
 		wU, hU := uint64(w), uint64(h)
 		if wU > maxPixels || hU > maxPixels/wU {
-			if p.warning == nil {
-				return nil, fmt.Errorf("PDF 3D raster pixels exceed limit")
-			}
-			scale := math.Sqrt(float64(maxPixels) / (w * h))
-			w, h = math.Max(1, math.Floor(w*scale)), math.Max(1, math.Floor(h*scale))
-			for uint64(w) > maxPixels || uint64(h) > maxPixels/uint64(w) {
-				if w >= h && w > 1 {
-					w--
-				} else if h > 1 {
-					h--
-				} else {
-					break
-				}
-			}
-			p.addWarning(pdfgo.Diagnostic{Page: p.page + 1, Message: fmt.Sprintf("oversized PDF 3D raster scaled to %dx%d", int(w), int(h))})
+			return nil, fmt.Errorf("PDF 3D raster dimensions overflow")
 		}
-		options := codecpdf.ThreeDRenderOptions{Width: int(w), Height: int(h), MaxMemoryBytes: maxMemBytes}
+		options := codecpdf.ThreeDRenderOptions{Width: int(w), Height: int(h)}
 		if p.resolveFile != nil {
 			options.ResolveTexture = func(ctx context.Context, address string) ([]byte, error) {
 				return p.resolveFile(ctx, pdfgo.FileSpecification{Name: address, FileSystem: "URL"})

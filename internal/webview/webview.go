@@ -66,7 +66,6 @@ const (
 	svgStreamMaxBytes           = 0
 	svgStreamEvictBytes         = 256 << 20
 	svgStreamTTL                = 60 * time.Second
-	engineCacheMaxBytes         = 192 << 20
 	closingForceMinInterval     = 1500 * time.Millisecond
 	staticAssetCacheControl     = "no-cache"
 	indexAssetCacheControl      = "no-store"
@@ -466,6 +465,7 @@ type directRawPageData struct {
 	BitmapMIME      string           `json:"bitmapMime,omitempty"`
 	BitmapWidth     int              `json:"bitmapWidth,omitempty"`
 	BitmapHeight    int              `json:"bitmapHeight,omitempty"`
+	BitmapOpaque    bool             `json:"bitmapOpaque,omitempty"`
 	BitmapLength    int              `json:"bitmapLength,omitempty"`
 	SVG             string           `json:"svg"`
 	TrustedSVG      bool             `json:"trustedSvg,omitempty"`
@@ -562,6 +562,7 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	}
 	h.conversionPool = h.runtime.ConversionPool()
 	defer h.close()
+	h.startReadFonts()
 	bindings := make(map[string]guigo.HandlerFunc)
 	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.callRaw", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "fonts.default", "fonts.match", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "window.waitPrint", "closing.ack", "config.query", "appearance", "compatibility", "intelligence", "intelligence.fetch", "intelligence.stream", "intelligence.cancel", "printer.query", "printer.update", "printer.install", "printer.uninstall", "printer.directory", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
 		bindings["ofdgo.host."+name] = func(ctx context.Context, args any) (any, error) { return h.call(ctx, name, args) }
@@ -627,7 +628,6 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 				h.updateTitleBarGeometry(info)
 			}
 			_ = h.flushLaunch()
-			h.startReadFonts()
 			go h.startVirtualPrinterOnBoot(hostCtx)
 		}
 	}
@@ -1630,40 +1630,6 @@ func copyFileContext(ctx context.Context, dst io.Writer, src io.ReaderAt, size i
 	return ctx.Err()
 }
 
-// hostDirectCalls 返回跳过guigo重型并发槽直通执行的轻量控制、原始流渲染、智能引擎代理及取消释放类绑定名
-// 返回: []string 完整绑定方法名列表
-func hostDirectCalls() []string {
-	return []string{
-		"ofdgo.host.engine.callRaw",
-		"ofdgo.host.engine.cancel",
-		"ofdgo.host.engine.finish",
-		"ofdgo.host.engine.close",
-		"ofdgo.host.batch",
-		"ofdgo.host.release",
-		"ofdgo.host.drop.release",
-		"ofdgo.host.ready",
-		"ofdgo.host.launch.done",
-		"ofdgo.host.title",
-		"ofdgo.host.window.info",
-		"ofdgo.host.window.drag",
-		"ofdgo.host.window.close",
-		"ofdgo.host.window.waitPrint",
-		"ofdgo.host.closing.ack",
-		"ofdgo.host.config.query",
-		"ofdgo.host.appearance",
-		"ofdgo.host.compatibility",
-		"ofdgo.host.association.query",
-		"ofdgo.host.printer.query",
-		"ofdgo.host.intelligence",
-		"ofdgo.host.intelligence.fetch",
-		"ofdgo.host.intelligence.stream",
-		"ofdgo.host.intelligence.cancel",
-		"ofdgo.host.fonts",
-		"ofdgo.host.fonts.default",
-		"ofdgo.host.fonts.match",
-	}
-}
-
 // hostOptions 创建应用宿主及主窗口配置
 // 入参: dataDir 自定义浏览器数据目录
 // 返回: guigo.AppOptions 应用配置, guigo.WindowOptions 窗口配置, error 配置错误
@@ -1695,19 +1661,16 @@ func hostOptions(dataDir string) (guigo.AppOptions, guigo.WindowOptions, error) 
 		Icon:        icon,
 	}
 	winOptions := guigo.WindowOptions{
-		Title:                    "OFDGo - OFD编辑器",
-		TitleBar:                 guigo.TitleBarContent,
-		WindowMaterial:           guigo.WindowSolid,
-		BackgroundColor:          themeBackgroundColor(false),
-		Width:                    1440,
-		Height:                   900,
-		MinWidth:                 360,
-		MinHeight:                240,
-		Center:                   true,
-		Maximized:                true,
-		MaxFastMemoryStreamBytes: 4 << 20,
-		MaxConcurrentCalls:       max(32, runtime.GOMAXPROCS(0)*2),
-		DirectCalls:              hostDirectCalls(),
+		Title:           "OFDGo - OFD编辑器",
+		TitleBar:        guigo.TitleBarContent,
+		WindowMaterial:  guigo.WindowSolid,
+		BackgroundColor: themeBackgroundColor(false),
+		Width:           1440,
+		Height:          900,
+		MinWidth:        360,
+		MinHeight:       240,
+		Center:          true,
+		Maximized:       true,
 	}
 	return appOptions, winOptions, nil
 }
@@ -5086,7 +5049,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			return nil, err
 		}
 		engine := webui.NewNativeEngine(func(token string) (io.ReaderAt, int64, error) { return h.files.resolveHolder(id, token) })
-		parallelism, cacheBytes := min(8, max(2, runtime.GOMAXPROCS(0))), min(int64(engineCacheMaxBytes), max(int64(64<<20), conversionMemory()/16))
+		parallelism, cacheBytes := max(2, runtime.GOMAXPROCS(0)), max(int64(64<<20), conversionMemory()/16)
 		engine.RenderParallelism = parallelism
 		engine.ConversionPool = h.conversionPool
 		engine.Runtime = h.runtime
@@ -5795,7 +5758,7 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 		h.tokenMu.Unlock()
 	}
 	if succeeded && callName == "ofdgoOpen" {
-		h.attachOpenMatchedFonts(operation, engine, result)
+		h.attachOpenMatchedFonts(operation, id, engine, values, result)
 	}
 	pageCtx := guigo.PageContext(ctx)
 	if rawMode {
@@ -5871,6 +5834,7 @@ func (h *host) encodeRenderPageDirectRawMode(ctx context.Context, engineID, docT
 			BitmapMIME:      res.BitmapMIME,
 			BitmapWidth:     res.BitmapWidth,
 			BitmapHeight:    res.BitmapHeight,
+			BitmapOpaque:    res.BitmapOpaque,
 			BitmapLength:    len(res.BitmapBytes),
 			TextDeferred:    res.TextDeferred,
 			ObjectsDeferred: res.ObjectsDeferred,
@@ -6458,7 +6422,7 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 					} else {
 						out[key] = []string{}
 					}
-				case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "objectsDeferred", "links", "trustedSvg", "svgPrefixSafe", "bitmapMode", "bitmapMime", "bitmapWidth", "bitmapHeight", "bitmapLength":
+				case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "objectsDeferred", "links", "trustedSvg", "svgPrefixSafe", "bitmapMode", "bitmapMime", "bitmapWidth", "bitmapHeight", "bitmapOpaque", "bitmapLength":
 					out[key] = item
 				default:
 					val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
@@ -7646,7 +7610,7 @@ func (h *host) readFontsFromWithCache(ctx context.Context, files []string, cache
 	if !cacheLoaded {
 		dirty.Store(true)
 	}
-	workers := min(len(files), min(8, max(2, runtime.GOMAXPROCS(0))))
+	workers := min(len(files), max(2, runtime.GOMAXPROCS(0)))
 	if workers > 0 {
 		var next atomic.Int64
 		var wg sync.WaitGroup
@@ -7851,9 +7815,9 @@ func (h *host) nativeFontAliases(disabled map[string]bool) ([]string, []string, 
 	return primaryNames, aliasKeys, aliasMap
 }
 
-// attachOpenMatchedFonts 在ofdgoOpen成功返回且文档存在非内嵌字体、宿主字体索引已就绪时内联附加系统字体匹配结果
-// 入参: ctx 调用上下文, engine 原生引擎会话, result ofdgoOpen响应映射
-func (h *host) attachOpenMatchedFonts(ctx context.Context, engine *webui.NativeEngine, result map[string]any) {
+// attachOpenMatchedFonts 在ofdgoOpen成功返回且文档存在非内嵌字体、宿主字体索引已就绪时直接于Go侧应用匹配系统字体并内联返回applied标记
+// 入参: ctx 调用上下文, engineID 原生会话标识, engine 原生引擎会话, openValues ofdgoOpen原始入参, result ofdgoOpen响应映射
+func (h *host) attachOpenMatchedFonts(ctx context.Context, engineID string, engine *webui.NativeEngine, openValues []any, result map[string]any) {
 	if result == nil || engine == nil || !h.fontsLoaded() {
 		return
 	}
@@ -7869,6 +7833,69 @@ func (h *host) attachOpenMatchedFonts(ctx context.Context, engine *webui.NativeE
 	matched, err := h.matchNativeLocalFonts(ctx, engine, nil)
 	if err != nil || matched == nil {
 		return
+	}
+	if matchedFonts, ok := matched["fonts"].([]map[string]any); ok && len(matchedFonts) > 0 {
+		merged := make([]any, 0, len(matchedFonts))
+		seen := make(map[string]struct{}, len(matchedFonts))
+		if len(openValues) > 1 {
+			if existing, ok := openValues[1].([]any); ok {
+				for _, item := range existing {
+					merged = append(merged, item)
+					if m, ok := item.(map[string]any); ok {
+						if n, ok := m["name"].(string); ok && n != "" {
+							seen[strings.ToLower(strings.TrimSpace(n))] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+		added := 0
+		for _, item := range matchedFonts {
+			name, _ := item["name"].(string)
+			fileDesc := item["file"]
+			if name == "" || fileDesc == nil {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(name))
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			merged = append(merged, map[string]any{"name": name, "data": fileDesc})
+			added++
+		}
+		if added == 0 {
+			matched["applied"] = true
+		} else {
+			renderAnnotations := true
+			if len(openValues) > 2 {
+				if v, ok := openValues[2].(bool); ok {
+					renderAnnotations = v
+				}
+			}
+			cfgArgs := []any{merged, renderAnnotations}
+			var finishCfg func(bool)
+			if engineID != "" && h.files != nil {
+				finishCfg = h.files.beginHolderCall(engineID, "ofdgoConfigure", cfgArgs)
+				defer finishCfg(false)
+			}
+			cfgRes := engine.CallDirect(ctx, "ofdgoConfigure", cfgArgs, nil)
+			if cfgRes != nil && cfgRes["ok"] == true {
+				if finishCfg != nil {
+					finishCfg(true)
+				}
+				matched["applied"] = true
+				if cfgData, exists := cfgRes["data"]; exists && cfgData != nil {
+					if cfgPure, ok := cfgData.(webui.PureJSON); ok {
+						inner = cfgPure.Value
+						isPure = true
+					} else {
+						inner = cfgData
+						isPure = false
+					}
+				}
+			}
+		}
 	}
 	updated := webui.AttachMatchedNativeFonts(inner, matched)
 	if isPure {

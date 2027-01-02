@@ -54,7 +54,7 @@ type U3DViewPass struct {
 
 // view 按ECMA-363第9.5.4节读取视图节点的可变投影字段
 // 入参: r 字段读取器
-// 返回: *U3DView 视图, error 结构或预算错误
+// 返回: *U3DView 视图, error 结构或溢出错误
 func (d *u3dDecoder) view(r *u3dValues) (*U3DView, error) {
 	view := &U3DView{Attributes: r.u32(), Near: r.f32(), Far: r.f32()}
 	if view.Attributes & ^uint32(7) != 0 {
@@ -102,7 +102,7 @@ func (d *u3dDecoder) view(r *u3dValues) (*U3DView, error) {
 
 // viewResource 按ECMA-363第9.8.2节读取绘制轮次与雾效
 // 入参: r 字段读取器, name 资源名
-// 返回: error 结构或预算错误
+// 返回: error 结构或溢出错误
 func (d *u3dDecoder) viewResource(r *u3dValues, name string) error {
 	count := r.u32()
 	if uint64(count) > uint64(len(r.data)-r.pos)/34 {

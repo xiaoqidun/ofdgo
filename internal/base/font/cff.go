@@ -283,10 +283,10 @@ func sanitizeAndNormalizeCFF(data []byte, unitsPerEm uint16) ([]byte, error) {
 	return normalized, nil
 }
 
-// WrapCFFToOTF 将CFF裸数据包装为OpenType字体格式
+// WrapCFFToOTFTables 将CFF裸数据清洗并构建OpenType各表与字符映射，避免调用方二次解包与序列化
 // 入参: cffData CFF字体数据
-// 返回: []byte OTF字体数据, map[rune]uint16 字符映射, error 错误信息
-func WrapCFFToOTF(cffData []byte) ([]byte, map[rune]uint16, error) {
+// 返回: map[string][]byte OpenType表映射, map[rune]uint16 字符映射, error 错误信息
+func WrapCFFToOTFTables(cffData []byte) (map[string][]byte, map[rune]uint16, error) {
 	numGlyphs, err := parseCFFAndCountGlyphs(cffData)
 	if err != nil {
 		return nil, nil, err
@@ -333,6 +333,17 @@ func WrapCFFToOTF(cffData []byte) ([]byte, map[rune]uint16, error) {
 	tables["hmtx"] = buildHmtxTable(widths)
 	tables["cmap"] = buildPackedCmapTable(maxGlyphs, mapping)
 	AddPackedGlyphMapping(mapping, maxGlyphs)
+	return tables, mapping, nil
+}
+
+// WrapCFFToOTF 将CFF裸数据包装为OpenType字体格式
+// 入参: cffData CFF字体数据
+// 返回: []byte OTF字体数据, map[rune]uint16 字符映射, error 错误信息
+func WrapCFFToOTF(cffData []byte) ([]byte, map[rune]uint16, error) {
+	tables, mapping, err := WrapCFFToOTFTables(cffData)
+	if err != nil {
+		return nil, nil, err
+	}
 	data, err := SerializeOTF(tables)
 	return data, mapping, err
 }

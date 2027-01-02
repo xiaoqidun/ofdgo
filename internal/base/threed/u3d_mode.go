@@ -55,9 +55,9 @@ type u3dTexturedPrimitiveKey struct {
 	opacityOverride bool
 }
 
-// uniquePrimitive 在当前网格内去重着色边点，缓存按条目计入绘制预算
+// uniquePrimitive 在当前网格内去重着色边点
 // 入参: a 起点或顶点, b 终点或相同顶点, shader 着色器
-// 返回: bool 是否首次绘制, error 预算或取消错误
+// 返回: bool 是否首次绘制, error 溢出或取消错误
 func (r *Renderer) uniquePrimitive(a, b u3dVertex, shader U3DShader) (bool, error) {
 	if r.primitives == nil {
 		return true, nil
@@ -259,7 +259,7 @@ func (r *Renderer) modePoint(vertex u3dVertex, shader U3DShader, textures *u3dTe
 
 // drawBounds 在模型局部空间计算包围盒，再应用实例变换，不以世界坐标轴重建包围盒
 // 入参: instance 场景实例, node 模型节点, mesh 网格, fog 雾效常量, passIndex 轮次索引
-// 返回: error 几何、数值、预算或取消错误
+// 返回: error 几何、数值或取消错误
 func (r *Renderer) drawBounds(instance u3dInstance, node *U3DNode, mesh *U3DMesh, fog *u3dPassFog, passIndex int) error {
 	minimum := u3dVector{math.Inf(1), math.Inf(1), math.Inf(1)}
 	maximum := u3dVector{math.Inf(-1), math.Inf(-1), math.Inf(-1)}

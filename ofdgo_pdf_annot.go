@@ -1361,7 +1361,7 @@ func (p *pdfImporter) destinationBounds(page *pdfgo.Page) (Box, error) {
 		matrix:  matrix, pageBox: page.CropBox, pageWidth: width, pageHeight: height,
 		rasterDPI: p.rasterDPI, fontIDs: make(map[*pdfgo.Font]string),
 		resolveFile: p.resolveFile, resolveReference: p.resolveReference,
-		references:       &codecpdf.ReferenceCache{MaxStreamBytes: p.runtime.pdfMaxStreamBytes()},
+		references:       &codecpdf.ReferenceCache{},
 		halftoneWarnings: make(map[*pdfgo.Halftone]bool),
 	}
 	defer local.references.Close()

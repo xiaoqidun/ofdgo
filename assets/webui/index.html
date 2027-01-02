@@ -47,7 +47,7 @@
 				<div class="toolbar-space"></div>
 				<div class="tool-group">
 					<button id="prevButton" class="icon-button arrow-prev" type="button" title="上一页" disabled></button>
-					<label class="page-control">
+					<label class="page-control is-disabled">
 						<input id="pageInput" type="number" min="1" value="0" disabled>
 						<span>/</span>
 						<span id="pageTotal">0</span>
@@ -69,7 +69,7 @@
 					<button id="annotationButton" class="button" type="button" data-short="注" data-pressed="true">注解</button>
 					<button id="renderVectorButton" class="button" type="button" data-short="矢" data-pressed="true" disabled>矢量</button>
 					<button id="renderRasterButton" class="button" type="button" data-short="位" data-pressed="false" disabled>位图</button>
-					<label class="toolbar-select"><select id="imageDPI" class="format-select" title="位图精度：300 DPI" disabled>
+					<label class="toolbar-select is-disabled"><select id="imageDPI" class="format-select" title="位图精度：300 DPI" disabled>
 						<option value="96">96 DPI</option>
 						<option value="150">150 DPI</option>
 						<option value="300" selected>300 DPI</option>
@@ -77,7 +77,7 @@
 					</select><span id="dpiValue">300</span></label>
 				</div>
 				<div class="tool-group">
-					<label class="toolbar-select"><select id="outputCompression" class="format-select" title="压缩模式：原始" disabled><option value="0">原始</option><option value="1">无损</option><option value="2">轻压</option><option value="3">均衡</option><option value="4">强压</option></select><span id="compressionValue" data-short="原">原始</span></label>
+					<label class="toolbar-select is-disabled"><select id="outputCompression" class="format-select" title="压缩模式：原始" disabled><option value="0">原始</option><option value="1">无损</option><option value="2">轻压</option><option value="3">均衡</option><option value="4">强压</option></select><span id="compressionValue" data-short="原">原始</span></label>
 					<button id="exportButton" class="button" type="button" data-short="导" title="导出" disabled>导出</button>
 				</div>
 			</div>
@@ -117,7 +117,7 @@
 				</select>
 				<button id="objectStyleButton" class="editor-group-action" type="button" disabled>对象</button>
 			</div>
-			<div class="editor-group">
+			<div class="editor-group editor-insert">
 				<button id="insertTextButton" class="button" type="button" data-pressed="false">文字</button>
 				<button id="insertTableButton" class="button" type="button" data-pressed="false">表格</button>
 				<button id="insertImageButton" class="button" type="button">图片</button>
@@ -133,8 +133,8 @@
 				<div id="tableGridMatrix" class="table-grid-matrix"></div>
 				<div class="table-grid-footer"><button id="tableGridCustom" class="button" type="button">自定</button></div>
 			</div>
-			<div class="editor-group">
-				<div class="text-font"><div class="font-picker"><input id="textFont" type="text" autocomplete="off" spellcheck="false" disabled><button id="textFontToggle" type="button" tabindex="-1" disabled></button></div><div class="size-picker"><input id="textSize" type="text" autocomplete="off" spellcheck="false" disabled><button id="textSizeToggle" type="button" tabindex="-1" disabled></button></div></div>
+			<div class="editor-group editor-text">
+				<div class="text-font"><div class="font-picker is-disabled"><input id="textFont" type="text" autocomplete="off" spellcheck="false" disabled><button id="textFontToggle" type="button" tabindex="-1" disabled></button></div><div class="size-picker is-disabled"><input id="textSize" type="text" autocomplete="off" spellcheck="false" disabled><button id="textSizeToggle" type="button" tabindex="-1" disabled></button></div></div>
 				<div id="textFontList" class="font-listbox" popover="manual"></div>
 				<div id="textSizeList" class="size-listbox" popover="manual"></div>
 				<button id="textBold" class="button text-format-bold" data-text-format="bold" type="button" title="粗体" data-pressed="false" disabled>B</button>
@@ -157,12 +157,12 @@
 				<button id="textWrap" class="button" type="button" title="折行" data-pressed="false" disabled><span class="text-wrap-icon"></span></button>
 				<button id="textReflow" class="button" type="button" title="重排" hidden><span class="text-reflow-icon"></span></button>
 				<div class="paragraph-metrics">
-					<label class="editor-field"><span>行距</span><span class="editor-number"><input id="textLineHeight" type="number" min="0" step="any" placeholder="自动" disabled><span>pt</span></span></label>
-					<label class="editor-field"><span>字距</span><span class="editor-number"><input id="textSpacing" type="number" step="any" placeholder="0" disabled><span>pt</span></span></label>
+					<label class="editor-field"><span>行距</span><span class="editor-number is-disabled"><input id="textLineHeight" type="number" min="0" step="any" placeholder="自动" disabled><span>pt</span></span></label>
+					<label class="editor-field"><span>字距</span><span class="editor-number is-disabled"><input id="textSpacing" type="number" step="any" placeholder="0" disabled><span>pt</span></span></label>
 				</div>
 				<button id="paragraphButton" class="editor-group-action" type="button" disabled>段落</button>
 			</div>
-			<div class="editor-group">
+			<div class="editor-group editor-shape">
 				<div class="shape-paint"><button id="shapeFill" class="button" type="button" data-pressed="false"><span id="shapeFillLabel">填充</span></button><input id="shapeFillColor" class="color-input" type="color" value="#dcefeb"></div>
 				<div class="shape-paint"><button id="shapeStroke" class="button" type="button" data-pressed="true"><span id="shapeStrokeLabel">描边</span></button><input id="shapeStrokeColor" class="color-input" type="color" value="#000000"></div>
 				<label class="editor-field"><span>线宽</span><span class="editor-number"><input id="shapeWidth" type="number" value="1" min="0" step="any" required><span>pt</span></span></label>
@@ -391,12 +391,12 @@
 				<div id="batchPageRotateRow" class="form-row" hidden><label for="batchPageAngle">角度</label><select id="batchPageAngle"><option value="90">右转90°</option><option value="-90">左转90°</option><option value="180">旋转180°</option></select></div>
 				<div id="batchPageCropRows" hidden>
 					<div class="form-pair">
-						<div class="form-row"><label for="batchCropTop">上裁</label><div class="form-unit"><input id="batchCropTop" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
-						<div class="form-row"><label for="batchCropBottom">下裁</label><div class="form-unit"><input id="batchCropBottom" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="batchCropTop">上裁</label><div class="form-unit is-input-unit"><input id="batchCropTop" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="batchCropBottom">下裁</label><div class="form-unit is-input-unit"><input id="batchCropBottom" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
 					</div>
 					<div class="form-pair">
-						<div class="form-row"><label for="batchCropLeft">左裁</label><div class="form-unit"><input id="batchCropLeft" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
-						<div class="form-row"><label for="batchCropRight">右裁</label><div class="form-unit"><input id="batchCropRight" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="batchCropLeft">左裁</label><div class="form-unit is-input-unit"><input id="batchCropLeft" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="batchCropRight">右裁</label><div class="form-unit is-input-unit"><input id="batchCropRight" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
 					</div>
 				</div>
 				<div class="form-actions"><div id="batchPagesStatus" class="form-status"></div><button id="batchPagesCancel" class="button" type="button">取消</button><button id="batchPagesSubmit" class="button" type="submit">复制</button></div>
@@ -414,17 +414,17 @@
 					<div class="form-row" id="objectLinkAddressRow" hidden><label for="objectLinkAddress">地址</label><input id="objectLinkAddress" type="text"></div>
 					<div class="form-row" id="objectLinkPageRow" hidden><label for="objectLinkPage">页码</label><input id="objectLinkPage" type="number" min="1" step="1"></div>
 				</details>
-				<div class="form-row"><label for="objectOpacity">透明</label><div class="form-unit"><input id="objectOpacity" type="number" min="0" max="100" step="any" autofocus><span>%</span></div></div>
+				<div class="form-row"><label for="objectOpacity">透明</label><div class="form-unit is-input-unit"><input id="objectOpacity" type="number" min="0" max="100" step="any" autofocus><span>%</span></div></div>
 				<details id="objectBorderFields" hidden>
 					<summary>边框</summary>
 					<div class="form-row"><label for="borderEnabled">显示</label><input id="borderEnabled" type="checkbox"></div>
 					<div class="form-pair">
-						<div class="form-row"><label for="borderWidth">线宽</label><div class="form-unit"><input id="borderWidth" type="number" min="0" step="any"><span>mm</span></div></div>
+						<div class="form-row"><label for="borderWidth">线宽</label><div class="form-unit is-input-unit"><input id="borderWidth" type="number" min="0" step="any"><span>mm</span></div></div>
 						<div class="form-row"><label for="borderColor">颜色</label><input id="borderColor" class="color-input" type="color"><span id="borderColorOriginal" hidden>原样</span></div>
 					</div>
 					<div class="form-pair">
-						<div class="form-row"><label for="borderHorizontal">横径</label><div class="form-unit"><input id="borderHorizontal" type="number" min="0" step="any"><span>mm</span></div></div>
-						<div class="form-row"><label for="borderVertical">纵径</label><div class="form-unit"><input id="borderVertical" type="number" min="0" step="any"><span>mm</span></div></div>
+						<div class="form-row"><label for="borderHorizontal">横径</label><div class="form-unit is-input-unit"><input id="borderHorizontal" type="number" min="0" step="any"><span>mm</span></div></div>
+						<div class="form-row"><label for="borderVertical">纵径</label><div class="form-unit is-input-unit"><input id="borderVertical" type="number" min="0" step="any"><span>mm</span></div></div>
 					</div>
 				</details>
 				<details id="objectGradientFields" hidden>
@@ -434,7 +434,7 @@
 						<div class="form-row"><label for="gradientKind">类型</label><select id="gradientKind"><option value="keep">保持</option><option value="none">清除</option><option value="linear">线性</option><option value="radial">径向</option></select></div>
 					</div>
 					<div id="gradientControls" hidden>
-						<div class="form-row"><label for="gradientAngle">角度</label><div class="form-unit"><input id="gradientAngle" type="number" step="any" value="0"><span>°</span></div></div>
+						<div class="form-row"><label for="gradientAngle">角度</label><div class="form-unit is-input-unit"><input id="gradientAngle" type="number" step="any" value="0"><span>°</span></div></div>
 						<div class="gradient-stop-row gradient-stop-head"><span>颜色</span><span>位置%</span><span>透明%</span><span></span></div>
 						<div id="gradientStops"></div>
 						<button id="gradientAdd" class="icon-button" type="button" title="添加色标">+</button>
@@ -444,19 +444,19 @@
 					<summary>图案</summary>
 					<div class="form-row"><label for="patternTarget">应用</label><select id="patternTarget"><option value="fill">填充</option><option value="stroke">描边</option></select></div>
 					<div class="form-pair">
-						<div class="form-row"><label for="patternWidth">宽度</label><div class="form-unit"><input id="patternWidth" type="number" min="0" step="any"><span>mm</span></div></div>
-						<div class="form-row"><label for="patternHeight">高度</label><div class="form-unit"><input id="patternHeight" type="number" min="0" step="any"><span>mm</span></div></div>
+						<div class="form-row"><label for="patternWidth">宽度</label><div class="form-unit is-input-unit"><input id="patternWidth" type="number" min="0" step="any"><span>mm</span></div></div>
+						<div class="form-row"><label for="patternHeight">高度</label><div class="form-unit is-input-unit"><input id="patternHeight" type="number" min="0" step="any"><span>mm</span></div></div>
 					</div>
 					<div class="form-pair">
-						<div class="form-row"><label for="patternXStep">横距</label><div class="form-unit"><input id="patternXStep" type="number" min="0" step="any"><span>mm</span></div></div>
-						<div class="form-row"><label for="patternYStep">纵距</label><div class="form-unit"><input id="patternYStep" type="number" min="0" step="any"><span>mm</span></div></div>
+						<div class="form-row"><label for="patternXStep">横距</label><div class="form-unit is-input-unit"><input id="patternXStep" type="number" min="0" step="any"><span>mm</span></div></div>
+						<div class="form-row"><label for="patternYStep">纵距</label><div class="form-unit is-input-unit"><input id="patternYStep" type="number" min="0" step="any"><span>mm</span></div></div>
 					</div>
 					<div class="form-row"><label for="patternCTM">矩阵</label><input id="patternCTM" type="text" spellcheck="false" autocomplete="off"></div>
 				</details>
 				<div id="objectStrokeFields">
 					<div class="form-row"><label for="objectDash">线型</label><select id="objectDash"><option value="mixed" hidden>混合</option><option value="solid">实线</option><option value="dash">虚线</option><option value="dot">点线</option><option value="dashdot">点划</option><option value="custom">自定</option></select></div>
-					<div id="objectDashRow" class="form-row" hidden><label for="objectDashPattern">间隔</label><div class="form-unit"><input id="objectDashPattern" type="text" autocomplete="off" spellcheck="false"><span>mm</span></div></div>
-					<div class="form-row"><label for="objectDashOffset">偏移</label><div class="form-unit"><input id="objectDashOffset" type="number" step="any"><span>mm</span></div></div>
+					<div id="objectDashRow" class="form-row" hidden><label for="objectDashPattern">间隔</label><div class="form-unit is-input-unit"><input id="objectDashPattern" type="text" autocomplete="off" spellcheck="false"><span>mm</span></div></div>
+					<div class="form-row"><label for="objectDashOffset">偏移</label><div class="form-unit is-input-unit"><input id="objectDashOffset" type="number" step="any"><span>mm</span></div></div>
 					<div class="form-pair">
 						<div class="form-row"><label for="objectCap">端点</label><select id="objectCap"><option value="mixed" hidden>混合</option><option value="Butt">平头</option><option value="Round">圆头</option><option value="Square">方头</option></select></div>
 						<div class="form-row"><label for="objectJoin">转角</label><select id="objectJoin"><option value="mixed" hidden>混合</option><option value="Miter">尖角</option><option value="Round">圆角</option><option value="Bevel">斜角</option></select></div>
@@ -506,18 +506,18 @@
 			<form id="objectBoundsForm">
 				<h2 id="objectBoundsTitle" class="form-title">位置尺寸</h2>
 				<div class="form-pair">
-					<div class="form-row"><label for="objectX">横向</label><div class="form-unit"><input id="objectX" type="number" step="any" required autofocus><span>mm</span></div></div>
-					<div class="form-row"><label for="objectY">纵向</label><div class="form-unit"><input id="objectY" type="number" step="any" required><span>mm</span></div></div>
+					<div class="form-row"><label for="objectX">横向</label><div class="form-unit is-input-unit"><input id="objectX" type="number" step="any" required autofocus><span>mm</span></div></div>
+					<div class="form-row"><label for="objectY">纵向</label><div class="form-unit is-input-unit"><input id="objectY" type="number" step="any" required><span>mm</span></div></div>
 				</div>
 				<div class="form-pair">
-					<div class="form-row"><label for="objectWidth">宽度</label><div class="form-unit"><input id="objectWidth" type="number" min="0" step="any" required><span>mm</span></div></div>
-					<div class="form-row"><label for="objectHeight">高度</label><div class="form-unit"><input id="objectHeight" type="number" min="0" step="any" required><span>mm</span></div></div>
+					<div class="form-row"><label for="objectWidth">宽度</label><div class="form-unit is-input-unit"><input id="objectWidth" type="number" min="0" step="any" required><span>mm</span></div></div>
+					<div class="form-row"><label for="objectHeight">高度</label><div class="form-unit is-input-unit"><input id="objectHeight" type="number" min="0" step="any" required><span>mm</span></div></div>
 				</div>
 				<div class="form-row"><span>比例</span><label class="form-check"><input id="objectAspect" type="checkbox" checked>锁定</label></div>
-				<div class="form-row"><label for="objectAngle">旋转</label><div class="form-unit"><input id="objectAngle" type="number" step="any" value="0"><span>°</span></div></div>
+				<div class="form-row"><label for="objectAngle">旋转</label><div class="form-unit is-input-unit"><input id="objectAngle" type="number" step="any" value="0"><span>°</span></div></div>
 				<div class="form-pair">
-					<div class="form-row"><label for="objectSkewX">横斜</label><div class="form-unit"><input id="objectSkewX" type="number" min="-80" max="80" step="any" value="0"><span>°</span></div></div>
-					<div class="form-row"><label for="objectSkewY">纵斜</label><div class="form-unit"><input id="objectSkewY" type="number" min="-80" max="80" step="any" value="0"><span>°</span></div></div>
+					<div class="form-row"><label for="objectSkewX">横斜</label><div class="form-unit is-input-unit"><input id="objectSkewX" type="number" min="-80" max="80" step="any" value="0"><span>°</span></div></div>
+					<div class="form-row"><label for="objectSkewY">纵斜</label><div class="form-unit is-input-unit"><input id="objectSkewY" type="number" min="-80" max="80" step="any" value="0"><span>°</span></div></div>
 				</div>
 				<div class="form-actions"><div id="objectBoundsStatus" class="form-status"></div><button id="objectBoundsCancel" class="button" type="button">取消</button><button class="button" type="submit">确定</button></div>
 			</form>
@@ -539,16 +539,16 @@
 					<div id="createImageList" class="create-image-list"></div>
 				</div>
 				<div id="createSizeRow" class="form-row"><label for="createSize">纸张</label><select id="createSize"><option value="image" hidden disabled>随图</option><option value="a4" selected>A4</option><option value="a3">A3</option><option value="a5">A5</option><option value="custom">自定</option></select></div>
-				<div id="createMarginRow" class="form-row" hidden><label for="createMargin">边距</label><div class="form-unit"><input id="createMargin" type="number" value="0" min="0" step="any" required disabled><span>mm</span></div></div>
+				<div id="createMarginRow" class="form-row" hidden><label for="createMargin">边距</label><div class="form-unit is-input-unit is-disabled"><input id="createMargin" type="number" value="0" min="0" step="any" required disabled><span>mm</span></div></div>
 				<div id="createDirectionRow" class="form-row"><span>方向</span><div class="form-options"><label><input id="createPortrait" type="radio" name="direction" value="portrait" checked><span>竖向</span></label><label><input id="createLandscape" type="radio" name="direction" value="landscape"><span>横向</span></label></div></div>
 				<div id="createDimensions" class="form-pair">
 					<div class="form-row">
 						<label for="createWidth">宽度</label>
-						<div class="form-unit"><input id="createWidth" type="number" value="210" min="1" step="any" required><span>mm</span></div>
+						<div class="form-unit is-input-unit"><input id="createWidth" type="number" value="210" min="1" step="any" required><span>mm</span></div>
 					</div>
 					<div class="form-row">
 						<label for="createHeight">高度</label>
-						<div class="form-unit"><input id="createHeight" type="number" value="297" min="1" step="any" required><span>mm</span></div>
+						<div class="form-unit is-input-unit"><input id="createHeight" type="number" value="297" min="1" step="any" required><span>mm</span></div>
 					</div>
 				</div>
 				<div id="createPositionRow" class="form-row" hidden><label for="createPosition">位置</label><select id="createPosition" disabled><option value="before">页前</option><option value="after" selected>页后</option><option value="first">开头</option><option value="last">末尾</option></select></div>
@@ -574,10 +574,10 @@
 		<dialog id="paragraphPanel" class="form-dialog">
 			<form id="paragraphForm">
 				<h2 id="paragraphTitle" class="form-title">段落设置</h2>
-				<div class="form-row"><label for="firstLineIndent">首行</label><div class="form-unit"><input id="firstLineIndent" type="number" step="any" required autofocus><span>mm</span></div></div>
+				<div class="form-row"><label for="firstLineIndent">首行</label><div class="form-unit is-input-unit"><input id="firstLineIndent" type="number" step="any" required autofocus><span>mm</span></div></div>
 				<div class="form-pair">
-					<div class="form-row"><label for="leftIndent">左侧</label><div class="form-unit"><input id="leftIndent" type="number" step="any" required><span>mm</span></div></div>
-					<div class="form-row"><label for="rightIndent">右侧</label><div class="form-unit"><input id="rightIndent" type="number" step="any" required><span>mm</span></div></div>
+					<div class="form-row"><label for="leftIndent">左侧</label><div class="form-unit is-input-unit"><input id="leftIndent" type="number" step="any" required><span>mm</span></div></div>
+					<div class="form-row"><label for="rightIndent">右侧</label><div class="form-unit is-input-unit"><input id="rightIndent" type="number" step="any" required><span>mm</span></div></div>
 				</div>
 				<div class="form-actions"><div id="paragraphStatus" class="form-status"></div><button id="paragraphCancel" class="button" type="button">取消</button><button class="button" type="submit">确定</button></div>
 			</form>
@@ -591,8 +591,8 @@
 				</div>
 				<div class="form-row"><label for="tableHeightMode">行高</label><select id="tableHeightMode"><option value="auto">自动</option><option value="fixed">固定</option></select></div>
 				<div class="form-pair">
-					<div class="form-row"><label for="tablePadV">纵距</label><div class="form-unit"><input id="tablePadV" type="number" min="0" step="any" value="1.8" required><span>mm</span></div></div>
-					<div class="form-row"><label for="tablePadH">横距</label><div class="form-unit"><input id="tablePadH" type="number" min="0" step="any" value="2.4" required><span>mm</span></div></div>
+					<div class="form-row"><label for="tablePadV">纵距</label><div class="form-unit is-input-unit"><input id="tablePadV" type="number" min="0" step="any" value="1.8" required><span>mm</span></div></div>
+					<div class="form-row"><label for="tablePadH">横距</label><div class="form-unit is-input-unit"><input id="tablePadH" type="number" min="0" step="any" value="2.4" required><span>mm</span></div></div>
 				</div>
 				<div class="form-row"><span>表头</span><label class="form-check"><input id="tableHeaderCheck" type="checkbox" checked>首行</label></div>
 				<div class="form-row"><label for="tablePresetSelect">样式</label><select id="tablePresetSelect"><option value="grid">网格</option><option value="three-line">三线</option><option value="zebra">斑马</option><option value="plain">无框</option></select></div>
@@ -604,7 +604,7 @@
 				<h2 class="form-title">边框设置</h2>
 				<div class="form-row"><label for="tableBorderStyle">线型</label><select id="tableBorderStyle"><option value="solid">实线</option><option value="dashed">虚线</option><option value="dotted">点线</option><option value="none">无框</option></select></div>
 				<div class="form-pair">
-					<div class="form-row"><label for="tableBorderWidth">线宽</label><div class="form-unit"><input id="tableBorderWidth" type="number" min="0.1" step="any" value="1" required><span>pt</span></div></div>
+					<div class="form-row"><label for="tableBorderWidth">线宽</label><div class="form-unit is-input-unit"><input id="tableBorderWidth" type="number" min="0.1" step="any" value="1" required><span>pt</span></div></div>
 					<div class="form-row"><label for="tableBorderColor">颜色</label><input id="tableBorderColor" class="color-input" type="color" value="#8b9aa2"></div>
 				</div>
 				<div class="form-row"><span>快捷</span><div class="table-border-presets"><button class="button" type="button" data-border-preset="all">全部</button><button class="button" type="button" data-border-preset="outer">外框</button><button class="button" type="button" data-border-preset="inner">内框</button><button class="button" type="button" data-border-preset="none">无框</button></div></div>
@@ -671,14 +671,14 @@
 						</div>
 					</div>
 					<div class="form-pair">
-						<div class="form-row"><label for="hfHeaderOffset">顶距</label><div class="form-unit"><input id="hfHeaderOffset" type="number" min="0" step="0.5" value="12.5" required><span>mm</span></div></div>
-						<div class="form-row"><label for="hfFooterOffset">底距</label><div class="form-unit"><input id="hfFooterOffset" type="number" min="0" step="0.5" value="12.5" required><span>mm</span></div></div>
+						<div class="form-row"><label for="hfHeaderOffset">顶距</label><div class="form-unit is-input-unit"><input id="hfHeaderOffset" type="number" min="0" step="0.5" value="12.5" required><span>mm</span></div></div>
+						<div class="form-row"><label for="hfFooterOffset">底距</label><div class="form-unit is-input-unit"><input id="hfFooterOffset" type="number" min="0" step="0.5" value="12.5" required><span>mm</span></div></div>
 					</div>
 					<div class="form-pair">
-						<div class="form-row"><label for="hfMarginLeft">左距</label><div class="form-unit"><input id="hfMarginLeft" type="number" min="0" step="0.5" value="25" required><span>mm</span></div></div>
-						<div class="form-row"><label for="hfMarginRight">右距</label><div class="form-unit"><input id="hfMarginRight" type="number" min="0" step="0.5" value="25" required><span>mm</span></div></div>
+						<div class="form-row"><label for="hfMarginLeft">左距</label><div class="form-unit is-input-unit"><input id="hfMarginLeft" type="number" min="0" step="0.5" value="25" required><span>mm</span></div></div>
+						<div class="form-row"><label for="hfMarginRight">右距</label><div class="form-unit is-input-unit"><input id="hfMarginRight" type="number" min="0" step="0.5" value="25" required><span>mm</span></div></div>
 					</div>
-					<div class="form-row"><label for="hfOpacity">透明</label><div class="form-unit"><input id="hfOpacity" type="number" min="1" max="100" step="1" value="100" required><span>%</span></div></div>
+					<div class="form-row"><label for="hfOpacity">透明</label><div class="form-unit is-input-unit"><input id="hfOpacity" type="number" min="1" max="100" step="1" value="100" required><span>%</span></div></div>
 				</div>
 				<div class="form-actions">
 					<div id="hfOptStatus" class="form-status"></div>
@@ -972,20 +972,20 @@
 				<label class="form-row" data-annotation="link" id="annotationAddressRow"><span>网址</span><input id="annotationAddress" type="text"></label>
 				<label class="form-row" data-annotation="link" id="annotationTargetRow"><span>页码</span><input id="annotationTarget" type="number" min="1" value="1"></label>
 				<div class="form-pair" data-annotation="note highlight watermark stamp link">
-					<label class="form-row"><span>横向</span><span class="form-unit"><input id="annotationX" type="number" step="any" value="10" required><span>mm</span></span></label>
-					<label class="form-row"><span>纵向</span><span class="form-unit"><input id="annotationY" type="number" step="any" value="10" required><span>mm</span></span></label>
+					<label class="form-row"><span>横向</span><span class="form-unit is-input-unit"><input id="annotationX" type="number" step="any" value="10" required><span>mm</span></span></label>
+					<label class="form-row"><span>纵向</span><span class="form-unit is-input-unit"><input id="annotationY" type="number" step="any" value="10" required><span>mm</span></span></label>
 				</div>
 				<div class="form-pair" data-annotation="highlight watermark stamp link">
-					<label class="form-row"><span>宽度</span><span class="form-unit"><input id="annotationWidth" type="number" min="1" step="any" value="60" required><span>mm</span></span></label>
-					<label class="form-row"><span>高度</span><span class="form-unit"><input id="annotationHeight" type="number" min="1" step="any" value="12" required><span>mm</span></span></label>
+					<label class="form-row"><span>宽度</span><span class="form-unit is-input-unit"><input id="annotationWidth" type="number" min="1" step="any" value="60" required><span>mm</span></span></label>
+					<label class="form-row"><span>高度</span><span class="form-unit is-input-unit"><input id="annotationHeight" type="number" min="1" step="any" value="12" required><span>mm</span></span></label>
 				</div>
 				<div class="form-pair" data-annotation="highlight watermark stamp">
 					<label class="form-row" data-annotation="highlight"><span>颜色</span><input id="annotationColor" class="color-input" type="color" value="#ffeb3b"></label>
-					<label class="form-row" data-annotation="watermark stamp"><span>角度</span><span class="form-unit"><input id="annotationAngle" type="number" min="-180" max="180" step="any" value="-30" required><span>°</span></span></label>
-					<label class="form-row"><span>透明</span><span class="form-unit"><input id="annotationOpacity" type="number" min="0" max="100" step="any" value="80" required><span>%</span></span></label>
+					<label class="form-row" data-annotation="watermark stamp"><span>角度</span><span class="form-unit is-input-unit"><input id="annotationAngle" type="number" min="-180" max="180" step="any" value="-30" required><span>°</span></span></label>
+					<label class="form-row"><span>透明</span><span class="form-unit is-input-unit"><input id="annotationOpacity" type="number" min="0" max="100" step="any" value="80" required><span>%</span></span></label>
 				</div>
 				<label class="form-row" data-annotation="watermark"><span>排列</span><select id="annotationTile"><option value="single">单个</option><option value="tile">平铺</option></select></label>
-				<label class="form-row" id="annotationGapRow" data-annotation="watermark" hidden><span>间距</span><span class="form-unit"><input id="annotationGap" type="number" min="0" step="any" value="10" required><span>mm</span></span></label>
+				<label class="form-row" id="annotationGapRow" data-annotation="watermark" hidden><span>间距</span><span class="form-unit is-input-unit"><input id="annotationGap" type="number" min="0" step="any" value="10" required><span>mm</span></span></label>
 				<div class="form-row" data-annotation="watermark"><label id="annotationPlacementLabel" for="annotationPlacement">位置</label><div class="annotation-placement"><select id="annotationPlacement"><option value="page">居中</option><option value="custom">指定</option></select><button id="annotationPick" class="button" type="button">定位</button></div></div>
 				<label class="form-row" data-annotation="watermark"><span>应用</span><select id="annotationScope"><option value="current">本页</option><option value="all">全部</option><option value="custom">指定</option></select></label>
 				<label class="form-row" data-annotation="note highlight watermark stamp link"><span>页码</span><input id="annotationPages" type="text" required></label>
@@ -1045,7 +1045,7 @@
 							<div class="form-row"><label for="sealSubTitle">副标</label><input id="sealSubTitle" type="text" autocomplete="off"></div>
 							<div class="form-row"><label for="sealCode">编码</label><input id="sealCode" type="text" autocomplete="off"></div>
 							<div class="form-pair">
-								<div class="form-row"><label for="sealWidthMM">宽度</label><div class="form-unit"><input id="sealWidthMM" type="number" min="8" max="120" step="any" value="42"><span>mm</span></div></div>
+								<div class="form-row"><label for="sealWidthMM">宽度</label><div class="form-unit is-input-unit"><input id="sealWidthMM" type="number" min="8" max="120" step="any" value="42"><span>mm</span></div></div>
 								<div class="form-row"><label for="sealColor">颜色</label><input id="sealColor" class="color-input" type="color" value="#d61d24"></div>
 							</div>
 							<div class="form-row"><span>印文</span><div class="form-options"><label><input id="sealNormal" type="radio" name="sealInverted" value="false" checked><span>朱文</span></label><label><input id="sealInverted" type="radio" name="sealInverted" value="true"><span>白文</span></label></div></div>
@@ -1090,11 +1090,11 @@
 				<div class="form-pair">
 					<div class="form-row">
 						<label for="pageWidth">宽度</label>
-						<div class="form-unit"><input id="pageWidth" type="number" min="1" step="any" required><span>mm</span></div>
+						<div class="form-unit is-input-unit"><input id="pageWidth" type="number" min="1" step="any" required><span>mm</span></div>
 					</div>
 					<div class="form-row">
 						<label for="pageHeight">高度</label>
-						<div class="form-unit"><input id="pageHeight" type="number" min="1" step="any" required><span>mm</span></div>
+						<div class="form-unit is-input-unit"><input id="pageHeight" type="number" min="1" step="any" required><span>mm</span></div>
 					</div>
 				</div>
 				<div class="form-row">
@@ -1109,12 +1109,12 @@
 				<details id="pageCropFields">
 					<summary>页面裁剪</summary>
 					<div class="form-pair">
-						<div class="form-row"><label for="pageCropTop">上裁</label><div class="form-unit"><input id="pageCropTop" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
-						<div class="form-row"><label for="pageCropBottom">下裁</label><div class="form-unit"><input id="pageCropBottom" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="pageCropTop">上裁</label><div class="form-unit is-input-unit"><input id="pageCropTop" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="pageCropBottom">下裁</label><div class="form-unit is-input-unit"><input id="pageCropBottom" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
 					</div>
 					<div class="form-pair">
-						<div class="form-row"><label for="pageCropLeft">左裁</label><div class="form-unit"><input id="pageCropLeft" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
-						<div class="form-row"><label for="pageCropRight">右裁</label><div class="form-unit"><input id="pageCropRight" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="pageCropLeft">左裁</label><div class="form-unit is-input-unit"><input id="pageCropLeft" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="pageCropRight">右裁</label><div class="form-unit is-input-unit"><input id="pageCropRight" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
 					</div>
 				</details>
 				<div class="form-actions">
@@ -1198,10 +1198,10 @@
 					<div class="form-row"><span>预览</span><div class="seal-position-options"><button id="signPick" class="button" type="button">定位</button><label class="form-check"><input id="signKeepRatio" type="checkbox" checked>等比</label></div></div>
 					<div class="form-row"><label for="signPlacement">位置</label><select id="signPlacement"><option value="normal">页面</option><option value="seam">骑缝</option></select></div>
 					<div class="form-row"><label for="signPages">页码</label><input id="signPages" type="text" autocomplete="off" spellcheck="false"></div>
-					<div class="form-row"><label for="signX">横向</label><div class="form-unit"><input id="signX" type="number" min="0" step="any" value="10"><span>mm</span></div></div>
-					<div class="form-row"><label for="signY">纵向</label><div class="form-unit"><input id="signY" type="number" min="0" step="any" value="10"><span>mm</span></div></div>
-					<div class="form-row"><label for="signWidth">宽度</label><div class="form-unit"><input id="signWidth" type="number" min="0.01" step="any" value="40"><span>mm</span></div></div>
-					<div class="form-row"><label for="signHeight">高度</label><div class="form-unit"><input id="signHeight" type="number" min="0.01" step="any" value="40"><span>mm</span></div></div>
+					<div class="form-row"><label for="signX">横向</label><div class="form-unit is-input-unit"><input id="signX" type="number" min="0" step="any" value="10"><span>mm</span></div></div>
+					<div class="form-row"><label for="signY">纵向</label><div class="form-unit is-input-unit"><input id="signY" type="number" min="0" step="any" value="10"><span>mm</span></div></div>
+					<div class="form-row"><label for="signWidth">宽度</label><div class="form-unit is-input-unit"><input id="signWidth" type="number" min="0.01" step="any" value="40"><span>mm</span></div></div>
+					<div class="form-row"><label for="signHeight">高度</label><div class="form-unit is-input-unit"><input id="signHeight" type="number" min="0.01" step="any" value="40"><span>mm</span></div></div>
 				</div>
 				<div class="form-row"><label for="signMode">方式</label><select id="signMode"><option value="append">追加</option><option value="replace">替换</option></select></div>
 				<div class="form-row"><label for="signLock">禁止追加</label><input id="signLock" type="checkbox"></div>

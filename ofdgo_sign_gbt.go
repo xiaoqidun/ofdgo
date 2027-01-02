@@ -437,16 +437,13 @@ func normalizeGBT35275SignedValue(data []byte) ([]byte, bool) {
 // 入参: data 待检测ASN.1数据
 // 返回: bool 是否需要执行BER规范化
 func hasBERIndefiniteOrConstructedOctet(data []byte) bool {
-	return scanBERNeedsNormalize(data, 0)
+	return scanBERNeedsNormalize(data)
 }
 
 // scanBERNeedsNormalize 递归扫描BER节点序列检测是否需要定长或OCTET STRING规范化
-// 入参: data 待扫描字节, depth 当前嵌套深度
+// 入参: data 待扫描字节
 // 返回: bool 是否需要规范化
-func scanBERNeedsNormalize(data []byte, depth int) bool {
-	if depth > 128 {
-		return true
-	}
+func scanBERNeedsNormalize(data []byte) bool {
 	pos := 0
 	for pos < len(data) {
 		if len(data)-pos < 2 {
@@ -494,7 +491,7 @@ func scanBERNeedsNormalize(data []byte, depth int) bool {
 			return false
 		}
 		end := pos + int(length)
-		if firstTag&0x20 != 0 && scanBERNeedsNormalize(data[pos:end], depth+1) {
+		if firstTag&0x20 != 0 && scanBERNeedsNormalize(data[pos:end]) {
 			return true
 		}
 		pos = end
@@ -526,7 +523,7 @@ func gbtContentType(data []byte) (string, bool) {
 // 入参: data BER编码数据
 // 返回: []byte 定长编码数据, error 错误信息
 func berToDefinite(data []byte) ([]byte, error) {
-	out, n, err := berValueToDefinite(data, 0)
+	out, n, err := berValueToDefinite(data)
 	if err != nil {
 		return nil, err
 	}
@@ -537,12 +534,9 @@ func berToDefinite(data []byte) ([]byte, error) {
 }
 
 // berValueToDefinite 转换单个BER编码值并递归合并构造型OCTET STRING
-// 入参: data BER编码数据, depth 当前嵌套深度
+// 入参: data BER编码数据
 // 返回: []byte 定长编码数据, int 已读取长度, error 错误信息
-func berValueToDefinite(data []byte, depth int) ([]byte, int, error) {
-	if depth > 128 {
-		return nil, 0, fmt.Errorf("BER nesting exceeds parsing budget")
-	}
+func berValueToDefinite(data []byte) ([]byte, int, error) {
 	if len(data) < 2 {
 		return nil, 0, fmt.Errorf("invalid BER value")
 	}
@@ -573,7 +567,7 @@ func berValueToDefinite(data []byte, depth int) ([]byte, int, error) {
 				pos += 2
 				break
 			}
-			child, n, err := berValueToDefinite(data[pos:], depth+1)
+			child, n, err := berValueToDefinite(data[pos:])
 			if err != nil {
 				return nil, 0, err
 			}
@@ -613,7 +607,7 @@ func berValueToDefinite(data []byte, depth int) ([]byte, int, error) {
 	if tag[0]&0x20 != 0 {
 		content = nil
 		for pos < end {
-			child, n, err := berValueToDefinite(data[pos:end], depth+1)
+			child, n, err := berValueToDefinite(data[pos:end])
 			if err != nil {
 				return nil, 0, err
 			}

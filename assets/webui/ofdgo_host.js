@@ -79,6 +79,15 @@ const HEAVY_READ_OPERATIONS = new Set([
 	"ofdgoPrintPDF", "ofdgoPrintHTML", "ofdgoPrintSide", "ofdgoPrintSideImage",
 	"ofdgoToolProbe", "ofdgoToolThumb", "ofdgoToolMerge", "ofdgoToolSplit", "ofdgoToolStitch", "ofdgoToolExtract",
 ]);
+const BACKGROUND_SNAPSHOT_OPERATIONS = new Set([
+	"ofdgoSearchPages", "ofdgoPagesText", "ofdgoSearchPage", "ofdgoLoadSource",
+	"ofdgoDocumentInfo", "ofdgoInvoices", "ofdgoAnnotationInfos", "ofdgoDocumentNavigation",
+	"ofdgoStructureTargets", "ofdgoStructureXML", "ofdgoDeclaredResources", "ofdgoResources",
+	"ofdgoExportDocument", "ofdgoExportPage", "ofdgoExportImages", "ofdgoExportAttachment",
+	"ofdgoExportMedia", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
+	"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoPrintHTML", "ofdgoPrintPDF",
+	"ofdgoToolProbe", "ofdgoToolThumb", "ofdgoToolMerge", "ofdgoToolSplit", "ofdgoToolStitch", "ofdgoToolExtract",
+]);
 const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckDocument", "ofdgoCheckTextFont", "ofdgoCompositeObjects", "ofdgoDeclaredResources", "ofdgoDestinationView",
 	"ofdgoDetectParagraph", "ofdgoDetectParagraphs", "ofdgoDistributionAxes", "ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoEditorFont",
@@ -1893,6 +1902,10 @@ class NativeHandle {
 		return {
 			write: async (data, signal) => {
 				signal?.throwIfAborted();
+				if (data?.nativeFile) {
+					await this.host.call("write.data", {writer, data}, signal);
+					return;
+				}
 				if (data instanceof Blob && data.size > WRITE_CHUNK_BYTES) {
 					for (let offset = 0; offset < data.size; offset += WRITE_CHUNK_BYTES) {
 						signal?.throwIfAborted();
@@ -2311,6 +2324,7 @@ class NativeHost {
 		let readOrder = 0;
 		let writeEpoch = 0;
 		const readers = new Set();
+		const bgReaders = new Set();
 		const readQueue = [];
 		const requests = new Map();
 		const completions = new Map();
@@ -2431,17 +2445,19 @@ class NativeHost {
 				if (data.type === "font") return;
 				const parallel = isReadOnlyOperation(data.name);
 				const isSpeculativePreload = parallel && data.preload === true;
+				const isBgSnapshot = parallel && !isSpeculativePreload && (BACKGROUND_SNAPSHOT_OPERATIONS.has(data.name) || data.background === true);
 				if (isSpeculativePreload && worker.pagesPaused) {
 					emit({id:data.id, ok:false, canceled:true, error:"预加载已暂停"});
 					return;
 				}
+				const replacesDoc = replacesSourceSession(data.name, data.args);
 				let abortBeforeEpoch = -1;
 				if (!parallel && data.name !== "ofdgoSaveSnapshot") {
 					abortBeforeEpoch = writeEpoch;
 					writeEpoch++;
 					abortPreloads("操作已取消", abortBeforeEpoch);
 				}
-				if (replacesSourceSession(data.name, data.args)) {
+				if (replacesDoc) {
 					for (const request of requests.values()) {
 						if (request.name === "ofdgoLoadSource") request.controller.abort();
 					}
@@ -2452,7 +2468,11 @@ class NativeHost {
 				const epoch = writeEpoch;
 				const needsReadSlot = parallel && (HEAVY_READ_OPERATIONS.has(data.name) || preload);
 				requests.set(data.id, {controller, name:data.name, preload, priority, epoch});
-				const barrier = parallel ? pending : Promise.all([pending, ...readers]);
+				const barrier = parallel
+					? pending
+					: replacesDoc
+						? Promise.all([pending, ...readers, ...bgReaders])
+						: Promise.all([pending, ...readers]);
 				const operation = barrier.then(async () => {
 					if (abortBeforeEpoch >= 0) abortPreloads("操作已取消", abortBeforeEpoch);
 					let slotHeld = false;
@@ -2533,8 +2553,13 @@ class NativeHost {
 					}
 				}).catch(error => emit({id:data.id, ok:false, error:error.message, code:error.code, canceled:error.name === "AbortError"})).finally(() => requests.delete(data.id));
 				if (parallel && !isSpeculativePreload) {
-					readers.add(operation);
-					operation.finally(() => readers.delete(operation));
+					if (isBgSnapshot) {
+						bgReaders.add(operation);
+						operation.finally(() => bgReaders.delete(operation));
+					} else {
+						readers.add(operation);
+						operation.finally(() => readers.delete(operation));
+					}
 				} else if (!parallel && data.name !== "ofdgoSaveSnapshot") pending = operation;
 			},
 			terminate() {

@@ -39,9 +39,6 @@ import (
 	"github.com/xiaoqidun/xpsgo"
 )
 
-// xpsMaxImagePixels 定义XPS与OpenXPS读写、转换及打印统一使用的防整数溢出像素预算
-const xpsMaxImagePixels uint64 = uint64(math.MaxInt) / 8
-
 // xpsStreamShardCount 指定XPS会话字体与图像哈希分片数量
 const xpsStreamShardCount = 16
 
@@ -307,7 +304,6 @@ func xpsStreamWriteOptions(compression CompressionOptions, earlyContentTypes boo
 	swOpts.AutoDiscard = true
 	swOpts.Compact = true
 	swOpts.EarlyContentTypes = earlyContentTypes
-	swOpts.MaxImagePixels = xpsMaxImagePixels
 	switch compression.Mode {
 	case CompressionLossless, CompressionLossy:
 		swOpts.Compression = xpsgo.CompressionOptimize
@@ -522,7 +518,6 @@ func xpsScanRawGotoDests(raw []byte, bookmarks map[string]Dest) ([]Dest, bool) {
 	s.arena = &s.localArena
 	s.internLen = 0
 	s.steps = 0
-	s.clipDepth = 0
 	s.failed = false
 	s.err = nil
 	defer func() {
@@ -1214,7 +1209,6 @@ func (DefaultBackend) RenderXPS(ctx context.Context, r *Renderer, format string,
 		}
 	}
 	swOpts := xpsStreamWriteOptions(r.compression, false)
-	r.runtime().applyXPSLimits(&swOpts.Limits)
 	sw, err := xpsgo.NewStreamWriter(ctx, writer, xpsFormat, &swOpts)
 	if err != nil {
 		return err

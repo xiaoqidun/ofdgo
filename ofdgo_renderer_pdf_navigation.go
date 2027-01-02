@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net/http"
 	"path"
 	"slices"
 	"strings"
@@ -100,6 +99,46 @@ type pdfMovieAction struct {
 	Resource  *pdfVideoResource
 	Target    *pdfVideoScreen
 	Operation int
+}
+
+// detectVideoContentType 按标准容器魔数识别视频或Ogg媒体类型，避免引入net/http依赖树
+// 入参: data 媒体文件头字节
+// 返回: string 识别到的MIME类型，无法识别时返回空字符串
+func detectVideoContentType(data []byte) string {
+	n := len(data)
+	if n >= 4 {
+		switch {
+		case data[0] == 'O' && data[1] == 'g' && data[2] == 'g' && data[3] == 'S':
+			return "application/ogg"
+		case data[0] == 0x1A && data[1] == 0x45 && data[2] == 0xDF && data[3] == 0xA3:
+			return "video/webm"
+		case data[0] == 'F' && data[1] == 'L' && data[2] == 'V' && data[3] == 0x01:
+			return "video/x-flv"
+		case data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x01 && (data[3] == 0xBA || data[3] == 0xB3):
+			return "video/mpeg"
+		}
+	}
+	if n >= 12 {
+		if data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' && data[8] == 'A' && data[9] == 'V' && data[10] == 'I' && data[11] == ' ' {
+			return "video/avi"
+		}
+		if data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p' {
+			if data[8] == 'q' && data[9] == 't' && data[10] == ' ' && data[11] == ' ' {
+				return "video/quicktime"
+			}
+			if data[8] == '3' && data[9] == 'g' && (data[10] == 'p' || data[10] == '2') {
+				return "video/3gpp"
+			}
+			return "video/mp4"
+		}
+	}
+	if n >= 16 && data[0] == 0x30 && data[1] == 0x26 && data[2] == 0xB2 && data[3] == 0x75 && data[4] == 0x8E && data[5] == 0x66 && data[6] == 0xCF && data[7] == 0x11 && data[8] == 0xA6 && data[9] == 0xD9 && data[10] == 0x00 && data[11] == 0xAA && data[12] == 0x00 && data[13] == 0x62 && data[14] == 0xCE && data[15] == 0x6C {
+		return "video/x-ms-asf"
+	}
+	if n >= 189 && data[0] == 0x47 && data[188] == 0x47 {
+		return "video/mp2t"
+	}
+	return ""
 }
 
 // partitionPDFActions 将新增动作区域与已有区域分离，使每个区域具有唯一动作序列
@@ -895,8 +934,8 @@ func (n *pdfNavigation) writeVideo(ctx context.Context, pages []pdfgo.Reference,
 	for _, name := range slices.Sorted(maps.Keys(clips)) {
 		for _, clip := range clips[name] {
 			if clip.ContentType == "" {
-				kind := http.DetectContentType(clip.File.Embedded.Data)
-				if !strings.HasPrefix(kind, "video/") && kind != "application/ogg" {
+				kind := detectVideoContentType(clip.File.Embedded.Data)
+				if kind == "" {
 					return fmt.Errorf("cannot identify video content type: %s", name)
 				}
 				clip.ContentType = kind

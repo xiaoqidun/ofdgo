@@ -37,7 +37,7 @@ type u3dSection struct {
 	opacity      float64
 }
 
-// u3dAppendSectionVertex 合并连续重复交点，维持凸多边形缓存上限
+// u3dAppendSectionVertex 合并连续重复交点并写入凸多边形固定缓冲
 // 入参: buffer 固定缓存, count 已有顶点数, vertex 新顶点
 // 返回: int 顶点数, error 缓存越界错误
 func u3dAppendSectionVertex(buffer []u3dVertex, count int, vertex u3dVertex) (int, error) {
@@ -53,7 +53,7 @@ func u3dAppendSectionVertex(buffer []u3dVertex, count int, vertex u3dVertex) (in
 
 // PrepareSections 准备剖切缓存，不复制网格或修改调用方参数
 // 入参: sections 世界坐标剖切面
-// 返回: error 参数、场景、预算或取消错误
+// 返回: error 参数、场景或取消错误
 func (r *Renderer) PrepareSections(sections []U3DCrossSection) error {
 	if len(sections) == 0 {
 		return nil

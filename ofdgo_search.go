@@ -166,11 +166,11 @@ type crossLineStream struct {
 	sources []crossLineChar
 }
 
-// searchPageResult 保存并发页面搜索构建的索引，由主协程严格按页序流式匹配回调
+// searchPageResult 保存并发页面搜索产出的紧凑匹配结果，主协程按页序消费后立即释放页级索引
 type searchPageResult struct {
-	index       int
-	searchIndex *TextSearchIndex
-	err         error
+	index   int
+	matches []TextMatch
+	err     error
 }
 
 // searchPageJob 表示并发搜索队列中的单个页面任务
@@ -1963,7 +1963,7 @@ func (r *Renderer) SearchTextWithOptions(ctx context.Context, query string, opti
 		return err
 	}
 	if len(indices) >= 4 {
-		workers := min(runtime.GOMAXPROCS(0), 8, len(indices)/2)
+		workers := min(runtime.GOMAXPROCS(0), len(indices)/2)
 		if workers < 2 && len(indices) >= 4 && runtime.GOMAXPROCS(0) >= 2 {
 			workers = 2
 		}
@@ -2072,8 +2072,6 @@ func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices
 	for i := range slots {
 		slots[i] = make(chan searchPageResult, 1)
 	}
-	preserveNewlines := compiled.options.Regex || strings.Contains(compiled.raw, "\n")
-	queryHasSpace := !compiled.options.Regex && strings.ContainsRune(compiled.raw, ' ')
 	var wg sync.WaitGroup
 	for _, worker := range clones {
 		wg.Add(1)
@@ -2085,14 +2083,14 @@ func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices
 					continue
 				}
 				text, matched, err := renderer.searchPageTextByIndexContext(searchCtx, pages[job.index], compiled)
-				var searchIndex *TextSearchIndex
+				var matches []TextMatch
 				if err == nil && matched && text != nil {
-					searchIndex, err = text.searchIndex(searchCtx)
-					if err == nil && compiled.options.CrossLine {
-						_ = searchIndex.crossLineStreamCached(preserveNewlines, queryHasSpace)
-					}
+					err = text.searchCompiledDirect(searchCtx, compiled, func(match TextMatch) error {
+						matches = append(matches, match)
+						return nil
+					})
 				}
-				slots[job.pos%window] <- searchPageResult{index: job.index, searchIndex: searchIndex, err: err}
+				slots[job.pos%window] <- searchPageResult{index: job.index, matches: matches, err: err}
 			}
 		}(worker)
 	}
@@ -2112,12 +2110,13 @@ func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices
 					firstErr = fmt.Errorf("failed to search page %d: %w", res.index+1, res.err)
 				}
 				cancel()
-			} else if res.searchIndex != nil {
-				if err := res.searchIndex.searchCompiled(searchCtx, compiled, func(match TextMatch) error {
-					return visit(res.index, match)
-				}); err != nil {
-					firstErr = err
-					cancel()
+			} else if len(res.matches) > 0 {
+				for _, match := range res.matches {
+					if err := visit(res.index, match); err != nil {
+						firstErr = err
+						cancel()
+						break
+					}
 				}
 			}
 		}

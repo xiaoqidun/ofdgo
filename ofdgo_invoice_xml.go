@@ -75,9 +75,6 @@ const invoiceXMLSignature = "http://www.w3.org/2000/09/xmldsig#"
 // invoiceStandardEDRM2016 表示2016版电子发票标引命名空间
 const invoiceStandardEDRM2016 = "http://www.edrm.org.cn/schema/e-invoice/2016"
 
-// invoiceXMLMaxDepth 限制恶意深嵌套XML递归深度以防止栈溢出
-const invoiceXMLMaxDepth = 512
-
 // defaultInvoiceXMLNS 提供只读默认命名空间绑定供无新增命名空间的节点写时复制共享
 var defaultInvoiceXMLNS = map[string]string{"xml": XMLNamespace}
 
@@ -230,14 +227,13 @@ func invoiceXMLTreeReadOnly(ctx context.Context, data []byte) (*invoiceXMLNode, 
 	return invoiceXMLTreeCore(ctx, data, false)
 }
 
-// invoiceXMLTreeCore 读取发票XML树，不解析外部实体并防止恶意深嵌套栈溢出
+// invoiceXMLTreeCore 读取发票XML树，不解析外部实体
 // 入参: ctx 取消上下文, data 文档字节, eagerPathAndParts 是否在建树期即时填充path与叶节点parts
 // 返回: *invoiceXMLNode 根节点, error 解析错误
 func invoiceXMLTreeCore(ctx context.Context, data []byte, eagerPathAndParts bool) (*invoiceXMLNode, error) {
 	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
 	d := xml.NewDecoder(bytes.NewReader(data))
 	var root, current *invoiceXMLNode
-	depth := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -271,10 +267,6 @@ func invoiceXMLTreeCore(ctx context.Context, data []byte, eagerPathAndParts bool
 						attributes[attr.Name] = true
 					}
 				}
-			}
-			depth++
-			if depth > invoiceXMLMaxDepth {
-				return nil, fmt.Errorf("invoice XML exceeds nesting depth limit")
 			}
 			nsAdded := 0
 			for _, a := range v.Attr {
@@ -350,7 +342,6 @@ func invoiceXMLTreeCore(ctx context.Context, data []byte, eagerPathAndParts bool
 				current.inner = data[current.start:before]
 			}
 			current = current.parent
-			depth--
 		case xml.CharData:
 			if current != nil {
 				current.text.Write(v)
@@ -393,7 +384,7 @@ func invoiceTaxonomy(ns string) (string, string) {
 
 // parseInvoiceXML 解析明确识别的发票格式，未知格式仅产生诊断
 // 入参: ctx 取消上下文, data XML数据, source 来源
-// 返回: InvoiceReport 独立候选与诊断, error XML或限额错误
+// 返回: InvoiceReport 独立候选与诊断, error XML或取消错误
 func parseInvoiceXML(ctx context.Context, data []byte, source InvoiceSource) (InvoiceReport, error) {
 	if ctx == nil {
 		ctx = context.Background()

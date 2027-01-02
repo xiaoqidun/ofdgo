@@ -26,12 +26,6 @@ import (
 	"github.com/go-text/typesetting/font/opentype"
 )
 
-// TrueType复合字形展开的最大嵌套深度和分量访问次数
-const (
-	maxTTCompositeDepth = 32
-	maxTTCompositeSteps = 4096
-)
-
 // ttGlyphScratchPool 复用TrueType简单字形解析临时缓冲
 var ttGlyphScratchPool = sync.Pool{
 	New: func() any {
@@ -60,11 +54,11 @@ type Outliner struct {
 	warnings    map[uint16]error
 }
 
-// ttCompositeWalk 使用固定栈数组记录TrueType复合字形递归展开时的环检测与预算状态，避免每个简单字形分配map
+// ttCompositeWalk 记录TrueType复合字形递归展开时的调用链，防止环引用死循环而不限制无环嵌套深度
 type ttCompositeWalk struct {
-	stack [maxTTCompositeDepth + 2]uint16
-	depth int
-	steps int
+	inline   [32]uint16
+	overflow []uint16
+	depth    int
 }
 
 // ttGlyphScratch 池化简单字形解码期间复用的临时切片，消除每字形3次堆分配
@@ -264,12 +258,40 @@ func ttOutlineOnly(tables map[string][]byte, code []byte) (bool, error) {
 // 入参: id 字形编号
 // 返回: bool 是否构成环引用
 func (w *ttCompositeWalk) contains(id uint16) bool {
-	for i := range w.depth {
-		if w.stack[i] == id {
+	n := min(w.depth, len(w.inline))
+	for i := range n {
+		if w.inline[i] == id {
+			return true
+		}
+	}
+	for _, v := range w.overflow {
+		if v == id {
 			return true
 		}
 	}
 	return false
+}
+
+// push 将字形编号压入当前递归调用链
+// 入参: id 字形编号
+func (w *ttCompositeWalk) push(id uint16) {
+	if w.depth < len(w.inline) {
+		w.inline[w.depth] = id
+	} else {
+		w.overflow = append(w.overflow, id)
+	}
+	w.depth++
+}
+
+// pop 弹出当前递归调用链顶部的字形编号
+func (w *ttCompositeWalk) pop() {
+	if w.depth <= 0 {
+		return
+	}
+	w.depth--
+	if w.depth >= len(w.inline) {
+		w.overflow = w.overflow[:len(w.overflow)-1]
+	}
 }
 
 // EmptyGlyph 快速判定TrueType字形是否为空轮廓，非空或CFF字形返回false由轮廓求精确包围盒
@@ -384,7 +406,7 @@ func (f *Outliner) Path(path glyphPather, glyph uint16, scale float64) error {
 		}
 	}()
 	var walk ttCompositeWalk
-	contour, err := f.glyphInto(glyph, &walk, 0, scratch)
+	contour, err := f.glyphInto(glyph, &walk, scratch)
 	if err != nil {
 		return err
 	}
@@ -452,17 +474,10 @@ func (f *Outliner) GlyphWarning(id uint16) error {
 }
 
 // glyphInto 解码简单或复合字形并执行对应字节码，顶层简单字形直接复用池化切片缓冲
-// 入参: id 字形编号, walk 复合字形展开状态, depth 当前嵌套深度, scratch 可选复用缓冲
+// 入参: id 字形编号, walk 复合字形展开状态, scratch 可选复用缓冲
 // 返回: ttGlyph 字形轮廓, error 字形错误
-func (f *Outliner) glyphInto(id uint16, walk *ttCompositeWalk, depth int, scratch *ttGlyphScratch) (ttGlyph, error) {
+func (f *Outliner) glyphInto(id uint16, walk *ttCompositeWalk, scratch *ttGlyphScratch) (ttGlyph, error) {
 	var result ttGlyph
-	if depth > maxTTCompositeDepth {
-		return result, fmt.Errorf("TrueType composite depth limit exceeded")
-	}
-	walk.steps++
-	if walk.steps > maxTTCompositeSteps {
-		return result, fmt.Errorf("TrueType composite expansion limit exceeded")
-	}
 	if id >= f.Font.NumGlyphs() || walk.contains(id) {
 		return result, fmt.Errorf("invalid TrueType component reference %d", id)
 	}
@@ -482,10 +497,9 @@ func (f *Outliner) glyphInto(id uint16, walk *ttCompositeWalk, depth int, scratc
 	if n >= 0 {
 		result, program, err = readTTSimpleInto(data, n, scratch)
 	} else {
-		walk.stack[walk.depth] = id
-		walk.depth++
-		result, program, err = f.composite(id, data, phantoms, walk, depth)
-		walk.depth--
+		walk.push(id)
+		result, program, err = f.composite(id, data, phantoms, walk)
+		walk.pop()
 	}
 	if err != nil {
 		return result, err
@@ -560,9 +574,9 @@ func (f *Outliner) recordGlyphWarning(id uint16, warning error) {
 }
 
 // composite 合成分量变换和点匹配，保留分量顺序及父级字节码
-// 入参: glyph 父字形编号, data 复合字形数据, phantoms 父字形虚拟点, walk 复合字形展开状态, depth 当前嵌套深度
+// 入参: glyph 父字形编号, data 复合字形数据, phantoms 父字形虚拟点, walk 复合字形展开状态
 // 返回: ttGlyph 字形轮廓, []byte 字节码, error 数据错误
-func (f *Outliner) composite(glyph uint16, data []byte, phantoms [4]ttPoint, walk *ttCompositeWalk, depth int) (ttGlyph, []byte, error) {
+func (f *Outliner) composite(glyph uint16, data []byte, phantoms [4]ttPoint, walk *ttCompositeWalk) (ttGlyph, []byte, error) {
 	var result ttGlyph
 	pos := 10
 	total := -1
@@ -622,7 +636,7 @@ func (f *Outliner) composite(glyph uint16, data []byte, phantoms [4]ttPoint, wal
 		if flags&8 != 0 {
 			matrix[3] = matrix[0]
 		}
-		part, err := f.glyphInto(id, walk, depth+1, nil)
+		part, err := f.glyphInto(id, walk, nil)
 		if err != nil {
 			return result, nil, err
 		}
@@ -659,7 +673,7 @@ func (f *Outliner) composite(glyph uint16, data []byte, phantoms [4]ttPoint, wal
 			} else {
 				if total < 0 {
 					var err error
-					total, err = f.Font.trueTypePointCount(glyph, map[uint16]int{}, map[uint16]bool{}, 0)
+					total, err = f.Font.trueTypePointCount(glyph, map[uint16]int{}, map[uint16]bool{})
 					if err != nil {
 						return result, nil, err
 					}

@@ -27,13 +27,6 @@ import (
 	"unsafe"
 )
 
-// 页面页块、对象裁剪与底纹最大递归嵌套深度限制
-const (
-	maxPageBlockDepth = 64
-	maxClipDepth      = 32
-	maxPatternDepth   = 16
-)
-
 // XMLNamespace 表示XML预定义命名空间
 const XMLNamespace = "http://www.w3.org/XML/1998/namespace"
 
@@ -557,9 +550,6 @@ func decodeGraphicObject(d *xml.Decoder, start xml.StartElement, target graphicO
 // 入参: d XML解码器, start 起始节点, target 解码目标
 // 返回: error 解码错误
 func decodePageBlock(d *xml.Decoder, start xml.StartElement, target graphicObjectTarget) error {
-	if len(target.stack) >= maxPageBlockDepth {
-		return fmt.Errorf("page block nesting depth exceeds limit %d", maxPageBlockDepth)
-	}
 	block := PageBlock{ID: attrValue(start, "ID")}
 	nextStack := append(slices.Clone(target.stack), block.ID)
 	nested := target
@@ -1622,16 +1612,6 @@ func (o GraphicObject) Actions() []Action {
 // 入参: d XML解码器, start 起始节点
 // 返回: error 解码错误
 func (clips *Clips) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	return clips.unmarshalXMLDepth(d, start, 1)
-}
-
-// unmarshalXMLDepth 按深度限制解析裁剪集合
-// 入参: d XML解码器, start 起始节点, depth 当前嵌套深度
-// 返回: error 解码或超深错误
-func (clips *Clips) unmarshalXMLDepth(d *xml.Decoder, start xml.StartElement, depth int) error {
-	if depth > maxClipDepth {
-		return fmt.Errorf("clip nesting depth exceeds limit %d", maxClipDepth)
-	}
 	*clips = Clips{}
 	if classifyOFDNamespace(start.Name.Space) == ofdXMLLegacy {
 		transform := true
@@ -1651,7 +1631,7 @@ func (clips *Clips) unmarshalXMLDepth(d *xml.Decoder, start xml.StartElement, de
 			return d.Skip()
 		}
 		var item Clip
-		if err := item.unmarshalXMLDepth(d, node, depth); err != nil {
+		if err := item.UnmarshalXML(d, node); err != nil {
 			return err
 		}
 		clips.Clip = append(clips.Clip, item)
@@ -1663,20 +1643,13 @@ func (clips *Clips) unmarshalXMLDepth(d *xml.Decoder, start xml.StartElement, de
 // 入参: d XML解码器, start 起始节点
 // 返回: error 解码错误
 func (clip *Clip) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	return clip.unmarshalXMLDepth(d, start, 1)
-}
-
-// unmarshalXMLDepth 按深度限制解析裁剪分区
-// 入参: d XML解码器, start 起始节点, depth 当前嵌套深度
-// 返回: error 解码或超深错误
-func (clip *Clip) unmarshalXMLDepth(d *xml.Decoder, start xml.StartElement, depth int) error {
 	*clip = Clip{}
 	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
 		if node.Name.Local != "Area" {
 			return d.Skip()
 		}
 		var item ClipArea
-		if err := item.unmarshalXMLDepth(d, node, depth); err != nil {
+		if err := item.UnmarshalXML(d, node); err != nil {
 			return err
 		}
 		clip.Area = append(clip.Area, item)
@@ -1688,26 +1661,19 @@ func (clip *Clip) unmarshalXMLDepth(d *xml.Decoder, start xml.StartElement, dept
 // 入参: d XML解码器, start 起始节点
 // 返回: error 解码错误
 func (area *ClipArea) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	return area.unmarshalXMLDepth(d, start, 1)
-}
-
-// unmarshalXMLDepth 按深度限制解析裁剪区域及其路径与文字对象
-// 入参: d XML解码器, start 起始节点, depth 当前嵌套深度
-// 返回: error 解码或超深错误
-func (area *ClipArea) unmarshalXMLDepth(d *xml.Decoder, start xml.StartElement, depth int) error {
 	*area = ClipArea{DrawParam: attrValue(start, "DrawParam"), CTM: attrValue(start, "CTM")}
 	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
 		switch node.Name.Local {
 		case "Path":
 			var item PathObject
-			if err := item.unmarshalXMLDepth(d, node, depth); err != nil {
+			if err := item.UnmarshalXML(d, node); err != nil {
 				return err
 			}
 			area.Path = append(area.Path, item)
 			return nil
 		case "Text":
 			var item TextObject
-			if err := item.unmarshalXMLDepth(d, node, depth); err != nil {
+			if err := item.UnmarshalXML(d, node); err != nil {
 				return err
 			}
 			area.Text = append(area.Text, item)
@@ -1721,13 +1687,6 @@ func (area *ClipArea) unmarshalXMLDepth(d *xml.Decoder, start xml.StartElement, 
 // 入参: d XML解码器, start 起始节点
 // 返回: error 错误信息
 func (p *PathObject) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	return p.unmarshalXMLDepth(d, start, 0)
-}
-
-// unmarshalXMLDepth 按裁剪嵌套深度限制解析路径对象
-// 入参: d XML解码器, start 起始节点, depth 当前裁剪嵌套深度
-// 返回: error 解码错误
-func (p *PathObject) unmarshalXMLDepth(d *xml.Decoder, start xml.StartElement, depth int) error {
 	*p = PathObject{}
 	for _, attr := range start.Attr {
 		if attr.Name.Space != "" {
@@ -1814,7 +1773,7 @@ func (p *PathObject) unmarshalXMLDepth(d *xml.Decoder, start xml.StartElement, d
 			return nil
 		case "Clips":
 			var clips Clips
-			if err := clips.unmarshalXMLDepth(d, node, depth+1); err != nil {
+			if err := clips.UnmarshalXML(d, node); err != nil {
 				return err
 			}
 			p.Clips = &clips

@@ -126,13 +126,10 @@ func rewriteStructureReferences(ctx context.Context, data []byte, tag CustomTag,
 	}
 	var patches []editorXMLPatch
 	isRichText := tag.TypeID == richTextTagType && root.name.Space == richTextNamespace || tag.TypeID == tableTagType && root.name.Space == tableNamespace || tag.TypeID == barcodeTagType && root.name.Space == barcodeNamespace
-	var walk func(*editorXML, int) (int, int, error)
-	walk = func(node *editorXML, depth int) (int, int, error) {
+	var walk func(*editorXML) (int, int, error)
+	walk = func(node *editorXML) (int, int, error) {
 		if err := ctx.Err(); err != nil {
 			return 0, 0, err
-		}
-		if depth > 128 {
-			return 0, 0, fmt.Errorf("custom tag structure limit exceeded")
 		}
 		if node.name.Space != root.name.Space {
 			return 0, 0, nil
@@ -168,7 +165,7 @@ func rewriteStructureReferences(ctx context.Context, data []byte, tag CustomTag,
 		patchMark := len(patches)
 		totalRefs, removedRefs := 0, 0
 		for _, child := range node.children {
-			childTotal, childRemoved, err := walk(child, depth+1)
+			childTotal, childRemoved, err := walk(child)
 			if err != nil {
 				return 0, 0, err
 			}
@@ -180,7 +177,7 @@ func rewriteStructureReferences(ctx context.Context, data []byte, tag CustomTag,
 		}
 		return totalRefs, removedRefs, nil
 	}
-	if _, _, err := walk(root, 1); err != nil {
+	if _, _, err := walk(root); err != nil {
 		return nil, err
 	}
 	if len(patches) == 0 {
@@ -808,11 +805,16 @@ func (e *Editor) Structure() ([]Structure, error) {
 // 入参: tag 类型、命名空间及可选Schema位置, root 根节点
 // 返回: int 从0开始的标引索引, error 校验或提交错误
 func (e *Editor) AddStructure(tag CustomTag, root StructureNode) (int, error) {
-	data, err := encodeStructureNode(root)
+	ctx := context.Background()
+	data, err := encodeStructureNodeContext(ctx, root)
 	if err != nil {
 		return 0, err
 	}
-	return e.addStructureXML(context.Background(), tag, data)
+	objects, err := e.validateStructureReferencesContext(ctx, &root, tag, nil)
+	if err != nil {
+		return 0, err
+	}
+	return e.addValidatedStructureXML(ctx, tag, data, objects)
 }
 
 // AddStructureXML 添加XML标引原文，保留处理指令、注释、前缀及混合文本
@@ -1044,86 +1046,7 @@ func (e *Editor) addStructureXML(ctx context.Context, tag CustomTag, data []byte
 	if err != nil {
 		return 0, err
 	}
-	base := e.source
-	if base == nil {
-		base, err = e.importBaseContext(ctx)
-		if err != nil {
-			return 0, err
-		}
-	}
-	if tag.SchemaLoc != "" {
-		name := base.reader.ResPath(tag.SchemaLoc)
-		if _, err := base.reader.readFileViewContext(ctx, name); err != nil {
-			return 0, err
-		}
-		tag.SchemaLoc = "/" + name
-	}
-	tag.FileLoc = "/" + e.packageName("Tags/Tag.xml")
-	if base.document.CustomTags.Path != "" && base.customTagCountReady {
-		indexName := base.reader.ResPath(base.document.CustomTags.Path)
-		if existing, readErr := base.reader.readFileViewContext(ctx, indexName); readErr == nil {
-			entry, encErr := editorCustomTagEntryXML(nil, tag)
-			if encErr == nil {
-				entry = bytes.TrimPrefix(entry, []byte(xml.Header))
-				if patched, ok := appendOFDXMLBeforeClosing(existing, "CustomTags", entry); ok {
-					idx := base.customTagCount
-					parts := map[string][]byte{strings.TrimPrefix(tag.FileLoc, "/"): data, indexName: patched}
-					if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx, false); err != nil {
-						return 0, err
-					}
-					if e.source != nil {
-						prev := e.source
-						updated := *prev
-						updated.customTagCount = idx + 1
-						updated.customTagCountReady = true
-						e.source = &updated
-						e.syncSourceFontIndexPointer(prev, &updated)
-					}
-					return idx, nil
-				}
-			}
-		}
-	}
-	name, index, container, entries, err := editorStructureIndexContext(ctx, base, nil)
-	if err != nil {
-		return 0, err
-	}
-	entry, err := editorCustomTagEntryXML(container, tag)
-	if err != nil {
-		return 0, err
-	}
-	parts := map[string][]byte{strings.TrimPrefix(tag.FileLoc, "/"): data}
-	if container.open != container.end {
-		entry = append(bytes.Clone(index[container.open:container.close]), entry...)
-	}
-	parts[name] = editorPatchXML(index, []editorXMLPatch{editorXMLContent(index, container, entry)})
-	if base.document.CustomTags.Path == "" && name != base.reader.documentRoot {
-		docName := base.reader.documentRoot
-		docData, err := base.reader.readFileViewContext(ctx, docName)
-		if err != nil {
-			return 0, err
-		}
-		doc, err := parseEditorXMLContext(ctx, docData)
-		if err != nil {
-			return 0, err
-		}
-		parts[docName], err = editorXMLSetText(docData, doc, [][2]string{{"CustomTags", "/" + name}})
-		if err != nil {
-			return 0, err
-		}
-	}
-	if err := e.commitStructurePartsContext(ctx, base, parts, objects, len(entries), false); err != nil {
-		return 0, err
-	}
-	if e.source != nil {
-		prev := e.source
-		updated := *prev
-		updated.customTagCount = len(entries) + 1
-		updated.customTagCountReady = true
-		e.source = &updated
-		e.syncSourceFontIndexPointer(prev, &updated)
-	}
-	return len(entries), nil
+	return e.addValidatedStructureXML(ctx, tag, data, objects)
 }
 
 // editStructure 验证完整标引后原子提交，隔离共享入口并保留未修改的XML

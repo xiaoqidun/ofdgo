@@ -54,7 +54,7 @@ func DecodeConfig(input io.Reader) (image.Config, string, error) {
 		}
 		if IsJ2K(data) {
 			format, _ := j2kFormat(data)
-			cfg, err := j2kgo.DecodeConfigContext(context.Background(), bytes.NewReader(data), j2kDecodeOptions(context.Background(), nil))
+			cfg, err := j2kgo.DecodeConfigContext(context.Background(), bytes.NewReader(data), nil)
 			return cfg, format, err
 		}
 		if IsJBIG2(data) {
@@ -91,7 +91,7 @@ func DecodeConfig(input io.Reader) (image.Config, string, error) {
 	}
 	if IsJXR(prefix) {
 		ctx := context.Background()
-		dec, err := jxrgo.NewDecoder(ctx, buffer, jxrDecodeOptionsContext(ctx, 0, ignoreJXRWarning))
+		dec, err := jxrgo.NewDecoder(ctx, buffer, jxrDecodeOptions(0, ignoreJXRWarning))
 		if err != nil {
 			return image.Config{}, "jxr", err
 		}
@@ -107,7 +107,7 @@ func DecodeConfig(input io.Reader) (image.Config, string, error) {
 	}
 	if IsJXL(prefix) {
 		ctx := context.Background()
-		info, err := jxlgo.DecodeInfo(ctx, buffer, jxlDecodeOptionsContext(ctx, 0, ignoreJXLWarning))
+		info, err := jxlgo.DecodeInfo(ctx, buffer, jxlDecodeOptions(0, ignoreJXLWarning))
 		if err != nil {
 			return image.Config{}, "jxl", err
 		}
@@ -115,7 +115,7 @@ func DecodeConfig(input io.Reader) (image.Config, string, error) {
 	}
 	if IsJ2K(prefix) {
 		format, _ := j2kFormat(prefix)
-		cfg, err := j2kgo.DecodeConfigContext(context.Background(), buffer, j2kDecodeOptions(context.Background(), nil))
+		cfg, err := j2kgo.DecodeConfigContext(context.Background(), buffer, nil)
 		return cfg, format, err
 	}
 	if IsJBIG2(prefix) {

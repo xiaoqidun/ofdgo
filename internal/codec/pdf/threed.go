@@ -26,14 +26,11 @@ import (
 )
 
 // ThreeDRenderOptions 控制PDF三维视口的静态绘制，不改变注解激活状态
-// 缓存与实例上限为0时采用basethreed.U3DRenderOptions的默认值
 // ResolveTexture按原始URL提供外部纹理，空值不访问外部资源
 // Nodes按名称替换PDF视图中的节点状态，可指定动作轨道与采样时间，不改变原始注解
 // Time以秒指定模型动画的采样时刻，零值为初始时刻
 type ThreeDRenderOptions struct {
 	Width, Height  int
-	MaxMemoryBytes int64
-	MaxInstances   int
 	ResolveTexture basethreed.U3DTextureResolver
 	Nodes          []basethreed.U3DNodeState
 	Time           float64
@@ -42,8 +39,8 @@ type ThreeDRenderOptions struct {
 // RenderThreeD 按PDF相机、投影、背景与灯光绘制指定时刻的3DB区域，不执行脚本
 // 返回图像不含3DB以外的注解背景，未支持的视图效果返回明确错误
 // 每次从传入场景建立独立节点状态，不继承此前绘制的运行时状态
-// 入参: ctx 取消上下文, model 解码后的U3D模型, source PDF三维参数, options 输出与资源限制
-// 返回: *image.RGBA 不透明图像, error 参数、能力、预算或取消错误
+// 入参: ctx 取消上下文, model 解码后的U3D模型, source PDF三维参数, options 输出与渲染配置
+// 返回: *image.RGBA 不透明图像, error 参数、能力或取消错误
 func RenderThreeD(ctx context.Context, model *basethreed.U3DModel, source pdfgo.ThreeD, options ThreeDRenderOptions) (*image.RGBA, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("invalid PDF 3D render context")
@@ -73,7 +70,7 @@ func RenderThreeD(ctx context.Context, model *basethreed.U3DModel, source pdfgo.
 	if source.Projection != nil {
 		projection = *source.Projection
 	}
-	render := basethreed.U3DRenderOptions{Width: options.Width, Height: options.Height, MaxMemoryBytes: options.MaxMemoryBytes, MaxInstances: options.MaxInstances, Background: source.Background.RGB, ResolveTexture: options.ResolveTexture, Time: options.Time}
+	render := basethreed.U3DRenderOptions{Width: options.Width, Height: options.Height, Background: source.Background.RGB, ResolveTexture: options.ResolveTexture, Time: options.Time}
 	if err := threeDRenderMode(source, &render); err != nil {
 		return nil, err
 	}
@@ -264,21 +261,13 @@ func threeDCamera(ctx context.Context, model *basethreed.U3DModel, renderer *bas
 	return camera, view, nil
 }
 
-// threeDNodeStates 将PDF节点参数转为场景覆盖，转换缓存计入绘制预算
+// threeDNodeStates 将PDF节点参数转为场景覆盖
 // 入参: ctx 取消上下文, nodes 节点参数, options 绘制选项
-// 返回: error 预算或取消错误
+// 返回: error 取消错误
 func threeDNodeStates(ctx context.Context, nodes []pdfgo.ThreeDNode, options *basethreed.U3DRenderOptions) error {
 	if len(nodes) == 0 {
 		return nil
 	}
-	limit := options.MaxMemoryBytes
-	if limit == 0 {
-		limit = basethreed.DefaultBytes
-	}
-	if limit <= 0 || uint64(len(nodes)) >= uint64(limit)/168 {
-		return fmt.Errorf("PDF 3D node memory exceeds limit")
-	}
-	options.MaxMemoryBytes = limit - int64(len(nodes))*168
 	options.Nodes = make([]basethreed.U3DNodeState, len(nodes))
 	for i, node := range nodes {
 		if i%256 == 0 {

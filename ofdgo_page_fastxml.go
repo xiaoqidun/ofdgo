@@ -25,9 +25,6 @@ import (
 	"unicode/utf8"
 )
 
-// maxStreamTemplateDepth 限制流式纯文本提取的模板递归嵌套深度上限
-const maxStreamTemplateDepth = 16
-
 // fastXMLScannerPool 复用页面快速XML扫描器的解析期临时缓冲切片
 var fastXMLScannerPool = sync.Pool{
 	New: func() any {
@@ -88,8 +85,6 @@ type fastXMLScanner struct {
 	chunkScratch   []byte
 	orderBufs      [3]bytes.Buffer
 	steps          int
-	clipDepth      int
-	patternDepth   int
 	failed         bool
 	err            error
 }
@@ -190,8 +185,6 @@ func decodePageContentFastWithArena(ctx context.Context, data []byte, textOnly, 
 	s.scratchOffsets = s.scratchOffsets[:0]
 	s.scratchLengths = s.scratchLengths[:0]
 	s.steps = 0
-	s.clipDepth = 0
-	s.patternDepth = 0
 	s.failed = false
 	s.err = nil
 	defer func() {
@@ -223,8 +216,6 @@ func decodePageContentFastWithArena(ctx context.Context, data []byte, textOnly, 
 		} else {
 			s.chunkScratch = s.chunkScratch[:0]
 		}
-		s.clipDepth = 0
-		s.patternDepth = 0
 		s.err = nil
 		if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
 			fastXMLScannerPool.Put(s)
@@ -678,8 +669,6 @@ func decodePageAnnotFast(ctx context.Context, data []byte) (PageAnnot, bool, err
 	s.scratchOffsets = s.scratchOffsets[:0]
 	s.scratchLengths = s.scratchLengths[:0]
 	s.steps = 0
-	s.clipDepth = 0
-	s.patternDepth = 0
 	s.failed = false
 	s.err = nil
 	defer func() {
@@ -711,8 +700,6 @@ func decodePageAnnotFast(ctx context.Context, data []byte) (PageAnnot, bool, err
 		} else {
 			s.chunkScratch = s.chunkScratch[:0]
 		}
-		s.clipDepth = 0
-		s.patternDepth = 0
 		s.err = nil
 		if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
 			fastXMLScannerPool.Put(s)
@@ -1027,8 +1014,6 @@ func decodeResFast(ctx context.Context, data []byte) (Res, bool, error) {
 	s.scratchOffsets = s.scratchOffsets[:0]
 	s.scratchLengths = s.scratchLengths[:0]
 	s.steps = 0
-	s.clipDepth = 0
-	s.patternDepth = 0
 	s.failed = false
 	s.err = nil
 	defer func() {
@@ -1060,8 +1045,6 @@ func decodeResFast(ctx context.Context, data []byte) (Res, bool, error) {
 		} else {
 			s.chunkScratch = s.chunkScratch[:0]
 		}
-		s.clipDepth = 0
-		s.patternDepth = 0
 		s.err = nil
 		if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
 			fastXMLScannerPool.Put(s)
@@ -1173,8 +1156,6 @@ func acquireFastXMLScanner(ctx context.Context, data []byte, minLen int) (*fastX
 	s.scratchOffsets = s.scratchOffsets[:0]
 	s.scratchLengths = s.scratchLengths[:0]
 	s.steps = 0
-	s.clipDepth = 0
-	s.patternDepth = 0
 	s.failed = false
 	s.err = nil
 	return s, true, nil
@@ -1211,8 +1192,6 @@ func releaseFastXMLScanner(s *fastXMLScanner) {
 	} else {
 		s.chunkScratch = s.chunkScratch[:0]
 	}
-	s.clipDepth = 0
-	s.patternDepth = 0
 	s.err = nil
 	if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
 		fastXMLScannerPool.Put(s)
@@ -3007,11 +2986,6 @@ func (s *fastXMLScanner) decodeLayerChildren(parent fastXMLTag, objects *[]Graph
 			}
 			*objects = append(*objects, GraphicObject{Type: "CompositeObject", CompositeObject: obj, pageBlocks: blockStack})
 		case "PageBlock":
-			if len(blockStack) >= maxPageBlockDepth {
-				s.err = fmt.Errorf("page block nesting depth exceeds limit %d", maxPageBlockDepth)
-				s.failed = true
-				return false
-			}
 			var id string
 			for _, a := range child.attrs {
 				if string(a.local) == "ID" {
@@ -4162,19 +4136,10 @@ func (s *fastXMLScanner) decodeImageBorder(tag fastXMLTag) (*ImageBorder, bool) 
 	}
 }
 
-// decodePattern 零反射解析底纹参数与CellContent单元内容，带最大嵌套深度保护防自嵌套栈溢出
+// decodePattern 零反射解析底纹参数与CellContent单元内容
 // 入参: tag Pattern起始标签
 // 返回: *Pattern 底纹对象, bool 是否成功
 func (s *fastXMLScanner) decodePattern(tag fastXMLTag) (*Pattern, bool) {
-	if s.patternDepth >= maxPatternDepth {
-		s.err = fmt.Errorf("pattern nesting depth exceeds limit %d", maxPatternDepth)
-		s.failed = true
-		return nil, false
-	}
-	s.patternDepth++
-	defer func() {
-		s.patternDepth--
-	}()
 	p := &Pattern{}
 	for _, a := range tag.attrs {
 		switch string(a.local) {
@@ -5214,15 +5179,6 @@ func (s *fastXMLScanner) decodeActionMovie(tag fastXMLTag) (*Movie, bool) {
 // 入参: tag Clips起始标签
 // 返回: *Clips 裁剪集合, bool 是否成功
 func (s *fastXMLScanner) decodeClips(tag fastXMLTag) (*Clips, bool) {
-	if s.clipDepth >= maxClipDepth {
-		s.err = fmt.Errorf("clip nesting depth exceeds limit %d", maxClipDepth)
-		s.failed = true
-		return nil, false
-	}
-	s.clipDepth++
-	defer func() {
-		s.clipDepth--
-	}()
 	clips := &Clips{}
 	if classifyOFDNamespace(tag.space) == ofdXMLLegacy {
 		transform := true
@@ -5821,20 +5777,20 @@ func (s *fastXMLScanner) readCharDataBytes(tag fastXMLTag, dst []byte) ([]byte, 
 // 入参: ctx 取消Context, page 页面入口, out 目标纯文本输出缓冲, tplCache 可选模板纯文本复用缓存
 // 返回: bool 是否完成流式提取, error 读取或取消错误
 func (r *Renderer) streamExtractPageText(ctx context.Context, page Page, out *bytes.Buffer, tplCache map[string][]byte) (bool, error) {
-	return r.streamExtractPageTextDepth(ctx, page, out, tplCache, nil, nil, 0)
+	return r.streamExtractPageTextCore(ctx, page, out, tplCache, nil, nil, true)
 }
 
 // streamExtractPageTextShared 使用跨worker单飞共享只读模板文本缓存执行零DOM流式页面纯文本提取
 // 入参: ctx 取消Context, page 页面入口, out 目标纯文本输出缓冲, sharedCache 跨worker共享模板文本缓存
 // 返回: bool 是否完成流式提取, error 读取或取消错误
 func (r *Renderer) streamExtractPageTextShared(ctx context.Context, page Page, out *bytes.Buffer, sharedCache *sharedStreamTemplateCache) (bool, error) {
-	return r.streamExtractPageTextDepth(ctx, page, out, nil, sharedCache, nil, 0)
+	return r.streamExtractPageTextCore(ctx, page, out, nil, sharedCache, nil, true)
 }
 
-// streamExtractPageTextDepth 在受控模板递归深度与环路检测保护下执行零DOM流式页面纯文本提取
-// 入参: ctx 取消Context, page 页面入口, out 目标纯文本输出缓冲, tplCache 单线程模板缓存, sharedCache 跨worker单飞共享模板缓存, visited 已访问模板标识与路径栈, depth 当前模板递归深度
+// streamExtractPageTextCore 在模板环路检测保护下执行零DOM流式页面纯文本提取
+// 入参: ctx 取消Context, page 页面入口, out 目标纯文本输出缓冲, tplCache 单线程模板缓存, sharedCache 跨worker单飞共享模板缓存, visited 已访问模板标识与路径栈, topLevel 是否顶层页面入口
 // 返回: bool 是否完成流式提取, error 读取或取消错误
-func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, out *bytes.Buffer, tplCache map[string][]byte, sharedCache *sharedStreamTemplateCache, visited map[string]bool, depth int) (bool, error) {
+func (r *Renderer) streamExtractPageTextCore(ctx context.Context, page Page, out *bytes.Buffer, tplCache map[string][]byte, sharedCache *sharedStreamTemplateCache, visited map[string]bool, topLevel bool) (bool, error) {
 	if r == nil || r.reader == nil || r.OnPageText != nil || r.printing {
 		return false, nil
 	}
@@ -5894,8 +5850,6 @@ func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, ou
 		s.orderBufs[k].Reset()
 	}
 	s.steps = 0
-	s.clipDepth = 0
-	s.patternDepth = 0
 	s.failed = false
 	s.err = nil
 	defer func() {
@@ -5934,8 +5888,6 @@ func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, ou
 				s.orderBufs[k].Reset()
 			}
 		}
-		s.clipDepth = 0
-		s.patternDepth = 0
 		s.err = nil
 		if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
 			fastXMLScannerPool.Put(s)
@@ -5993,7 +5945,7 @@ func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, ou
 		}
 	}
 	if cfg.usedBuckets || len(cfg.templates) > 0 {
-		if len(cfg.templates) > 0 && depth == 0 && clean != "" {
+		if len(cfg.templates) > 0 && topLevel && clean != "" {
 			if visited == nil {
 				visited = make(map[string]bool, 4)
 			}
@@ -6006,7 +5958,7 @@ func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, ou
 				if r.templateOrder(ref) != order {
 					continue
 				}
-				tplBytes, tplOK, tplErr := r.streamTemplateText(ctx, ref.TemplateID, tplCache, sharedCache, visited, depth)
+				tplBytes, tplOK, tplErr := r.streamTemplateText(ctx, ref.TemplateID, tplCache, sharedCache, visited, topLevel)
 				if tplErr != nil {
 					out.Truncate(startOutLen)
 					return false, tplErr
@@ -6026,12 +5978,9 @@ func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, ou
 }
 
 // streamTemplateText 零DOM提取并按模板ID复用模板页纯文本，支持单线程缓存与跨worker单飞共享缓存
-// 入参: ctx 取消Context, templateID 模板标识, tplCache 单线程缓存, sharedCache 跨worker单飞共享缓存, visited 已访问模板标识与路径栈, depth 当前递归深度
+// 入参: ctx 取消Context, templateID 模板标识, tplCache 单线程缓存, sharedCache 跨worker单飞共享缓存, visited 已访问模板标识与路径栈, topLevel 是否顶层页面调用
 // 返回: []byte 模板纯文本, bool 是否成功流式提取, error 读取或取消错误
-func (r *Renderer) streamTemplateText(ctx context.Context, templateID string, tplCache map[string][]byte, sharedCache *sharedStreamTemplateCache, visited map[string]bool, depth int) ([]byte, bool, error) {
-	if depth >= maxStreamTemplateDepth {
-		return nil, false, nil
-	}
+func (r *Renderer) streamTemplateText(ctx context.Context, templateID string, tplCache map[string][]byte, sharedCache *sharedStreamTemplateCache, visited map[string]bool, topLevel bool) ([]byte, bool, error) {
 	canonicalID := editorResourceID(templateID)
 	if canonicalID == "" {
 		canonicalID = templateID
@@ -6043,7 +5992,7 @@ func (r *Renderer) streamTemplateText(ctx context.Context, templateID string, tp
 	if r.streamTemplateSelfReferenced(templateID, visited) {
 		return nil, false, nil
 	}
-	if sharedCache != nil && depth == 0 {
+	if sharedCache != nil && topLevel {
 		sharedCache.mu.Lock()
 		if sharedCache.items == nil {
 			sharedCache.items = make(map[string]*sharedStreamTemplateEntry, 4)
@@ -6068,7 +6017,7 @@ func (r *Renderer) streamTemplateText(ctx context.Context, templateID string, tp
 					}
 					close(entry.done)
 				}()
-				data, ok, err = r.streamTemplateTextCompute(ctx, templateID, canonicalID, nil, nil, make(map[string]bool, 4), depth)
+				data, ok, err = r.streamTemplateTextCompute(ctx, templateID, canonicalID, nil, nil, make(map[string]bool, 4))
 				entry.data, entry.ok, entry.err = data, ok, err
 				completed = true
 			}()
@@ -6078,7 +6027,7 @@ func (r *Renderer) streamTemplateText(ctx context.Context, templateID string, tp
 		select {
 		case <-entry.done:
 			if entry.err != nil {
-				return r.streamTemplateTextCompute(ctx, templateID, canonicalID, nil, nil, visited, depth)
+				return r.streamTemplateTextCompute(ctx, templateID, canonicalID, nil, nil, visited)
 			}
 			return entry.data, entry.ok, nil
 		case <-ctx.Done():
@@ -6090,7 +6039,7 @@ func (r *Renderer) streamTemplateText(ctx context.Context, templateID string, tp
 			return cached, true, nil
 		}
 	}
-	return r.streamTemplateTextCompute(ctx, templateID, canonicalID, tplCache, sharedCache, visited, depth)
+	return r.streamTemplateTextCompute(ctx, templateID, canonicalID, tplCache, sharedCache, visited)
 }
 
 // streamTemplateSelfReferenced 检查目标模板规范路径是否已存在于当前已访问路径栈中，用于阻断页级自引用进入共享缓存
@@ -6113,9 +6062,9 @@ func (r *Renderer) streamTemplateSelfReferenced(templateID string, visited map[s
 }
 
 // streamTemplateTextCompute 执行单次模板页流式纯文本提取并更新单线程缓存
-// 入参: ctx 取消Context, templateID 模板标识, canonicalID 规范模板标识, tplCache 单线程缓存, sharedCache 共享缓存, visited 已访问栈, depth 当前深度
+// 入参: ctx 取消Context, templateID 模板标识, canonicalID 规范模板标识, tplCache 单线程缓存, sharedCache 共享缓存, visited 已访问栈
 // 返回: []byte 模板纯文本, bool 是否成功流式提取, error 读取或取消错误
-func (r *Renderer) streamTemplateTextCompute(ctx context.Context, templateID, canonicalID string, tplCache map[string][]byte, sharedCache *sharedStreamTemplateCache, visited map[string]bool, depth int) ([]byte, bool, error) {
+func (r *Renderer) streamTemplateTextCompute(ctx context.Context, templateID, canonicalID string, tplCache map[string][]byte, sharedCache *sharedStreamTemplateCache, visited map[string]bool) ([]byte, bool, error) {
 	idKey := "id:" + canonicalID
 	if r.reader == nil || r.reader.doc == nil {
 		return nil, true, nil
@@ -6149,7 +6098,7 @@ func (r *Renderer) streamTemplateTextCompute(ctx context.Context, templateID, ca
 		}
 	}()
 	var buf bytes.Buffer
-	ok, err := r.streamExtractPageTextDepth(ctx, Page{BaseLoc: baseLoc}, &buf, tplCache, sharedCache, visited, depth+1)
+	ok, err := r.streamExtractPageTextCore(ctx, Page{BaseLoc: baseLoc}, &buf, tplCache, sharedCache, visited, false)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
@@ -7666,7 +7615,7 @@ func (s *fastXMLScanner) decodeDocOutlines(parent fastXMLTag, outlines *Outlines
 			}
 			continue
 		}
-		elem, eOK := s.decodeDocOutlineElem(child, 0)
+		elem, eOK := s.decodeDocOutlineElem(child)
 		if !eOK {
 			return false
 		}
@@ -7675,12 +7624,9 @@ func (s *fastXMLScanner) decodeDocOutlines(parent fastXMLTag, outlines *Outlines
 }
 
 // decodeDocOutlineElem 零反射递归解析大纲节点、子大纲与动作，保留默认展开状态语义
-// 入参: tag OutlineElem起始标签, depth 当前递归深度
+// 入参: tag OutlineElem起始标签
 // 返回: OutlineElem 大纲节点, bool 是否成功
-func (s *fastXMLScanner) decodeDocOutlineElem(tag fastXMLTag, depth int) (OutlineElem, bool) {
-	if depth > 256 {
-		return OutlineElem{}, false
-	}
+func (s *fastXMLScanner) decodeDocOutlineElem(tag fastXMLTag) (OutlineElem, bool) {
 	elem := OutlineElem{Expanded: true}
 	for _, a := range tag.attrs {
 		switch string(a.local) {
@@ -7735,7 +7681,7 @@ func (s *fastXMLScanner) decodeDocOutlineElem(tag fastXMLTag, depth int) (Outlin
 				return OutlineElem{}, false
 			}
 		case "OutlineElem":
-			sub, sOK := s.decodeDocOutlineElem(child, depth+1)
+			sub, sOK := s.decodeDocOutlineElem(child)
 			if !sOK {
 				return OutlineElem{}, false
 			}

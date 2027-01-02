@@ -80,7 +80,6 @@ const (
 	statusClientBadRequest          = 0x0400
 	statusClientNotPossible         = 0x0404
 	statusClientNotFound            = 0x0406
-	statusClientRequestTooBig       = 0x0408
 	statusClientFormatNotSupp       = 0x040A
 	statusClientAttrOrValNotSupp    = 0x040B
 	statusClientCompressionNotSupp  = 0x040F
@@ -269,15 +268,10 @@ func readIPPMessage(br *bufio.Reader) (*ippMessage, error) {
 	var group byte
 	var lastName string
 	var memberStack []string
-	total := 8
 	for {
 		tag, err := br.ReadByte()
 		if err != nil {
 			return nil, fmt.Errorf("读取IPP标签失败: %w", err)
-		}
-		total++
-		if total > maxIPPHeaderBytes {
-			return nil, errors.New("IPP属性段超过长度上限")
 		}
 		if tag == 0x00 {
 			return nil, errors.New("IPP报文包含非法保留标签0x00")
@@ -310,10 +304,6 @@ func readIPPMessage(br *bufio.Reader) (*ippMessage, error) {
 			return nil, fmt.Errorf("读取IPP属性名长度失败: %w", err)
 		}
 		nameLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-		total += 2 + nameLen
-		if total > maxIPPHeaderBytes {
-			return nil, errors.New("IPP属性段超过长度上限")
-		}
 		var name string
 		if nameLen > 0 {
 			nameBytes := make([]byte, nameLen)
@@ -326,10 +316,6 @@ func readIPPMessage(br *bufio.Reader) (*ippMessage, error) {
 			return nil, fmt.Errorf("读取IPP属性值长度失败: %w", err)
 		}
 		valLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-		total += 2 + valLen
-		if total > maxIPPHeaderBytes {
-			return nil, errors.New("IPP属性段超过长度上限")
-		}
 		var val []byte
 		if valLen > 0 {
 			val = make([]byte, valLen)
@@ -342,9 +328,6 @@ func readIPPMessage(br *bufio.Reader) (*ippMessage, error) {
 		}
 		switch tag {
 		case tagBegCollection:
-			if len(memberStack) >= 64 {
-				return nil, errors.New("IPP集合嵌套深度超出上限")
-			}
 			if len(memberStack) == 0 {
 				if name != "" {
 					lastName = name

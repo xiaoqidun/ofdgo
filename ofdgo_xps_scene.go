@@ -1561,7 +1561,7 @@ func (c *xpsSceneConverter) buildClipsWithExtra(stack []xpsgo.WalkClip, extra *x
 // 入参: ctx 取消上下文, elem XPS视觉元素, state 图形状态
 // 返回: error 渲染或编码错误
 func (c *xpsSceneConverter) rasterizeElement(ctx context.Context, elem xpsgo.Element, state xpsgo.WalkState) error {
-	rendered, err := c.importer.source.RenderElementMapped(ctx, elem, state, &xpsgo.RenderOptions{DPI: c.importer.rasterDPI, Limits: xpsgo.RenderLimits{MaxImagePixels: xpsMaxImagePixels}})
+	rendered, err := c.importer.source.RenderElementMapped(ctx, elem, state, &xpsgo.RenderOptions{DPI: c.importer.rasterDPI})
 	if err != nil {
 		return err
 	}
@@ -2087,8 +2087,13 @@ func (p *xpsImporter) loadFont(ctx context.Context, fontURI string, collectionIn
 		return existing, nil
 	}
 	var id string
-	if p.stage != nil {
-		id = p.stage.addFont(cacheKey, loaded)
+	if p.hub != nil && p.stage != nil {
+		entry, regErr := p.hub.registerFont(cacheKey, loaded)
+		if regErr != nil {
+			return nil, fmt.Errorf("register XPS font %s: %w", fontURI, regErr)
+		}
+		p.stage.addFont(entry)
+		id = entry.id
 	} else {
 		id, err = p.editor.addFontResource(loaded.parsed, loaded.hash)
 		if err != nil {
@@ -2117,14 +2122,14 @@ func (p *xpsImporter) decodeXPSImage(ctx context.Context, imagePart, profilePart
 		if raw, err := p.source.ReadPart(ctx, imagePart); err == nil && len(raw) > 0 {
 			if (baseimage.IsPNG(raw) && !pngHasCICP(raw)) || baseimage.IsJPEG(raw) {
 				if cfg, format, cfgErr := baseimage.DecodeConfigDataContext(ctx, raw); cfgErr == nil && (format == "png" || format == "jpeg") && cfg.Width > 0 && cfg.Height > 0 && validateImageStructure(ctx, raw, format) == nil {
-					return &xpsCachedImage{digest: sha256.Sum256(raw), raw: raw, isRaw: true}, nil
+					return &xpsCachedImage{digest: sha256.Sum256(raw), raw: raw, size: image.Point{X: cfg.Width, Y: cfg.Height}, format: format, isRaw: true}, nil
 				}
 			}
 		} else if err != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 	}
-	imgRes, err := p.source.Image(ctx, imagePart, &xpsgo.ImageOptions{MaxPixels: xpsMaxImagePixels})
+	imgRes, err := p.source.Image(ctx, imagePart)
 	if err != nil {
 		return nil, fmt.Errorf("decode XPS image %s: %w", imagePart, err)
 	}
@@ -2151,18 +2156,28 @@ func (p *xpsImporter) decodeXPSImage(ctx context.Context, imagePart, profilePart
 	if err != nil {
 		return nil, err
 	}
-	return &xpsCachedImage{digest: sha256.Sum256(encoded), raw: encoded, decoded: nrgba, isRaw: false}, nil
+	format := "png"
+	if baseimage.IsJPEG(encoded) {
+		format = "jpeg"
+	}
+	return &xpsCachedImage{digest: sha256.Sum256(encoded), raw: encoded, decoded: nrgba, size: nrgba.Bounds().Size(), format: format, isRaw: false}, nil
 }
 
-// loadImage 读取XPS图像部件并按压缩与色彩策略直通或转码注册为OFD媒体资源，并发模式下写入页级暂存区
+// loadImage 读取XPS图像部件并按压缩与色彩策略直通或转码注册为OFD媒体资源，并发模式下直取共享中心最终ID
 // 入参: ctx 取消上下文, imagePart 图像部件URI, profilePart 可选外部ICC部件URI
-// 返回: string 媒体资源ID或占位标识, error 解码或注册错误
+// 返回: string 媒体资源ID, error 解码或注册错误
 func (p *xpsImporter) loadImage(ctx context.Context, imagePart, profilePart string) (string, error) {
 	cacheKey := xpsImageCacheKey{imagePart: imagePart, profilePart: profilePart}
 	if id, ok := p.images[cacheKey]; ok {
 		return id, nil
 	}
-	if p.stage != nil {
+	if p.hub != nil && p.stage != nil {
+		if entry := p.hub.lookupImageByKey(cacheKey); entry != nil {
+			p.stage.addImage(entry)
+			p.images[cacheKey] = entry.id
+			p.imageByHash[entry.digest] = entry.id
+			return entry.id, nil
+		}
 		var loaded *xpsCachedImage
 		var err error
 		if p.shared != nil {
@@ -2179,10 +2194,14 @@ func (p *xpsImporter) loadImage(ctx context.Context, imagePart, profilePart stri
 			p.images[cacheKey] = id
 			return id, nil
 		}
-		placeholder := p.stage.addImage(cacheKey, imagePart, profilePart, loaded)
-		p.images[cacheKey] = placeholder
-		p.imageByHash[loaded.digest] = placeholder
-		return placeholder, nil
+		entry, regErr := p.hub.registerImage(cacheKey, imagePart, profilePart, loaded)
+		if regErr != nil {
+			return "", regErr
+		}
+		p.stage.addImage(entry)
+		p.images[cacheKey] = entry.id
+		p.imageByHash[loaded.digest] = entry.id
+		return entry.id, nil
 	}
 	loaded, err := p.decodeXPSImage(ctx, imagePart, profilePart)
 	if err != nil {
@@ -2196,7 +2215,7 @@ func (p *xpsImporter) loadImage(ctx context.Context, imagePart, profilePart stri
 	if loaded.isRaw {
 		id, err = p.editor.AddImageContext(ctx, loaded.raw)
 		if err != nil {
-			imgRes, decErr := p.source.Image(ctx, imagePart, &xpsgo.ImageOptions{MaxPixels: xpsMaxImagePixels})
+			imgRes, decErr := p.source.Image(ctx, imagePart)
 			if decErr != nil {
 				return "", err
 			}

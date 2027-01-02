@@ -2533,7 +2533,7 @@ func (e *Editor) addAuxiliaryStructureXMLBatch(ctx context.Context, tag CustomTa
 		return nil
 	}
 	if len(datas) == 1 {
-		_, err := e.addStructureXML(ctx, tag, datas[0])
+		_, err := e.addValidatedStructureXML(ctx, tag, datas[0], nil)
 		return err
 	}
 	if strings.TrimSpace(tag.NameSpace) == "" && strings.TrimSpace(tag.TypeID) == "" || tag.FileLoc != "" {

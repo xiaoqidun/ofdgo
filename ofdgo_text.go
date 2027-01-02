@@ -1199,13 +1199,6 @@ func (obj TextObject) Text() string {
 // 入参: decoder XML解码器, start 起始节点
 // 返回: error 解码错误
 func (obj *TextObject) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement) error {
-	return obj.unmarshalXMLDepth(decoder, start, 0)
-}
-
-// unmarshalXMLDepth 按裁剪嵌套深度限制解析标准文字节点
-// 入参: decoder XML解码器, start 起始节点, depth 当前裁剪嵌套深度
-// 返回: error 解码错误
-func (obj *TextObject) unmarshalXMLDepth(decoder *xml.Decoder, start xml.StartElement, depth int) error {
 	type pendingTransform struct {
 		item       CGTransform
 		afterCodes int
@@ -1328,7 +1321,7 @@ func (obj *TextObject) unmarshalXMLDepth(decoder *xml.Decoder, start xml.StartEl
 			return d.DecodeElement(&value.StrokeColor, &node)
 		case "Clips":
 			var clips Clips
-			if err := clips.unmarshalXMLDepth(d, node, depth+1); err != nil {
+			if err := clips.UnmarshalXML(d, node); err != nil {
 				return err
 			}
 			value.Clips = &clips

@@ -81,13 +81,12 @@ type encryptedEntrySpec struct {
 
 // encryptedPackageSource 保存解密索引映射，构建后只读并支持并发按需流式解密
 type encryptedPackageSource struct {
-	provider   CryptoProvider
-	entryLimit int64
-	entries    map[string]encryptedEntrySpec
-	plain      map[string]*zip.File
-	lower      map[string]string
-	blocks     map[[sm4.BlockSize]byte]cipher.Block
-	keys       *encryptedKeyPool
+	provider CryptoProvider
+	entries  map[string]encryptedEntrySpec
+	plain    map[string]*zip.File
+	lower    map[string]string
+	blocks   map[[sm4.BlockSize]byte]cipher.Block
+	keys     *encryptedKeyPool
 }
 
 // sm4CBCDecryptReader 对底层密文流按固定块流式执行SM4-CBC解密并校验PKCS#7填充
@@ -115,14 +114,6 @@ type decryptNode struct {
 	raw    []byte
 	file   *zip.File
 	layers []encryptedEntryLayer
-}
-
-// decryptLimitedReader 限制单条目解密解压总字节数，超限时返回包装ErrEntryTooLarge的错误
-type decryptLimitedReader struct {
-	src   io.Reader
-	name  string
-	limit int64
-	read  int64
 }
 
 // encryptionList 对应GM/T0099的加密入口
@@ -326,7 +317,6 @@ func decryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader) er
 	buffered, bw := acquireBufferedOutput(writer)
 	defer releaseBufferedOutput(bw)
 	archive := zip.NewWriter(buffered)
-	entryLimit := r.entryLimit()
 	workers := min(conversionWorkers(ctx), 8)
 	if encSource != nil && len(names) >= 2 && workers > 1 {
 		if workers > len(names) {
@@ -367,11 +357,6 @@ func decryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader) er
 					var plain []byte
 					var borrowed bool
 					if raw, ok := rawFiles[job.name]; ok {
-						if entryLimit > 0 && int64(len(raw)) > entryLimit {
-							job.err = fmt.Errorf("package entry %q exceeds limit %d: %w", job.name, entryLimit, ErrEntryTooLarge)
-							close(job.done)
-							continue
-						}
 						plain = raw
 						borrowed = true
 					} else {
@@ -382,18 +367,10 @@ func decryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader) er
 							continue
 						}
 						scratch.Reset()
-						growCap := job.est
-						if entryLimit > 0 && growCap > entryLimit {
-							growCap = entryLimit
+						if job.est > 0 && scratch.Cap() < int(job.est) {
+							scratch.Grow(int(job.est))
 						}
-						if growCap > 0 && scratch.Cap() < int(growCap) {
-							scratch.Grow(int(growCap))
-						}
-						var src io.Reader = imageInput{ReadCloser: rc, ctx: workCtx}
-						if entryLimit > 0 {
-							src = &decryptLimitedReader{src: src, name: job.name, limit: entryLimit}
-						}
-						_, readErr := io.CopyBuffer(&scratch, src, *copyBuf)
+						_, readErr := io.CopyBuffer(&scratch, imageInput{ReadCloser: rc, ctx: workCtx}, *copyBuf)
 						closeErr := rc.Close()
 						plain = scratch.Bytes()
 						if readErr != nil {
@@ -500,7 +477,7 @@ func decryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader) er
 				releaseJob(job)
 				return writeErr
 			}
-			if zf, ok := encSource.plain[job.name]; ok && entryLimit <= 0 && (zf.Method == zip.Store || zf.Method == zip.Deflate) {
+			if zf, ok := encSource.plain[job.name]; ok && (zf.Method == zip.Store || zf.Method == zip.Deflate) {
 				rawReader, openErr := zf.OpenRaw()
 				if openErr != nil {
 					return openErr
@@ -521,7 +498,7 @@ func decryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader) er
 				_, copyErr := io.CopyBuffer(rawWriter, imageInput{ReadCloser: io.NopCloser(rawReader), ctx: ctx}, streamBuf)
 				return copyErr
 			}
-			return writeDecryptedStreamEntry(ctx, archive, encSource, job.name, entryLimit, &streamBuf)
+			return writeDecryptedStreamEntry(ctx, archive, encSource, job.name, &streamBuf)
 		}
 		drainReady := func() error {
 			for ringCount > 0 {
@@ -550,7 +527,7 @@ func decryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader) er
 			if raw, ok := rawFiles[name]; ok {
 				est = int64(len(raw))
 				parallel = est <= sm4ParallelEntryLimit
-			} else if _, isPlain := encSource.plain[name]; isPlain && entryLimit <= 0 {
+			} else if _, isPlain := encSource.plain[name]; isPlain {
 				parallel = false
 			} else if sz, ok := encSource.size(name); ok && sz <= sm4ParallelEntryLimit {
 				est = int64(sz)
@@ -629,9 +606,6 @@ func decryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader) er
 				return err
 			}
 			if raw, ok := rawFiles[name]; ok {
-				if entryLimit > 0 && int64(len(raw)) > entryLimit {
-					return fmt.Errorf("package entry %q exceeds limit %d: %w", name, entryLimit, ErrEntryTooLarge)
-				}
 				method := outputEntryMethod(name, raw)
 				dst, createErr := archive.CreateHeader(&zip.FileHeader{Name: name, Method: method})
 				if createErr != nil {
@@ -643,7 +617,7 @@ func decryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader) er
 				continue
 			}
 			if encSource != nil {
-				if zf, ok := encSource.plain[name]; ok && entryLimit <= 0 && (zf.Method == zip.Store || zf.Method == zip.Deflate) {
+				if zf, ok := encSource.plain[name]; ok && (zf.Method == zip.Store || zf.Method == zip.Deflate) {
 					rawReader, openErr := zf.OpenRaw()
 					if openErr != nil {
 						return openErr
@@ -666,7 +640,7 @@ func decryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader) er
 					}
 					continue
 				}
-				if err := writeDecryptedStreamEntry(ctx, archive, encSource, name, entryLimit, &streamBuf); err != nil {
+				if err := writeDecryptedStreamEntry(ctx, archive, encSource, name, &streamBuf); err != nil {
 					return err
 				}
 			}
@@ -683,10 +657,10 @@ func decryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader) er
 	return ctx.Err()
 }
 
-// writeDecryptedStreamEntry 按扩展名选择Store或Deflate流式写出单个解密条目并校验单条目字节上限
-// 入参: ctx 取消上下文, archive 目标ZIP写入器, encSource 加密只读源, name 逻辑路径, entryLimit 单条目解压上限(非正数表示不限), copyBuf 复用拷贝缓冲指针
-// 返回: error 读取、超限或写出错误
-func writeDecryptedStreamEntry(ctx context.Context, archive *zip.Writer, encSource *encryptedPackageSource, name string, entryLimit int64, copyBuf *[]byte) error {
+// writeDecryptedStreamEntry 按扩展名选择Store或Deflate流式写出单个解密条目
+// 入参: ctx 取消上下文, archive 目标ZIP写入器, encSource 加密只读源, name 逻辑路径, copyBuf 复用拷贝缓冲指针
+// 返回: error 读取或写出错误
+func writeDecryptedStreamEntry(ctx context.Context, archive *zip.Writer, encSource *encryptedPackageSource, name string, copyBuf *[]byte) error {
 	rc, err := encSource.open(name)
 	if err != nil {
 		return err
@@ -703,11 +677,7 @@ func writeDecryptedStreamEntry(ctx context.Context, archive *zip.Writer, encSour
 	if *copyBuf == nil {
 		*copyBuf = make([]byte, 64<<10)
 	}
-	var src io.Reader = imageInput{ReadCloser: rc, ctx: ctx}
-	if entryLimit > 0 {
-		src = &decryptLimitedReader{src: src, name: name, limit: entryLimit}
-	}
-	_, copyErr := io.CopyBuffer(dst, src, *copyBuf)
+	_, copyErr := io.CopyBuffer(dst, imageInput{ReadCloser: rc, ctx: ctx}, *copyBuf)
 	closeErr := rc.Close()
 	if copyErr != nil {
 		return copyErr
@@ -761,33 +731,13 @@ func decryptSM4CBCBytesBlock(block cipher.Block, iv, ciphertext []byte) ([]byte,
 	return out, nil
 }
 
-// encryptedEntryReadLimit 计算密文读取时的单条目字节上限，为多层PKCS#7填充预留额外空间
-// 入参: limit 明文单条目上限, layers 解密层数
-// 返回: int64 密文单条目上限
-func encryptedEntryReadLimit(limit int64, layers int) int64 {
-	if limit <= 0 || layers <= 0 {
-		return limit
-	}
-	extra := int64(layers) * sm4.BlockSize
-	if limit > math.MaxInt64-extra {
-		return math.MaxInt64
-	}
-	return limit + extra
-}
-
-// readLimitedZipEntry 按单条目字节上限读取ZIP条目原始数据，超限时返回ErrEntryTooLarge
-// 入参: file ZIP条目, name 条目路径, limit 最大允许字节数，小于等于0表示不限制
-// 返回: []byte 条目字节, error 读取或超限错误
-func readLimitedZipEntry(file *zip.File, name string, limit int64) ([]byte, error) {
-	if limit > 0 && file.UncompressedSize64 > uint64(limit) {
-		return nil, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
-	}
+// readZipEntryRaw 读取ZIP条目原始数据
+// 入参: file ZIP条目
+// 返回: []byte 条目字节, error 读取错误
+func readZipEntryRaw(file *zip.File) ([]byte, error) {
 	rc, err := file.Open()
 	if err != nil {
 		return nil, err
-	}
-	if limit > 0 {
-		rc = &limitedEntryReader{ReadCloser: rc, name: name, remaining: limit, limit: limit}
 	}
 	data, readErr := io.ReadAll(rc)
 	_ = rc.Close()
@@ -798,21 +748,17 @@ func readLimitedZipEntry(file *zip.File, name string, limit int64) ([]byte, erro
 }
 
 // readDecryptNode 读取并逐层解密单个元数据节点字节
-// 入参: node 逻辑节点, provider 密码提供者, name 条目路径, limit 单条目解压上限
-// 返回: []byte 明文字节, error 读取、超限或解密错误
-func readDecryptNode(node decryptNode, provider CryptoProvider, name string, limit int64) ([]byte, error) {
+// 入参: node 逻辑节点, provider 密码提供者
+// 返回: []byte 明文字节, error 读取或解密错误
+func readDecryptNode(node decryptNode, provider CryptoProvider) ([]byte, error) {
 	var data []byte
-	readLimit := encryptedEntryReadLimit(limit, len(node.layers))
 	if node.file != nil {
 		var err error
-		data, err = readLimitedZipEntry(node.file, name, readLimit)
+		data, err = readZipEntryRaw(node.file)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		if readLimit > 0 && int64(len(node.raw)) > readLimit {
-			return nil, fmt.Errorf("package entry %s (%d bytes): %w", name, readLimit, ErrEntryTooLarge)
-		}
 		data = bytes.Clone(node.raw)
 	}
 	for _, layer := range node.layers {
@@ -822,10 +768,6 @@ func readDecryptNode(node decryptNode, provider CryptoProvider, name string, lim
 			return nil, ErrInvalidCredentials
 		}
 		data = plain
-	}
-	if limit > 0 && int64(len(data)) > limit {
-		clear(data)
-		return nil, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
 	}
 	return data, nil
 }
@@ -1862,9 +1804,9 @@ func encryptionPath(base, loc string) string {
 }
 
 // preserveInnerEncryptionRecord 保留全包解密层尚未处理的更内层加密元数据及明文映射引用的密文和条目种子节点
-// 入参: dst 下一轮节点表, nodes 当前节点表, decrypted 本层解密节点表, record 更内层加密记录, provider 密码提供者, limit 单条目解压上限, ignoreCase 是否启用忽略路径大小写兼容
+// 入参: dst 下一轮节点表, nodes 当前节点表, decrypted 本层解密节点表, record 更内层加密记录, provider 密码提供者, ignoreCase 是否启用忽略路径大小写兼容
 // 返回: bool 内层映射表是否已按明文XML完整解析
-func preserveInnerEncryptionRecord(dst, nodes, decrypted map[string]decryptNode, record encryptionRecord, provider CryptoProvider, limit int64, ignoreCase bool) bool {
+func preserveInnerEncryptionRecord(dst, nodes, decrypted map[string]decryptNode, record encryptionRecord, provider CryptoProvider, ignoreCase bool) bool {
 	for _, meta := range []string{record.Seed, record.Entries} {
 		if metaNode, metaName, err := encryptionNode(nodes, "Encryptions.xml", meta, ignoreCase); err == nil {
 			dst[metaName] = metaNode
@@ -1877,7 +1819,7 @@ func preserveInnerEncryptionRecord(dst, nodes, decrypted map[string]decryptNode,
 			return false
 		}
 	}
-	entriesData, err := readDecryptNode(entriesNode, provider, entriesName, limit)
+	entriesData, err := readDecryptNode(entriesNode, provider)
 	if err != nil {
 		return false
 	}
@@ -1896,30 +1838,6 @@ func preserveInnerEncryptionRecord(dst, nodes, decrypted map[string]decryptNode,
 		}
 	}
 	return true
-}
-
-// Read 读取底层流并在累计字节数超过limit时立即返回包装ErrEntryTooLarge的错误
-// 入参: p 目标缓冲区
-// 返回: int 实际读取字节数, error 读取或超限错误
-func (r *decryptLimitedReader) Read(p []byte) (int, error) {
-	if r.limit <= 0 {
-		return r.src.Read(p)
-	}
-	remain := r.limit - r.read
-	if remain <= 0 {
-		var probe [1]byte
-		n, err := r.src.Read(probe[:])
-		if n > 0 {
-			return 0, fmt.Errorf("package entry %q exceeds limit %d: %w", r.name, r.limit, ErrEntryTooLarge)
-		}
-		return 0, err
-	}
-	if int64(len(p)) > remain {
-		p = p[:remain]
-	}
-	n, err := r.src.Read(p)
-	r.read += int64(n)
-	return n, err
 }
 
 // set 写入或更新逻辑节点并同步维护小写索引
@@ -2115,12 +2033,11 @@ func (s *encryptedPackageSource) filter(keep map[string]bool) *encryptedPackageS
 		return nil
 	}
 	next := &encryptedPackageSource{
-		provider:   s.provider,
-		entryLimit: s.entryLimit,
-		entries:    make(map[string]encryptedEntrySpec),
-		plain:      make(map[string]*zip.File),
-		blocks:     s.blocks,
-		keys:       s.keys,
+		provider: s.provider,
+		entries:  make(map[string]encryptedEntrySpec),
+		plain:    make(map[string]*zip.File),
+		blocks:   s.blocks,
+		keys:     s.keys,
 	}
 	for name, spec := range s.entries {
 		if keep[name] {
@@ -2146,12 +2063,11 @@ func (s *encryptedPackageSource) omit(drop map[string]bool) *encryptedPackageSou
 		return nil
 	}
 	next := &encryptedPackageSource{
-		provider:   s.provider,
-		entryLimit: s.entryLimit,
-		entries:    make(map[string]encryptedEntrySpec, len(s.entries)),
-		plain:      make(map[string]*zip.File, len(s.plain)),
-		blocks:     s.blocks,
-		keys:       s.keys,
+		provider: s.provider,
+		entries:  make(map[string]encryptedEntrySpec, len(s.entries)),
+		plain:    make(map[string]*zip.File, len(s.plain)),
+		blocks:   s.blocks,
+		keys:     s.keys,
 	}
 	for name, spec := range s.entries {
 		if !drop[name] {
@@ -2195,14 +2111,7 @@ func (s *encryptedPackageSource) open(name string) (io.ReadCloser, error) {
 	}
 	clean := cleanPackagePath(name)
 	if f, ok := s.plain[clean]; ok {
-		rc, err := f.Open()
-		if err != nil {
-			return nil, err
-		}
-		if s.entryLimit > 0 {
-			return &limitedEntryReader{ReadCloser: rc, name: clean, remaining: s.entryLimit, limit: s.entryLimit}, nil
-		}
-		return rc, nil
+		return f.Open()
 	}
 	spec, ok := s.entries[clean]
 	if !ok || spec.file == nil {
@@ -2215,10 +2124,6 @@ func (s *encryptedPackageSource) open(name string) (io.ReadCloser, error) {
 			return nil, err
 		}
 		current := rc
-		if s.entryLimit > 0 {
-			readLimit := encryptedEntryReadLimit(s.entryLimit, len(spec.layers))
-			current = &limitedEntryReader{ReadCloser: current, name: clean, remaining: readLimit, limit: readLimit}
-		}
 		for _, layer := range spec.layers {
 			var next io.ReadCloser
 			var err error
@@ -2239,12 +2144,9 @@ func (s *encryptedPackageSource) open(name string) (io.ReadCloser, error) {
 			}
 			current = next
 		}
-		if s.entryLimit > 0 {
-			current = &limitedEntryReader{ReadCloser: current, name: clean, remaining: s.entryLimit, limit: s.entryLimit}
-		}
 		return current, nil
 	}
-	data, readErr := readLimitedZipEntry(spec.file, clean, encryptedEntryReadLimit(s.entryLimit, len(spec.layers)))
+	data, readErr := readZipEntryRaw(spec.file)
 	if readErr != nil {
 		return nil, readErr
 	}
@@ -2255,10 +2157,6 @@ func (s *encryptedPackageSource) open(name string) (io.ReadCloser, error) {
 			return nil, ErrInvalidCredentials
 		}
 		data = plain
-	}
-	if s.entryLimit > 0 && int64(len(data)) > s.entryLimit {
-		clear(data)
-		return nil, fmt.Errorf("package entry %s (%d bytes): %w", clean, s.entryLimit, ErrEntryTooLarge)
 	}
 	return &zeroingBytesReadCloser{reader: bytes.NewReader(data), plain: data}, nil
 }
@@ -2475,7 +2373,7 @@ func (r *Reader) openContext(ctx context.Context, options []ReaderOption) (err e
 		}
 	}
 	if err := r.initRootContext(ctx); err != nil {
-		if encrypted && !errors.Is(err, ErrInvalidCredentials) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrEntryTooLarge) && !errors.Is(err, ErrUnsupportedEncryption) {
+		if encrypted && !errors.Is(err, ErrInvalidCredentials) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrUnsupportedEncryption) {
 			return fmt.Errorf("%w: %w", ErrInvalidCredentials, err)
 		}
 		return err
@@ -2520,7 +2418,6 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 	if err := r.materializeStdZip(ctx, true); err != nil {
 		return err
 	}
-	limit := r.entryLimit()
 	store := newDecryptNodeStore(len(r.fileIndex)+len(r.files), ignoreCase)
 	for name, idx := range r.fileIndex {
 		store.set(name, decryptNode{file: r.zip.File[idx]})
@@ -2575,7 +2472,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		if err != nil {
 			return err
 		}
-		seedData, err := readDecryptNode(seedNode, settings.provider, seedName, limit)
+		seedData, err := readDecryptNode(seedNode, settings.provider)
 		if err != nil {
 			return err
 		}
@@ -2591,7 +2488,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		mapNode, mapName, err := store.lookup("Encryptions.xml", record.Entries)
 		var entries encryptionEntries
 		if err == nil {
-			mapData, readErr := readDecryptNode(mapNode, settings.provider, mapName, limit)
+			mapData, readErr := readDecryptNode(mapNode, settings.provider)
 			if readErr != nil {
 				err = readErr
 			} else {
@@ -2600,7 +2497,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		}
 		if err != nil {
 			clear(key)
-			if errors.Is(err, ErrEntryTooLarge) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
 			}
 			return ErrInvalidCredentials
@@ -2686,7 +2583,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 									task.err = task.lookupErr
 									continue
 								}
-								entrySeedData, seedErr := readDecryptNode(task.node, settings.provider, task.extraSeed, limit)
+								entrySeedData, seedErr := readDecryptNode(task.node, settings.provider)
 								var entrySeed encryptionSeed
 								if seedErr == nil {
 									seedErr = xml.Unmarshal(entrySeedData, &entrySeed)
@@ -2766,7 +2663,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 					entrySeedNode, extraSeed, seedErr := store.lookup(mapName, entry.Seed)
 					var entrySeedData []byte
 					if seedErr == nil {
-						entrySeedData, seedErr = readDecryptNode(entrySeedNode, settings.provider, extraSeed, limit)
+						entrySeedData, seedErr = readDecryptNode(entrySeedNode, settings.provider)
 					}
 					var entrySeed encryptionSeed
 					if seedErr == nil {
@@ -2852,7 +2749,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 			nextNodes := make(map[string]decryptNode, len(decrypted)+len(outerDecrypted))
 			resolvedInner := true
 			for j := 0; j < i; j++ {
-				if !preserveInnerEncryptionRecord(nextNodes, store.nodes, decrypted, list.Records[j], settings.provider, limit, ignoreCase) {
+				if !preserveInnerEncryptionRecord(nextNodes, store.nodes, decrypted, list.Records[j], settings.provider, ignoreCase) {
 					resolvedInner = false
 				}
 			}
@@ -2888,10 +2785,9 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 	delete(nodes, encListPath)
 	delete(nodes, "Encryptions.xml")
 	src := &encryptedPackageSource{
-		provider:   settings.provider,
-		entryLimit: limit,
-		entries:    make(map[string]encryptedEntrySpec),
-		plain:      make(map[string]*zip.File),
+		provider: settings.provider,
+		entries:  make(map[string]encryptedEntrySpec),
+		plain:    make(map[string]*zip.File),
 	}
 	if isDefaultProvider {
 		src.blocks = make(map[[sm4.BlockSize]byte]cipher.Block)
@@ -2928,7 +2824,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 			}
 			continue
 		}
-		plain, decErr := readDecryptNode(node, settings.provider, name, limit)
+		plain, decErr := readDecryptNode(node, settings.provider)
 		if decErr != nil {
 			src.clearKeys()
 			return decErr

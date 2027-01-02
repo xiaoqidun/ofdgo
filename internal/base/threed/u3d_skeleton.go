@@ -41,7 +41,7 @@ type U3DBoneJoint struct {
 
 // skeleton 按ECMA-363第9.6.1.1.6节读取骨架，三角网格、点集和线集共用
 // 入参: r 字段读取器
-// 返回: []U3DBone 按父项在前排列的骨骼, error 结构、预算或取消错误
+// 返回: []U3DBone 按父项在前排列的骨骼, error 结构或取消错误
 func (d *u3dDecoder) skeleton(r *u3dValues) ([]U3DBone, error) {
 	count := r.u32()
 	if r.err != nil {

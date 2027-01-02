@@ -11114,7 +11114,6 @@ func (e *businessEngine) setEditing(args []platformValue) (any, error) {
 	if e.currentSession.editing != editing {
 		e.currentSession.editing = editing
 		e.currentSession.bumpEditRevision()
-		e.currentSession.textCache.Clear()
 	}
 	attachments, attachErr, err := e.currentSession.attachmentInfos(e.operationContext())
 	if err != nil {

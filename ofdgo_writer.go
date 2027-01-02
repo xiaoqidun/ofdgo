@@ -67,9 +67,6 @@ const editorStreamPageBufferLimit = 4 << 20
 // ofdParallelPageMinCount 定义启用并行页XML编码与Deflate流水线的最小页数阈值
 const ofdParallelPageMinCount = 4
 
-// ofdParallelPageMaxWorkers 定义并行页XML编码与Deflate流水线的最大工作协程数
-const ofdParallelPageMaxWorkers = 8
-
 // ofdParallelPageMemBudget 定义并行页编码与暂存累计允许驻留堆内存的上限
 const ofdParallelPageMemBudget = 64 << 20
 
@@ -591,24 +588,26 @@ type resetFlateWriter interface {
 	Reset(io.Writer)
 }
 
-// pdfStreamOFDSink 管理oneShot PDF转OFD的逐页流式ZIP写出，页转完即压写并当场释放AST，收尾统一写资源、大纲与文档根
+// pdfStreamOFDSink 管理oneShot PDF转OFD的带模板页动态流式ZIP写出，逐页剥离公共模板、压写并即时释放AST
 type pdfStreamOFDSink struct {
-	writer         io.Writer
-	counting       *ofdCountingWriter
-	buffered       io.Writer
-	bw             *bufio.Writer
-	archive        *zip.Writer
-	pipeline       *zipParallelWriter
-	streamedPages  map[string]bool
-	pendingPages   []int
-	probeDone      bool
-	deferTemplates bool
-	usedIDs        map[string]bool
-	fontUsage      map[string]*editorFontUsage
-	fontMapped     map[string]bool
-	hasNested      bool
-	xmlBuf         bytes.Buffer
-	closed         bool
+	writer           io.Writer
+	counting         *ofdCountingWriter
+	buffered         io.Writer
+	bw               *bufio.Writer
+	archive          *zip.Writer
+	pipeline         *zipParallelWriter
+	streamedPages    map[string]bool
+	pendingPages     []int
+	seenEdge         map[editorTemplateObjectKey]int
+	seenEdgeOrder    []editorTemplateObjectKey
+	activeTpls       map[editorTemplateObjectKey]string
+	usedIDs          map[string]bool
+	fontUsage        map[string]*editorFontUsage
+	fontMapped       map[string]bool
+	hasNested        bool
+	lastPageXMLBytes int
+	xmlBuf           bytes.Buffer
+	closed           bool
 }
 
 // acquireDefaultDeflater 从gfxgo全局强热池借用默认级别DEFLATE压缩器
@@ -1945,6 +1944,28 @@ func scanImageMasksFast(data []byte) ([]string, bool) {
 	return masked, true
 }
 
+// bindPageTemplate 向指定页绑定模板引用，保持去重并按ZOrder顺序插入
+// 入参: page 目标页面指针, tplID 模板标识, zOrder 模板层次, prependTail 是否插在同层已有模板之前
+func bindPageTemplate(page *PageContent, tplID, zOrder string, prependTail bool) {
+	for _, existing := range page.Template {
+		if existing.TemplateID == tplID && existing.ZOrder == zOrder {
+			return
+		}
+	}
+	ref := Template{TemplateID: tplID, ZOrder: zOrder}
+	if prependTail {
+		insertAt := len(page.Template)
+		for insertAt > 0 && page.Template[insertAt-1].ZOrder == zOrder {
+			insertAt--
+		}
+		page.Template = append(page.Template, Template{})
+		copy(page.Template[insertAt+1:], page.Template[insertAt:])
+		page.Template[insertAt] = ref
+		return
+	}
+	page.Template = append(page.Template, ref)
+}
+
 // newPDFStreamOFDSink 创建oneShot PDF转OFD逐页流式ZIP写出器
 // 入参: ctx 取消上下文, e 主编辑器, writer 目标输出流
 // 返回: *pdfStreamOFDSink 流式写出器
@@ -3013,7 +3034,7 @@ func (e *Editor) encodePagesParallel(ctx context.Context, pages []PageContent, n
 	if total == 0 {
 		return nil
 	}
-	workers := min(conversionWorkers(ctx), ofdParallelPageMaxWorkers)
+	workers := conversionWorkers(ctx)
 	if workers < 1 {
 		workers = 1
 	}
@@ -3195,6 +3216,35 @@ func (e *Editor) attachPreallocatedImage(id string, data []byte, size image.Poin
 	if hasOpt {
 		e.markOptimizedImageHash(checksum, opt)
 	}
+}
+
+// attachPreallocatedColorSpace 按共享资源中心预分配的最终文档级ID零重映射挂载ICC颜色空间资源
+// 入参: id 最终文档级ID, model 颜色模型, profile 已解析色彩配置, icc 原始ICC字节
+func (e *Editor) attachPreallocatedColorSpace(id, model string, profile *colorProfile, icc []byte) {
+	if e == nil || id == "" {
+		return
+	}
+	e.observeUnitID(id)
+	space := ColorSpace{ID: id, Type: model, BitsPerComponent: 8, profile: profile}
+	resource := editorResource{space: &space, pinned: true}
+	if len(icc) > 0 {
+		key := editorResourceKey{checksum: sha256.Sum256(icc), index: -1, kind: "ColorSpace/" + model}
+		if existID := e.resourceID[key]; existID != "" {
+			for _, existing := range e.resources {
+				if existing.space != nil && existing.space.ID == existID && bytes.Equal(existing.data, icc) {
+					space.Profile = existing.space.Profile
+					break
+				}
+			}
+		}
+		if space.Profile == "" {
+			resource.name = e.packageName("Res/ColorSpaces/ColorSpace_" + id + ".icc")
+			resource.data = bytes.Clone(icc)
+			space.Profile = "/" + resource.name
+			e.resourceID[key] = id
+		}
+	}
+	e.resources = append(e.resources, resource)
 }
 
 // preparePlaintextSinglePass 对新建纯内存文档执行单遍全页扫描，同时预填充资源选择表与字体用字缓存，将writePlaintext三遍扫描合为一遍
@@ -3459,81 +3509,177 @@ func (s *pdfStreamOFDSink) hasStreamedPages() bool {
 	return s != nil && len(s.streamedPages) > 0
 }
 
-// hasStaticEdgeCandidates 检测探测窗口内的页面是否存在可提升为OFD模板页的重复首尾静态对象
-// 入参: ctx 取消上下文, e 主编辑器
-// 返回: bool 是否发现重复边缘静态对象, error 编码或取消错误
-func (s *pdfStreamOFDSink) hasStaticEdgeCandidates(ctx context.Context, e *Editor) (bool, error) {
-	seenHead := make(map[editorTemplateObjectKey]bool, len(s.pendingPages))
-	seenTail := make(map[editorTemplateObjectKey]bool, len(s.pendingPages))
-	for _, idx := range s.pendingPages {
-		if idx < 0 || idx >= len(e.pages) {
-			continue
-		}
-		page := &e.pages[idx]
-		if page.Area.PhysicalBox == "" || len(page.PageRes) != 0 || len(page.Content.Layer) != 1 {
-			continue
-		}
-		layer := page.Content.Layer[0]
-		if layer.DrawParam != "" || (layer.Type != "" && layer.Type != "Body") || len(layer.Objects) == 0 {
-			continue
-		}
-		if digest, ok, err := editorStaticTemplateObject(ctx, layer.Objects[0], nil); err != nil {
-			return false, err
-		} else if ok {
-			key := editorTemplateObjectKey{pageArea: page.Area, zOrder: "Background", digest: digest}
-			if seenHead[key] {
-				return true, nil
-			}
-			seenHead[key] = true
-		}
-		if digest, ok, err := editorStaticTemplateObject(ctx, layer.Objects[len(layer.Objects)-1], nil); err != nil {
-			return false, err
-		} else if ok {
-			key := editorTemplateObjectKey{pageArea: page.Area, zOrder: "Foreground", digest: digest}
-			if seenTail[key] {
-				return true, nil
-			}
-			seenTail[key] = true
-		}
+// recordSeenEdge 记录尚未成模板的单次边缘静态对象摘要并维持有界候选集合，允许文档任意页新模板增量触发
+// 入参: key 边缘对象模板键, pageIdx 首次出现的编辑器页索引
+func (s *pdfStreamOFDSink) recordSeenEdge(key editorTemplateObjectKey, pageIdx int) {
+	if s.seenEdge == nil {
+		s.seenEdge = make(map[editorTemplateObjectKey]int, 32)
 	}
-	return false, nil
+	if len(s.seenEdgeOrder) >= 4096 {
+		evict := s.seenEdgeOrder[:1024]
+		for _, oldKey := range evict {
+			delete(s.seenEdge, oldKey)
+		}
+		copy(s.seenEdgeOrder, s.seenEdgeOrder[1024:])
+		s.seenEdgeOrder = s.seenEdgeOrder[:len(s.seenEdgeOrder)-1024]
+	}
+	s.seenEdge[key] = pageIdx
+	s.seenEdgeOrder = append(s.seenEdgeOrder, key)
 }
 
-// offerPage 接收单页转换完成通知，先经前3页探测是否存在重复边缘模板，再决定流式写出或保留供模板提升
-// 入参: ctx 取消上下文, e 主编辑器, pageIdx 编辑器页索引
-// 返回: error 探测、编码或写入错误
-func (s *pdfStreamOFDSink) offerPage(ctx context.Context, e *Editor, pageIdx int) error {
-	if s == nil || s.closed || s.deferTemplates || e == nil || e.source != nil || len(e.origins) != 0 || pageIdx < 0 || pageIdx >= len(e.pages) {
+// stripEdgeFromPendingPage 对仍在短缓冲窗口内的前序未刷盘页剥离指定边缘模板对象并绑定模板标识
+// 入参: ctx 取消上下文, e 主编辑器, targetIdx 目标页索引, key 模板对象键, tplID 模板标识
+// 返回: error 编码或取消错误
+func (s *pdfStreamOFDSink) stripEdgeFromPendingPage(ctx context.Context, e *Editor, targetIdx int, key editorTemplateObjectKey, tplID string) error {
+	if targetIdx < 0 || targetIdx >= len(e.pages) {
 		return nil
 	}
-	if s.probeDone {
-		return s.flushPage(ctx, e, pageIdx)
-	}
-	s.pendingPages = append(s.pendingPages, pageIdx)
-	if len(s.pendingPages) < 3 {
-		return nil
-	}
-	s.probeDone = true
-	hasTpl, err := s.hasStaticEdgeCandidates(ctx, e)
-	if err != nil {
-		return err
-	}
-	if hasTpl {
-		s.deferTemplates = true
-		s.pendingPages = nil
-		return nil
-	}
-	pending := s.pendingPages
-	s.pendingPages = nil
-	for _, idx := range pending {
-		if err := s.flushPage(ctx, e, idx); err != nil {
-			return err
+	inPending := false
+	for _, idx := range s.pendingPages {
+		if idx == targetIdx {
+			inPending = true
+			break
 		}
+	}
+	if !inPending {
+		return nil
+	}
+	page := &e.pages[targetIdx]
+	if s.streamedPages[page.ID] || page.Area != key.pageArea || len(page.PageRes) != 0 || len(page.Content.Layer) != 1 {
+		return nil
+	}
+	layer := &page.Content.Layer[0]
+	if layer.DrawParam != "" || (layer.Type != "" && layer.Type != "Body") || len(layer.Objects) == 0 {
+		return nil
+	}
+	if key.zOrder == "Background" {
+		if digest, ok, err := editorStaticTemplateObject(ctx, layer.Objects[0], nil); err != nil {
+			return err
+		} else if ok && digest == key.digest {
+			layer.Objects = layer.Objects[1:]
+			bindPageTemplate(page, tplID, "Background", false)
+		}
+		return nil
+	}
+	last := len(layer.Objects) - 1
+	if digest, ok, err := editorStaticTemplateObject(ctx, layer.Objects[last], nil); err != nil {
+		return err
+	} else if ok && digest == key.digest {
+		layer.Objects = layer.Objects[:last]
+		bindPageTemplate(page, tplID, "Foreground", true)
 	}
 	return nil
 }
 
-// flushPage 单遍采集本页资源与用字、序列化压写进流式ZIP并当场释放页面图元AST
+// stripAndPromotePageTemplates 扫描页面首尾静态对象，动态复用已有模板页或按需增量创建新模板页并剥离图元
+// 入参: ctx 取消上下文, e 主编辑器, pageIdx 编辑器页索引
+// 返回: error 编码、模板创建或取消错误
+func (s *pdfStreamOFDSink) stripAndPromotePageTemplates(ctx context.Context, e *Editor, pageIdx int) error {
+	page := &e.pages[pageIdx]
+	if page.Area.PhysicalBox == "" || len(page.PageRes) != 0 || len(page.Content.Layer) != 1 {
+		return nil
+	}
+	layer := &page.Content.Layer[0]
+	if layer.DrawParam != "" || (layer.Type != "" && layer.Type != "Body") || len(layer.Objects) == 0 {
+		return nil
+	}
+	for len(layer.Objects) > 0 {
+		digest, ok, err := editorStaticTemplateObject(ctx, layer.Objects[0], nil)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		key := editorTemplateObjectKey{pageArea: page.Area, zOrder: "Background", digest: digest}
+		if tplID, active := s.activeTpls[key]; active {
+			layer.Objects = layer.Objects[1:]
+			bindPageTemplate(page, tplID, "Background", false)
+			continue
+		}
+		if firstPage, seen := s.seenEdge[key]; seen && firstPage != pageIdx {
+			tplID, err := e.addOwnedTemplatePage(ctx, page.Area, []GraphicObject{editorClearGraphicObjectID(layer.Objects[0])}, "Background", "")
+			if err != nil {
+				return err
+			}
+			if s.activeTpls == nil {
+				s.activeTpls = make(map[editorTemplateObjectKey]string, 8)
+			}
+			s.activeTpls[key] = tplID
+			delete(s.seenEdge, key)
+			layer.Objects = layer.Objects[1:]
+			bindPageTemplate(page, tplID, "Background", false)
+			if err := s.stripEdgeFromPendingPage(ctx, e, firstPage, key, tplID); err != nil {
+				return err
+			}
+			continue
+		}
+		s.recordSeenEdge(key, pageIdx)
+		break
+	}
+	var fgBound []string
+	for len(layer.Objects) > 0 {
+		last := len(layer.Objects) - 1
+		digest, ok, err := editorStaticTemplateObject(ctx, layer.Objects[last], nil)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		key := editorTemplateObjectKey{pageArea: page.Area, zOrder: "Foreground", digest: digest}
+		if tplID, active := s.activeTpls[key]; active {
+			layer.Objects = layer.Objects[:last]
+			fgBound = append(fgBound, tplID)
+			continue
+		}
+		if firstPage, seen := s.seenEdge[key]; seen && firstPage != pageIdx {
+			tplID, err := e.addOwnedTemplatePage(ctx, page.Area, []GraphicObject{editorClearGraphicObjectID(layer.Objects[last])}, "Foreground", "")
+			if err != nil {
+				return err
+			}
+			if s.activeTpls == nil {
+				s.activeTpls = make(map[editorTemplateObjectKey]string, 8)
+			}
+			s.activeTpls[key] = tplID
+			delete(s.seenEdge, key)
+			layer.Objects = layer.Objects[:last]
+			fgBound = append(fgBound, tplID)
+			if err := s.stripEdgeFromPendingPage(ctx, e, firstPage, key, tplID); err != nil {
+				return err
+			}
+			continue
+		}
+		s.recordSeenEdge(key, pageIdx)
+		break
+	}
+	for i := len(fgBound) - 1; i >= 0; i-- {
+		bindPageTemplate(page, fgBound[i], "Foreground", false)
+	}
+	return nil
+}
+
+// offerPage 接收单页转换完成通知，动态剥离与增量创建公共页眉页脚模板页，并始终以1页滑窗流式压写释放AST
+// 入参: ctx 取消上下文, e 主编辑器, pageIdx 编辑器页索引
+// 返回: error 探测、模板提升、编码或写入错误
+func (s *pdfStreamOFDSink) offerPage(ctx context.Context, e *Editor, pageIdx int) error {
+	if s == nil || s.closed || e == nil || e.source != nil || len(e.origins) != 0 || pageIdx < 0 || pageIdx >= len(e.pages) {
+		return nil
+	}
+	if err := s.stripAndPromotePageTemplates(ctx, e, pageIdx); err != nil {
+		return err
+	}
+	s.pendingPages = append(s.pendingPages, pageIdx)
+	if len(s.pendingPages) < 2 {
+		return nil
+	}
+	flushIdx := s.pendingPages[0]
+	copy(s.pendingPages, s.pendingPages[1:])
+	s.pendingPages = s.pendingPages[:len(s.pendingPages)-1]
+	return s.flushPage(ctx, e, flushIdx)
+}
+
+// flushPage 单遍采集本页资源与用字、借用池化缓冲序列化压写进流式ZIP并当场释放页面图元AST
 // 入参: ctx 取消上下文, e 主编辑器, pageIdx 编辑器页索引
 // 返回: error 编码、写入或取消错误
 func (s *pdfStreamOFDSink) flushPage(ctx context.Context, e *Editor, pageIdx int) error {
@@ -3541,29 +3687,47 @@ func (s *pdfStreamOFDSink) flushPage(ctx context.Context, e *Editor, pageIdx int
 		return nil
 	}
 	page := &e.pages[pageIdx]
-	if s.streamedPages[page.ID] || len(page.Content.Layer) == 0 {
+	if s.streamedPages[page.ID] {
 		return nil
 	}
 	if err := s.scanPageResourcesAndFonts(ctx, e, page); err != nil {
 		return err
 	}
-	s.xmlBuf.Reset()
-	x := acquireOFDXML(&s.xmlBuf, true)
-	x.ctx = ctx
-	x.page(*page)
-	err := x.finish()
-	releaseOFDXML(x)
-	if err != nil {
-		return err
-	}
 	name := packagePagePath(e.packageDirectory(), page.ID)
 	header := zip.FileHeader{Name: name, Method: zip.Deflate}
-	if s.pipeline != nil {
-		if err := s.pipeline.submitEntry(header, bytes.Clone(s.xmlBuf.Bytes())); err != nil {
+	if s.pipeline != nil && !s.pipeline.syncDirect {
+		buf := acquireOutputBytesBuf(max(s.lastPageXMLBytes, 4096))
+		x := acquireOFDXML(buf, true)
+		x.ctx = ctx
+		x.page(*page)
+		err := x.finish()
+		releaseOFDXML(x)
+		if err != nil {
+			releaseOutputBytesBuf(buf)
 			return err
 		}
-	} else if err := e.writeOutputEntry(s.archive, header, s.xmlBuf.Bytes()); err != nil {
-		return err
+		s.lastPageXMLBytes = buf.Len()
+		if err := s.pipeline.submitEntryBuf(header, buf); err != nil {
+			return err
+		}
+	} else {
+		s.xmlBuf.Reset()
+		x := acquireOFDXML(&s.xmlBuf, true)
+		x.ctx = ctx
+		x.page(*page)
+		err := x.finish()
+		releaseOFDXML(x)
+		if err != nil {
+			return err
+		}
+		s.lastPageXMLBytes = s.xmlBuf.Len()
+		if s.pipeline != nil {
+			if err := s.pipeline.submitEntry(header, s.xmlBuf.Bytes()); err != nil {
+				return err
+			}
+		} else if err := e.writeOutputEntry(s.archive, header, s.xmlBuf.Bytes()); err != nil {
+			return err
+		}
 	}
 	s.streamedPages[page.ID] = true
 	page.Content.Layer = nil
@@ -3598,30 +3762,13 @@ func (s *pdfStreamOFDSink) finish(ctx context.Context, e *Editor, pendingAnnots 
 		_, _ = refs.scanContext(ctx, bytes.NewReader(e.outlines), e.packageName("Document.xml"))
 	}
 	for i := range e.pages {
-		page := &e.pages[i]
-		if s.streamedPages[page.ID] {
+		if s.streamedPages[e.pages[i].ID] {
 			continue
 		}
-		if err := s.scanPageResourcesAndFonts(ctx, e, page); err != nil {
+		if err := s.flushPage(ctx, e, i); err != nil {
 			s.abort()
 			return 0, err
 		}
-		s.xmlBuf.Reset()
-		x := acquireOFDXML(&s.xmlBuf, true)
-		x.ctx = ctx
-		x.page(*page)
-		err := x.finish()
-		releaseOFDXML(x)
-		if err != nil {
-			s.abort()
-			return 0, err
-		}
-		name := packagePagePath(e.packageDirectory(), page.ID)
-		if err := writeEntry(name, bytes.Clone(s.xmlBuf.Bytes()), false); err != nil {
-			s.abort()
-			return 0, err
-		}
-		s.streamedPages[page.ID] = true
 	}
 	var annotIndexBuf bytes.Buffer
 	annotPartName := ""

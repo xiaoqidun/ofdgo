@@ -54,7 +54,7 @@ func u3dTextureSample(texture *image.NRGBA64, x, y float64) [4]float64 {
 
 // viewLayers 按ECMA-363第9.5.4节依次绘制背景层或覆盖层
 // 入参: layers 按后至前排列的纹理层
-// 返回: error 参数、资源、预算或取消错误
+// 返回: error 参数、资源或取消错误
 func (r *Renderer) viewLayers(layers []U3DViewLayer) error {
 	for _, layer := range layers {
 		if err := r.ctx.Err(); err != nil {

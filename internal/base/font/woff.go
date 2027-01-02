@@ -21,13 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 
 	"github.com/andybalholm/brotli"
 )
-
-// fontContainerLimit 限制压缩字体展开后的表数据总量
-const fontContainerLimit = 256 << 20
 
 // woff2Tags 保存WOFF2表目录的标准标签顺序
 var woff2Tags = [...]string{
@@ -103,10 +101,10 @@ func DecodeWOFF2(data []byte) ([]byte, bool, error) {
 				return nil, true, fmt.Errorf("invalid WOFF2 loca length")
 			}
 		}
-		total += uint64(size)
-		if total+uint64(12+19*count) > fontContainerLimit {
-			return nil, true, fmt.Errorf("WOFF2 font exceeds size limit")
+		if uint64(size) > uint64(math.MaxInt)-total {
+			return nil, true, fmt.Errorf("WOFF2 font size overflow")
 		}
+		total += uint64(size)
 		tags = append(tags, tag)
 		sizes = append(sizes, size)
 	}
@@ -154,8 +152,12 @@ func DecodeWOFF(data []byte) ([]byte, error) {
 		record := data[44+i*20:]
 		tag := string(record[:4])
 		offset, packed, size := uint64(binary.BigEndian.Uint32(record[4:])), uint64(binary.BigEndian.Uint32(record[8:])), uint64(binary.BigEndian.Uint32(record[12:]))
-		total += (size + 3) &^ 3
-		if _, exists := table[tag]; exists || offset < uint64(44+20*count) || offset%4 != 0 || packed > size || offset+packed > uint64(len(data)) || total > fontContainerLimit {
+		padded := (size + 3) &^ 3
+		if padded < size || padded > uint64(math.MaxUint32)-total || size > uint64(math.MaxInt) {
+			return nil, fmt.Errorf("invalid WOFF table %q", tag)
+		}
+		total += padded
+		if _, exists := table[tag]; exists || offset < uint64(44+20*count) || offset%4 != 0 || packed > size || offset+packed > uint64(len(data)) {
 			return nil, fmt.Errorf("invalid WOFF table %q", tag)
 		}
 		body := data[offset : offset+packed]

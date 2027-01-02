@@ -55,6 +55,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/ofdgo"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	"github.com/xiaoqidun/ooxgo"
@@ -387,6 +388,7 @@ type documentInfo struct {
 	HasAnnotations        bool                      `json:"hasAnnotations"`
 	DefaultPageSize       *pageSize                 `json:"defaultPageSize,omitempty"`
 	PageOverrides         []pageInfo                `json:"pageOverrides,omitempty"`
+	PageSizeBuckets       []pageSizeBucket          `json:"pageSizeBuckets,omitempty"`
 	Outlines              []ofdgo.OutlineInfo       `json:"outlines,omitempty"`
 	Structures            []ofdgo.Structure         `json:"structures,omitempty"`
 	StructureError        string                    `json:"structureError,omitempty"`
@@ -464,6 +466,13 @@ type pageSize struct {
 	Height float64 `json:"height"`
 }
 
+// pageSizeBucket 描述去重后的唯一页面尺寸及对应页数统计
+type pageSizeBucket struct {
+	Width  float64 `json:"width"`
+	Height float64 `json:"height"`
+	Count  int     `json:"count"`
+}
+
 // pageIDRange 表示等差递增页面ID序列的紧凑描述，第i页ID为Start+i*Step的十进制字符串
 type pageIDRange struct {
 	Start int64 `json:"start"`
@@ -492,6 +501,7 @@ type pageSVG struct {
 	BitmapMIME    string              `json:"bitmapMime,omitempty"`
 	BitmapWidth   int                 `json:"bitmapWidth,omitempty"`
 	BitmapHeight  int                 `json:"bitmapHeight,omitempty"`
+	BitmapOpaque  bool                `json:"bitmapOpaque,omitempty"`
 	BitmapBytes   []byte              `json:"-"`
 	TrustedSVG    bool                `json:"trustedSvg,omitempty"`
 	SVGPrefixSafe bool                `json:"svgPrefixSafe,omitempty"`
@@ -536,6 +546,7 @@ type DirectRenderPageResult struct {
 	BitmapMIME      string
 	BitmapWidth     int
 	BitmapHeight    int
+	BitmapOpaque    bool
 	BitmapBytes     []byte
 	DetachedBlobs   bool
 	TrustedSVG      bool
@@ -1099,6 +1110,9 @@ type pageSearchMatch struct {
 // outputDirWriterContextKey 标识上下文中挂载的受控目录流式写入器
 type outputDirWriterContextKey struct{}
 
+// pngEncodeWorkersContextKey 标识上下文中挂载的PNG编码并发核数配额
+type pngEncodeWorkersContextKey struct{}
+
 // OutputDirWriter 定义宿主基于已授权目录句柄提供的线程安全流式写盘能力
 type OutputDirWriter interface {
 	WriteFile(relName string, data []byte) (finalName string, size int64, err error)
@@ -1211,6 +1225,31 @@ func AttachMatchedNativeFonts(value any, matched any) any {
 	return value
 }
 
+// buildPageSizeBuckets 将尺寸计数映射转换为按出现次数降序排列的唯一尺寸桶列表
+// 入参: counts 尺寸到页数的映射
+// 返回: []pageSizeBucket 唯一尺寸桶切片
+func buildPageSizeBuckets(counts map[pageSize]int) []pageSizeBucket {
+	if len(counts) == 0 {
+		return nil
+	}
+	buckets := make([]pageSizeBucket, 0, len(counts))
+	for sz, cnt := range counts {
+		if cnt > 0 {
+			buckets = append(buckets, pageSizeBucket{Width: sz.Width, Height: sz.Height, Count: cnt})
+		}
+	}
+	slices.SortFunc(buckets, func(a, b pageSizeBucket) int {
+		if a.Count != b.Count {
+			return cmp.Compare(b.Count, a.Count)
+		}
+		if a.Width != b.Width {
+			return cmp.Compare(a.Width, b.Width)
+		}
+		return cmp.Compare(a.Height, b.Height)
+	})
+	return buckets
+}
+
 // outputDirWriterFromContext 从上下文读取宿主授权的目录流式写入器
 // 入参: ctx 操作上下文
 // 返回: OutputDirWriter 流式目录写入器，未注入时为nil
@@ -1220,6 +1259,31 @@ func outputDirWriterFromContext(ctx context.Context) OutputDirWriter {
 	}
 	writer, _ := ctx.Value(outputDirWriterContextKey{}).(OutputDirWriter)
 	return writer
+}
+
+// withPNGEncodeWorkers 将上游计算的PNG编码并发核数配额绑定至包内上下文
+// 入参: ctx 基础上下文, workers 并发核数配额
+// 返回: context.Context 携带PNG编码核数配额的上下文
+func withPNGEncodeWorkers(ctx context.Context, workers int) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if workers <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, pngEncodeWorkersContextKey{}, workers)
+}
+
+// pngEncodeWorkersFromContext 从上下文读取PNG编码并发核数配额，未设置时默认GOMAXPROCS
+// 入参: ctx 操作上下文
+// 返回: int 有效PNG编码并发核数
+func pngEncodeWorkersFromContext(ctx context.Context) int {
+	if ctx != nil {
+		if workers, ok := ctx.Value(pngEncodeWorkersContextKey{}).(int); ok && workers > 0 {
+			return workers
+		}
+	}
+	return max(1, runtime.GOMAXPROCS(0))
 }
 
 // writeStreamToDir 将导出回调流式写入授权目录并原子提交，失败时自动中止清理
@@ -4890,6 +4954,16 @@ func reconcileXLSXSheetSummaries(sheets []xlsxSheetSummary, totalPages int, docO
 	return out
 }
 
+// ooxCellFormula 提取电子表格单元格的公式文本
+// 入参: cell 单元格值
+// 返回: string 公式字符串
+func ooxCellFormula(cell ooxgo.Cell) string {
+	if cell.Extra == nil {
+		return ""
+	}
+	return cell.Extra.Formula
+}
+
 // buildXLSXInspectSheets 构建XLSX工作表统计列表并合入零基起始页与页数信息
 // 入参: wb 工作簿模型, summaries 可选工作表分页摘要
 // 返回: []map[string]any 工作表检视列表
@@ -4908,11 +4982,12 @@ func buildXLSXInspectSheets(wb *ooxgo.Workbook, summaries []xlsxSheetSummary) []
 		minR, minC, maxR, maxC := -1, -1, -1, -1
 		for rIdx, rowMap := range sh.Rows {
 			for cIdx, cell := range rowMap {
-				if cell.Type == ooxgo.CellEmpty && cell.Raw == "" && cell.Text == "" && cell.Formula == "" {
+				formula := ooxCellFormula(cell)
+				if cell.Type == ooxgo.CellEmpty && cell.Raw == "" && cell.Text == "" && formula == "" {
 					continue
 				}
 				nonEmpty++
-				if cell.Formula != "" {
+				if formula != "" {
 					formulaCount++
 				}
 				if minR < 0 || rIdx < minR {
@@ -7961,15 +8036,16 @@ func (s *session) exportPageWithMeta(index int, value string, dpi float64, opts 
 	}
 	if opts.maxBytes > 0 && (format.Value == "png" || format.Value == "jpg") {
 		ctx := s.outputContext()
-		img, imgErr := renderer.RenderToImageContext(ctx, page)
+		rendered, releaseImg, imgErr := renderer.RenderToImagePooledContext(ctx, page)
 		if imgErr != nil {
 			return ofdgo.OutputFormat{}, nil, imgErr
 		}
+		defer releaseImg()
 		quality := opts.jpegQuality
 		if quality <= 0 {
 			quality = 85
 		}
-		res, encErr := encodeImageWithinBudget(ctx, img, format.Value, quality, opts.minQuality, opts.maxBytes, opts.allowJpegFallback)
+		res, encErr := encodeImageWithinBudget(ctx, rendered.Image, format.Value, quality, opts.minQuality, opts.maxBytes, opts.allowJpegFallback)
 		if encErr != nil {
 			return ofdgo.OutputFormat{}, nil, encErr
 		}
@@ -8907,10 +8983,11 @@ func (s *session) summary(indexes []int) documentInfo {
 	}
 	firstPageHasOpen := false
 	if indexes == nil && pageCount > largeDocLazyPageSizeThreshold {
-		if defaultSize, overrides, pageIDs, idRange, firstOpen, ok := s.sparsePageSummary(); ok {
+		if defaultSize, overrides, buckets, pageIDs, idRange, firstOpen, ok := s.sparsePageSummary(); ok {
 			firstPageHasOpen = firstOpen
 			info.DefaultPageSize = &defaultSize
 			info.PageOverrides = overrides
+			info.PageSizeBuckets = buckets
 			info.PageIDs = pageIDs
 			info.PageIDRange = idRange
 		} else {
@@ -9005,6 +9082,7 @@ func (s *session) fillCompactSummaryPages(info *documentInfo, pages []pageInfo) 
 	}
 	info.DefaultPageSize = &defaultSize
 	info.PageOverrides = overrides
+	info.PageSizeBuckets = buildPageSizeBuckets(counts)
 	if !allSequential {
 		pageIDs := make([]string, len(pages))
 		for i, page := range pages {
@@ -9016,14 +9094,14 @@ func (s *session) fillCompactSummaryPages(info *documentInfo, pages []pageInfo) 
 }
 
 // sparsePageSummary 为超大页数文档构建稀疏页面摘要，不分配全量pageInfo切片并优先省略或区间化PageIDs
-// 返回: pageSize 默认页面尺寸, []pageInfo 覆盖页列表, []string 兜底页面ID数组, *pageIDRange 紧凑等差页ID描述, bool 首页是否含打开动作, bool 是否成功走稀疏路径
-func (s *session) sparsePageSummary() (pageSize, []pageInfo, []string, *pageIDRange, bool, bool) {
+// 返回: pageSize 默认页面尺寸, []pageInfo 覆盖页列表, []pageSizeBucket 唯一尺寸桶, []string 兜底页面ID数组, *pageIDRange 紧凑等差页ID描述, bool 首页是否含打开动作, bool 是否成功走稀疏路径
+func (s *session) sparsePageSummary() (pageSize, []pageInfo, []pageSizeBucket, []string, *pageIDRange, bool, bool) {
 	ctx := s.outputContext()
 	rawPages := s.doc.Pages.Page
 	count := len(rawPages)
 	defaultBox, err := s.Renderer.PageBoxContext(ctx, &ofdgo.PageContent{Area: s.doc.CommonData.PageArea})
 	if err != nil || defaultBox.W <= 0 || defaultBox.H <= 0 {
-		return pageSize{}, nil, nil, nil, false, false
+		return pageSize{}, nil, nil, nil, nil, false, false
 	}
 	eager := min(largeDocEagerPageCount, count)
 	var pendingPages []ofdgo.Page
@@ -9106,6 +9184,8 @@ func (s *session) sparsePageSummary() (pageSize, []pageInfo, []string, *pageIDRa
 		}
 	}
 	var overrides []pageInfo
+	bucketCounts := make(map[pageSize]int, 4)
+	nonDefaultCount := 0
 	if len(overrideIndices) > 0 {
 		slices.Sort(overrideIndices)
 		overrides = make([]pageInfo, len(overrideIndices))
@@ -9120,10 +9200,17 @@ func (s *session) sparsePageSummary() (pageSize, []pageInfo, []string, *pageIDRa
 				hasOpen = true
 			}
 			overrides[pos] = pageInfo{Index: idx, ID: rawPages[idx].ID, Width: box.W, Height: box.H, HasOpenAction: hasOpen}
+			if box.W != defaultSize.Width || box.H != defaultSize.Height {
+				bucketCounts[pageSize{Width: box.W, Height: box.H}]++
+				nonDefaultCount++
+			}
 		}
 		s.runlockPageMeta()
 	}
-	return defaultSize, overrides, pageIDs, idRange, firstPageHasOpen, true
+	if rem := count - nonDefaultCount; rem > 0 {
+		bucketCounts[defaultSize] += rem
+	}
+	return defaultSize, overrides, buildPageSizeBuckets(bucketCounts), pageIDs, idRange, firstPageHasOpen, true
 }
 
 // permissionsInfo 构造文档权限声明的结构化摘要，保留是否显式声明标记
@@ -9290,6 +9377,8 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 		default:
 			return pageSVG{}, fmt.Errorf("unsupported raster preview format: %q", rasterFormat)
 		}
+		bitmapOpaque := false
+		bmpW, bmpH := 0, 0
 		if mime == "image/jpeg" {
 			quality := jpegQuality
 			if quality <= 0 {
@@ -9298,10 +9387,25 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 			if err := renderer.RenderToJPEGContext(ctx, page, buf, &jpeg.Options{Quality: quality}); err != nil {
 				return pageSVG{}, err
 			}
+			bitmapOpaque = true
 		} else {
-			pngCtx := ofdgo.WithPNGCompressionLevel(ctx, 1)
-			if err := renderer.RenderToPNGContext(pngCtx, page, buf); err != nil {
+			rendered, releaseImg, err := renderer.RenderToImagePooledContext(ctx, page)
+			if err != nil {
 				return pageSVG{}, err
+			}
+			b := rendered.Image.Bounds()
+			bmpW, bmpH = b.Dx(), b.Dy()
+			bitmapOpaque = rendered.Opaque
+			encErr := gfxgo.EncodePNGContext(ctx, buf, rendered.Image, gfxgo.PNGEncodeOptions{
+				CompressionLevel: 1,
+				Workers:          pngEncodeWorkersFromContext(ctx),
+				TextChunks:       webuiPNGTextChunks,
+				Encoder:          inspectPNGEncoder,
+				KnownOpaque:      rendered.Opaque,
+			})
+			releaseImg()
+			if encErr != nil {
+				return pageSVG{}, encErr
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -9309,7 +9413,9 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 		}
 		bitmapBytes := make([]byte, buf.Len())
 		copy(bitmapBytes, buf.Bytes())
-		bmpW, bmpH := probeEncodedImageDimensions(bitmapBytes, mime)
+		if bmpW <= 0 || bmpH <= 0 {
+			bmpW, bmpH = probeEncodedImageDimensions(bitmapBytes, mime)
+		}
 		if bmpW <= 0 || bmpH <= 0 {
 			effDPI := dpi
 			if effDPI <= 0 {
@@ -9320,7 +9426,7 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 		}
 		usedFonts := s.collectPageUsedFonts(ctx, page)
 		if preview {
-			return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, BitmapMode: true, BitmapMIME: mime, BitmapWidth: bmpW, BitmapHeight: bmpH, BitmapBytes: bitmapBytes, UsedFonts: usedFonts}, nil
+			return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, BitmapMode: true, BitmapMIME: mime, BitmapWidth: bmpW, BitmapHeight: bmpH, BitmapOpaque: bitmapOpaque, BitmapBytes: bitmapBytes, UsedFonts: usedFonts}, nil
 		}
 		links, err := renderer.PageLinksContext(ctx, page)
 		if err != nil {
@@ -9340,7 +9446,7 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 			hasOpenAction = &hasOpen
 			s.storeOpenActionCache(index, hasOpen)
 		}
-		return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, BitmapMode: true, BitmapMIME: mime, BitmapWidth: bmpW, BitmapHeight: bmpH, BitmapBytes: bitmapBytes, HasOpenAction: hasOpenAction, Links: links, UsedFonts: usedFonts, Annotations: annotations}, nil
+		return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, BitmapMode: true, BitmapMIME: mime, BitmapWidth: bmpW, BitmapHeight: bmpH, BitmapOpaque: bitmapOpaque, BitmapBytes: bitmapBytes, HasOpenAction: hasOpenAction, Links: links, UsedFonts: usedFonts, Annotations: annotations}, nil
 	}
 	idPrefix, precision := fmt.Sprintf("p%d-", index), 3
 	var pathMerge *ofdgo.SVGPathMergeOptions
@@ -15242,6 +15348,7 @@ func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPage
 		BitmapMIME:      page.BitmapMIME,
 		BitmapWidth:     page.BitmapWidth,
 		BitmapHeight:    page.BitmapHeight,
+		BitmapOpaque:    page.BitmapOpaque,
 		BitmapBytes:     page.BitmapBytes,
 		DetachedBlobs:   detachedBlobs,
 		TrustedSVG:      page.TrustedSVG,
@@ -15303,6 +15410,9 @@ func (e *businessEngine) renderPage(args []platformValue) (any, error) {
 		result["bitmapMime"] = typed.BitmapMIME
 		result["bitmapWidth"] = typed.BitmapWidth
 		result["bitmapHeight"] = typed.BitmapHeight
+		if typed.BitmapOpaque {
+			result["bitmapOpaque"] = true
+		}
 		result["bitmapLength"] = len(typed.BitmapBytes)
 		result["bitmapBytes"] = typed.BitmapBytes
 	} else {
@@ -15939,7 +16049,7 @@ func (e *businessEngine) pagesText(args []platformValue) (any, error) {
 		return strings.Join(parts, "\n"), nil
 	}
 	texts := make([]string, total)
-	batchSize := max(4, min(16, runtime.GOMAXPROCS(0)*2))
+	batchSize := max(4, runtime.GOMAXPROCS(0)*2)
 	var pageBuf bytes.Buffer
 	for offset := 0; offset < total; offset += batchSize {
 		if err := ctx.Err(); err != nil {
@@ -16181,9 +16291,11 @@ func (e *businessEngine) searchPage(args []platformValue) (any, error) {
 	if err := e.prepareSourceText(e.currentSession.outputContext(), args[0].Int()); err != nil {
 		return nil, err
 	}
-	limit := 10001
-	if len(args) > 2 {
-		limit = max(1, min(limit, args[2].Int()))
+	limit := 0
+	if len(args) > 2 && !isNilValue(args[2]) {
+		if req := args[2].Int(); req > 0 {
+			limit = req
+		}
 	}
 	options := readSearchOptions(args, 3)
 	return e.currentSession.searchPageContext(e.operationContext(), args[0].Int(), args[1].String(), limit, options)
@@ -16200,7 +16312,21 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 	start := args[0].Int()
 	count := args[1].Int()
 	query := args[2].String()
-	limit := max(1, min(10001, args[3].Int()))
+	limit := 0
+	if len(args) > 3 && !isNilValue(args[3]) {
+		if req := args[3].Int(); req > 0 {
+			limit = req
+		}
+	}
+	remaining := func(n int) int {
+		if limit <= 0 {
+			return 0
+		}
+		return max(0, limit-n)
+	}
+	reached := func(n int) bool {
+		return limit > 0 && n >= limit
+	}
 	options := readSearchOptions(args, 4)
 	if query == "" || count <= 0 {
 		return nil, ctx.Err()
@@ -16240,7 +16366,7 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 		if len(cachedPages) == 0 {
 			err := e.currentSession.Renderer.SearchTextWithOptions(ctx, query, options, func(page int, match ofdgo.TextMatch) error {
 				results = append(results, pageSearchMatch{TextMatch: match, Page: page})
-				if len(results) >= limit {
+				if reached(len(results)) {
 					return io.EOF
 				}
 				return nil
@@ -16253,14 +16379,14 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 		}
 		if len(uncachedPages) == 0 {
 			for _, page := range cachedPages {
-				matches, err := e.currentSession.searchPageContext(ctx, page, query, limit-len(results), options)
+				matches, err := e.currentSession.searchPageContext(ctx, page, query, remaining(len(results)), options)
 				if err != nil {
 					return nil, err
 				}
 				for _, match := range matches {
 					results = append(results, pageSearchMatch{TextMatch: match, Page: page})
 				}
-				if len(results) >= limit {
+				if reached(len(results)) {
 					break
 				}
 			}
@@ -16275,14 +16401,14 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 		cachedTotal := 0
 		cutoffPage := math.MaxInt
 		for _, page := range cachedPages {
-			matches, err := e.currentSession.searchPageContext(ctx, page, query, limit-cachedTotal, options)
+			matches, err := e.currentSession.searchPageContext(ctx, page, query, remaining(cachedTotal), options)
 			if err != nil {
 				return nil, err
 			}
 			if len(matches) > 0 {
 				cachedGroups = append(cachedGroups, cachedPageGroup{page: page, matches: matches})
 				cachedTotal += len(matches)
-				if cachedTotal >= limit {
+				if reached(cachedTotal) {
 					cutoffPage = page
 					break
 				}
@@ -16303,7 +16429,7 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 				group := cachedGroups[ci]
 				for _, match := range group.matches {
 					results = append(results, pageSearchMatch{TextMatch: match, Page: group.page})
-					if len(results) >= limit {
+					if reached(len(results)) {
 						return io.EOF
 					}
 				}
@@ -16317,7 +16443,7 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 					return flushErr
 				}
 				results = append(results, pageSearchMatch{TextMatch: match, Page: page})
-				if len(results) >= limit {
+				if reached(len(results)) {
 					return io.EOF
 				}
 				return nil
@@ -16326,15 +16452,15 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 				return nil, err
 			}
 		}
-		if len(results) < limit {
+		if !reached(len(results)) {
 			_ = flushCachedBefore(math.MaxInt)
 		}
 		e.annotateSearchTemplateObjectIDs(ctx, results)
 		return results, ctx.Err()
 	}
 	sourceCtx := e.currentSession.outputContext()
-	batchSize := max(4, min(16, runtime.GOMAXPROCS(0)*2))
-	for offset := 0; offset < count && len(results) < limit; offset += batchSize {
+	batchSize := max(4, runtime.GOMAXPROCS(0)*2)
+	for offset := 0; offset < count && !reached(len(results)); offset += batchSize {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -16359,14 +16485,14 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 			if err := e.prepareSourceText(sourceCtx, page); err != nil {
 				return nil, err
 			}
-			matches, err := e.currentSession.searchPageContext(ctx, page, query, limit-len(results), options)
+			matches, err := e.currentSession.searchPageContext(ctx, page, query, remaining(len(results)), options)
 			if err != nil {
 				return nil, err
 			}
 			for _, match := range matches {
 				results = append(results, pageSearchMatch{TextMatch: match, Page: page})
 			}
-			if len(results) >= limit {
+			if reached(len(results)) {
 				break
 			}
 		}
@@ -16988,7 +17114,7 @@ func (e *businessEngine) packageDocuments(args []platformValue) (any, error) {
 	}
 	ctx := e.operationContext()
 	if len(other) >= 2 && runtime.GOMAXPROCS(0) > 1 {
-		workers := min(len(other), min(runtime.GOMAXPROCS(0), 8))
+		workers := min(len(other), runtime.GOMAXPROCS(0))
 		var next atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(workers)
@@ -17888,7 +18014,8 @@ func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) 
 					slices.Sort(colKeys)
 					for _, cIdx := range colKeys {
 						cell := rowMap[cIdx]
-						if cell.Type == ooxgo.CellEmpty && cell.Raw == "" && cell.Text == "" && cell.Formula == "" {
+						formula := ooxCellFormula(cell)
+						if cell.Type == ooxgo.CellEmpty && cell.Raw == "" && cell.Text == "" && formula == "" {
 							continue
 						}
 						if len(cells) >= maxCells {
@@ -17902,8 +18029,8 @@ func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) 
 							"col":  cIdx + 1,
 							"type": ooxCellTypeName(cell.Type),
 						}
-						if cell.Formula != "" {
-							item["formula"] = cell.Formula
+						if formula != "" {
+							item["formula"] = formula
 						}
 						if cell.Raw != "" {
 							item["raw"] = cell.Raw

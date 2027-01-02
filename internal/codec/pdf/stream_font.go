@@ -285,16 +285,32 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	glyphIDs := entry.subset.glyphs()
 	var fontProgram []byte
 	subsetOK := false
+	isBareCFF := false
+	allowBareCFF := parsed.IsCFF && basefont.CanUseBareCIDCFFForPDF(parsed)
 	if doSubset {
-		if subsetData, err := basefont.SubsetSFNTForPDFParsed(parsed, glyphIDs); err == nil {
-			fontProgram = subsetData
-			subsetOK = true
+		if allowBareCFF {
+			if subsetData, err := basefont.SubsetCFFForPDFParsed(parsed, glyphIDs); err == nil && len(subsetData) > 0 {
+				fontProgram = subsetData
+				subsetOK = true
+				isBareCFF = true
+			}
+		}
+		if !subsetOK {
+			if subsetData, err := basefont.SubsetSFNTForPDFParsed(parsed, glyphIDs); err == nil && len(subsetData) > 0 {
+				fontProgram = subsetData
+				subsetOK = true
+			}
 		}
 	}
 	if !subsetOK {
-		fontProgram = src.Data
-		if len(fontProgram) == 0 {
-			fontProgram = parsed.Write()
+		if allowBareCFF {
+			fontProgram = parsed.Tables["CFF "]
+			isBareCFF = true
+		} else {
+			fontProgram = src.Data
+			if len(fontProgram) == 0 {
+				fontProgram = parsed.Write()
+			}
 		}
 	}
 	f := 1000.0 / float64(parsed.UnitsPerEm())
@@ -352,7 +368,11 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	} else {
 		cidSubtype = "CIDFontType0"
 		fontFileKey = "FontFile3"
-		fontFileDict["Subtype"] = pdfgo.Name("OpenType")
+		if isBareCFF {
+			fontFileDict["Subtype"] = pdfgo.Name("CIDFontType0C")
+		} else {
+			fontFileDict["Subtype"] = pdfgo.Name("OpenType")
+		}
 	}
 	name := src.Name
 	if psName := basefont.SFNTName(parsed, 6); psName != "" {

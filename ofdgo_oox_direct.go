@@ -287,6 +287,23 @@ func runOOXDirectPages[T any](
 	makeWorker func() (func(context.Context, *ooxgo.Renderer, int) (T, error), func()),
 	consume func(pos, srcIdx int, val T) error,
 ) error {
+	return runOOXDirectPagesWithWorkers(ctx, base, indices, minParallel, 0, errLabel, workerErrMsg, makeWorker, consume)
+}
+
+// runOOXDirectPagesWithWorkers 按指定页面并发上限通过ooxgo.Renderer.Fork滑窗并发执行单页直通任务并按页序消费
+// 入参: ctx 取消上下文, base 基础ooxgo渲染器, indices 零基页索引切片, minParallel 启用并发的最小页数, maxWorkers 页面并发上限(<=0使用默认可用核数), errLabel 页失败错误前缀, workerErrMsg 工作Goroutine异常退出提示, makeWorker Goroutine局部状态与单页处理构造器, consume 按页序消费回调
+// 返回: error 首个执行、消费或取消错误
+func runOOXDirectPagesWithWorkers[T any](
+	ctx context.Context,
+	base *ooxgo.Renderer,
+	indices []int,
+	minParallel int,
+	maxWorkers int,
+	errLabel string,
+	workerErrMsg string,
+	makeWorker func() (func(context.Context, *ooxgo.Renderer, int) (T, error), func()),
+	consume func(pos, srcIdx int, val T) error,
+) error {
 	runSerial := func() error {
 		process, cleanup := makeWorker()
 		defer cleanup()
@@ -306,7 +323,11 @@ func runOOXDirectPages[T any](
 	}
 	workers := 1
 	if len(indices) >= minParallel && runtime.GOOS != "js" && runtime.GOARCH != "wasm" {
-		workers = min(len(indices), conversionWorkers(ctx))
+		limit := conversionWorkers(ctx)
+		if maxWorkers > 0 && maxWorkers < limit {
+			limit = maxWorkers
+		}
+		workers = min(len(indices), limit)
 	}
 	if workers <= 1 {
 		return runSerial()
@@ -344,7 +365,7 @@ func runOOXDirectPages[T any](
 		val    T
 		err    error
 	}
-	window := min(len(indices), len(forked)*2)
+	window := min(len(indices), len(forked)+1)
 	jobs := make(chan pageJob, window)
 	results := make(chan pageRes, window)
 	var wg sync.WaitGroup
@@ -815,7 +836,7 @@ func convertOOXDirectRender(ctx context.Context, input *Input, size int64, write
 			}
 		}
 	default:
-		if err := convertOOXDirectPagedFormat(ctx, ooxRenderer, indices, format, renderOpts, bufferedOut, &report, options.PageOutput, progress); err != nil {
+		if err := convertOOXDirectPagedFormat(ctx, ooxDoc, ooxRenderer, rt, indices, format, renderOpts, bufferedOut, &report, options.PageOutput, progress); err != nil {
 			return report, err
 		}
 	}
@@ -828,10 +849,48 @@ func convertOOXDirectRender(ctx context.Context, input *Input, size int64, write
 	return report, ctx.Err()
 }
 
+// ooxDirectEstimateCanvasBytes 按OOX首页尺寸与目标DPI估算单页光栅画布RGBA字节数
+// 入参: ctx 取消上下文, doc ooxgo阅读器, indices 导出页索引, dpi 目标分辨率DPI
+// 返回: int64 估算单页画布字节数
+func ooxDirectEstimateCanvasBytes(ctx context.Context, doc *ooxgo.Reader, indices []int, dpi float64) int64 {
+	if doc == nil || len(indices) == 0 || !finite(dpi) || dpi <= 0 {
+		return 0
+	}
+	infos, err := doc.PagesInfo(ctx)
+	if err != nil || indices[0] < 0 || indices[0] >= len(infos) {
+		return 0
+	}
+	wPt, hPt := infos[indices[0]].Width, infos[indices[0]].Height
+	if !finite(wPt) || !finite(hPt) || wPt <= 0 || hPt <= 0 {
+		return 0
+	}
+	pxW := max(1, int64(math.Ceil(wPt*dpi/72.0)))
+	pxH := max(1, int64(math.Ceil(hPt*dpi/72.0)))
+	if pxW > math.MaxInt64/4/pxH {
+		return math.MaxInt64 / 4
+	}
+	return pxW * pxH * 4
+}
+
 // convertOOXDirectPagedFormat 并行或串行直出OOX单页PNG/JPG/SVG并按需写入PageOutput或标准ZIP容器
-// 入参: ctx 取消上下文, ooxRenderer ooxgo渲染器, indices 零基页索引, format 目标格式(png/jpg/svg), renderOpts 光栅渲染选项, writer ZIP输出流, report 转换报告指针, pageOutput 逐页回调, progress 进度回调
+// 光栅格式接入与OFD->PNG一致的页间/页内并行核数自适应协同调度
+// 入参: ctx 取消上下文, ooxDoc ooxgo阅读器, ooxRenderer ooxgo渲染器, rt 生效运行时, indices 零基页索引, format 目标格式(png/jpg/svg), renderOpts 光栅渲染选项, writer ZIP输出流, report 转换报告指针, pageOutput 逐页回调, progress 进度回调
 // 返回: error 导出或取消错误
-func convertOOXDirectPagedFormat(ctx context.Context, ooxRenderer *ooxgo.Renderer, indices []int, format string, renderOpts ooxgo.RenderOptions, writer io.Writer, report *ConvertReport, pageOutput func(int, func(io.Writer) error) error, progress func(string, int, int) error) error {
+func convertOOXDirectPagedFormat(ctx context.Context, ooxDoc *ooxgo.Reader, ooxRenderer *ooxgo.Renderer, rt *Runtime, indices []int, format string, renderOpts ooxgo.RenderOptions, writer io.Writer, report *ConvertReport, pageOutput func(int, func(io.Writer) error) error, progress func(string, int, int) error) error {
+	pageWorkers := 0
+	if (format == FormatPNG || format == FormatJPG) && runtime.GOOS != "js" && runtime.GOARCH != "wasm" {
+		totalWorkers := conversionWorkers(ctx)
+		memBudget := int64(defaultRasterParallelBudget)
+		if rt != nil && rt.pool != nil {
+			if lim := rt.pool.memoryLimit(); lim > 0 {
+				memBudget = lim
+			}
+		}
+		canvasBytes := ooxDirectEstimateCanvasBytes(ctx, ooxDoc, indices, renderOpts.DPI)
+		pw, iw := planAdaptiveRasterWorkers(totalWorkers, len(indices), canvasBytes, memBudget, false)
+		pageWorkers = pw
+		renderOpts.Workers = iw
+	}
 	renderOne := func(runCtx context.Context, r *ooxgo.Renderer, pageIdx int, dst *bytes.Buffer) error {
 		dst.Reset()
 		switch format {
@@ -896,7 +955,7 @@ func convertOOXDirectPagedFormat(ctx context.Context, ooxRenderer *ooxgo.Rendere
 		}
 		return nil
 	}
-	if err := runOOXDirectPages(ctx, ooxRenderer, indices, 2, "export page", "Office direct export workers exited unexpectedly", func() (func(context.Context, *ooxgo.Renderer, int) ([]byte, error), func()) {
+	if err := runOOXDirectPagesWithWorkers(ctx, ooxRenderer, indices, 2, pageWorkers, "export page", "Office direct export workers exited unexpectedly", func() (func(context.Context, *ooxgo.Renderer, int) ([]byte, error), func()) {
 		var buf bytes.Buffer
 		return func(runCtx context.Context, localR *ooxgo.Renderer, pageIdx int) ([]byte, error) {
 			if err := renderOne(runCtx, localR, pageIdx, &buf); err != nil {
@@ -2189,15 +2248,16 @@ func ooxDirectTextBoundsPt(t *ooxgo.SceneText, matPt gfxgo.Matrix) gfxgo.Rect {
 				if gy+descPt > maxY {
 					maxY = gy + descPt
 				}
-				if len(g.BitmapData) > 0 && g.BitmapMetrics.HasMetrics && g.BitmapMetrics.PPEM > 0 {
-					pxScale := sizePt / float64(g.BitmapMetrics.PPEM)
-					bw := g.BitmapMetrics.Width * pxScale * scaleX
-					bh := g.BitmapMetrics.Height * pxScale
+				if g.Extra != nil && len(g.Extra.BitmapData) > 0 && g.Extra.BitmapMetrics.HasMetrics && g.Extra.BitmapMetrics.PPEM > 0 {
+					bm := g.Extra.BitmapMetrics
+					pxScale := sizePt / float64(bm.PPEM)
+					bw := bm.Width * pxScale * scaleX
+					bh := bm.Height * pxScale
 					var bmRect gfxgo.Rect
-					if g.BitmapMetrics.IsOriginOnly {
-						bmRect = gfxgo.RectXYWH(gx+g.BitmapMetrics.OriginX*pxScale*scaleX, gy-g.BitmapMetrics.OriginY*pxScale-bh, bw, bh)
+					if bm.IsOriginOnly {
+						bmRect = gfxgo.RectXYWH(gx+bm.OriginX*pxScale*scaleX, gy-bm.OriginY*pxScale-bh, bw, bh)
 					} else {
-						bmRect = gfxgo.RectXYWH(gx+g.BitmapMetrics.BearingX*pxScale*scaleX, gy-g.BitmapMetrics.BearingY*pxScale, bw, bh)
+						bmRect = gfxgo.RectXYWH(gx+bm.BearingX*pxScale*scaleX, gy-bm.BearingY*pxScale, bw, bh)
 					}
 					if bmRect.Min.X < minX {
 						minX = bmRect.Min.X
@@ -2332,8 +2392,8 @@ func ooxDirectGlyphsText(raw string, glyphs []ooxgo.SceneGlyph) string {
 	}
 	var sb strings.Builder
 	for _, g := range glyphs {
-		if g.Cluster != "" {
-			sb.WriteString(g.Cluster)
+		if g.Extra != nil && g.Extra.Cluster != "" {
+			sb.WriteString(g.Extra.Cluster)
 		} else if g.Rune != 0 {
 			sb.WriteRune(g.Rune)
 		}
@@ -3627,7 +3687,11 @@ func (b *ooxDirectPDFPageBuilder) emitPath(p *ooxgo.ScenePath, state ooxGroupFra
 	if !hasFill && !hasStroke {
 		return nil
 	}
-	needsOffscreen := ooxHasActiveEffects(eff) || (hasFill && !fillNative) || (hasStroke && !strokeNative) || (hasStroke && strings.TrimSpace(p.Stroke.Compound) != "" && strings.ToLower(strings.TrimSpace(p.Stroke.Compound)) != "sng")
+	var strokeCompound string
+	if hasStroke && p.Stroke.Extra != nil {
+		strokeCompound = strings.TrimSpace(p.Stroke.Extra.Compound)
+	}
+	needsOffscreen := ooxHasActiveEffects(eff) || (hasFill && !fillNative) || (hasStroke && !strokeNative) || (hasStroke && strokeCompound != "" && strings.ToLower(strokeCompound) != "sng")
 	if needsOffscreen {
 		wb := p.Path.Transform(matPt).Bounds()
 		if hasStroke {
@@ -3651,10 +3715,14 @@ func (b *ooxDirectPDFPageBuilder) emitPath(p *ooxgo.ScenePath, state ooxGroupFra
 	}
 	if style.HasStroke {
 		var dashes []float64
-		if len(p.Stroke.Dash) > 0 {
-			dashes = make([]float64, len(p.Stroke.Dash))
-			for i, d := range p.Stroke.Dash {
-				dashes[i] = max(d, 1e-3)
+		var dashOffset float64
+		if p.Stroke.Extra != nil {
+			dashOffset = p.Stroke.Extra.DashOffset
+			if len(p.Stroke.Extra.Dash) > 0 {
+				dashes = make([]float64, len(p.Stroke.Extra.Dash))
+				for i, d := range p.Stroke.Extra.Dash {
+					dashes[i] = max(d, 1e-3)
+				}
 			}
 		}
 		miter := p.Stroke.MiterLimit
@@ -3667,11 +3735,11 @@ func (b *ooxDirectPDFPageBuilder) emitPath(p *ooxgo.ScenePath, state ooxGroupFra
 			Join:       p.Stroke.Join,
 			MiterLimit: &miter,
 			Dashes:     dashes,
-			DashOffset: p.Stroke.DashOffset,
+			DashOffset: dashOffset,
 		}
 	}
 	b.renderPathWithClips(p.Path, style, mMM, clips)
-	if style.HasStroke && (p.Stroke.HeadEnd != nil || p.Stroke.TailEnd != nil) {
+	if style.HasStroke && p.Stroke.Extra != nil && (p.Stroke.Extra.HeadEnd != nil || p.Stroke.Extra.TailEnd != nil) {
 		if hTip, hDir, tTip, tDir, ok := ooxPathEndpoints(p.Path); ok {
 			emitArrow := func(tip, dir gfxgo.Point, end *ooxgo.SceneLineEnd) {
 				ap, openStroke := ooxBuildArrowHeadPath(tip, dir, end, p.Stroke.Width)
@@ -3696,8 +3764,8 @@ func (b *ooxDirectPDFPageBuilder) emitPath(p *ooxgo.ScenePath, state ooxGroupFra
 					}, mMM, clips)
 				}
 			}
-			emitArrow(hTip, hDir, p.Stroke.HeadEnd)
-			emitArrow(tTip, tDir, p.Stroke.TailEnd)
+			emitArrow(hTip, hDir, p.Stroke.Extra.HeadEnd)
+			emitArrow(tTip, tDir, p.Stroke.Extra.TailEnd)
 		}
 	}
 	return nil
@@ -3927,11 +3995,14 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 	}
 	if !complexFill {
 		for _, g := range t.Glyphs {
-			if len(g.BitmapData) > 0 && (strings.EqualFold(strings.TrimSpace(g.BitmapFormat), "svg") || ooxIsSVGData(g.BitmapData)) {
+			if g.Extra == nil {
+				continue
+			}
+			if len(g.Extra.BitmapData) > 0 && (strings.EqualFold(strings.TrimSpace(g.Extra.BitmapFormat), "svg") || ooxIsSVGData(g.Extra.BitmapData)) {
 				complexFill = true
 				break
 			}
-			for _, cl := range g.ColorLayers {
+			for _, cl := range g.Extra.ColorLayers {
 				if cl.LayerOp != ooxgo.ColorGlyphLayerOpPaint || cl.HasComposite || (cl.HasClipBox && !cl.ClipBox.Empty()) || !cl.ClipOutline.Empty() {
 					complexFill = true
 					break
@@ -4041,10 +4112,16 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 	for i := range glyphs {
 		g := &glyphs[i]
 		fam := t.FontFamily
-		if g.FontFamily != "" {
-			fam = g.FontFamily
+		var fontData []byte
+		var fontIndex int
+		if g.Font != nil {
+			if g.Font.Family != "" {
+				fam = g.Font.Family
+			}
+			fontData = g.Font.Data
+			fontIndex = g.Font.Index
 		}
-		fontSrc := b.resolveLocalFontSource(g.FontData, g.FontIndex, fam)
+		fontSrc := b.resolveLocalFontSource(fontData, fontIndex, fam)
 		gid := g.GID
 		if gid == 0 && g.Rune != 0 && fontSrc != nil && fontSrc.SFNT != nil {
 			gid = fontSrc.SFNT.GlyphIndex(g.Rune)
@@ -4128,8 +4205,8 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 		textScopeEmitted = false
 	}
 	glyphActualText := func(g ooxgo.SceneGlyph) string {
-		if g.Cluster != "" {
-			return g.Cluster
+		if g.Extra != nil && g.Extra.Cluster != "" {
+			return g.Extra.Cluster
 		}
 		if g.Rune != 0 {
 			return string(g.Rune)
@@ -4138,7 +4215,7 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 	}
 	glyphSkew := func(g ooxgo.SceneGlyph, fontSrc *codecpdf.FontSource) float64 {
 		wantItalic := t.Italic || g.Italic
-		fontIsItalic := g.FontItalic || (fontSrc != nil && fontSrc.Italic)
+		fontIsItalic := (g.Font != nil && g.Font.Italic) || (fontSrc != nil && fontSrc.Italic)
 		if wantItalic && !fontIsItalic {
 			return 0.22 * sizePt
 		}
@@ -4149,10 +4226,10 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 		gl := layouts[i]
 		gxPt := gl.gxPt
 		gyPt := gl.gyPt
-		if len(g.ColorLayers) > 0 {
+		if g.Extra != nil && len(g.Extra.ColorLayers) > 0 {
 			closeNativeScope()
 			gm := gfxgo.Affine(sizePt*scaleX, 0, glyphSkew(g, gl.fontSrc), -sizePt, gxPt, gyPt)
-			for _, cl := range g.ColorLayers {
+			for _, cl := range g.Extra.ColorLayers {
 				if cl.Outline.Empty() {
 					continue
 				}
@@ -4184,9 +4261,9 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 			i++
 			continue
 		}
-		if len(g.BitmapData) > 0 {
+		if g.Extra != nil && len(g.Extra.BitmapData) > 0 {
 			closeNativeScope()
-			dec, _, dErr := baseimage.DecodePixelsContext(b.ctx, g.BitmapData)
+			dec, _, dErr := baseimage.DecodePixelsContext(b.ctx, g.Extra.BitmapData)
 			if dErr != nil {
 				if b.ctx.Err() != nil {
 					return b.ctx.Err()
@@ -4203,14 +4280,15 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 				}
 			} else if dec != nil {
 				bmRect := gfxgo.RectXYWH(gxPt, gyPt-ascPt, max(gl.advPt, sizePt*scaleX), sizePt)
-				if g.BitmapMetrics.HasMetrics && g.BitmapMetrics.PPEM > 0 {
-					pxScale := sizePt / float64(g.BitmapMetrics.PPEM)
-					bw := g.BitmapMetrics.Width * pxScale * scaleX
-					bh := g.BitmapMetrics.Height * pxScale
-					if g.BitmapMetrics.IsOriginOnly {
-						bmRect = gfxgo.RectXYWH(gxPt+g.BitmapMetrics.OriginX*pxScale*scaleX, gyPt-g.BitmapMetrics.OriginY*pxScale-bh, bw, bh)
+				bm := g.Extra.BitmapMetrics
+				if bm.HasMetrics && bm.PPEM > 0 {
+					pxScale := sizePt / float64(bm.PPEM)
+					bw := bm.Width * pxScale * scaleX
+					bh := bm.Height * pxScale
+					if bm.IsOriginOnly {
+						bmRect = gfxgo.RectXYWH(gxPt+bm.OriginX*pxScale*scaleX, gyPt-bm.OriginY*pxScale-bh, bw, bh)
 					} else {
-						bmRect = gfxgo.RectXYWH(gxPt+g.BitmapMetrics.BearingX*pxScale*scaleX, gyPt-g.BitmapMetrics.BearingY*pxScale, bw, bh)
+						bmRect = gfxgo.RectXYWH(gxPt+bm.BearingX*pxScale*scaleX, gyPt-bm.BearingY*pxScale, bw, bh)
 					}
 				}
 				if err := b.drawDecodedImage(dec, nil, bmRect, matPt, effOp, nil); err != nil {
@@ -4218,7 +4296,7 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 				}
 			}
 			emittedNativeText := false
-			if g.BitmapMetrics.DrawOutlines {
+			if g.Extra.BitmapMetrics.DrawOutlines {
 				if gl.fontSrc != nil && gl.fontSrc.SFNT != nil {
 					upem := float64(gl.fontSrc.SFNT.UnitsPerEm())
 					advDesign := int32(math.Round(gl.advPt / (sizePt * scaleX) * upem))
@@ -4298,7 +4376,7 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 		for i < len(glyphs) {
 			cur := glyphs[i]
 			curL := layouts[i]
-			if len(cur.ColorLayers) > 0 || len(cur.BitmapData) > 0 {
+			if cur.Extra != nil && (len(cur.Extra.ColorLayers) > 0 || len(cur.Extra.BitmapData) > 0) {
 				break
 			}
 			if math.Abs(curL.gyPt-runBaseY) > 1e-3 {
@@ -4314,7 +4392,7 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 			if i+1 < len(glyphs) {
 				nextG := glyphs[i+1]
 				nextL := layouts[i+1]
-				if len(nextG.ColorLayers) == 0 && len(nextG.BitmapData) == 0 && math.Abs(nextL.gyPt-runBaseY) <= 1e-3 {
+				if (nextG.Extra == nil || (len(nextG.Extra.ColorLayers) == 0 && len(nextG.Extra.BitmapData) == 0)) && math.Abs(nextL.gyPt-runBaseY) <= 1e-3 {
 					advPt = nextL.gxPt - curL.gxPt
 				}
 			}

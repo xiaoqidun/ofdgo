@@ -16,10 +16,8 @@ package ofdgo
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"image"
-	"math"
 	"reflect"
 	"runtime"
 	"strings"
@@ -32,14 +30,10 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/ooxgo"
-	"github.com/xiaoqidun/xpsgo"
 )
 
 // defaultCacheBytes 定义默认缓存总预算及类别扩展基准
 const defaultCacheBytes = 256 << 20
-
-// defaultMaxEntryBytes 定义包内单条目默认最大解压字节数
-const defaultMaxEntryBytes = 512 << 20
 
 // glyphOutlineShardCount 定义字形轮廓缓存的分片数量
 const glyphOutlineShardCount = 64
@@ -50,6 +44,9 @@ const svgCompactGlyphShardCount = 64
 // ooxFontDigestCacheLimit 定义跨文档OOX字体字节摘要缓存的最大条目数
 const ooxFontDigestCacheLimit = 64
 
+// ooxFontDigestEntryCost 定义单条弱引用字体指纹缓存项的元数据估算字节数
+const ooxFontDigestEntryCost = 128
+
 // defaultOOXFontOnce与defaultOOXFontCache为无显式Runtime时跨文档复用的默认系统字体缓存
 var (
 	defaultOOXFontOnce  sync.Once
@@ -59,14 +56,12 @@ var (
 // RuntimeOptions 设置共享计算、派生缓存与快照预算，字节预算不限制进程实际分配
 // Parallelism为0时使用GOMAXPROCS，MemoryLimit为0时不指定计算预算
 // CacheBytes为0时使用256MiB，SnapshotBytes为0时使用缓存预算的一半，负值禁用相应缓存
-// MaxEntryBytes为0时单条目解压上限取512MiB，负值不限制单条目解压大小
 // AvailableMemory返回可用于新增任务的字节数，同时作为缓存动态上限，需支持并发且不可重入Runtime
 type RuntimeOptions struct {
 	Parallelism     int
 	MemoryLimit     int64
 	CacheBytes      int64
 	SnapshotBytes   int64
-	MaxEntryBytes   int64
 	AvailableMemory func() int64
 }
 
@@ -262,25 +257,25 @@ type gfxSurfaceCache struct {
 	inflight map[string]*gfxSurfaceCall
 }
 
-// ooxFontDigestKey 按不可变字体切片首地址与字节长度标识并发去重摘要缓存键
+// ooxFontDigestKey 按不可变字体切片首地址整数与字节长度标识并发去重摘要缓存键，不持有底层强引用
 type ooxFontDigestKey struct {
-	ptr  *byte
+	ptr  uintptr
 	size int
 }
 
-// ooxFontDigestEntry 保存字体摘要并持有只读切片头引用以防止底层数组被回收复用
+// ooxFontDigestEntry 保存字体128位指纹摘要并仅持有弱句柄引用，允许底层大字体切片被GC及时回收
 type ooxFontDigestEntry struct {
-	raw []byte
+	ref weak.Pointer[byte]
 	sum [32]byte
 }
 
-// ooxFontDigestCall 表示同一不可变字体切片并发计算SHA-256的并发去重状态
+// ooxFontDigestCall 表示同一不可变字体切片并发计算指纹的并发去重状态
 type ooxFontDigestCall struct {
 	done chan struct{}
 	sum  [32]byte
 }
 
-// ooxFontDigestCache 提供并发安全且有界的不可变OOX字体SHA-256并发去重缓存，消除重复哈希开销
+// ooxFontDigestCache 提供并发安全且有界的不可变OOX字体128位指纹并发去重缓存，不强引用原始字体字节
 type ooxFontDigestCache struct {
 	runtime  *Runtime
 	used     atomic.Int64
@@ -349,9 +344,6 @@ func NewRuntime(options RuntimeOptions) (*Runtime, error) {
 		options.SnapshotBytes = max(0, options.SnapshotBytes)
 	} else {
 		options.SnapshotBytes = max(0, min(options.SnapshotBytes, options.CacheBytes))
-	}
-	if options.MaxEntryBytes == 0 {
-		options.MaxEntryBytes = defaultMaxEntryBytes
 	}
 	runtime := &Runtime{options: options, snapshotDisabled: snapshotDisabled, pool: pool}
 	runtime.limit.Store(options.CacheBytes)
@@ -2318,68 +2310,43 @@ func (DefaultBackend) forkSharedState(src, dst *Renderer) {
 	}
 }
 
-// pdfMaxStreamBytes 返回透传至pdfgo的流最大解压字节上限，负值表示不限制，nil运行时回退默认策略
-// 返回: int64 PDF单流最大解压字节数
-func (r *Runtime) pdfMaxStreamBytes() int64 {
-	if r == nil {
-		return 0
-	}
-	return r.options.MaxEntryBytes
-}
-
-// applyXPSLimits 将运行时的单条目解压字节上限透传至xpsgo资源限制，负值映射为最大正整数以解除单部件限制
-// 入参: limits 待更新的XPS资源限制指针
-func (r *Runtime) applyXPSLimits(limits *xpsgo.Limits) {
-	if r == nil || limits == nil {
-		return
-	}
-	limit := r.options.MaxEntryBytes
-	if limit < 0 {
-		limits.MaxPartBytes = math.MaxInt64
-		limits.MaxPackageBytes = math.MaxInt64
-		limits.MaxMetadataBytes = math.MaxInt64
-		return
-	}
-	if limit > 0 {
-		limits.MaxPartBytes = limit
-		if limits.MaxPackageBytes > 0 && limits.MaxPackageBytes < limit {
-			limits.MaxPackageBytes = limit
-		}
-		if limit > defaultMaxEntryBytes && limits.MaxMetadataBytes > 0 && limits.MaxMetadataBytes < limit {
-			limits.MaxMetadataBytes = limit
-		}
-	}
-}
-
-// sum 并发去重计算并按Runtime策略与预算缓存不可变字体字节切片的SHA-256摘要
+// sum 并发去重计算并按Runtime策略与预算缓存不可变字体字节切片的非加密128位指纹摘要
 // 入参: data 只读不可变字体字节切片
-// 返回: [32]byte SHA-256摘要
+// 返回: [32]byte 128位指纹填充摘要键
 func (c *ooxFontDigestCache) sum(data []byte) [32]byte {
 	if len(data) == 0 {
 		return [32]byte{}
 	}
 	if c == nil {
-		return sha256.Sum256(data)
+		return pdfFastDigest32(data)
 	}
 	r := c.runtime
-	cost := int64(len(data)) + 128
+	const cost = int64(ooxFontDigestEntryCost)
 	storeAllowed := true
 	if r != nil {
 		r.refresh()
 		limit := r.limit.Load()
 		storeAllowed = limit > 0 && cost <= limit
 	}
-	key := ooxFontDigestKey{ptr: unsafe.SliceData(data), size: len(data)}
+	ptr := unsafe.SliceData(data)
+	key := ooxFontDigestKey{ptr: uintptr(unsafe.Pointer(ptr)), size: len(data)}
 	c.mu.RLock()
-	if entry, ok := c.entries[key]; ok {
+	if entry, ok := c.entries[key]; ok && entry.ref.Value() == ptr {
 		c.mu.RUnlock()
 		return entry.sum
 	}
 	c.mu.RUnlock()
 	c.mu.Lock()
 	if entry, ok := c.entries[key]; ok {
-		c.mu.Unlock()
-		return entry.sum
+		if entry.ref.Value() == ptr {
+			c.mu.Unlock()
+			return entry.sum
+		}
+		delete(c.entries, key)
+		c.used.Add(-cost)
+		if r != nil {
+			r.used.Add(-cost)
+		}
 	}
 	if call, ok := c.inflight[key]; ok {
 		c.mu.Unlock()
@@ -2389,7 +2356,7 @@ func (c *ooxFontDigestCache) sum(data []byte) [32]byte {
 	call := &ooxFontDigestCall{done: make(chan struct{})}
 	c.inflight[key] = call
 	c.mu.Unlock()
-	sum := sha256.Sum256(data)
+	sum := pdfFastDigest32(data)
 	call.sum = sum
 	if storeAllowed && r != nil {
 		r.reserve(cost)
@@ -2404,21 +2371,25 @@ func (c *ooxFontDigestCache) sum(data []byte) [32]byte {
 		canStore = limit > 0 && cost <= limit
 	}
 	if canStore {
-		if _, exists := c.entries[key]; !exists {
-			var delta int64
-			if len(c.order) >= ooxFontDigestCacheLimit {
+		var delta int64
+		if existing, exists := c.entries[key]; !exists || existing.ref.Value() != ptr {
+			if exists {
+				delete(c.entries, key)
+				c.used.Add(-cost)
+				delta -= cost
+			}
+			for len(c.order) >= ooxFontDigestCacheLimit {
 				oldest := c.order[0]
 				copy(c.order, c.order[1:])
 				c.order[len(c.order)-1] = ooxFontDigestKey{}
 				c.order = c.order[:len(c.order)-1]
-				if evicted, ok := c.entries[oldest]; ok {
+				if _, ok := c.entries[oldest]; ok {
 					delete(c.entries, oldest)
-					freed := int64(len(evicted.raw)) + 128
-					c.used.Add(-freed)
-					delta -= freed
+					c.used.Add(-cost)
+					delta -= cost
 				}
 			}
-			c.entries[key] = ooxFontDigestEntry{raw: data, sum: sum}
+			c.entries[key] = ooxFontDigestEntry{ref: weak.Make(ptr), sum: sum}
 			c.order = append(c.order, key)
 			c.used.Add(cost)
 			delta += cost
@@ -2443,24 +2414,24 @@ func (c *ooxFontDigestCache) evictOldest() bool {
 		return false
 	}
 	c.mu.Lock()
-	if len(c.order) == 0 {
-		c.mu.Unlock()
-		return false
-	}
-	oldest := c.order[0]
-	copy(c.order, c.order[1:])
-	c.order[len(c.order)-1] = ooxFontDigestKey{}
-	c.order = c.order[:len(c.order)-1]
-	if evicted, ok := c.entries[oldest]; ok {
-		delete(c.entries, oldest)
-		freed := int64(len(evicted.raw)) + 128
-		c.used.Add(-freed)
-		if c.runtime != nil && freed > 0 {
-			c.runtime.used.Add(-freed)
+	for len(c.order) > 0 {
+		oldest := c.order[0]
+		copy(c.order, c.order[1:])
+		c.order[len(c.order)-1] = ooxFontDigestKey{}
+		c.order = c.order[:len(c.order)-1]
+		if _, ok := c.entries[oldest]; ok {
+			delete(c.entries, oldest)
+			const freed = int64(ooxFontDigestEntryCost)
+			c.used.Add(-freed)
+			if c.runtime != nil {
+				c.runtime.used.Add(-freed)
+			}
+			c.mu.Unlock()
+			return true
 		}
 	}
 	c.mu.Unlock()
-	return true
+	return false
 }
 
 // clear 清空已缓存的字体摘要与底层字节引用，同步归还Runtime缓存占用
