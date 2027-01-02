@@ -897,6 +897,40 @@ type editorSelectionInfo struct {
 	SelectedIDs []string `json:"selectedIDs"`
 }
 
+// editorStyleInfo 样式刷应用结果及受影响数量
+type editorStyleInfo struct {
+	editorInfo
+	Applied int `json:"applied"`
+}
+
+// capturedTextInfo 返回给前端的文字与段落样式摘要
+type capturedTextInfo struct {
+	Font            string  `json:"font"`
+	Size            float64 `json:"size"`
+	Color           string  `json:"color"`
+	Bold            bool    `json:"bold"`
+	Italic          bool    `json:"italic"`
+	Underline       bool    `json:"underline"`
+	Strikeout       bool    `json:"strikeout"`
+	Shadow          bool    `json:"shadow"`
+	Background      string  `json:"background"`
+	HasLayout       bool    `json:"hasLayout,omitempty"`
+	Align           string  `json:"align,omitempty"`
+	LineHeight      float64 `json:"lineHeight,omitempty"`
+	LetterSpacing   float64 `json:"letterSpacing,omitempty"`
+	LeftIndent      float64 `json:"leftIndent,omitempty"`
+	RightIndent     float64 `json:"rightIndent,omitempty"`
+	FirstLineIndent float64 `json:"firstLineIndent,omitempty"`
+	Wrap            bool    `json:"wrap,omitempty"`
+}
+
+// capturedStyleInfo 返回给前端的格式刷样式摘要
+type capturedStyleInfo struct {
+	Kind     string            `json:"kind"`
+	CharOnly bool              `json:"charOnly,omitempty"`
+	Text     *capturedTextInfo `json:"text,omitempty"`
+}
+
 // editorReplaceInfo 批量正文替换后的文档状态与替换统计
 type editorReplaceInfo struct {
 	editorInfo
@@ -1074,7 +1108,7 @@ type businessEngine struct {
 	pendingImport          *ofdgo.Reader
 	copiedObjects          *editorClipboard
 	portableObjects        *editorClipboard
-	copiedStyle            *ofdgo.GraphicObject
+	copiedStyle            *ofdgo.StyleSnapshot
 	ctx                    context.Context
 	resolveInput           func(context.Context, any) (io.ReaderAt, int64, error)
 	loadFont               func(string) ([]byte, error)
@@ -20434,6 +20468,7 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoStyleObjects":               e.styleObjects,
 		"ofdgoMoveOutline":                e.moveOutline,
 		"ofdgoCaptureStyle":               e.captureStyle,
+		"ofdgoCaptureTextStyle":           e.captureTextStyle,
 		"ofdgoGroupObjects":               e.groupObjects,
 		"ofdgoPasteStyle":                 e.pasteStyle,
 		"ofdgoResizeObjects":              e.resizeObjects,

@@ -11655,7 +11655,7 @@ export function createAssistantFeature(api) {
 						if (!s.editorInfo || prev === s.savedRevision) s.savedRevision = doc.revision;
 						Object.assign(s, {
 							editorSyncPending: false, doc, editorInfo: api.editorInfo(doc), editing: true,
-							ofdBytes: null, conversionWarnings: [], objectClipboardToken: null, styleClipboard: null,
+							ofdBytes: null, conversionWarnings: [], objectClipboardToken: null, styleBrush: null,
 							dirty: s.encryptionDirty || s.fontDirty || doc.revision !== s.savedRevision,
 						});
 						if (keepPending) Object.assign(s, { sourceComplete: false, pendingSourceRelease: src });

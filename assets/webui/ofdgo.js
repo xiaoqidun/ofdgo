@@ -173,7 +173,7 @@ let assistantFeature = null;
 let toolFeature = null;
 const credentialWaiters = [];
 const el = Object.assign(
-	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel spliceButton splicePanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton multiSelectButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow lineButton lineTool barcodeButton barcodeTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton copyStyleButton pasteStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit barcodePanel barcodeForm barcodeTitle barcodeKind barcodeContent barcodeX barcodeY barcodeWidth barcodeHeight barcodeForeground barcodeBackground barcodeTransparent barcodeErrorRow barcodeErrorLevel barcodeShowTextRow barcodeShowText barcodePreview barcodePreviewStage barcodePreviewHint barcodeStatus barcodeCancel barcodeSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportContentRow exportContent exportDPIRow exportDPI exportOOXLayoutRow exportOOXLayout exportHTMLModeRow exportHTMLMode exportHTMLOutlineRow exportHTMLOutline exportOOXOptionsRow exportOOXEmbedFonts exportOOXPreserveVectors exportOOXDOCXRow exportOOXRevisionMode exportOOXCommentsRow exportOOXShowCommentsDefault exportOOXShowCommentsOn exportOOXShowCommentsOff exportOOXExcelRow exportOOXExcelFitToWidth exportOOXExcelAutoLandscape exportOOXPPTXRow exportSkipHiddenSlides exportOOXIncludeNotesSlides exportAll exportCurrent exportSpecified exportRangeRow exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost xlsxSheetBar pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsTools annotationsStatus annotationsCount annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
+	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel spliceButton splicePanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton styleBrushButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow lineButton lineTool barcodeButton barcodeTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit barcodePanel barcodeForm barcodeTitle barcodeKind barcodeContent barcodeX barcodeY barcodeWidth barcodeHeight barcodeForeground barcodeBackground barcodeTransparent barcodeErrorRow barcodeErrorLevel barcodeShowTextRow barcodeShowText barcodePreview barcodePreviewStage barcodePreviewHint barcodeStatus barcodeCancel barcodeSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportContentRow exportContent exportDPIRow exportDPI exportOOXLayoutRow exportOOXLayout exportHTMLModeRow exportHTMLMode exportHTMLOutlineRow exportHTMLOutline exportOOXOptionsRow exportOOXEmbedFonts exportOOXPreserveVectors exportOOXDOCXRow exportOOXRevisionMode exportOOXCommentsRow exportOOXShowCommentsDefault exportOOXShowCommentsOn exportOOXShowCommentsOff exportOOXExcelRow exportOOXExcelFitToWidth exportOOXExcelAutoLandscape exportOOXPPTXRow exportSkipHiddenSlides exportOOXIncludeNotesSlides exportAll exportCurrent exportSpecified exportRangeRow exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost xlsxSheetBar pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsTools annotationsStatus annotationsCount annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
 	{
 		app: document.querySelector(".app"),
 		confirmMessage: document.querySelector("#confirmPanel .confirm-message"),
@@ -279,6 +279,17 @@ function buildCanvasEditorOptions() {
 	onTablePointerDown: (item, event) => tableController.handlePointerDown(item, event),
 	onTableSelectPoint: (item, point) => tableController.selectCellAtPoint(item, point),
 	onTableKeyDown: event => tableController.handleKeyDown(event),
+	canBrushTarget: (item, tool) => canBrushCanvasTarget(item, tool),
+	canBrushTableCell: item => canBrushTableTarget(item),
+	onBrushPick: (item, event) => pickStyleBrush(item, event),
+	onBrushApply: (pageIndex, items, isMarquee) => applyStyleBrushToItems(pageIndex, items, isMarquee),
+	onBrushTablePointerDown: (item, event) => tableController.startBrushDrag(item, event, (tbl, range) => applyStyleBrushToTable(tbl, range)),
+	onBrushApplyTablePoint: (item, event) => {
+		const range = tableController.cellRangeAt(item, event);
+		if (range) applyStyleBrushToTable(item, range);
+	},
+	onBrushInline: editing => applyStyleBrushInline(editing),
+	onBrushShortcut: action => handleStyleBrushShortcut(action),
 	onTextTab: (editing, shift) => tableController.handleTextTab(editing, shift),
 	onTextWidth: (item, box) => item.richText
 		? saveRichText(item, { ...item.richText, layout: { ...item.richText.layout, wrap: true } }, [], { ...item, frameWidth: box.width, frameOffset: box.x - item.x })
@@ -316,7 +327,14 @@ function buildCanvasEditorOptions() {
 	onEdit: editCanvasObject,
 	onPick: openObjectPicker,
 	drawStyle: shapeStyle,
-	onTool: () => {
+	onTool: (tool) => {
+		if (!tool || !tool.startsWith("brush-")) {
+			const cur = documentTab().state.styleBrush;
+			if (cur?.mode) {
+				cur.mode = "";
+				cur.pendingLocked = false;
+			}
+		}
 		updateDrawingControls();
 		const ownerTab = documentTab(), ownerState = ownerTab.state, entry = ownerState.annotationCreate;
 		if (entry?.picking && !entry.suspended && canvasEditor.tool !== "annotation:watermark") {
@@ -468,7 +486,7 @@ async function loadCellRichFonts(item, model, tab = documentTab()) {
 let tableController = {
 	closeGridPopover() {}, cancelDrag() {}, syncTabOpenSeq() {}, syncOverlay() {}, activeItem() { return null; },
 	isCellMode() { return false; }, isDialogOpen() { return false; }, currentCellStyle() { return null; }, syncToolbar() { return false; },
-	handlePointerDown() { return false; }, selectCellAtPoint() {}, editCellAtPoint() { return false; }, handleKeyDown() { return false; }, handleTextTab() { return false; },
+	handlePointerDown() { return false; }, selectCellAtPoint() {}, cellRangeAt() { return null; }, selectedCellRange() { return null; }, startBrushDrag() { return false; }, editCellAtPoint() { return false; }, handleKeyDown() { return false; }, handleTextTab() { return false; },
 	handleCopy() { return false; }, handlePaste() { return false; }, handleShapeStyle() { return false; },
 	formatCells() { return Promise.resolve(false); }, runAction() { return Promise.resolve(false); },
 };
@@ -782,7 +800,8 @@ function createDocumentState() {
 		barcodeTarget: null,
 		paragraphTarget: null,
 		objectClipboardToken: null,
-		styleClipboard: null,
+		styleBrush: null,
+		lastStyleApplied: 0,
 		objectDistribution: null,
 		outlineExpanded: new Map(),
 		textFonts: [],
@@ -1117,9 +1136,334 @@ editorClick(el.deleteObjectButton, () => {
 		canvasEditor.options.onDelete(canvasEditor.selected);
 	}
 });
-editorClick(el.multiSelectButton, () => {
-	canvasEditor.multiple = !canvasEditor.multiple;
-	el.multiSelectButton.setAttribute("data-pressed", String(canvasEditor.multiple));
+const STYLE_KIND_LABEL = { text: "文字", path: "图形", image: "图片", tableCell: "单元格" };
+let styleBrushLastClickAt = 0;
+
+function ensureStyleBrush(targetState = state) {
+	return targetState.styleBrush ||= { mode: "", clip: null, pendingLocked: false };
+}
+
+function syncStyleBrushButton() {
+	const disabled = !state.editing || !canvasEditor.enabled || !state.ready || state.exporting || headerFooterController.isActive();
+	const brush = state.styleBrush;
+	const mode = !disabled && brush?.mode ? brush.mode : "";
+	setDisabled(el.styleBrushButton, disabled);
+	setAttr(el.styleBrushButton, "data-pressed", Boolean(mode));
+	if (mode) setAttr(el.styleBrushButton, "data-brush-mode", mode);
+	else el.styleBrushButton.removeAttribute("data-brush-mode");
+}
+
+function stopStyleBrush(keepStatus = false) {
+	const brush = state.styleBrush;
+	const hadMode = Boolean(brush?.mode);
+	if (brush) {
+		brush.mode = "";
+		brush.pendingLocked = false;
+	}
+	if (canvasEditor.isBrushTool?.()) canvasEditor.setTool("");
+	syncStyleBrushButton();
+	if (hadMode && !keepStatus && state.doc) setStatus(pageStatus(state.pageIndex, state.doc.pageCount));
+}
+
+function styleBrushStatusText(clip, mode) {
+	const label = STYLE_KIND_LABEL[clip?.kind] || "对象";
+	if (mode === "locked") return `已吸取${label}样式（连续刷样），点击或框选应用，Esc退出`;
+	if (mode === "once") return `已吸取${label}样式，点击或框选目标应用，Esc退出`;
+	return `已复制${label}样式，Ctrl+Shift+V应用`;
+}
+
+function canBrushTableTarget(item) {
+	const kind = state.styleBrush?.clip?.kind;
+	return Boolean(item?.type === "TableObject" && item.table && (kind === "text" || kind === "tableCell"));
+}
+
+function canBrushCanvasTarget(item, tool) {
+	if (!item || item.items || item.type === "Signature" || item.type === "Annotation" || item.barcode) return false;
+	if (tool === "brush-pick") return canCopyStyle(item);
+	const kind = state.styleBrush?.clip?.kind;
+	if (!kind) return false;
+	if (item.type === "CompositeObject" && !item.richText && !item.barcode) return canEditObject(item, "children");
+	if (kind === "path") return item.type === "PathObject" && canCopyStyle(item);
+	if (kind === "image") return item.type === "ImageObject" && canCopyStyle(item);
+	if (kind === "text" || kind === "tableCell") return (item.type === "TextObject" || item.type === "TableObject") && canCopyStyle(item);
+	return false;
+}
+
+async function captureStyleBrushFromCurrent(tab = documentTab()) {
+	const targetState = tab.state;
+	const seq = targetState.openSeq;
+	const editing = canvasEditor.input;
+	if (editing && !editing.composing && !editing.saving) {
+		if (editing.rich) {
+			const snap = editing.rich.brushSnapshot();
+			const info = await callTabWASM(tab, "ofdgoCaptureTextStyle", editing.item.index, JSON.stringify(snap.format), JSON.stringify(snap.layout), snap.charOnly, snap.fontData || null);
+			if (tab.closed || seq !== targetState.openSeq) return null;
+			return { ...info, fontData: snap.fontData || null, fontFace: snap.fontFace || null };
+		}
+		const item = editing.item;
+		const fmt = {
+			font: item.font || "",
+			size: item.size || 0,
+			color: item.color || "#000000",
+			bold: Boolean(item.bold),
+			italic: Boolean(item.italic),
+			underline: false,
+			strikeout: false,
+			shadow: false,
+			background: "",
+		};
+		const layout = {
+			wrap: Boolean(item.wrap),
+			align: item.align || "left",
+			lineHeight: item.paragraphHeight || 0,
+			letterSpacing: item.letterSpacing || 0,
+			leftIndent: item.leftIndent || 0,
+			rightIndent: item.rightIndent || 0,
+			firstLineIndent: item.firstLineIndent || 0,
+		};
+		const info = await callTabWASM(tab, "ofdgoCaptureTextStyle", item.index, JSON.stringify(fmt), JSON.stringify(layout), false, null);
+		if (tab.closed || seq !== targetState.openSeq) return null;
+		return { ...info, fontData: null, fontFace: editing.face || null };
+	}
+	const item = canvasEditor.selected;
+	if (!item || item.draft || item.items || !canCopyStyle(item)) return null;
+	if (item.lite) {
+		await ensureObjectDetails(tab, item.index, [item], { priority: 0 });
+		if (tab.closed || seq !== targetState.openSeq) return null;
+	}
+	const cellRange = item.type === "TableObject" ? tableController.selectedCellRange(item) : null;
+	const info = await callTabWASM(tab, "ofdgoCaptureStyle", item.index, item.id, objectParent(item), cellRange ? JSON.stringify(cellRange) : "");
+	if (tab.closed || seq !== targetState.openSeq) return null;
+	return { ...info, fontData: null, fontFace: null };
+}
+
+async function captureStyleBrushFromItem(item, event = null, tab = documentTab()) {
+	const targetState = tab.state;
+	const seq = targetState.openSeq;
+	if (!item || item.draft || item.items || !canCopyStyle(item)) return null;
+	if (item.lite) {
+		await ensureObjectDetails(tab, item.index, [item], { priority: 0 });
+		if (tab.closed || seq !== targetState.openSeq) return null;
+	}
+	const cellRange = item.type === "TableObject" ? (event ? tableController.cellRangeAt(item, event) : tableController.selectedCellRange(item)) : null;
+	const info = await callTabWASM(tab, "ofdgoCaptureStyle", item.index, item.id, objectParent(item), cellRange ? JSON.stringify(cellRange) : "");
+	if (tab.closed || seq !== targetState.openSeq) return null;
+	return { ...info, fontData: null, fontFace: null };
+}
+
+function enterStyleBrushMode(mode, clip = null) {
+	const brush = ensureStyleBrush();
+	if (clip) brush.clip = clip;
+	brush.mode = mode;
+	brush.pendingLocked = false;
+	state.selectObjects = true;
+	pageView.setPan(false);
+	canvasEditor.setTool(mode === "pick" ? "brush-pick" : "brush-apply");
+	syncStyleBrushButton();
+	if (mode === "pick") setStatus("请点击对象吸取样式，Esc退出");
+	else setStatus(styleBrushStatusText(brush.clip, mode));
+}
+
+async function activateStyleBrush(locked = false) {
+	const tab = documentTab(), targetState = tab.state;
+	if (!targetState.editing || !targetState.ready || targetState.exporting || headerFooterController.isActive()) return;
+	const brush = ensureStyleBrush(targetState);
+	if (canvasEditor.input || canvasEditor.selected && !canvasEditor.selected.items && canCopyStyle(canvasEditor.selected)) {
+		try {
+			const clip = await captureStyleBrushFromCurrent(tab);
+			if (!clip || !isForegroundDocument(tab) || !tab.state.editing) return;
+			enterStyleBrushMode(locked ? "locked" : "once", clip);
+		} catch (err) {
+			if (isForegroundDocument(tab)) showError(err, false);
+		}
+		return;
+	}
+	enterStyleBrushMode("pick");
+	brush.pendingLocked = Boolean(locked);
+	if (locked) setStatus("请点击对象吸取样式（连续刷样），Esc退出");
+}
+
+async function pickStyleBrush(item, event) {
+	const tab = documentTab(), targetState = tab.state;
+	const brush = ensureStyleBrush(targetState);
+	if (brush.mode !== "pick") return;
+	if (!canCopyStyle(item)) {
+		setStatus("该对象暂不支持吸取样式");
+		return;
+	}
+	const locked = Boolean(brush.pendingLocked);
+	try {
+		const clip = await captureStyleBrushFromItem(item, event, tab);
+		if (!clip || !isForegroundDocument(tab) || !tab.state.editing) return;
+		enterStyleBrushMode(locked ? "locked" : "once", clip);
+	} catch (err) {
+		if (isForegroundDocument(tab)) showError(err, false);
+	}
+}
+
+async function loadBrushFontFace(tab, clip) {
+	if (!clip?.text?.font) return null;
+	if (clip.fontFace) return clip.fontFace;
+	if (clip.fontData) {
+		const face = await new FontFace(`ofdgo-rich-${randomID()}`, clip.fontData, fontFaceStyle(clip.fontData)).load();
+		clip.fontFace = face;
+		return face;
+	}
+	try {
+		const result = await callTabWASM(tab, "ofdgoEditorFont", clip.text.font);
+		if (!result?.bytes?.length) return null;
+		const face = await new FontFace(`ofdgo-rich-${randomID()}`, result.bytes, fontFaceStyle(result.bytes)).load();
+		clip.fontFace = face;
+		return face;
+	} catch {
+		return null;
+	}
+}
+
+async function applyStyleBrushInline(editing) {
+	const tab = documentTab(), targetState = tab.state;
+	const brush = targetState.styleBrush;
+	const clip = brush?.clip;
+	if (!clip?.text || !editing || canvasEditor.input !== editing || editing.composing || editing.saving) return false;
+	if (editing.item.selectionIDs) {
+		setStatus("跨对象选区请先结束编辑后再刷样");
+		return false;
+	}
+	try {
+		if (!editing.rich) {
+			if (!await ensureRichInput()) return false;
+		}
+		if (canvasEditor.input !== editing || !editing.rich) return false;
+		const face = editing.rich.faces.get(clip.text.font) || await loadBrushFontFace(tab, clip);
+		if (canvasEditor.input !== editing || !editing.rich) return false;
+		const ok = editing.rich.applyBrush(clip.text, face, clip.fontData);
+		if (ok && brush?.mode === "once") {
+			stopStyleBrush(true);
+			setStatus("已应用文字样式");
+		} else if (ok && brush?.mode === "locked") {
+			setStatus("已应用文字样式，继续刷样或按Esc退出");
+		}
+		return ok;
+	} catch (err) {
+		if (isForegroundDocument(tab)) showError(err, false);
+		return false;
+	}
+}
+
+async function applyStyleBrushToTable(item, cellRange) {
+	const tab = documentTab(), targetState = tab.state;
+	const brush = targetState.styleBrush;
+	if (!brush?.clip || !item?.table || !cellRange) return false;
+	if (brush.clip.kind !== "tableCell" && brush.clip.kind !== "text") {
+		setStatus("当前样式与表格单元格不兼容");
+		return false;
+	}
+	targetState.lastStyleApplied = 0;
+	const ok = await changeDocument("ofdgoPasteStyle", { ...item, id: [item.id] }, JSON.stringify(cellRange));
+	if (!ok || !isForegroundDocument(tab)) return false;
+	const count = targetState.lastStyleApplied || 0;
+	if (count > 0) {
+		if (brush.mode === "once") stopStyleBrush(true);
+		setStatus(brush.mode === "locked" ? `已应用样式至${count}个单元格，继续刷样或按Esc退出` : `已应用样式至${count}个单元格`);
+		return true;
+	}
+	setStatus("未命中可应用样式的单元格");
+	return false;
+}
+
+async function applyStyleBrushToItems(pageIndex, items, isMarquee = false) {
+	const tab = documentTab(), targetState = tab.state;
+	const brush = targetState.styleBrush;
+	if (!brush?.clip || !items?.length) return false;
+	const ids = [...new Set(items.filter(member => member && member.type !== "Signature" && member.type !== "Annotation" && !member.barcode && typeof member.id === "string").map(member => member.id))];
+	if (!ids.length) {
+		setStatus(isMarquee ? "框选范围内没有兼容对象" : "目标对象类型不兼容");
+		return false;
+	}
+	targetState.lastStyleApplied = 0;
+	const targetItem = { index: pageIndex, id: ids, items };
+	const ok = await changeDocument("ofdgoPasteStyle", targetItem);
+	if (!ok || !isForegroundDocument(tab)) return false;
+	const count = targetState.lastStyleApplied || 0;
+	if (count > 0) {
+		if (brush.mode === "once") stopStyleBrush(true);
+		const suffix = brush.mode === "locked" ? "，继续刷样或按Esc退出" : "";
+		setStatus(count === 1 ? `已应用样式${suffix}` : `已应用样式至${count}个对象${suffix}`);
+		return true;
+	}
+	setStatus(isMarquee ? "框选范围内没有兼容对象" : "目标对象类型不兼容");
+	return false;
+}
+
+async function handleStyleBrushShortcut(action) {
+	const tab = documentTab(), targetState = tab.state;
+	if (!targetState.editing || !targetState.ready || targetState.exporting || headerFooterController.isActive() || document.body.hasAttribute("data-busy")) return;
+	if (action === "copy") {
+		try {
+			const clip = await captureStyleBrushFromCurrent(tab);
+			if (!clip || !isForegroundDocument(tab)) {
+				if (isForegroundDocument(tab)) setStatus("请先选择可复制样式的对象或文字");
+				return;
+			}
+			const brush = ensureStyleBrush(targetState);
+			brush.clip = clip;
+			setStatus(styleBrushStatusText(clip, ""));
+		} catch (err) {
+			if (isForegroundDocument(tab)) showError(err, false);
+		}
+		return;
+	}
+	if (action === "paste") {
+		const brush = targetState.styleBrush;
+		if (!brush?.clip) {
+			setStatus("尚未复制样式");
+			return;
+		}
+		if (canvasEditor.input) {
+			await applyStyleBrushInline(canvasEditor.input);
+			return;
+		}
+		const selected = canvasEditor.selected;
+		if (!selected || selected.draft) {
+			setStatus("请先选择目标对象");
+			return;
+		}
+		if (!selected.items && selected.type === "TableObject" && tableController.isCellMode(selected)) {
+			const range = tableController.selectedCellRange(selected);
+			if (range) {
+				await applyStyleBrushToTable(selected, range);
+				return;
+			}
+		}
+		const items = selected.items ? [...selected.items] : [selected];
+		await applyStyleBrushToItems(selected.index, items, items.length > 1);
+	}
+}
+
+editorClick(el.styleBrushButton, () => {
+	const now = performance.now();
+	const brush = ensureStyleBrush();
+	if (brush.mode) {
+		if (now - styleBrushLastClickAt < 400 && brush.mode !== "locked") return;
+		stopStyleBrush();
+		return;
+	}
+	styleBrushLastClickAt = now;
+	return activateStyleBrush(false);
+}, true);
+el.styleBrushButton.addEventListener("dblclick", () => {
+	if (!state.editing || !state.ready || state.exporting || headerFooterController.isActive() || document.body.hasAttribute("data-busy")) return;
+	const brush = ensureStyleBrush();
+	if (brush.mode === "once") {
+		brush.mode = "locked";
+		syncStyleBrushButton();
+		setStatus(styleBrushStatusText(brush.clip, "locked"));
+	} else if (brush.mode === "pick") {
+		brush.pendingLocked = true;
+		setStatus("请点击对象吸取样式（连续刷样），Esc退出");
+	} else if (!brush.mode) {
+		void activateStyleBrush(true);
+	}
 });
 editorClick(el.editObjectButton, () => {
 	if (canvasEditor.selected) {
@@ -1863,31 +2207,6 @@ editorSelect(el.lineTool, async (tool, tab) => {
 	}
 	activateDrawingTool(tool);
 	updateControls();
-});
-el.copyStyleButton.addEventListener("click", async () => {
-	const tab = documentTab(), state = tab.state;
-	const resolved = resolveEditorTarget(state.styleTarget);
-	if (!resolved || resolved.stale) { el.objectStylePanel.close(); return; }
-	const item = resolved.item, seq = state.openSeq;
-	if (resolved.items.length !== 1 || !canCopyStyle(item)) return;
-	setBusy(true, "", 0, "", tab);
-	try {
-		await callTabWASM(tab, "ofdgoCaptureStyle", item.index, item.id, objectParent(item));
-		if (!tab.closed) state.styleClipboard = item.type;
-		if (isForegroundDocument(tab) && seq === state.openSeq) el.objectStylePanel.close();
-	} catch (err) { if (isForegroundDocument(tab) && seq === state.openSeq) el.objectStyleStatus.textContent = err.message; }
-	finally { setBusy(false, "", 0, "", tab); }
-});
-el.pasteStyleButton.addEventListener("click", async () => {
-	const owner = documentTab();
-	const resolved = resolveEditorTarget(state.styleTarget);
-	if (!resolved || resolved.stale) { el.objectStylePanel.close(); return; }
-	if (resolved.items.some(member => member.richText || member.barcode)) return;
-	if (await changeDocument("ofdgoPasteStyle", { ...resolved.item, id: resolved.items.map(member => member.id) })) {
-		if (!isForegroundDocument(owner)) owner.state.styleTarget = null;
-		documentDialogs.closeFor(owner, el.objectStylePanel);
-		if (isForegroundDocument(owner) && !canvasEditor.input && !formDialogOpen()) canvasEditor.focus();
-	}
 });
 el.exportSelectionButton.addEventListener("click", async () => {
 	const owner = documentTab();
@@ -3184,6 +3503,12 @@ function handleKeyDown(event) {
 		}
 	}
 	if (event.ctrlKey || event.metaKey) {
+		if (state.editing && event.shiftKey && !headerFooterController.isActive() && editorShortcutTarget(target)
+			&& (key.toLowerCase() === "c" || key.toLowerCase() === "v")) {
+			event.preventDefault();
+			void handleStyleBrushShortcut(key.toLowerCase() === "c" ? "copy" : "paste");
+			return;
+		}
 		if (state.editing && editorShortcutTarget(target)
 			&& (key.toLowerCase() === "z" || (!event.shiftKey && key.toLowerCase() === "y"))) {
 			event.preventDefault();
@@ -3198,6 +3523,11 @@ function handleKeyDown(event) {
 		return;
 	}
 	if (!state.doc) {
+		return;
+	}
+	if (key === "Escape" && !event.shiftKey && state.editing && state.styleBrush?.mode && !editableTextControl(target)) {
+		event.preventDefault();
+		stopStyleBrush();
 		return;
 	}
 	if (state.editing && !headerFooterController.isActive() && !event.shiftKey && editorShortcutTarget(target)
@@ -3742,9 +4072,12 @@ async function openObjectBounds() {
 }
 
 function canCopyStyle(item) {
-	if (item?.type === "Annotation" || item?.richText || item?.barcode) return false;
-	if (!item?.scoped) return canEditObject(item, "update");
-	if (item.type === "TextObject") return canEditObject(item, "replaceFont") && canEditObject(item, "paint");
+	if (!item || item.type === "Annotation" || item.type === "Signature" || item.barcode) return false;
+	if (item.type === "TableObject") return Boolean(item.table) && canEditObject(item, "table");
+	if (item.richText) return canEditObject(item, "update") || canEditObject(item, "textContent");
+	if (item.type === "CompositeObject") return false;
+	if (!item.scoped) return canEditObject(item, "update") || item.type === "TextObject" && canEditObject(item, "paint");
+	if (item.type === "TextObject") return canEditObject(item, "paint");
 	if (item.type === "PathObject") return canEditObject(item, "transform") && canEditObject(item, "paint");
 	return item.type === "ImageObject" && canEditObject(item, "transform");
 }
@@ -3779,8 +4112,6 @@ async function openObjectStyle() {
 	const ordered = [...items].sort((a, b) => a.position - b.position);
 	el.groupObjectsButton.disabled = items.length < 2 || !ordered.every((item, index) => canEditObject(item, "copy") && canEditObject(item, "order") && item.container === ordered[0].container && item.position === ordered[0].position + index);
 	el.ungroupObjectButton.disabled = items.length !== 1 || Boolean(items[0].richText) || Boolean(items[0].barcode) || !canEditObject(items[0], "ungroup");
-	el.copyStyleButton.disabled = items.length !== 1 || !canCopyStyle(items[0]);
-	el.pasteStyleButton.disabled = !state.styleClipboard || !items.every(item => item.type === state.styleClipboard && canCopyStyle(item));
 	const hasSignature = items.some(item => item.type === "Signature");
 	el.exportSelectionButton.disabled = !items.length;
 	const clip = workspace.objectClipboard;
@@ -5200,7 +5531,7 @@ async function mountDocumentTab(tab) {
 			}
 			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
 			if (tab.refreshPending) {
-				state.objectClipboardToken = state.styleClipboard = null;
+				state.objectClipboardToken = state.styleBrush = null;
 				clearPageSelection();
 				state.documentSelection = null;
 				canvasEditor.pendingSelection = null;
@@ -5232,7 +5563,8 @@ async function mountDocumentTab(tab) {
 					el.navigationContent.scrollTop = view?.navigationTop || 0;
 				}
 				el.metaContent.scrollTop = view?.metaTop || 0;
-				canvasEditor.setTool(view?.tool || "");
+				const nextTool = view?.tool && (!view.tool.startsWith("brush-") || state.styleBrush?.mode) ? view.tool : "";
+				canvasEditor.setTool(nextTool);
 			}
 			if (state.annotationCreate?.suspended) {
 				state.annotationCreate.suspended = false;
@@ -5764,7 +6096,7 @@ async function switchReadingVersion(id) {
 		if (tab.closed || tab.state !== state || state.doc !== originalDocument || openSeq !== state.openSeq && view === tab.view) return;
 		openSeq = state.openSeq = state.sessionSeq = workspace.sequence = Math.max(workspace.sequence, state.openSeq) + 1;
 		abortTabExternalReads(tab, "目标标签文档已变更");
-		state.objectClipboardToken = state.styleClipboard = null;
+		state.objectClipboardToken = state.styleBrush = null;
 		delete state.textDefaults.fontChoice;
 		if (state.editorInfo) state.editorSyncPending = true;
 		state.doc = doc;
@@ -6024,7 +6356,7 @@ async function switchDocument(index) {
 		state.recoveredFonts?.clear();
 		state.recoveringFonts?.clear();
 		state.fontDirty = false;
-		state.objectClipboardToken = state.styleClipboard = null;
+		state.objectClipboardToken = state.styleBrush = null;
 		delete state.textDefaults.fontChoice;
 		if (state.editorInfo) {
 			if (state.editing) {
@@ -6770,7 +7102,7 @@ async function toggleEditor(options = {}) {
 			state.panMode = false;
 			if (isForegroundDocument(tab)) pageView.updatePanControl();
 			state.conversionWarnings = [];
-			state.objectClipboardToken = state.styleClipboard = null;
+			state.objectClipboardToken = state.styleBrush = null;
 			clearTabPageCaches(state);
 			updateWorkspaceDirty();
 			const refreshing = refreshDocumentTab(tab);
@@ -6794,7 +7126,7 @@ async function toggleEditor(options = {}) {
 			state.ofdBytes = null;
 			state.conversionWarnings = [];
 			state.objectClipboardToken = null;
-			state.styleClipboard = null;
+			state.styleBrush = null;
 			pageView.clearDetachedPages(state);
 			if (tab.worker.suspendPages) tab.worker.suspendPages();
 			else tab.worker.configurePages?.(null);
@@ -6849,7 +7181,7 @@ async function toggleEditor(options = {}) {
 		state.ofdBytes = null;
 		state.conversionWarnings = [];
 		state.objectClipboardToken = null;
-		state.styleClipboard = null;
+		state.styleBrush = null;
 		canvasEditor.clear();
 		pageView.setPan(false);
 		await openDocument({ doc, openSeq, skipAutoFonts: true, pageIndex, fitMode, scale,
@@ -9354,6 +9686,7 @@ function updateDrawingControls() {
 	setDisabled(el.eraseMode, disabled);
 	setAttr(el.eraseButton, "data-pressed", tool.startsWith("erase-"));
 	setAttr(el.selectObjectButton, "data-pressed", canvasEditor.enabled && !tool);
+	syncStyleBrushButton();
 	if (isTable || isHF) {
 		syncToolbarContainers();
 		return;
@@ -9576,7 +9909,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		const operation = { ofdgoTransformObject: "transform", ofdgoTransformObjects: "transform", ofdgoTransformMatrix: "matrix", ofdgoRotateObjects: "rotate", ofdgoFlipObjects: "flip", ofdgoResizeObjects: "resize",
 			ofdgoAlignObject: "align", ofdgoAlignObjects: "align", ofdgoDistributeObjects: "distribute", ofdgoStyleObjects: "style", ofdgoUpdatePathStyle: "paint", ofdgoCompositeTextColor: "textColor",
 			ofdgoUpdateText: "text", ofdgoStyleText: "textStyle", ofdgoFormatText: "formatText", ofdgoCropImage: "crop", ofdgoLayoutText: "layout", ofdgoFitImage: "fit", ofdgoResetImageCrop: "resetCrop", ofdgoResetCompositeCrop: "resetCrop",
-			ofdgoReshapeObject: "reshape", ofdgoReshapeLine: "line", ofdgoEraseObjects: "erase", ofdgoEraseObjectsPath: "erasePath", ofdgoPasteStyle: "pasteStyle",
+			ofdgoReshapeObject: "reshape", ofdgoReshapeLine: "line", ofdgoEraseObjects: "erase", ofdgoEraseObjectsPath: "erasePath",
 			ofdgoDeleteObject: "delete", ofdgoDeleteObjects: "delete", ofdgoCopyObjects: "copy", ofdgoOrderObjects: "order", ofdgoGroupObjects: "group" }[name];
 		const members = item?.items ? [...item.items].sort((a, b) => a.order - b.order) : item ? [item] : [];
 		const scoped = members.some(member => member.scoped);
@@ -9589,8 +9922,8 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		const textSelection = name === "ofdgoUpdateTextSelection";
 		const commitParagraph = name === "ofdgoCommitParagraph";
 		const tableOperation = ["ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells"].includes(name);
-		if (scoped && !operation && !textSelection && !commitParagraph && !scopedRichText && !tableOperation && !["ofdgoLayoutTexts", "ofdgoStyleTextFonts"].includes(name)) throw new Error("内部对象暂不支持此操作");
-		const runChangeCall = () => item && ["ofdgoStyleText", "ofdgoFormatText", "ofdgoLayoutTexts", "ofdgoStyleTextFonts"].includes(name)
+		if (scoped && !operation && !textSelection && !commitParagraph && !scopedRichText && !tableOperation && !["ofdgoLayoutTexts", "ofdgoStyleTextFonts", "ofdgoPasteStyle"].includes(name)) throw new Error("内部对象暂不支持此操作");
+		const runChangeCall = () => item && ["ofdgoStyleText", "ofdgoFormatText", "ofdgoLayoutTexts", "ofdgoStyleTextFonts", "ofdgoPasteStyle"].includes(name)
 			? callWASM(name, item.index, ids, ...args)
 			: item && commitParagraph
 			? callWASM(name, item.index, item.paragraphIDs, ...args)
@@ -9723,6 +10056,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		}
 		if (name === "ofdgoChangeInvoice") invoicePanel.result = doc.invoiceResult;
 		const isRichTextCommit = name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph" || name === "ofdgoTableCellRichText";
+		if (name === "ofdgoPasteStyle") state.lastStyleApplied = doc.applied ?? 0;
 		if (doc.changes?.fontsChanged || changingFont || restoring) state.recoveredFonts?.clear();
 		if (doc.revision === state.editorInfo?.revision && !(isRichTextCommit && canvasEditor.input?.refreshPending)) {
 			if (doc.changes?.fontsChanged && isForegroundDocument(tab) && openSeq === state.openSeq) {
@@ -9758,7 +10092,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			if (state.documentManagement && (name === "ofdgoImportDocuments" || name === "ofdgoChangeDocument" && args[0] === "add")) {
 				state.documentManagement.key = documentEntryKey(nextDocument);
 			}
-			state.objectClipboardToken = state.styleClipboard = null;
+			state.objectClipboardToken = state.styleBrush = null;
 			clearPageSelection();
 			state.pageMultiSelect = false;
 			state.outlineSelection = null;
@@ -23870,7 +24204,7 @@ function updateObjectControls(item, reset = false, fingerprint = null) {
 		: !canEditObject(item, "children") && (item.type === "PathObject"
 		|| !(item.type === "TextObject" && canEditObject(item, "rewriteText")) && !canEditObject(item, item.type === "TextObject" ? "textContent" : imageLike ? "replaceImage" : "update"))));
 	setText(el.editObjectButton, imageLike ? "替换" : "修改");
-	setDisabled(el.multiSelectButton, !state.editing || !canvasEditor.enabled || !state.ready || state.exporting);
+	syncStyleBrushButton();
 	const isTable = Boolean(item && !item.items && item.type === "TableObject" && item.table);
 	const selection = isTable ? currentTextStyle() : selectedText(item);
 	const text = isTable ? selection : selection ? currentTextStyle() : state.textDefaults;

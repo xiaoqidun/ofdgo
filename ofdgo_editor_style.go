@@ -17,12 +17,63 @@ package ofdgo
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"image/color"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 )
+
+// 格式刷支持的样式快照类别常量
+const (
+	StyleKindText      StyleKind = "text"
+	StyleKindPath      StyleKind = "path"
+	StyleKindImage     StyleKind = "image"
+	StyleKindTableCell StyleKind = "tableCell"
+)
+
+// StyleKind 标识样式快照所属的对象类别
+type StyleKind string
+
+// TextStyleSnapshot 保存字符与段落的完整文字样式快照，支持普通文字、富文本与单元格文字互通
+type TextStyleSnapshot struct {
+	Format    TextFormat
+	Layout    TextLayout
+	Paragraph RichTextParagraph
+	HasLayout bool
+	CharOnly  bool
+	Graphic   *GraphicObject
+}
+
+// TableCellStyleSnapshot 保存表格单元格外观与格内文字的完整样式快照
+type TableCellStyleSnapshot struct {
+	Background string
+	VAlign     TableVerticalAlign
+	Padding    *TablePadding
+	Borders    TableBorderSides
+	Text       TextStyleSnapshot
+}
+
+// StyleSnapshot 保存可跨页复用的独立样式快照，源对象修改或删除后仍保持有效
+type StyleSnapshot struct {
+	Kind      StyleKind
+	Graphic   *GraphicObject
+	Text      *TextStyleSnapshot
+	TableCell *TableCellStyleSnapshot
+	scope     []*parsedRes
+}
+
+// styleApplyTarget 描述展开后的单个样式应用目标
+type styleApplyTarget struct {
+	kind       string
+	path       ObjectPath
+	parent     ObjectPath
+	childIndex int
+	scoped     bool
+	member     CompositeMember
+}
 
 // ObjectStyle 对象外观，nil字段保持原值，颜色的Alpha为nil时保留原颜色透明度
 // Visible为nil时保留原值，为false时隐藏对象且保留原Alpha不透明度
@@ -97,11 +148,12 @@ func editorStyleColor(color, before *FillColor) *FillColor {
 	return result
 }
 
-// copyEditorPathStyle 按页面描边倍率复制路径外观，保留目标几何和行为
+// copyEditorPathStyle 按页面描边倍率复制路径外观，保留目标几何及开放图形禁填规则
 // 入参: to 目标路径, from 来源路径, scale 来源与目标的描边倍率比
 // 返回: PathObject 独立路径副本, error 缩放编码错误
 func copyEditorPathStyle(to, from PathObject, scale float64) (PathObject, error) {
 	from = cloneEditorData(from)
+	prevStroke := cloneEditorData(to.StrokeColor)
 	to.Fill, to.Stroke, to.Alpha = from.Fill, from.Stroke, from.Alpha
 	to.FillColor, to.StrokeColor = from.FillColor, from.StrokeColor
 	to.LineWidth, to.Cap, to.Join, to.MiterLimit = from.LineWidth, from.Cap, from.Join, from.MiterLimit
@@ -134,7 +186,167 @@ func copyEditorPathStyle(to, from PathObject, scale float64) (PathObject, error)
 		value := *to.DashOffset * scale
 		to.DashOffset = &value
 	}
+	kind, _ := to.Shape()
+	if kind == "" {
+		kind, _, _ = to.ShapeFrame()
+	}
+	if kind.IsOpen() {
+		fill, stroke := false, true
+		to.Fill, to.Stroke = &fill, &stroke
+		if from.Stroke != nil && !*from.Stroke {
+			if from.FillColor != nil && (from.Fill == nil || *from.Fill) {
+				to.StrokeColor = (*StrokeColor)(cloneEditorData(from.FillColor))
+			} else if to.StrokeColor == nil {
+				to.StrokeColor = prevStroke
+			}
+		}
+		to.FillColor = nil
+	}
 	return to, nil
+}
+
+// styleTargetPathKey 生成用于去重的对象路径规范键
+// 入参: path 对象路径
+// 返回: string 规范键
+func styleTargetPathKey(path ObjectPath) string {
+	var b strings.Builder
+	switch {
+	case path.ID != "":
+		b.WriteString("id:")
+		b.WriteString(path.ID)
+	case path.Template != "":
+		b.WriteString("tpl:")
+		b.WriteString(path.Template)
+	case path.Annotation != "":
+		b.WriteString("ann:")
+		b.WriteString(path.Annotation)
+	case path.Signature != "":
+		b.WriteString("sig:")
+		b.WriteString(path.Signature)
+	}
+	for _, index := range path.Children {
+		b.WriteByte('/')
+		b.WriteString(strconv.Itoa(index))
+	}
+	return b.String()
+}
+
+// styleTargetCompatible 判断样式快照类别与展开目标类型是否兼容
+// 入参: kind 样式快照类别, targetKind 目标对象分类
+// 返回: bool 是否允许套用
+func styleTargetCompatible(kind StyleKind, targetKind string) bool {
+	switch kind {
+	case StyleKindPath:
+		return targetKind == "path"
+	case StyleKindImage:
+		return targetKind == "image"
+	case StyleKindText, StyleKindTableCell:
+		return targetKind == "text" || targetKind == "richText" || targetKind == "table"
+	default:
+		return false
+	}
+}
+
+// tableEffectiveCellBorder 解析单元格某条边的生效边框，空边继承表格默认边框
+// 入参: t 表格模型, side 单元格覆盖边框
+// 返回: TableBorder 生效边框
+func tableEffectiveCellBorder(t Table, side *TableBorder) TableBorder {
+	if side == nil {
+		return t.effectiveDefaultBorder()
+	}
+	if side.Style == TableBorderNone {
+		return TableBorder{Style: TableBorderNone}
+	}
+	return resolveVisibleTableBorder(mergeTableBorder(t.effectiveDefaultBorder(), *side))
+}
+
+// pickVisibleTableBorder 从候选中优先选择可见边框，均不可见时返回无线
+// 入参: borders 候选边框列表
+// 返回: TableBorder 选定边框
+func pickVisibleTableBorder(borders ...TableBorder) TableBorder {
+	for _, b := range borders {
+		if b.Style != "" && b.Style != TableBorderNone {
+			return b
+		}
+	}
+	return TableBorder{Style: TableBorderNone}
+}
+
+// applyTextSnapshotToRichText 将文字样式快照应用到富文本，保留原文本与自动宽度策略
+// 入参: rt 目标富文本, snap 文字样式快照, inTable 是否位于表格单元格内
+func applyTextSnapshotToRichText(rt *RichText, snap TextStyleSnapshot, inTable bool) {
+	if len(rt.Runs) == 0 {
+		rt.Runs = []RichTextRun{{Format: snap.Format}}
+	} else {
+		for i := range rt.Runs {
+			dst := &rt.Runs[i].Format
+			if snap.Format.Font != "" {
+				dst.Font = snap.Format.Font
+			}
+			if snap.Format.Size > 0 {
+				dst.Size = snap.Format.Size
+			}
+			if snap.Format.Color != "" {
+				dst.Color = snap.Format.Color
+			}
+			dst.Bold = snap.Format.Bold
+			dst.Italic = snap.Format.Italic
+			dst.Underline = snap.Format.Underline
+			dst.Strikeout = snap.Format.Strikeout
+			dst.Shadow = snap.Format.Shadow
+			dst.Background = snap.Format.Background
+		}
+		merged := rt.Runs[:1]
+		for i := 1; i < len(rt.Runs); i++ {
+			if merged[len(merged)-1].Format == rt.Runs[i].Format {
+				merged[len(merged)-1].Text += rt.Runs[i].Text
+			} else {
+				merged = append(merged, rt.Runs[i])
+			}
+		}
+		rt.Runs = merged
+	}
+	if snap.HasLayout && !snap.CharOnly {
+		align := snap.Paragraph.Align
+		if align == "" {
+			align = snap.Layout.Align
+		}
+		if align != "" {
+			rt.Layout.Align = align
+		}
+		if snap.Paragraph.LineHeight != nil {
+			rt.Layout.LineHeight = *snap.Paragraph.LineHeight
+		} else {
+			rt.Layout.LineHeight = snap.Layout.LineHeight
+		}
+		if snap.Paragraph.LetterSpacing != nil {
+			rt.Layout.LetterSpacing = *snap.Paragraph.LetterSpacing
+		} else {
+			rt.Layout.LetterSpacing = snap.Layout.LetterSpacing
+		}
+		if snap.Paragraph.LeftIndent != nil {
+			rt.Layout.LeftIndent = *snap.Paragraph.LeftIndent
+		} else {
+			rt.Layout.LeftIndent = snap.Layout.LeftIndent
+		}
+		if snap.Paragraph.RightIndent != nil {
+			rt.Layout.RightIndent = *snap.Paragraph.RightIndent
+		} else {
+			rt.Layout.RightIndent = snap.Layout.RightIndent
+		}
+		if snap.Paragraph.FirstLineIndent != nil {
+			rt.Layout.FirstLineIndent = *snap.Paragraph.FirstLineIndent
+		} else {
+			rt.Layout.FirstLineIndent = snap.Layout.FirstLineIndent
+		}
+		if !inTable {
+			rt.Layout.Wrap = snap.Layout.Wrap
+		}
+		rt.Paragraphs = nil
+	}
+	if inTable {
+		rt.Layout.Wrap = true
+	}
 }
 
 // safeStrokeScale 将奇异或非有限描边倍率归一化为1，避免样式换算除零
@@ -595,6 +807,8 @@ func (e *Editor) CopyStyle(page int, ids []string, source GraphicObject) (err er
 				return err
 			}
 			updated := text.withPathStyle(style)
+			updated.Weight = source.TextObject.Weight
+			updated.Italic = source.TextObject.Italic
 			objects[i].TextObject = &updated
 		}
 		return e.UpdateObjects(page, objects)
@@ -609,7 +823,8 @@ func (e *Editor) CopyStyle(page int, ids []string, source GraphicObject) (err er
 			}
 			object.PathObject = &path
 		case "ImageObject":
-			object.ImageObject.Alpha = source.ImageObject.Alpha
+			object.ImageObject.Alpha = cloneEditorData(source.ImageObject.Alpha)
+			object.ImageObject.Border = cloneEditorData(source.ImageObject.Border)
 		}
 		objects[i] = object
 	}
@@ -1225,6 +1440,12 @@ func (e *Editor) promoteStyleResources(source GraphicObject, srcScope, dstScope 
 		if err := promotePaint((*FillColor)(source.PathObject.StrokeColor)); err != nil {
 			return GraphicObject{}, err
 		}
+	case "ImageObject":
+		if source.ImageObject.Border != nil {
+			if err := promotePaint((*FillColor)(source.ImageObject.Border.BorderColor)); err != nil {
+				return GraphicObject{}, err
+			}
+		}
 	}
 	return source, nil
 }
@@ -1361,6 +1582,9 @@ func (e *Editor) validateCopyStyle(source GraphicObject) error {
 		}
 	case "ImageObject":
 		alpha = source.ImageObject.Alpha
+		if err := e.validateImageBorder(source.ImageObject.Border); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("unsupported style source %q", source.Type)
 	}
@@ -1442,4 +1666,712 @@ func (e *Editor) UpdatePathStyle(page int, ids []string, style PathStyle) error 
 		objects[i].PathObject = &updated
 	}
 	return e.updateObjects(page, objects, true)
+}
+
+// CaptureStyle 从指定页面对象或表格选区捕获独立样式快照，不改写文档
+// 支持普通文字、富文本、路径、图片与表格单元格，自动解析继承样式与资源作用域
+// 入参: page 页面索引, path 目标对象路径, cell 可选表格单元格选区
+// 返回: StyleSnapshot 独立样式快照, error 路径或不支持类型错误
+func (e *Editor) CaptureStyle(page int, path ObjectPath, cell *TableCellRange) (StyleSnapshot, error) {
+	defer e.bindPageIndex(page)()
+	if path.Signature != "" {
+		return StyleSnapshot{}, fmt.Errorf("signature style cannot be copied")
+	}
+	if len(path.Children) == 0 && path.Annotation == "" && path.Template == "" {
+		if path.ID == "" {
+			return StyleSnapshot{}, fmt.Errorf("invalid object path")
+		}
+		if _, err := e.barcodeEntry(page, path.ID); err == nil {
+			return StyleSnapshot{}, fmt.Errorf("barcode style cannot be copied")
+		}
+		if tbl, err := e.Table(page, path.ID); err == nil {
+			return e.captureTableCellStyle(tbl, cell)
+		}
+		layer, index, err := e.findObject(page, path.ID)
+		if err != nil {
+			return StyleSnapshot{}, err
+		}
+		raw, err := cloneEditorObject(layer.Objects[index])
+		if err != nil {
+			return StyleSnapshot{}, err
+		}
+		raw.origin = e.objectOrigin(path.ID)
+		if raw.Type == "CompositeObject" {
+			if rt, err := e.richTextObject(page, raw); err == nil {
+				return e.captureRichTextStyle(rt, e.styleSourceScope(raw))
+			}
+			return StyleSnapshot{}, fmt.Errorf("composite container style cannot be copied directly")
+		}
+		scope := e.styleSourceScope(raw)
+		resolved, err := e.resolveEditorStyle(raw, layer.DrawParam)
+		if err != nil {
+			return StyleSnapshot{}, err
+		}
+		resolved.origin = raw.origin
+		return e.captureGraphicStyle(resolved, scope)
+	}
+	if len(path.Children) == 0 {
+		return StyleSnapshot{}, fmt.Errorf("container style requires an editable member path")
+	}
+	if tbl, err := e.TableAt(page, path); err == nil {
+		return e.captureTableCellStyle(tbl, cell)
+	}
+	parent := ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: slices.Clone(path.Children[:len(path.Children)-1])}
+	childIndex := path.Children[len(path.Children)-1]
+	member, err := e.CompositeObject(page, parent, childIndex)
+	if err != nil {
+		return StyleSnapshot{}, err
+	}
+	if member.Object.Type == "CompositeObject" {
+		if _, err := e.barcodeEntryForTemplate(page, memberTemplateID(member, parent), editorObjectID(member.Object)); err == nil {
+			return StyleSnapshot{}, fmt.Errorf("barcode style cannot be copied")
+		}
+		if rt, _, _, err := e.CompositeRichText(page, member); err == nil {
+			styleObj := member.Style()
+			return e.captureRichTextStyle(rt, e.styleSourceScope(styleObj))
+		}
+		return StyleSnapshot{}, fmt.Errorf("composite container style cannot be copied directly")
+	}
+	styleObj := member.Style()
+	if styleObj.Type == "" {
+		return StyleSnapshot{}, fmt.Errorf("unsupported style source")
+	}
+	return e.captureGraphicStyle(styleObj, e.styleSourceScope(styleObj))
+}
+
+// CaptureTextStyle 从文字格式与可选段落布局构造独立文字样式快照，用于内联局部或整段格式刷
+// 入参: page 所在页面索引, format 完整字符格式, layout 可选段落布局, paragraph 可选当前段落覆盖, charOnly 是否仅刷字符属性
+// 返回: StyleSnapshot 独立文字样式快照, error 格式校验错误
+func (e *Editor) CaptureTextStyle(page int, format TextFormat, layout *TextLayout, paragraph *RichTextParagraph, charOnly bool) (StyleSnapshot, error) {
+	defer e.bindPageIndex(page)()
+	if format.Font == "" || !finite(format.Size) || format.Size <= 0 {
+		return StyleSnapshot{}, fmt.Errorf("invalid text style format")
+	}
+	if format.Color == "" {
+		format.Color = "0 0 0"
+	}
+	if err := creationColor(&FillColor{Value: format.Color}); err != nil {
+		return StyleSnapshot{}, err
+	}
+	if format.Background != "" {
+		if err := creationColor(&FillColor{Value: format.Background}); err != nil {
+			return StyleSnapshot{}, err
+		}
+	}
+	if layout != nil {
+		if err := validateRichLayout(*layout); err != nil {
+			return StyleSnapshot{}, err
+		}
+	}
+	graphic, err := e.graphicFromTextFormat(format)
+	if err != nil {
+		return StyleSnapshot{}, err
+	}
+	textSnap := &TextStyleSnapshot{
+		Format:   format,
+		CharOnly: charOnly,
+		Graphic:  &graphic,
+	}
+	if layout != nil && !charOnly {
+		textSnap.Layout = *layout
+		textSnap.HasLayout = true
+		if paragraph != nil {
+			textSnap.Paragraph = cloneEditorData(*paragraph)
+		}
+	}
+	return StyleSnapshot{Kind: StyleKindText, Graphic: &graphic, Text: textSnap, scope: e.pageScope}, nil
+}
+
+// ApplyStyle 将样式快照原子应用到目标对象或表格选区，自动过滤不兼容项并在组合内递归展开
+// 单次调用计入一次撤销记录，不修改目标内容、位置与受保护的签章或条码
+// 入参: page 目标页面索引, paths 目标对象路径列表, snapshot 样式快照, cell 可选表格单元格选区
+// 返回: int 实际套用样式的对象或单元格数量, error 路径、资源或提交错误
+func (e *Editor) ApplyStyle(page int, paths []ObjectPath, snapshot StyleSnapshot, cell *TableCellRange) (int, error) {
+	defer e.bindPageIndex(page)()
+	if snapshot.Kind == "" {
+		return 0, fmt.Errorf("style snapshot is empty")
+	}
+	if _, err := e.page(page); err != nil {
+		return 0, err
+	}
+	if cell != nil {
+		if len(paths) != 1 {
+			return 0, fmt.Errorf("table cell style requires a single table path")
+		}
+		if snapshot.Kind != StyleKindTableCell && snapshot.Kind != StyleKindText {
+			return 0, nil
+		}
+		var applied int
+		err := e.Transaction(func(edit *Editor) error {
+			var err error
+			applied, err = edit.applyTableStyleSnapshot(page, paths[0], *cell, snapshot)
+			return err
+		})
+		return applied, err
+	}
+	targets, err := e.expandStyleTargets(page, paths)
+	if err != nil || len(targets) == 0 {
+		return 0, err
+	}
+	var compatible []styleApplyTarget
+	for _, target := range targets {
+		if styleTargetCompatible(snapshot.Kind, target.kind) {
+			compatible = append(compatible, target)
+		}
+	}
+	if len(compatible) == 0 {
+		return 0, nil
+	}
+	var applied int
+	err = e.Transaction(func(edit *Editor) error {
+		var err error
+		applied, err = edit.applyExpandedStyleTargets(page, compatible, snapshot)
+		return err
+	})
+	return applied, err
+}
+
+// captureGraphicStyle 从已解析样式的图形对象构造样式快照
+// 入参: object 已解析绘制参数的图形对象, scope 来源页面或模板局部资源作用域
+// 返回: StyleSnapshot 独立样式快照, error 不支持的对象类型错误
+func (e *Editor) captureGraphicStyle(object GraphicObject, scope []*parsedRes) (StyleSnapshot, error) {
+	object = cloneEditorData(object)
+	if err := e.validateCopyStyle(object); err != nil {
+		return StyleSnapshot{}, err
+	}
+	switch object.Type {
+	case "PathObject":
+		return StyleSnapshot{Kind: StyleKindPath, Graphic: &object, scope: scope}, nil
+	case "ImageObject":
+		return StyleSnapshot{Kind: StyleKindImage, Graphic: &object, scope: scope}, nil
+	case "TextObject":
+		textSnap := e.textStyleFromObject(object)
+		return StyleSnapshot{Kind: StyleKindText, Graphic: &object, Text: &textSnap, scope: scope}, nil
+	default:
+		return StyleSnapshot{}, fmt.Errorf("unsupported style source %q", object.Type)
+	}
+}
+
+// captureRichTextStyle 从富文本构造完整文字样式快照，同时合成原生文字回退快照
+// 入参: rt 富文本模型, scope 来源局部资源作用域
+// 返回: StyleSnapshot 文字样式快照, error 颜色或校验错误
+func (e *Editor) captureRichTextStyle(rt RichText, scope []*parsedRes) (StyleSnapshot, error) {
+	if len(rt.Runs) == 0 {
+		return StyleSnapshot{}, fmt.Errorf("rich text has no runs")
+	}
+	format := rt.Runs[0].Format
+	graphic, err := e.graphicFromTextFormat(format)
+	if err != nil {
+		return StyleSnapshot{}, err
+	}
+	snap := &TextStyleSnapshot{
+		Format:    format,
+		Layout:    rt.Layout,
+		HasLayout: true,
+		Graphic:   &graphic,
+	}
+	if len(rt.Paragraphs) > 0 {
+		snap.Paragraph = cloneEditorData(rt.Paragraphs[0])
+	}
+	return StyleSnapshot{Kind: StyleKindText, Graphic: &graphic, Text: snap, scope: scope}, nil
+}
+
+// captureTableCellStyle 从表格指定选区或左上单元格提取单元格与文字样式快照
+// 入参: tbl 表格模型, cell 可选选区，为空取左上首格
+// 返回: StyleSnapshot 表格单元格样式快照, error 选区或格式错误
+func (e *Editor) captureTableCellStyle(tbl Table, cell *TableCellRange) (StyleSnapshot, error) {
+	if len(tbl.Rows) == 0 || len(tbl.Columns) == 0 {
+		return StyleSnapshot{}, fmt.Errorf("empty table")
+	}
+	r := TableCellRange{StartRow: 0, StartCol: 0, EndRow: 0, EndCol: 0}
+	if cell != nil {
+		r = *cell
+	}
+	norm, err := tbl.ExpandRange(r)
+	if err != nil {
+		return StyleSnapshot{}, err
+	}
+	primary := tbl.Cells[norm.StartRow][norm.StartCol]
+	topB := tableEffectiveCellBorder(tbl, primary.Borders.Top)
+	leftB := tableEffectiveCellBorder(tbl, primary.Borders.Left)
+	bottomCell := tbl.Cells[norm.EndRow][norm.StartCol]
+	if bottomCell.Covered {
+		owners := buildTableOwnerGrid(tbl)
+		if or, oc, ok := owners.at(norm.EndRow, norm.StartCol); ok {
+			bottomCell = tbl.Cells[or][oc]
+		}
+	}
+	rightCell := tbl.Cells[norm.StartRow][norm.EndCol]
+	if rightCell.Covered {
+		owners := buildTableOwnerGrid(tbl)
+		if or, oc, ok := owners.at(norm.StartRow, norm.EndCol); ok {
+			rightCell = tbl.Cells[or][oc]
+		}
+	}
+	bottomB := tableEffectiveCellBorder(tbl, bottomCell.Borders.Bottom)
+	rightB := tableEffectiveCellBorder(tbl, rightCell.Borders.Right)
+	innerH := pickVisibleTableBorder(bottomB, topB)
+	if norm.StartRow < norm.EndRow {
+		innerH = tableEffectiveCellBorder(tbl, primary.Borders.Bottom)
+	}
+	innerV := pickVisibleTableBorder(rightB, leftB)
+	if norm.StartCol < norm.EndCol {
+		innerV = tableEffectiveCellBorder(tbl, primary.Borders.Right)
+	}
+	sides := TableBorderSides{
+		Top:    &topB,
+		Right:  &rightB,
+		Bottom: &bottomB,
+		Left:   &leftB,
+		InnerH: &innerH,
+		InnerV: &innerV,
+	}
+	pad := tbl.effectivePadding(primary)
+	var textSnap TextStyleSnapshot
+	if len(primary.Content.Runs) > 0 {
+		rtSnap, err := e.captureRichTextStyle(primary.Content, nil)
+		if err != nil {
+			return StyleSnapshot{}, err
+		}
+		textSnap = *rtSnap.Text
+	}
+	cellSnap := &TableCellStyleSnapshot{
+		Background: primary.Background,
+		VAlign:     tbl.effectiveVAlign(primary),
+		Padding:    &pad,
+		Borders:    sides,
+		Text:       textSnap,
+	}
+	return StyleSnapshot{Kind: StyleKindTableCell, Graphic: textSnap.Graphic, Text: &cellSnap.Text, TableCell: cellSnap}, nil
+}
+
+// graphicFromTextFormat 按富文本字符格式合成等价原生文字样式对象
+// 入参: format 富文本字符格式
+// 返回: GraphicObject 合成文字对象, error 颜色错误
+func (e *Editor) graphicFromTextFormat(format TextFormat) (GraphicObject, error) {
+	colorStr := format.Color
+	if colorStr == "" {
+		colorStr = "0 0 0"
+	}
+	var r, g, b float64
+	fmt.Sscan(colorStr, &r, &g, &b)
+	fillColor, err := e.RGBColor(color.NRGBA{R: uint8(math.Round(r)), G: uint8(math.Round(g)), B: uint8(math.Round(b)), A: 255})
+	if err != nil {
+		return GraphicObject{}, err
+	}
+	fill, stroke := true, false
+	weight := 400
+	if format.Bold {
+		weight = 700
+	}
+	return GraphicObject{
+		Type: "TextObject",
+		TextObject: &TextObject{
+			Font:      format.Font,
+			Size:      format.Size,
+			Weight:    weight,
+			Italic:    format.Italic,
+			Fill:      &fill,
+			Stroke:    &stroke,
+			FillColor: fillColor,
+		},
+	}, nil
+}
+
+// textStyleFromObject 从已解析绘制参数的普通文字对象提取通用文字样式快照
+// 入参: object 原生文字对象
+// 返回: TextStyleSnapshot 文字样式快照
+func (e *Editor) textStyleFromObject(object GraphicObject) TextStyleSnapshot {
+	t := object.TextObject
+	colorStr := "0 0 0"
+	if t.FillColor != nil && t.FillColor.Pattern == nil && t.FillColor.AxialShd == nil && t.FillColor.RadialShd == nil && t.FillColor.GouraudShd == nil && t.FillColor.LaGouraudShd == nil && !t.FillColor.unsupported {
+		if resolved, err := e.Color(t.FillColor); err == nil {
+			r, g, b, _ := resolved.RGBA()
+			colorStr = fmt.Sprintf("%d %d %d", r>>8, g>>8, b>>8)
+		}
+	}
+	copied := cloneEditorData(object)
+	snap := TextStyleSnapshot{
+		Format: TextFormat{
+			Font:   t.Font,
+			Size:   t.Size,
+			Color:  colorStr,
+			Bold:   t.Weight >= 600,
+			Italic: t.Italic,
+		},
+		Graphic: &copied,
+	}
+	if t.layout != nil {
+		_, layout := t.TextLayout()
+		snap.Layout = layout
+		snap.HasLayout = true
+	}
+	return snap
+}
+
+// expandStyleTargets 展开目标路径列表中的组合容器并去重，自动过滤签章、条码与顶层注解
+// 入参: page 页面索引, paths 原始路径列表
+// 返回: []styleApplyTarget 展开后的兼容候选目标, error 路径错误
+func (e *Editor) expandStyleTargets(page int, paths []ObjectPath) ([]styleApplyTarget, error) {
+	seen := make(map[string]bool, len(paths))
+	var out []styleApplyTarget
+	var visit func(path ObjectPath) error
+	visit = func(path ObjectPath) error {
+		if path.Signature != "" {
+			return nil
+		}
+		key := styleTargetPathKey(path)
+		if key == "" || seen[key] {
+			return nil
+		}
+		seen[key] = true
+		if len(path.Children) == 0 && path.Annotation == "" && path.Template == "" {
+			if _, err := e.barcodeEntry(page, path.ID); err == nil {
+				return nil
+			}
+			if _, err := e.tableEntry(page, path.ID); err == nil {
+				out = append(out, styleApplyTarget{kind: "table", path: path})
+				return nil
+			}
+			object, err := e.Object(page, path.ID)
+			if err != nil {
+				return err
+			}
+			switch object.Type {
+			case "PathObject":
+				out = append(out, styleApplyTarget{kind: "path", path: path})
+			case "ImageObject":
+				out = append(out, styleApplyTarget{kind: "image", path: path})
+			case "TextObject":
+				out = append(out, styleApplyTarget{kind: "text", path: path})
+			case "CompositeObject":
+				if _, err := e.richTextEntry(page, path.ID); err == nil {
+					out = append(out, styleApplyTarget{kind: "richText", path: path})
+					return nil
+				}
+				members, err := e.CompositeObjects(page, path)
+				if err != nil {
+					return nil
+				}
+				for i := range members {
+					child := ObjectPath{ID: path.ID, Children: []int{i}}
+					if err := visit(child); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		if len(path.Children) == 0 {
+			return nil
+		}
+		parent := ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: slices.Clone(path.Children[:len(path.Children)-1])}
+		childIndex := path.Children[len(path.Children)-1]
+		member, err := e.CompositeObject(page, parent, childIndex)
+		if err != nil {
+			return err
+		}
+		if member.Object.Type == "CompositeObject" {
+			tplID := memberTemplateID(member, parent)
+			objID := editorObjectID(member.Object)
+			if _, err := e.barcodeEntryForTemplate(page, tplID, objID); err == nil {
+				return nil
+			}
+			if _, _, err := e.tableEntryAt(page, tplID, objID); err == nil {
+				out = append(out, styleApplyTarget{kind: "table", path: path, parent: parent, childIndex: childIndex, scoped: true, member: member})
+				return nil
+			}
+			if _, err := e.richTextEntryForTemplate(page, tplID, objID); err == nil {
+				out = append(out, styleApplyTarget{kind: "richText", path: path, parent: parent, childIndex: childIndex, scoped: true, member: member})
+				return nil
+			}
+			members, err := e.CompositeObjects(page, path)
+			if err != nil {
+				return nil
+			}
+			for i := range members {
+				child := ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: append(slices.Clone(path.Children), i)}
+				if err := visit(child); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		switch member.Object.Type {
+		case "PathObject":
+			if member.Capabilities.Transform && member.Capabilities.Paint {
+				out = append(out, styleApplyTarget{kind: "path", path: path, parent: parent, childIndex: childIndex, scoped: true, member: member})
+			}
+		case "ImageObject":
+			if member.Capabilities.Transform {
+				out = append(out, styleApplyTarget{kind: "image", path: path, parent: parent, childIndex: childIndex, scoped: true, member: member})
+			}
+		case "TextObject":
+			if member.Capabilities.Transform && member.Capabilities.Paint {
+				out = append(out, styleApplyTarget{kind: "text", path: path, parent: parent, childIndex: childIndex, scoped: true, member: member})
+			}
+		}
+		return nil
+	}
+	for _, path := range paths {
+		if err := visit(path); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// promoteSnapshotFont 将样式快照引用的页面私有字体提升至目标作用域或文档公共资源
+// 入参: fontID 原字体标识, srcScope 来源局部资源作用域, forceDoc 是否强制提升至文档级
+// 返回: string 目标可用字体标识, error 提升错误
+func (e *Editor) promoteSnapshotFont(fontID string, srcScope []*parsedRes, forceDoc bool) (string, error) {
+	if fontID == "" || e.source == nil || len(srcScope) == 0 {
+		return fontID, nil
+	}
+	mapped, _, err := e.promoteScopedResource(fontID, "Font", srcScope, e.pageScope, forceDoc, make(map[string]bool))
+	return mapped, err
+}
+
+// prepareGraphicSnapshot 克隆样式快照图形对象并在需要时绑定跨页资源提升上下文
+// 入参: snapshot 样式快照, dstScope 目标页面局部资源作用域, forceDoc 是否强制提升至文档级
+// 返回: GraphicObject 可直接套用的图形快照, error 资源提升错误
+func (e *Editor) prepareGraphicSnapshot(snapshot StyleSnapshot, dstScope []*parsedRes, forceDoc bool) (GraphicObject, error) {
+	if snapshot.Graphic == nil {
+		return GraphicObject{}, fmt.Errorf("style snapshot has no graphic source")
+	}
+	src := cloneEditorData(*snapshot.Graphic)
+	srcScope := snapshot.scope
+	if len(srcScope) == 0 {
+		srcScope = e.styleSourceScope(src)
+	}
+	return e.promoteStyleResources(src, srcScope, dstScope, forceDoc)
+}
+
+// applyTableStyleSnapshot 将表格单元格或文字样式快照套用至指定表格的单元格选区
+// 入参: page 页面索引, path 表格对象路径, r 单元格选区, snapshot 样式快照
+// 返回: int 受影响的主单元格数量, error 表格或样式错误
+func (e *Editor) applyTableStyleSnapshot(page int, path ObjectPath, r TableCellRange, snapshot StyleSnapshot) (int, error) {
+	var textSnap TextStyleSnapshot
+	hasText := false
+	if snapshot.Kind == StyleKindTableCell && snapshot.TableCell != nil {
+		textSnap = snapshot.TableCell.Text
+		hasText = textSnap.Format.Font != "" || textSnap.Format.Size > 0 || textSnap.Format.Color != ""
+	} else if snapshot.Text != nil {
+		textSnap = *snapshot.Text
+		hasText = true
+	}
+	if hasText && textSnap.Format.Font != "" {
+		promoted, err := e.promoteSnapshotFont(textSnap.Format.Font, snapshot.scope, true)
+		if err != nil {
+			return 0, err
+		}
+		textSnap.Format.Font = promoted
+	}
+	applied := 0
+	err := e.MutateTableAt(page, path, func(t *Table) error {
+		norm, err := t.ExpandRange(r)
+		if err != nil {
+			return err
+		}
+		if snapshot.Kind == StyleKindTableCell && snapshot.TableCell != nil {
+			bg := snapshot.TableCell.Background
+			valign := snapshot.TableCell.VAlign
+			sides := cloneEditorData(snapshot.TableCell.Borders)
+			update := TableCellStyleUpdate{
+				Background: &bg,
+				VAlign:     &valign,
+				Padding:    cloneEditorData(snapshot.TableCell.Padding),
+				Borders:    &sides,
+			}
+			if err := t.ApplyCellStyle(norm, update); err != nil {
+				return err
+			}
+		}
+		for row := norm.StartRow; row <= norm.EndRow; row++ {
+			for col := norm.StartCol; col <= norm.EndCol; col++ {
+				cell := &t.Cells[row][col]
+				if cell.Covered {
+					continue
+				}
+				if hasText {
+					applyTextSnapshotToRichText(&cell.Content, textSnap, true)
+				}
+				applied++
+			}
+		}
+		return nil
+	})
+	return applied, err
+}
+
+// applyExpandedStyleTargets 在事务内批量套用已展开并过滤的样式目标
+// 入参: page 页面索引, targets 已过滤兼容目标列表, snapshot 样式快照
+// 返回: int 实际套用对象数, error 样式应用错误
+func (e *Editor) applyExpandedStyleTargets(page int, targets []styleApplyTarget, snapshot StyleSnapshot) (int, error) {
+	applied := 0
+	switch snapshot.Kind {
+	case StyleKindPath, StyleKindImage:
+		var topIDs []string
+		var compGroups []editorTargetGroup
+		for _, target := range targets {
+			if !target.scoped {
+				cap, err := e.ObjectCapabilities(page, target.path.ID)
+				if err != nil || !cap.Transform || snapshot.Kind == StyleKindPath && !cap.Paint {
+					continue
+				}
+				topIDs = append(topIDs, target.path.ID)
+				continue
+			}
+			gi := slices.IndexFunc(compGroups, func(g editorTargetGroup) bool {
+				return styleTargetPathKey(g.path) == styleTargetPathKey(target.parent)
+			})
+			if gi < 0 {
+				compGroups = append(compGroups, editorTargetGroup{path: target.parent, indexes: []int{target.childIndex}})
+			} else {
+				compGroups[gi].indexes = append(compGroups[gi].indexes, target.childIndex)
+			}
+		}
+		if len(topIDs) > 0 {
+			src, err := e.prepareGraphicSnapshot(snapshot, e.pageScope, false)
+			if err != nil {
+				return 0, err
+			}
+			if err := e.CopyStyle(page, topIDs, src); err != nil {
+				return 0, err
+			}
+			applied += len(topIDs)
+		}
+		for _, g := range compGroups {
+			src, err := e.prepareGraphicSnapshot(snapshot, nil, true)
+			if err != nil {
+				return 0, err
+			}
+			if err := e.CopyCompositeStyle(page, g.path, g.indexes, src); err != nil {
+				return 0, err
+			}
+			applied += len(g.indexes)
+		}
+		return applied, nil
+	case StyleKindText, StyleKindTableCell:
+		var textSnap TextStyleSnapshot
+		if snapshot.Text != nil {
+			textSnap = *snapshot.Text
+		} else if snapshot.TableCell != nil {
+			textSnap = snapshot.TableCell.Text
+		}
+		promotedFont, err := e.promoteSnapshotFont(textSnap.Format.Font, snapshot.scope, true)
+		if err != nil {
+			return 0, err
+		}
+		textSnap.Format.Font = promotedFont
+		needsRich := textSnap.Format.Underline || textSnap.Format.Strikeout || textSnap.Format.Shadow || textSnap.Format.Background != "" || (textSnap.HasLayout && !textSnap.CharOnly)
+		for _, target := range targets {
+			switch target.kind {
+			case "table":
+				tbl, err := e.TableAt(page, target.path)
+				if err != nil || len(tbl.Rows) == 0 || len(tbl.Columns) == 0 {
+					continue
+				}
+				full := TableCellRange{StartRow: 0, StartCol: 0, EndRow: len(tbl.Rows) - 1, EndCol: len(tbl.Columns) - 1}
+				n, err := e.applyTableStyleSnapshot(page, target.path, full, snapshot)
+				if err != nil {
+					return 0, err
+				}
+				if n > 0 {
+					applied++
+				}
+			case "richText":
+				if !target.scoped {
+					rt, err := e.RichText(page, target.path.ID)
+					if err != nil {
+						return 0, err
+					}
+					applyTextSnapshotToRichText(&rt, textSnap, false)
+					if err := e.UpdateRichText(page, target.path.ID, rt); err != nil {
+						return 0, err
+					}
+				} else {
+					rt, _, _, err := e.CompositeRichText(page, target.member)
+					if err != nil {
+						return 0, err
+					}
+					applyTextSnapshotToRichText(&rt, textSnap, false)
+					if err := e.updateCompositeRichText(page, target.parent, target.childIndex, rt, 0, 0, false); err != nil {
+						return 0, err
+					}
+				}
+				applied++
+			case "text":
+				if needsRich {
+					if rt, _, _, err := e.PrepareRichText(page, target.path, false); err == nil {
+						applyTextSnapshotToRichText(&rt, textSnap, false)
+						if !target.scoped {
+							if err := e.UpdateRichText(page, target.path.ID, rt); err != nil {
+								return 0, err
+							}
+						} else if err := e.updateCompositeRichText(page, target.parent, target.childIndex, rt, 0, 0, false); err != nil {
+							return 0, err
+						}
+						applied++
+						continue
+					}
+				}
+				if textSnap.Graphic == nil {
+					continue
+				}
+				src, err := e.prepareGraphicSnapshot(StyleSnapshot{Kind: StyleKindText, Graphic: textSnap.Graphic, scope: snapshot.scope}, e.pageScope, target.scoped)
+				if err != nil {
+					return 0, err
+				}
+				if !target.scoped {
+					cap, err := e.ObjectCapabilities(page, target.path.ID)
+					if err != nil || !cap.Paint {
+						continue
+					}
+					if !cap.Reflow {
+						src.TextObject.Size = 0
+					}
+					if !cap.ReplaceFont {
+						src.TextObject.Font = ""
+					}
+					if err := e.CopyStyle(page, []string{target.path.ID}, src); err != nil {
+						return 0, err
+					}
+				} else {
+					if !target.member.Capabilities.Paint {
+						continue
+					}
+					if !target.member.Capabilities.Reflow {
+						src.TextObject.Size = 0
+					}
+					if !target.member.Capabilities.ReplaceFont {
+						src.TextObject.Font = ""
+					}
+					if err := e.CopyCompositeStyle(page, target.parent, []int{target.childIndex}, src); err != nil {
+						return 0, err
+					}
+				}
+				applied++
+			}
+		}
+		return applied, nil
+	}
+	return applied, nil
+}
+
+// barcodeEntryForTemplate 查找正文或模板作用域中的条码标引
+// 入参: page 页面索引, templateID 归属模板标识, id 条码复合对象标识
+// 返回: barcodeEntry 标引条目, error 查找错误
+func (e *Editor) barcodeEntryForTemplate(page int, templateID, id string) (barcodeEntry, error) {
+	if templateID == "" {
+		return e.barcodeEntry(page, id)
+	}
+	index := e.barcodeMetadataIndex()
+	if index.err != nil {
+		return barcodeEntry{}, index.err
+	}
+	if entry, ok := index.entries[templateID+"\x00"+id]; ok {
+		return entry, nil
+	}
+	return barcodeEntry{}, errors.New("object is not barcode")
 }

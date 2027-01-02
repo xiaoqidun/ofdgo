@@ -5998,7 +5998,8 @@ func (e *businessEngine) changeSelection(args []platformValue) (any, error) {
 			if e.copiedStyle == nil {
 				return fmt.Errorf("style clipboard is empty")
 			}
-			return e.currentEditor.CopyTargetsStyle(page, paths, *e.copiedStyle)
+			_, err := e.currentEditor.ApplyStyle(page, paths, *e.copiedStyle, nil)
+			return err
 		case "paint", "textColor":
 			return e.applySelectionPaint(page, e.stringsFromJS(args[1]), paths, operation, args[3:])
 		case "style":
@@ -6475,7 +6476,12 @@ func (e *businessEngine) changeCompositeObjects(args []platformValue) (any, erro
 			if e.copiedStyle == nil {
 				return fmt.Errorf("style clipboard is empty")
 			}
-			return e.currentEditor.CopyCompositeStyle(page, path, indexes, *e.copiedStyle)
+			targets := make([]ofdgo.ObjectPath, len(indexes))
+			for i, idx := range indexes {
+				targets[i] = ofdgo.ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: append(slices.Clone(path.Children), idx)}
+			}
+			_, err := e.currentEditor.ApplyStyle(page, targets, *e.copiedStyle, nil)
+			return err
 		case "reshape", "line":
 			if len(indexes) != 1 {
 				return fmt.Errorf("shape editing requires one member")
@@ -9535,50 +9541,224 @@ func (e *businessEngine) moveOutline(args []platformValue) (any, error) {
 	return editorOutlineInfo{info.(editorInfo), path}, nil
 }
 
-// captureStyle 保存单个对象样式来源，不改写文档
-// 入参: args 页面索引、对象标识及可选内部范围
-// 返回: any 空结果, error 错误信息
+// capturedStyleSummary 构造返回给前端的样式快照摘要
+// 入参: snap 库层样式快照
+// 返回: capturedStyleInfo 前端可用的样式摘要
+func (e *businessEngine) capturedStyleSummary(snap ofdgo.StyleSnapshot) capturedStyleInfo {
+	info := capturedStyleInfo{Kind: string(snap.Kind)}
+	var ts *ofdgo.TextStyleSnapshot
+	if snap.Text != nil {
+		ts = snap.Text
+	} else if snap.TableCell != nil {
+		ts = &snap.TableCell.Text
+	}
+	if ts != nil && (ts.Format.Font != "" || ts.Format.Size > 0) {
+		info.CharOnly = ts.CharOnly
+		textInfo := &capturedTextInfo{
+			Font:       ts.Format.Font,
+			Size:       ts.Format.Size,
+			Color:      e.richTextColorHex(ts.Format.Color),
+			Bold:       ts.Format.Bold,
+			Italic:     ts.Format.Italic,
+			Underline:  ts.Format.Underline,
+			Strikeout:  ts.Format.Strikeout,
+			Shadow:     ts.Format.Shadow,
+			Background: "",
+		}
+		if ts.Format.Background != "" {
+			textInfo.Background = e.richTextColorHex(ts.Format.Background)
+		}
+		if ts.HasLayout && !ts.CharOnly {
+			textInfo.HasLayout = true
+			align := ts.Paragraph.Align
+			if align == "" {
+				align = ts.Layout.Align
+			}
+			textInfo.Align = align
+			if ts.Paragraph.LineHeight != nil {
+				textInfo.LineHeight = *ts.Paragraph.LineHeight
+			} else {
+				textInfo.LineHeight = ts.Layout.LineHeight
+			}
+			if ts.Paragraph.LetterSpacing != nil {
+				textInfo.LetterSpacing = *ts.Paragraph.LetterSpacing
+			} else {
+				textInfo.LetterSpacing = ts.Layout.LetterSpacing
+			}
+			if ts.Paragraph.LeftIndent != nil {
+				textInfo.LeftIndent = *ts.Paragraph.LeftIndent
+			} else {
+				textInfo.LeftIndent = ts.Layout.LeftIndent
+			}
+			if ts.Paragraph.RightIndent != nil {
+				textInfo.RightIndent = *ts.Paragraph.RightIndent
+			} else {
+				textInfo.RightIndent = ts.Layout.RightIndent
+			}
+			if ts.Paragraph.FirstLineIndent != nil {
+				textInfo.FirstLineIndent = *ts.Paragraph.FirstLineIndent
+			} else {
+				textInfo.FirstLineIndent = ts.Layout.FirstLineIndent
+			}
+			textInfo.Wrap = ts.Layout.Wrap
+		}
+		info.Text = textInfo
+	}
+	return info
+}
+
+// captureStyle 捕获页面对象或表格单元格的完整样式快照，不改写文档
+// 入参: args 页面索引、对象标识、可选父容器范围及可选表格选区JSON
+// 返回: any 前端可用的样式摘要, error 错误信息
 func (e *businessEngine) captureStyle(args []platformValue) (any, error) {
 	if err := e.requireActiveEditor(); err != nil {
 		return nil, err
 	}
+	if len(args) < 2 {
+		return nil, fmt.Errorf("missing style source arguments")
+	}
+	page := args[0].Int()
+	id := args[1].String()
+	var path ofdgo.ObjectPath
+	var err error
 	if len(args) > 2 {
 		if key := optionalString(args[2]); key != "" {
-			path, err := e.compositePath(key)
+			parent, err := e.compositePath(key)
 			if err != nil {
 				return nil, err
 			}
-			indexes, err := e.compositeIndexes(key, []string{args[1].String()})
+			indexes, err := e.compositeIndexes(key, []string{id})
 			if err != nil {
 				return nil, err
 			}
-			member, err := e.currentEditor.CompositeObject(args[0].Int(), path, indexes[0])
-			if err != nil {
-				return nil, err
-			}
-			object := member.Style()
-			e.copiedStyle = &object
-			return nil, nil
+			path = ofdgo.ObjectPath{ID: parent.ID, Template: parent.Template, Annotation: parent.Annotation, Children: append(slices.Clone(parent.Children), indexes[0])}
 		}
 	}
-	object, err := e.currentEditor.Object(args[0].Int(), args[1].String())
+	if path.ID == "" && path.Template == "" && path.Annotation == "" && path.Signature == "" {
+		path, err = e.compositePath(id)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var cellRange *ofdgo.TableCellRange
+	if len(args) > 3 {
+		if raw := strings.TrimSpace(optionalString(args[3])); raw != "" {
+			var parsed ofdgo.TableCellRange
+			if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+				return nil, err
+			}
+			cellRange = &parsed
+		}
+	}
+	snap, err := e.currentEditor.CaptureStyle(page, path, cellRange)
 	if err != nil {
 		return nil, err
 	}
-	e.copiedStyle = &object
-	return nil, nil
+	e.copiedStyle = &snap
+	return e.capturedStyleSummary(snap), nil
 }
 
-// pasteStyle 将保存的样式应用到同类型选区
-// 入参: args 页面索引和对象标识列表
-// 返回: any 文档信息, error 错误信息
+// captureTextStyle 从内联文字编辑态的字符与段落格式捕获样式快照
+// 入参: args 页面索引、格式JSON、可选段落布局JSON、可选仅字符标记及可选临时字体字节
+// 返回: any 前端可用的样式摘要, error 错误信息
+func (e *businessEngine) captureTextStyle(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if len(args) < 2 {
+		return nil, fmt.Errorf("missing text style arguments")
+	}
+	page := args[0].Int()
+	var format ofdgo.TextFormat
+	if err := json.Unmarshal([]byte(args[1].String()), &format); err != nil {
+		return nil, err
+	}
+	colorVal, err := parseBrowserRGB(format.Color)
+	if err != nil {
+		return nil, err
+	}
+	format.Color = colorVal
+	bgVal, err := parseBrowserRGB(format.Background)
+	if err != nil {
+		return nil, err
+	}
+	format.Background = bgVal
+	if len(args) > 4 && !isNilValue(args[4]) {
+		fontData, err := e.bytesFromJS(args[4])
+		if err != nil {
+			return nil, err
+		}
+		if len(fontData) > 0 {
+			fontID, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: fontData}, 0)
+			if err != nil {
+				return nil, err
+			}
+			format.Font = fontID
+		}
+	}
+	var layout *ofdgo.TextLayout
+	if len(args) > 2 {
+		if raw := strings.TrimSpace(optionalString(args[2])); raw != "" {
+			var parsed ofdgo.TextLayout
+			if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+				return nil, err
+			}
+			layout = &parsed
+		}
+	}
+	charOnly := len(args) > 3 && args[3].Type() == platformTypeBoolean && args[3].Bool()
+	snap, err := e.currentEditor.CaptureTextStyle(page, format, layout, nil, charOnly)
+	if err != nil {
+		return nil, err
+	}
+	e.copiedStyle = &snap
+	return e.capturedStyleSummary(snap), nil
+}
+
+// pasteStyle 将保存的样式快照应用到目标对象选区或表格单元格范围
+// 入参: args 页面索引、对象标识或标识列表及可选表格选区JSON
+// 返回: any 带应用计数的文档信息, error 错误信息
 func (e *businessEngine) pasteStyle(args []platformValue) (any, error) {
-	return e.changeObjects(func() error {
+	if len(args) < 2 {
+		return nil, fmt.Errorf("missing style target arguments")
+	}
+	page := args[0].Int()
+	var ids []string
+	if args[1].Type() == platformTypeString {
+		ids = []string{args[1].String()}
+	} else {
+		ids = e.stringsFromJS(args[1])
+	}
+	var cellRange *ofdgo.TableCellRange
+	if len(args) > 2 {
+		if raw := strings.TrimSpace(optionalString(args[2])); raw != "" {
+			var parsed ofdgo.TableCellRange
+			if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+				return nil, err
+			}
+			cellRange = &parsed
+		}
+	}
+	applied := 0
+	result, err := e.changeObjects(func() error {
 		if e.copiedStyle == nil {
 			return fmt.Errorf("style clipboard is empty")
 		}
-		return e.currentEditor.CopyStyle(args[0].Int(), e.stringsFromJS(args[1]), *e.copiedStyle)
+		paths, err := e.editorTargetPaths(ids)
+		if err != nil {
+			return err
+		}
+		applied, err = e.currentEditor.ApplyStyle(page, paths, *e.copiedStyle, cellRange)
+		return err
 	})
+	if err != nil {
+		return nil, err
+	}
+	info, ok := result.(editorInfo)
+	if !ok {
+		return result, nil
+	}
+	return editorStyleInfo{editorInfo: info, Applied: applied}, nil
 }
 
 // resizeObjects 设置选区位置及尺寸

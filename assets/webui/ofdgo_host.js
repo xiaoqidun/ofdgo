@@ -40,7 +40,7 @@ const RAW_CALL_OPERATIONS = new Set([
 	"ofdgoUpdateText", "ofdgoStyleText", "ofdgoFormatText", "ofdgoStyleTextFonts", "ofdgoLayoutText", "ofdgoLayoutTexts",
 	"ofdgoSaveRichText", "ofdgoCommitParagraph", "ofdgoUpdateTextSelection", "ofdgoReplaceTextMatch", "ofdgoReplaceText",
 	"ofdgoCropImage", "ofdgoResetImageCrop", "ofdgoResetCompositeCrop", "ofdgoFitImage", "ofdgoReshapeObject", "ofdgoReshapeLine",
-	"ofdgoEraseObjects", "ofdgoEraseObjectsPath", "ofdgoPasteStyle", "ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoCopyObjects",
+	"ofdgoEraseObjects", "ofdgoEraseObjectsPath", "ofdgoCaptureStyle", "ofdgoCaptureTextStyle", "ofdgoPasteStyle", "ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoCopyObjects",
 	"ofdgoPasteObjects", "ofdgoOrderObjects", "ofdgoGroupObjects", "ofdgoInsertShape", "ofdgoInsertBarcode", "ofdgoUpdateBarcode",
 	"ofdgoInsertText", "ofdgoInsertImage", "ofdgoReplaceImage", "ofdgoInsertSVG", "ofdgoInsertInk", "ofdgoInsertTable",
 	"ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells", "ofdgoChangeAnnotations",

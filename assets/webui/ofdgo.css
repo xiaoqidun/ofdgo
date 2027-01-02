@@ -1097,10 +1097,11 @@ select:focus {
 }
 
 .editor-group > select:not([multiple]):not([size]) {
-	padding: 0 17px 0 5px;
+	padding: 0 18px 0 6px;
+	line-height: calc(var(--control-height) - 2px);
 	text-align: center;
 	text-align-last: center;
-	background-position: right 3px center;
+	background-position: right 4px center;
 	background-size: 10px 10px;
 }
 
@@ -7778,6 +7779,57 @@ button.outline-toggle:not(:disabled):hover {
 	pointer-events: none;
 }
 
+#styleBrushButton {
+	position: relative;
+}
+
+#styleBrushButton[data-brush-mode="locked"]::after {
+	content: "";
+	position: absolute;
+	right: 3px;
+	bottom: 3px;
+	width: 5px;
+	height: 5px;
+	border-radius: 50%;
+	background: currentColor;
+}
+
+.editing-brush-pick {
+	cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='22' height='22' viewBox='0 0 22 22'%3E%3Cpath d='M13.5 3.5l5 5-2 2-1.2-1.2-6.8 6.8-3.8 1.2 1.2-3.8 6.8-6.8L11.5 5.5z' fill='%23fff' stroke='%23111' stroke-width='1.5' stroke-linejoin='round'/%3E%3C/svg%3E") 3 18, crosshair;
+	touch-action: none;
+}
+
+.editing-brush-apply,
+.edit-text.editing-brush-apply {
+	cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='22' height='22' viewBox='0 0 22 22'%3E%3Cpath d='M14.5 2.5l5 5-6.5 6.5-5-5z' fill='%23fff' stroke='%23111' stroke-width='1.5' stroke-linejoin='round'/%3E%3Cpath d='M8 9L4.5 12.5c-1.4 1.4-1.6 3.5-2 5.5 2-.4 4.1-.6 5.5-2L11.5 12.5z' fill='%230d9488' stroke='%23111' stroke-width='1.4' stroke-linejoin='round'/%3E%3C/svg%3E") 2 19, copy;
+	touch-action: none;
+}
+
+.editing-brush-pick .edit-object,
+.editing-brush-apply .edit-object,
+.editing-brush-pick .edit-table-overlay,
+.editing-brush-apply .edit-table-overlay {
+	cursor: inherit;
+}
+
+.editing-brush-pick .edit-object:hover,
+.editing-brush-apply .edit-object:hover {
+	outline: none;
+}
+
+.editing-brush-pick .edit-object.brush-target,
+.editing-brush-apply .edit-object.brush-target {
+	outline: calc(1.5px / var(--surface-scale)) solid var(--accent);
+	background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.editing-brush-pick.brush-invalid,
+.editing-brush-apply.brush-invalid,
+.editing-brush-pick.brush-invalid .edit-object,
+.editing-brush-apply.brush-invalid .edit-object {
+	cursor: not-allowed;
+}
+
 .edit-preview {
 	position: absolute;
 	inset: 0;
@@ -9040,7 +9092,7 @@ audio.page-media {
 
 	.editor-group > select:not([multiple]):not([size]) {
 		padding-inline: 0 14px;
-		background-position: right 1px center;
+		background-position: right 2px center;
 	}
 
 	.editor-group.editor-text {

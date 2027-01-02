@@ -90,10 +90,10 @@
 			</div>
 			<div class="editor-group editor-objects">
 				<button id="selectObjectButton" class="button" type="button" data-pressed="true">选择</button>
-				<button id="multiSelectButton" class="button" type="button" data-pressed="false">多选</button>
 				<button id="editObjectButton" class="button" type="button" disabled>修改</button>
 				<button id="copyObjectButton" class="button" type="button" disabled>复制</button>
 				<button id="deleteObjectButton" class="button" type="button" disabled>删除</button>
+				<button id="styleBrushButton" class="button" type="button" data-pressed="false">刷样</button>
 				<select id="objectOrder" class="order-select" disabled>
 					<option value="" hidden>层级</option>
 					<option value="up">上移</option>
@@ -406,7 +406,6 @@
 			<form id="objectStyleForm">
 				<h2 id="objectStyleTitle" class="form-title">对象样式</h2>
 				<div class="form-row"><span>组合</span><div class="form-format"><button id="groupObjectsButton" class="button" type="button">组合</button><button id="ungroupObjectButton" class="button" type="button">解组</button></div></div>
-				<div class="form-row"><span>格式</span><div class="form-format"><button id="copyStyleButton" class="button" type="button">复制</button><button id="pasteStyleButton" class="button" type="button">粘贴</button></div></div>
 				<div class="form-row"><span>选区</span><div class="form-format"><button id="exportSelectionButton" class="button" type="button">导出</button><button id="pasteIntoButton" class="button" type="button">粘贴</button></div></div>
 				<details id="objectLinkFields" hidden>
 					<summary>链接</summary>

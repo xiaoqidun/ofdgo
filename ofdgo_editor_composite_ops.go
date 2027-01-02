@@ -774,6 +774,8 @@ func (e *Editor) CopyCompositeStyle(page int, path ObjectPath, indexes []int, so
 						return err
 					}
 					updated := object.TextObject.withPathStyle(style)
+					updated.Weight = prepared.TextObject.Weight
+					updated.Italic = prepared.TextObject.Italic
 					object.TextObject = &updated
 					object.TextObject.DrawParam, err = e.neutralDrawParam()
 					if err != nil {
@@ -794,6 +796,7 @@ func (e *Editor) CopyCompositeStyle(page int, path ObjectPath, indexes []int, so
 					}
 				case "ImageObject":
 					object.ImageObject.Alpha = cloneEditorData(prepared.ImageObject.Alpha)
+					object.ImageObject.Border = cloneEditorData(prepared.ImageObject.Border)
 				}
 				return node.update(object)
 			}(); err != nil {

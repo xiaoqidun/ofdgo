@@ -541,6 +541,23 @@ func nativeDirectValue(value any) (any, bool) {
 			copied.SelectedIDs = []string{}
 		}
 		return PureJSON{Value: copied}, true
+	case editorStyleInfo:
+		v.editorInfo = normalizeEditorInfoDirect(v.editorInfo)
+		return PureJSON{Value: v}, true
+	case *editorStyleInfo:
+		if v == nil {
+			return nil, true
+		}
+		copied := *v
+		copied.editorInfo = normalizeEditorInfoDirect(copied.editorInfo)
+		return PureJSON{Value: copied}, true
+	case capturedStyleInfo:
+		return PureJSON{Value: v}, true
+	case *capturedStyleInfo:
+		if v == nil {
+			return nil, true
+		}
+		return PureJSON{Value: *v}, true
 	case editorPageInfo:
 		v.editorInfo = normalizeEditorInfoDirect(v.editorInfo)
 		return PureJSON{Value: v}, true
@@ -1689,7 +1706,7 @@ func nativeReplacesDocument(name string, args []any) bool {
 func nativePreservesSessionState(name string) bool {
 	switch name {
 	case "ofdgoDiscardSave", "ofdgoDiscardObjects", "ofdgoClearImport", "ofdgoLoadImport",
-		"ofdgoSetBatchFonts", "ofdgoCaptureObjects", "ofdgoCaptureStyle",
+		"ofdgoSetBatchFonts", "ofdgoCaptureObjects", "ofdgoCaptureStyle", "ofdgoCaptureTextStyle",
 		"ofdgoExportObjects", "ofdgoSourceContext":
 		return true
 	}

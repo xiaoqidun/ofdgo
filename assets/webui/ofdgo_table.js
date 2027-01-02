@@ -2313,6 +2313,58 @@ export function createTableController(deps) {
 		return true;
 	}
 
+	function cellRangeAt(item, event) {
+		if (!item?.table) return null;
+		const cell = hitCell(item, event);
+		if (!cell) return null;
+		return { startRow: cell.row, startCol: cell.col, endRow: cell.row + cell.rowSpan - 1, endCol: cell.col + cell.colSpan - 1 };
+	}
+
+	function selectedCellRange(item) {
+		if (!item?.table || !isCellMode(item)) return null;
+		const st = tabState();
+		return st.sel ? expandRange(item.table, st.sel) : null;
+	}
+
+	function startBrushDrag(item, event, onApply) {
+		if (!item?.table) return false;
+		const startRect = item.surface?.getBoundingClientRect();
+		const cell = hitCell(item, event, startRect);
+		if (!cell) return false;
+		event.preventDefault();
+		const canvas = getCanvasEditor();
+		if (canvas.selected !== item) canvas.select(item);
+		const st = tabState();
+		const anchor = { row: cell.row, col: cell.col };
+		let current = { startRow: cell.row, startCol: cell.col, endRow: cell.row + cell.rowSpan - 1, endCol: cell.col + cell.colSpan - 1 };
+		setCellSelection(item, current, "cells", anchor, anchor);
+		const overlay = item._tableOverlay?.parentNode === item.node
+			? item._tableOverlay
+			: item.node?.querySelector(":scope > .edit-table-overlay") || null;
+		startPointerDrag(event, item, {
+			captureTarget: item.surface,
+			overlay,
+			initialRect: startRect,
+			onMove(ev, rect) {
+				const hover = hitCell(item, ev, rect);
+				if (!hover) return;
+				const focus = { row: hover.row, col: hover.col };
+				const expanded = expandRange(item.table, { startRow: anchor.row, startCol: anchor.col, endRow: focus.row, endCol: focus.col });
+				if (expanded.startRow !== current.startRow || expanded.startCol !== current.startCol || expanded.endRow !== current.endRow || expanded.endCol !== current.endCol) {
+					current = expanded;
+					st.sel = expanded;
+					st.anchor = anchor;
+					st.focus = focus;
+					syncOverlaySelection(overlay, item);
+				}
+			},
+			onEnd(alive) {
+				if (alive) onApply?.(item, current);
+			},
+		});
+		return true;
+	}
+
 	function editCellAtPoint(item, point) {
 		if (!item?.table) return false;
 		const cell = cellAtPoint(item, point);
@@ -2334,6 +2386,9 @@ export function createTableController(deps) {
 		cancelDrag,
 		syncTabOpenSeq,
 		selectCellAtPoint,
+		cellRangeAt,
+		selectedCellRange,
+		startBrushDrag,
 		editCellAtPoint,
 		runAction,
 		formatCells,

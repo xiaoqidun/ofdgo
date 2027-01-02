@@ -409,6 +409,120 @@ export class RichTextSession {
 		this.render();
 		this.editor.options.onTextChange();
 	}
+	brushSnapshot() {
+		const text = this.text;
+		const [start, end] = this.selection();
+		const format = start !== end
+			? { ...(sliceRuns(this.model.runs, start, end)[0]?.format || this.typing) }
+			: { ...this.formatAt(start) };
+		const [firstPara, lastPara] = paragraphRange(text, start, end);
+		const lines = text.split("\n");
+		let paraStart = 0;
+		for (let i = 0; i < firstPara; i++) paraStart += lines[i].length + 1;
+		let paraEnd = paraStart;
+		for (let i = firstPara; i <= lastPara; i++) paraEnd += lines[i].length + (i < lastPara ? 1 : 0);
+		const charOnly = start !== end && (start > paraStart || end < paraEnd);
+		const layout = richTextLayout(this.model, start, end);
+		return {
+			format,
+			layout: {
+				wrap: Boolean(layout.wrap),
+				align: layout.align || this.model.layout.align || "left",
+				lineHeight: layout.lineHeight ?? this.model.layout.lineHeight ?? 0,
+				letterSpacing: layout.letterSpacing ?? this.model.layout.letterSpacing ?? 0,
+				leftIndent: layout.leftIndent ?? this.model.layout.leftIndent ?? 0,
+				rightIndent: layout.rightIndent ?? this.model.layout.rightIndent ?? 0,
+				firstLineIndent: layout.firstLineIndent ?? this.model.layout.firstLineIndent ?? 0,
+			},
+			charOnly,
+			fontData: this.imports.get(format.font) || null,
+			fontFace: this.faces.get(format.font) || null,
+		};
+	}
+	applyBrush(textInfo, face = null, fontData = null) {
+		if (this.destroyed || this.editing.composing || this.editing.saving || !textInfo) return false;
+		if (textInfo.font && face && !this.faces.has(textInfo.font)) {
+			document.fonts.add(face);
+			this.faces.set(textInfo.font, face);
+		}
+		if (textInfo.font && fontData && !this.imports.has(textInfo.font)) {
+			this.imports.set(textInfo.font, fontData);
+		}
+		this.remember();
+		const text = this.text;
+		let [start, end] = this.selection();
+		const before = this.model.runs;
+		const patch = {
+			...(textInfo.font ? { font: textInfo.font } : {}),
+			...(textInfo.size > 0 ? { size: textInfo.size } : {}),
+			...(textInfo.color ? { color: textInfo.color } : {}),
+			bold: Boolean(textInfo.bold),
+			italic: Boolean(textInfo.italic),
+			underline: Boolean(textInfo.underline),
+			strikeout: Boolean(textInfo.strikeout),
+			shadow: Boolean(textInfo.shadow),
+			background: textInfo.background || "",
+		};
+		let applyParagraph = false;
+		if (start === end && text.length > 0) {
+			if (!textInfo.charOnly && textInfo.hasLayout) {
+				const [paraIdx] = paragraphRange(text, start, end);
+				const lines = text.split("\n");
+				let offset = 0;
+				for (let i = 0; i < paraIdx; i++) offset += lines[i].length + 1;
+				start = offset;
+				end = offset + lines[paraIdx].length;
+				applyParagraph = true;
+			} else if (typeof Intl?.Segmenter === "function") {
+				const wordSeg = new Intl.Segmenter(undefined, { granularity: "word" });
+				for (const part of wordSeg.segment(text)) {
+					const partEnd = part.index + part.segment.length;
+					if (start >= part.index && start <= partEnd && part.isWordLike) {
+						start = part.index;
+						end = partEnd;
+						break;
+					}
+				}
+			}
+		} else if (start !== end && !textInfo.charOnly && textInfo.hasLayout) {
+			const [firstPara, lastPara] = paragraphRange(text, start, end);
+			const lines = text.split("\n");
+			let paraStart = 0;
+			for (let i = 0; i < firstPara; i++) paraStart += lines[i].length + 1;
+			let paraEnd = paraStart;
+			for (let i = firstPara; i <= lastPara; i++) paraEnd += lines[i].length + (i < lastPara ? 1 : 0);
+			if (start <= paraStart && end >= paraEnd) applyParagraph = true;
+		}
+		if (start !== end) {
+			this.model.runs = normalizeRuns([
+				...sliceRuns(this.model.runs, 0, start),
+				...sliceRuns(this.model.runs, start, end).map(run => ({ ...run, format: { ...run.format, ...patch } })),
+				...sliceRuns(this.model.runs, end, text.length),
+			]);
+			this.caret = [start, end];
+		}
+		this.typing = { ...this.typing, ...patch };
+		if (applyParagraph && textInfo.hasLayout) {
+			const [first, last] = paragraphRange(text, start, end);
+			const paraPatch = {
+				align: textInfo.align || "left",
+				lineHeight: textInfo.lineHeight || 0,
+				letterSpacing: textInfo.letterSpacing || 0,
+				leftIndent: textInfo.leftIndent || 0,
+				rightIndent: textInfo.rightIndent || 0,
+				firstLineIndent: textInfo.firstLineIndent || 0,
+			};
+			if (!this.editing.item.tableCell && typeof textInfo.wrap === "boolean") {
+				this.model.layout = { ...this.model.layout, wrap: textInfo.wrap };
+				this.model.autoWidth = !textInfo.wrap;
+			}
+			this.model.paragraphs = text.split("\n").map((_, i) => ({ align: "", ...this.model.paragraphs?.[i], ...(i >= first && i <= last ? paraPatch : {}) }));
+		}
+		this.record(before);
+		this.render();
+		this.editor.options.onTextChange();
+		return true;
+	}
 	replace(runs, paragraphs, range) {
 		if (this.destroyed) return;
 		this.remember();
@@ -1385,7 +1499,6 @@ export class CanvasEditor {
 		this.hoverFrame = 0;
 		this.hoverEvent = null;
 		this.hoverContourTimer = 0;
-		this.multiple = false;
 		this.nodes = new WeakMap();
 		this.pages = new WeakMap();
 		this.pageItemMap = new Map();
@@ -1678,26 +1791,46 @@ export class CanvasEditor {
 		}
 	}
 
+	isBrushTool(tool = this.tool) {
+		return tool === "brush-pick" || tool === "brush-apply";
+	}
+
 	setHovered(item) {
 		const next = item || null;
 		const prev = this.hovered;
-		if (prev === next) return;
+		const brush = this.isBrushTool();
+		const nextValid = brush ? (next ? this.options.canBrushTarget?.(next, this.tool) !== false : null) : null;
+		if (brush) {
+			this.viewer.classList.toggle("brush-invalid", nextValid === false);
+		} else {
+			this.viewer.classList.remove("brush-invalid");
+		}
+		if (prev === next) {
+			if (brush && next?.node) next.node.classList.toggle("brush-target", nextValid === true);
+			return;
+		}
 		this.clearHoverContourTimer();
 		this.hovered = next;
-		if (prev) this.syncItemDOM(prev);
-		if (next && this.enabled && !this.tool && !this.input && !this.crop) {
-			if (next.virtual) this.ensureNode(next);
-			if (next.needContour) {
-				if (this.isComplexContour(next) && !this.isSelectedItem(next)) {
-					this.hoverContourTimer = setTimeout(() => {
-						this.hoverContourTimer = 0;
-						if (this.hovered !== next || !this.enabled || this.drag || this.tool || this.input || this.crop) return;
+		if (prev) {
+			prev.node?.classList.remove("brush-target");
+			this.syncItemDOM(prev);
+		}
+		if (next && this.enabled && (!this.tool || brush) && !this.input && !this.crop) {
+			if (!brush || nextValid === true) {
+				if (next.virtual) this.ensureNode(next);
+				if (brush) next.node?.classList.add("brush-target");
+				if (next.needContour) {
+					if (this.isComplexContour(next) && !this.isSelectedItem(next)) {
+						this.hoverContourTimer = setTimeout(() => {
+							this.hoverContourTimer = 0;
+							if (this.hovered !== next || !this.enabled || this.drag || (this.tool && !this.isBrushTool()) || this.input || this.crop) return;
+							this.ensureContour(next);
+							this.place(next);
+						}, HOVER_CONTOUR_DEBOUNCE_MS);
+					} else {
 						this.ensureContour(next);
 						this.place(next);
-					}, HOVER_CONTOUR_DEBOUNCE_MS);
-				} else {
-					this.ensureContour(next);
-					this.place(next);
+					}
 				}
 			}
 			this.options.onHover?.(next);
@@ -1713,7 +1846,8 @@ export class CanvasEditor {
 			this.hoverFrame = 0;
 			const pending = this.hoverEvent;
 			this.hoverEvent = null;
-			if (!pending || this.drag || !this.enabled || this.tool || this.input || this.crop) {
+			const brush = this.isBrushTool();
+			if (!pending || this.drag || !this.enabled || (this.tool && !brush) || this.input || this.crop) {
 				this.setHovered(null);
 				return;
 			}
@@ -1954,6 +2088,7 @@ export class CanvasEditor {
 		this.setHovered(null);
 		const wasErase = this.tool.startsWith("erase-");
 		const isErase = Boolean(tool && tool.startsWith("erase-"));
+		const isBrush = this.isBrushTool(tool);
 		if (isErase && !wasErase) {
 			const selected = this.items();
 			const scopePage = selected[0]?.index;
@@ -1963,8 +2098,14 @@ export class CanvasEditor {
 			this.eraseScope = null;
 		}
 		this.tool = tool;
-		this.viewer.classList.toggle("editing-draw", Boolean(tool));
-		if (tool) {
+		this.viewer.classList.toggle("editing-draw", Boolean(tool) && !isBrush);
+		this.viewer.classList.toggle("editing-brush-pick", tool === "brush-pick");
+		this.viewer.classList.toggle("editing-brush-apply", tool === "brush-apply");
+		this.viewer.classList.remove("brush-invalid");
+		if (this.input?.input) {
+			this.input.input.classList.toggle("editing-brush-apply", tool === "brush-apply");
+		}
+		if (tool && !isBrush) {
 			this.select(null);
 		}
 		this.options.onTool?.(tool);
@@ -2920,6 +3061,24 @@ export class CanvasEditor {
 				const point = target?.type === "TableObject" && target.surface
 					? pagePoint(event.clientX, event.clientY, this.getSurfaceRect(target.surface), target.page, this.options.rotation())
 					: null;
+				if (this.tool === "brush-apply") {
+					event.preventDefault();
+					const clientX = event.clientX, clientY = event.clientY;
+					const clearSeq = this.clearSeq;
+					Promise.resolve(this.commitText()).then(committed => {
+						if (!committed || this.clearSeq !== clearSeq || this.input || !this.enabled || this.options.busy() || this.tool !== "brush-apply") return;
+						if (page) this.options.onPage?.(page.index);
+						if (!target) return;
+						const fresh = this.pageItem(target.index, target.id);
+						if (!fresh) return;
+						if (fresh.type === "TableObject" && this.options.canBrushTableCell?.(fresh)) {
+							this.options.onBrushApplyTablePoint?.(fresh, { clientX, clientY, target: fresh.surface });
+						} else {
+							this.options.onBrushApply?.(fresh.index, [fresh], false);
+						}
+					});
+					return;
+				}
 				if (this.input.composing) {
 					this.input.pendingSelectTarget = { target, index: page?.index, point };
 					this.commitText();
@@ -2957,6 +3116,17 @@ export class CanvasEditor {
 		if (this.tool) {
 			const page = this.pages.get(event.target.closest(".page-surface"));
 			if (page) this.options.onPage?.(page.index);
+			if (this.tool === "brush-pick") {
+				event.preventDefault();
+				this.focus();
+				const target = this.targetAt(event);
+				if (target) this.options.onBrushPick?.(target, event);
+				return;
+			}
+			if (this.tool === "brush-apply") {
+				this.startBrushApply(event, viewerMetrics);
+				return;
+			}
 			if (this.tool.startsWith("erase-")) this.startErase(event);
 			else if (this.tool.startsWith("pen-")) this.startInk(event);
 			else this.startShape(event);
@@ -2973,13 +3143,13 @@ export class CanvasEditor {
 		if (page) this.options.onPage?.(page.index);
 		if (event.target.closest(".edit-object, .edit-selection") || target) event.preventDefault();
 		this.focus();
-		const additive = event.shiftKey || event.ctrlKey || event.metaKey || this.multiple;
+		const additive = event.shiftKey || event.ctrlKey || event.metaKey;
 		if (!target) {
 			this.startMarquee(event, additive);
 			return;
 		}
 		const wasSelected = target === this.selected;
-		if (additive && !event.target.dataset.corner && !(target.type === "TableObject" && event.shiftKey && !event.ctrlKey && !event.metaKey && !this.multiple && wasSelected)) {
+		if (additive && !event.target.dataset.corner && !(target.type === "TableObject" && event.shiftKey && !event.ctrlKey && !event.metaKey && wasSelected)) {
 			this.select(target, true);
 			return;
 		}
@@ -3144,7 +3314,7 @@ export class CanvasEditor {
 	move(event) {
 		const drag = this.drag;
 		if (!drag) {
-			if (this.enabled && !this.tool && !this.input && !this.crop && event.pointerType !== "touch") {
+			if (this.enabled && (!this.tool || this.isBrushTool()) && !this.input && !this.crop && event.pointerType !== "touch") {
 				this.scheduleHover(event);
 			}
 			return;
@@ -3222,6 +3392,11 @@ export class CanvasEditor {
 		}
 		if (drag.shape) {
 			this.moveShape(event, drag);
+			this.autoScroll(drag);
+			return;
+		}
+		if (drag.brush) {
+			this.moveBrushApply(event, drag);
 			this.autoScroll(drag);
 			return;
 		}
@@ -3741,6 +3916,22 @@ export class CanvasEditor {
 			this.drag = null;
 			this.releaseCapture(drag.pointerID);
 			this.syncActiveEditShells();
+			return;
+		}
+		if (drag.brush) {
+			this.drag = null;
+			drag.preview?.remove();
+			this.releaseCapture(drag.pointerID);
+			let targets = [];
+			if (drag.moved && drag.box) {
+				const hitIndex = this.ensureHitIndex(drag.page);
+				targets = hitIndex.queryBox(drag.box, drag.parent || "");
+			} else if (drag.target) {
+				targets = drag.target.items ? [...drag.target.items] : [drag.target];
+			}
+			if (targets.length) {
+				this.options.onBrushApply?.(drag.page.index, targets, drag.moved);
+			}
 			return;
 		}
 		if (drag.marquee) {
@@ -4390,6 +4581,42 @@ export class CanvasEditor {
 		return items.every(item => item.index === index && (item.parent || "") === parent) ? parent : "";
 	}
 
+	startBrushApply(event, viewerMetrics) {
+		const target = this.targetAt(event);
+		const surface = target?.surface || event.target.closest(".page-surface");
+		const page = this.pages.get(surface);
+		if (!page) return;
+		event.preventDefault();
+		this.focus();
+		if (target && !target.items && target.type === "TableObject" && this.options.canBrushTableCell?.(target)) {
+			if (this.options.onBrushTablePointerDown?.(target, event)) return;
+		}
+		const rect = this.getSurfaceRect(surface), rotation = this.options.rotation();
+		const origin = pagePoint(event.clientX, event.clientY, rect, page, rotation);
+		const scopeParent = target?.parent || this.activeParent(page.index, this.items());
+		this.drag = {
+			brush: true, target, page, surface, origin, parent: scopeParent || "",
+			box: null, moved: false, preview: null, node: null,
+			pointerID: event.pointerId, clientX: event.clientX, clientY: event.clientY, rect, rotation, ...viewerMetrics,
+		};
+		this.capturePointer(event.pointerId);
+	}
+
+	moveBrushApply(event, drag) {
+		if (!drag.moved && Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) < 3) return;
+		if (!drag.preview) {
+			const created = this.createPreview(drag.surface, drag.page, "rectangle", { fill: true, fillColor: "var(--accent-soft)", stroke: true, strokeColor: "var(--accent)", lineWidth: 0.2 });
+			drag.preview = created.preview;
+			drag.node = created.node;
+		}
+		drag.moved = true;
+		const from = drag.origin ||= pagePoint(drag.clientX, drag.clientY, drag.rect, drag.page, drag.rotation);
+		const to = pagePoint(event.clientX, event.clientY, drag.rect, drag.page, drag.rotation);
+		const box = { x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), width: Math.abs(to.x - from.x), height: Math.abs(to.y - from.y) };
+		paintShape(drag.node, "rectangle", box);
+		drag.box = box;
+	}
+
 	startMarquee(event, additive) {
 		const surface = event.target.closest(".page-surface"), page = this.pages.get(surface);
 		if (!page) {
@@ -4896,6 +5123,11 @@ export class CanvasEditor {
 			if (event.isComposing || editing.composing || editing.saving) {
 				return;
 			}
+			if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && ["c", "v"].includes(event.key.toLowerCase()) && this.options.onBrushShortcut) {
+				event.preventDefault();
+				this.options.onBrushShortcut(event.key.toLowerCase() === "c" ? "copy" : "paste");
+				return;
+			}
 			if ((editing.rich || this.options.onTextFormat) && (event.ctrlKey || event.metaKey) && !event.altKey && ["b", "i", "u"].includes(event.key.toLowerCase())) {
 				event.preventDefault();
 				const key = { b: "bold", i: "italic", u: "underline" }[event.key.toLowerCase()];
@@ -4917,6 +5149,10 @@ export class CanvasEditor {
 			} else if (event.key === "Escape") {
 				event.preventDefault();
 				if (performance.now() - (editing.compositionEndedAt || 0) < 60) return;
+				if (this.isBrushTool()) {
+					this.setTool("");
+					return;
+				}
 				this.closeText();
 				this.focus();
 			} else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
@@ -4924,6 +5160,15 @@ export class CanvasEditor {
 				this.commitText();
 			}
 		});
+		input.addEventListener("pointerup", event => {
+			if (this.input !== editing || event.button !== 0 || this.tool !== "brush-apply" || editing.composing || editing.saving) return;
+			queueMicrotask(() => {
+				if (this.input === editing && this.tool === "brush-apply" && !editing.composing && !editing.saving) {
+					this.options.onBrushInline?.(editing);
+				}
+			});
+		});
+		if (this.tool === "brush-apply") input.classList.add("editing-brush-apply");
 		input.addEventListener("copy", event => { if (this.input !== editing) return; this.copyText(event); });
 		input.addEventListener("cut", event => { if (this.input !== editing) return; this.copyText(event, true); });
 		if (editing.rich) editing.rich.render();
