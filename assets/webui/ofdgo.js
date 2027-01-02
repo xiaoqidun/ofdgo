@@ -18444,7 +18444,8 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		const needsPlainConfirm = (!initialSaving || lockedOFDSave) && !explicitOutputPassword && overrideOptions?.keepPassword !== false && state.doc.encryption?.encrypted && !canKeepPasswordExport(state.doc, format.value, contentMode) && (!initialSaving || contentMode !== "vector" || !state.doc.encryption.policyRequired);
 		if (needsPlainConfirm) {
 			if (overrideOptions?.keepPassword === true) return exportResult(false, false, "当前文档加密方式无法在导出此格式时保留原加密，请指定输出口令或关闭保留加密以明文导出");
-			if (!await requestConfirmation("此格式将输出明文，是否继续？")) return exportResult(false, true);
+			const plainMsg = backgroundTarget ? `“${state.fileName || state.doc?.title || "来源文档"}”导出此格式将输出明文，是否继续？` : "此格式将输出明文，是否继续？";
+			if (!await requestConfirmation(plainMsg, backgroundTarget ? null : tab)) return exportResult(false, true);
 		}
 		if (!valid() || !state.doc || state.saving || state.exporting || (!backgroundTarget && document.body.hasAttribute("data-busy"))) return exportResult(false, false, "文档状态已变更，无法导出");
 	} finally {
@@ -18657,6 +18658,11 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 				controller.abort();
 				abortWriter();
 			};
+			const onExportAbort = () => state.exportCancel?.();
+			if (exportSignal) {
+				if (exportSignal.aborted) onExportAbort();
+				else exportSignal.addEventListener("abort", onExportAbort, { once: true });
+			}
 			if (active()) {
 				setHidden(el.cancelExportButton, false);
 				el.cancelExportButton.disabled = false;
@@ -18691,6 +18697,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 				await abortWriter();
 				throw error;
 			} finally {
+				if (exportSignal) exportSignal.removeEventListener("abort", onExportAbort);
 				state.exportCancel = null;
 			}
 			delete result.blob;
@@ -25675,11 +25682,13 @@ async function getAllOpenDocumentFiles(options = null) {
 		? new Set(options.tabIds.map(v => Number(v)).filter(v => Number.isInteger(v) && v >= 1))
 		: null;
 	for (let i = 0; i < snapshot.length; i++) {
+		if (options?.signal?.aborted) throw new DOMException("已取消", "AbortError");
 		const tab = snapshot[i];
 		if (!tab || tab.closed || tab.releasing) continue;
 		if (idSet && !idSet.has(tab.id)) continue;
 		if (tab.opening || tab.busy || tab.editSwitching || tab.editSwitchingSilent || tab.lightEditTask || tab.lightEditQueue) {
 			await waitTabIdleForTool(tab);
+			if (options?.signal?.aborted) throw new DOMException("已取消", "AbortError");
 		}
 		if (tab.closed || tab.releasing || !tab.state?.doc) continue;
 		const file = await getTabDocumentFile(tab, options);

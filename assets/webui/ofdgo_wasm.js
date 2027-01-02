@@ -796,8 +796,8 @@ async function handleMessage(engine, { id, name, args }) {
 		postMessage({ id, ok: false, error: "操作已取消", canceled: true, ...memoryMetrics() });
 		return;
 	}
-	const cancellable = ["ofdgoPreparePrint", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintHTML", "ofdgoPrintPDF", "ofdgoPagesText", "ofdgoResources", "ofdgoPrepareSave", "ofdgoSaveSnapshot", "ofdgoImportDocuments", "ofdgoImportImages", "ofdgoExportImages", "ofdgoOpenSource", "ofdgoExportPage", "ofdgoExportDocument", "ofdgoExportAttachment", "ofdgoExportResource", "ofdgoExportMedia", "ofdgoExportVersion", "ofdgoSaveDocument", "ofdgoSaveSigned", "ofdgoImportPages", "ofdgoProcessFonts"].includes(name);
-	const importing = name === "ofdgoImportPages" || name === "ofdgoImportImages" || name === "ofdgoImportDocuments";
+	const cancellable = ["ofdgoPreparePrint", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintHTML", "ofdgoPrintPDF", "ofdgoPagesText", "ofdgoResources", "ofdgoPrepareSave", "ofdgoSaveSnapshot", "ofdgoImportDocuments", "ofdgoImportDocumentsFromInput", "ofdgoImportImages", "ofdgoExportImages", "ofdgoOpenSource", "ofdgoExportPage", "ofdgoExportDocument", "ofdgoExportAttachment", "ofdgoExportResource", "ofdgoExportMedia", "ofdgoExportVersion", "ofdgoSaveDocument", "ofdgoSaveSigned", "ofdgoImportPages", "ofdgoImportPagesFromInput", "ofdgoProcessFonts"].includes(name);
+	const importing = name === "ofdgoImportPages" || name === "ofdgoImportPagesFromInput" || name === "ofdgoImportImages" || name === "ofdgoImportDocuments" || name === "ofdgoImportDocumentsFromInput";
 	const converting = name === "ofdgoOpenSource";
 	const processingFonts = name === "ofdgoProcessFonts";
 	const saving = name === "ofdgoSaveDocument" || name === "ofdgoSaveSnapshot" || name === "ofdgoSaveSigned";
@@ -805,9 +805,9 @@ async function handleMessage(engine, { id, name, args }) {
 	const searching = name === "ofdgoSearchPage" || name === "ofdgoSearchPages";
 	try {
 		throwIfAborted();
-		if (["ofdgoOpen", "ofdgoOpenSource", "ofdgoLoadImport"].includes(name) && args[0] instanceof Blob) {
+		if (["ofdgoOpen", "ofdgoOpenSource", "ofdgoLoadImport", "ofdgoImportPagesFromInput", "ofdgoImportDocumentsFromInput"].includes(name) && args[0] instanceof Blob) {
 			const source = { file: args[0] }, reader = new FileReaderSync();
-			if (name !== "ofdgoLoadImport") engine.source = source;
+			if (name === "ofdgoOpen" || name === "ofdgoOpenSource") engine.source = source;
 			args[0] = { size: source.file.size, read: (offset, size) => new Uint8Array(reader.readAsArrayBuffer(source.file.slice(offset, offset + size))) };
 		}
 		if (name === "ofdgoOpen" || name === "ofdgoOpenSource") {

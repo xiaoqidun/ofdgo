@@ -2352,8 +2352,12 @@ func extractOutputDirHandleID(callName string, args []any) (string, bool) {
 	if !exists || raw == nil {
 		return "", false
 	}
-	if str, isStr := raw.(string); isStr && strings.TrimSpace(str) == "" {
-		return "", false
+	if str, isStr := raw.(string); isStr {
+		id := strings.TrimSpace(str)
+		if id == "" {
+			return "", false
+		}
+		return id, true
 	}
 	return handleID(raw), true
 }

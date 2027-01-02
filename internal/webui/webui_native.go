@@ -34,6 +34,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/xiaoqidun/ofdgo"
 )
@@ -5787,15 +5788,27 @@ func (e *NativeEngine) runProgressiveSourceTextOp(ctx context.Context, name stri
 		if err := ctx.Err(); err != nil {
 			return nativeFailure(err), false
 		}
+		annotateSearchTemplateObjectIDsForSession(workerCtx, worker, nil, nil, results)
 		retain = true
 		return map[string]any{"ok": true, "data": nativeEncodeValue(results, direct)}, false
 	}
 	perPage := false
+	collectLimit := 0
 	if len(values) > 2 {
 		if values[2].Type() == platformTypeBoolean {
 			perPage = values[2].Bool()
 		} else if values[2].Type() == platformTypeObject && !isNilValue(values[2]) {
 			perPage = optionalBool(values[2].Get("perPage"))
+			if v := values[2].Get("collectLimit"); v.Type() == platformTypeNumber {
+				f := v.Float()
+				if !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+					if f >= float64(math.MaxInt32) {
+						collectLimit = math.MaxInt32
+					} else {
+						collectLimit = int(f)
+					}
+				}
+			}
 		}
 	}
 	pageTotal := len(worker.doc.Pages.Page)
@@ -5821,6 +5834,61 @@ func (e *NativeEngine) runProgressiveSourceTextOp(ctx context.Context, name stri
 		return map[string]any{"ok": true, "data": ""}, false
 	}
 	total := end - start + 1
+	if collectLimit > 0 {
+		collected := make([]string, 0, min(total, 16))
+		usedRunes := 0
+		for page := start; page <= end; page++ {
+			if err := ctx.Err(); err != nil {
+				return nativeFailure(err), false
+			}
+			if len(collected) > 0 && usedRunes >= collectLimit {
+				break
+			}
+			batchTexts, finished, batchErr := ensureBatch([]int{page})
+			if batchErr != nil {
+				return nativeFailure(batchErr), false
+			}
+			if finished {
+				return nil, true
+			}
+			var pageText string
+			if pt, ok := batchTexts[page]; ok {
+				if pt != nil {
+					pageText = pt.String()
+				}
+			} else {
+				text, textErr := worker.pageTextStringContext(workerCtx, page)
+				if textErr != nil {
+					return nativeFailure(textErr), false
+				}
+				pageText = text
+			}
+			pageRunes := utf8.RuneCountInString(pageText)
+			sepRunes := 0
+			if len(collected) > 0 {
+				sepRunes = 1
+				if usedRunes+sepRunes+pageRunes > collectLimit {
+					break
+				}
+			}
+			collected = append(collected, pageText)
+			usedRunes += sepRunes + pageRunes
+		}
+		if err := ctx.Err(); err != nil {
+			return nativeFailure(err), false
+		}
+		retain = true
+		if perPage {
+			return map[string]any{"ok": true, "data": nativeEncodeValue(collected, direct)}, false
+		}
+		parts := make([]string, 0, len(collected))
+		for _, text := range collected {
+			if text != "" {
+				parts = append(parts, text)
+			}
+		}
+		return map[string]any{"ok": true, "data": strings.Join(parts, "\n")}, false
+	}
 	texts := make([]string, total)
 	batchSize := 4
 	for offset := 0; offset < total; offset += batchSize {

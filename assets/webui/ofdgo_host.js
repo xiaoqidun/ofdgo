@@ -2033,6 +2033,9 @@ class NativeHost {
 							delete entry.offset;
 							delete entry.length;
 						}
+					} else if (binKind === "blob") {
+						if (!meta.data || typeof meta.data !== "object") meta.data = {};
+						meta.data.blob = new Blob([new Uint8Array(buf, dataBase)], { type: meta.data.mime || "application/octet-stream" });
 					} else {
 						if (!meta.data || typeof meta.data !== "object") meta.data = {};
 						meta.data[binKind] = new Uint8Array(buf, dataBase);

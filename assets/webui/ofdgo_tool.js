@@ -1476,7 +1476,7 @@ export function mountSpliceFeature(deps) {
 				return;
 			}
 		}
-		const nativeDirId = nativeHost && targetDir ? (targetDir.nativeHandle || targetDir.id || "") : "";
+		const nativeDirHandle = nativeHost && targetDir && (targetDir.nativeHandle || targetDir.id) ? targetDir : null;
 		const browserStreamDir = !nativeHost && targetDir ? targetDir : null;
 		cancelThumbRequests();
 		setRunning(true);
@@ -1521,7 +1521,7 @@ export function mountSpliceFeature(deps) {
 							fontMode: fmt === "ofd" ? (Number(state.mergeOpts.fontMode) || 0) : 0,
 							outlineMode: isDoc ? state.mergeOpts.outline : "none",
 							...(pwdBytes ? { outputPassword: pwdBytes } : {}),
-							...(nativeDirId ? { outputDirHandle: nativeDirId } : {}),
+							...(nativeDirHandle ? { outputDirHandle: nativeDirHandle } : {}),
 							padEvenPages: state.mergePadEven && !usePlan,
 							continuousPageNumbers: state.mergePageNum,
 							pagePlan,
@@ -1562,7 +1562,7 @@ export function mountSpliceFeature(deps) {
 						(attemptCred, allowDecrypted) => callTool("ofdgoToolSplit", [src.file, buildSplitPayload(src, {
 							archive: useArchive,
 							allowDecrypted,
-							...(!useArchive && nativeDirId ? { outputDirHandle: nativeDirId } : {}),
+							...(!useArchive && nativeDirHandle ? { outputDirHandle: nativeDirHandle } : {}),
 							...(!useArchive && dirStream ? { streamToCallback: true } : {}),
 							...(attemptCred ? { credentials: attemptCred } : {}),
 						})], { task: true, ...(dirStream ? { onFile: file => dirStream.write(file) } : {}) }),
@@ -1627,7 +1627,7 @@ export function mountSpliceFeature(deps) {
 							width: Number(state.stitchPaperW) || 210,
 							height: Number(state.stitchPaperH) || 297,
 						},
-						...(nativeDirId ? { outputDirHandle: nativeDirId } : {}),
+						...(nativeDirHandle ? { outputDirHandle: nativeDirHandle } : {}),
 						...(dirStream ? { streamToCallback: true } : {}),
 						...(allowDecrypted ? { allowDecrypted: true } : {}),
 					}], { task: true, ...(dirStream ? { onFile: file => dirStream.write(file) } : {}) });
@@ -1662,7 +1662,7 @@ export function mountSpliceFeature(deps) {
 							minPx: Number(state.extractMinPx) || 0,
 							selectedIds,
 							archive: useArchive,
-							...(!useArchive && nativeDirId ? { outputDirHandle: nativeDirId } : {}),
+							...(!useArchive && nativeDirHandle ? { outputDirHandle: nativeDirHandle } : {}),
 							...(!useArchive && dirStream ? { streamToCallback: true } : {}),
 							...(allowDecrypted ? { allowDecrypted: true } : {}),
 							...(attemptCred ? { credentials: attemptCred } : {}),
@@ -1710,7 +1710,7 @@ export function mountSpliceFeature(deps) {
 								dpi: Number(state.extractPageDPI) || 300,
 								colorMode,
 								archive: useArchive,
-								...(!useArchive && nativeDirId ? { outputDirHandle: nativeDirId } : {}),
+								...(!useArchive && nativeDirHandle ? { outputDirHandle: nativeDirHandle } : {}),
 								...(!useArchive && dirStream ? { streamToCallback: true } : {}),
 								...(allowDecrypted ? { allowDecrypted: true } : {}),
 								...(attemptCred ? { credentials: attemptCred } : {}),
