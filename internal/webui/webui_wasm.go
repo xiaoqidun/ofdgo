@@ -1927,7 +1927,7 @@ func (s *wasmEngineSlot) finishClose(engine *businessEngine) error {
 		engine.currentSession = nil
 		engine.pendingImport = nil
 		engine.copiedObjects = nil
-		engine.copiedStyle = nil
+		engine.copiedStyle, engine.copiedStyleFont = nil, nil
 		engine.source = nil
 		engine.sourceWarnings = nil
 	}

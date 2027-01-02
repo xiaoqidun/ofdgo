@@ -57,7 +57,8 @@ type type2State struct {
 	out              *[]byte
 	outBase          int
 	seed             uint64
-	steps            *int
+	activeLocal      map[int]bool
+	activeGlobal     map[int]bool
 	dependencies     map[uint16]bool
 	localUsage       []bool
 	globalUsage      []bool
@@ -252,7 +253,6 @@ func normalizeType2ProgramsMatrixWithWidths(data []byte, matrix *[6]float64) ([]
 		ranges = make([][2]int, len(font.chars))
 		arena = make([]byte, 0, len(font.chars)*32)
 	}
-	var steps int
 	for gid, program := range font.chars {
 		if len(program) == 0 {
 			if matrix == nil {
@@ -270,8 +270,7 @@ func normalizeType2ProgramsMatrixWithWidths(data []byte, matrix *[6]float64) ([]
 			}
 		}
 		if matrix == nil {
-			steps = 0
-			state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps}
+			state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid)}
 			if _, err := state.run(program, 0); err != nil {
 				return nil, nil, nil, false, fmt.Errorf("CFF glyph %d: %w", gid, err)
 			}
@@ -280,10 +279,9 @@ func normalizeType2ProgramsMatrixWithWidths(data []byte, matrix *[6]float64) ([]
 				continue
 			}
 		}
-		steps = 0
 		if ranges != nil {
 			start := len(arena)
-			state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps, out: &arena, outBase: start, matrix: matrix, widthTarget: &zeroWidthTarget, stripHints: true}
+			state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), out: &arena, outBase: start, matrix: matrix, widthTarget: &zeroWidthTarget, stripHints: true}
 			if _, err := state.run(program, 0); err != nil {
 				return nil, nil, nil, false, fmt.Errorf("CFF glyph %d: %w", gid, err)
 			}
@@ -294,7 +292,7 @@ func normalizeType2ProgramsMatrixWithWidths(data []byte, matrix *[6]float64) ([]
 			ranges[gid] = [2]int{start, len(arena)}
 		} else {
 			scratchOut = scratchOut[:0]
-			state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps, out: &scratchOut}
+			state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), out: &scratchOut}
 			if _, err := state.run(program, 0); err != nil {
 				return nil, nil, nil, false, fmt.Errorf("CFF glyph %d: %w", gid, err)
 			}
@@ -314,11 +312,11 @@ func normalizeType2ProgramsMatrixWithWidths(data []byte, matrix *[6]float64) ([]
 	return result, widths, font, changed, nil
 }
 
-// push 按Type2规范附录B校验并追加操作数
+// push 校验并追加Type2操作数
 // 入参: value 操作数
-// 返回: error 栈或数值错误
+// 返回: error 数值错误
 func (s *type2State) push(value float64) error {
-	if !finite(value) || len(s.args) >= 48 {
+	if !finite(value) {
 		return fmt.Errorf("invalid Type2 operand stack")
 	}
 	s.args = append(s.args, value)
@@ -327,7 +325,7 @@ func (s *type2State) push(value float64) error {
 
 // emit 写入已经求值的操作数及指令，优先零拷贝直写切片缓冲，分析阶段不分配输出
 // 入参: op 操作符, values 操作数
-// 返回: error 数值编码或程序长度错误
+// 返回: error 数值编码错误
 func (s *type2State) emit(op int, values []float64) error {
 	if s.out != nil {
 		dst := *s.out
@@ -345,9 +343,6 @@ func (s *type2State) emit(op int, values []float64) error {
 			dst = append(dst, byte(op))
 		}
 		*s.out = dst
-		if len(dst)-s.outBase > 65535 {
-			return fmt.Errorf("expanded Type2 charstring exceeds 65535 bytes")
-		}
 		return nil
 	}
 	if s.output == nil {
@@ -368,9 +363,6 @@ func (s *type2State) emit(op int, values []float64) error {
 		dst = append(dst, byte(op))
 	}
 	s.output.Write(dst)
-	if s.output.Len() > 65535 {
-		return fmt.Errorf("expanded Type2 charstring exceeds 65535 bytes")
-	}
 	return nil
 }
 
@@ -421,23 +413,11 @@ func (s *type2State) takeWidth(explicit bool) error {
 // 入参: data 字形或子程序, depth 调用深度
 // 返回: bool 是否结束字形, error 指令错误
 func (s *type2State) run(data []byte, depth int) (bool, error) {
-	if depth > 10 || len(data) > 65535 {
-		return false, fmt.Errorf("Type2 implementation limit exceeded")
-	}
-	stepsPtr := s.steps
-	steps := *stepsPtr
 	n := len(data)
 	buf := s.args[:cap(s.args)]
-	hasCap48 := len(buf) >= 48
 	sp := len(s.args)
 	rawStart := -1
 	for index := 0; index < n; {
-		steps++
-		if steps > 1<<20 {
-			*stepsPtr = steps
-			s.args = buf[:sp]
-			return false, fmt.Errorf("Type2 execution limit exceeded")
-		}
 		op := int(data[index])
 		if op >= 32 {
 			if sp == 0 {
@@ -450,7 +430,6 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 				index++
 			case op <= 250:
 				if index+2 > n {
-					*stepsPtr = steps
 					s.args = buf[:sp]
 					return false, fmt.Errorf("truncated Type2 number")
 				}
@@ -458,7 +437,6 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 				index += 2
 			case op <= 254:
 				if index+2 > n {
-					*stepsPtr = steps
 					s.args = buf[:sp]
 					return false, fmt.Errorf("truncated Type2 number")
 				}
@@ -466,25 +444,18 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 				index += 2
 			default:
 				if index+5 > n {
-					*stepsPtr = steps
 					s.args = buf[:sp]
 					return false, fmt.Errorf("truncated Type2 number")
 				}
 				num = float64(int32(binary.BigEndian.Uint32(data[index+1:index+5]))) / 65536
 				index += 5
 			}
-			if sp >= 48 {
-				*stepsPtr = steps
-				s.args = buf[:sp]
-				return false, fmt.Errorf("invalid Type2 operand stack")
-			}
-			if hasCap48 {
+			if sp < len(buf) {
 				buf[sp] = num
 				sp++
 			} else {
 				s.args = append(buf[:sp], num)
 				buf = s.args[:cap(s.args)]
-				hasCap48 = len(buf) >= 48
 				sp = len(s.args)
 			}
 			continue
@@ -494,23 +465,16 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 				rawStart = index
 			}
 			if index+3 > n {
-				*stepsPtr = steps
 				s.args = buf[:sp]
 				return false, fmt.Errorf("truncated Type2 number")
 			}
-			if sp >= 48 {
-				*stepsPtr = steps
-				s.args = buf[:sp]
-				return false, fmt.Errorf("invalid Type2 operand stack")
-			}
 			num := float64(int16(binary.BigEndian.Uint16(data[index+1 : index+3])))
-			if hasCap48 {
+			if sp < len(buf) {
 				buf[sp] = num
 				sp++
 			} else {
 				s.args = append(buf[:sp], num)
 				buf = s.args[:cap(s.args)]
-				hasCap48 = len(buf) >= 48
 				sp = len(s.args)
 			}
 			index += 3
@@ -519,7 +483,6 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 		index++
 		if op == 12 {
 			if index == n {
-				*stepsPtr = steps
 				s.args = buf[:sp]
 				return false, fmt.Errorf("truncated Type2 operator")
 			}
@@ -530,7 +493,6 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 		switch op {
 		case 10, 29:
 			if sp == 0 {
-				*stepsPtr = steps
 				return false, fmt.Errorf("missing Type2 subroutine number")
 			}
 			sp--
@@ -545,23 +507,36 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 			}
 			value += float64(cffSubrBias(len(subrs)))
 			if value < 0 || value >= float64(len(subrs)) || value != math.Trunc(value) {
-				*stepsPtr = steps
 				return false, fmt.Errorf("invalid Type2 subroutine number")
 			}
-			if usage != nil {
-				usage[int(value)] = true
+			subrIndex := int(value)
+			var active map[int]bool
+			if op == 29 {
+				if s.activeGlobal == nil {
+					s.activeGlobal = make(map[int]bool)
+				}
+				active = s.activeGlobal
+			} else {
+				if s.activeLocal == nil {
+					s.activeLocal = make(map[int]bool)
+				}
+				active = s.activeLocal
 			}
-			*stepsPtr = steps
-			ended, err := s.run(subrs[int(value)], depth+1)
-			steps = *stepsPtr
+			if active[subrIndex] {
+				return false, fmt.Errorf("cyclic Type2 subroutine call %d", subrIndex)
+			}
+			if usage != nil {
+				usage[subrIndex] = true
+			}
+			active[subrIndex] = true
+			ended, err := s.run(subrs[subrIndex], depth+1)
+			delete(active, subrIndex)
 			buf = s.args[:cap(s.args)]
-			hasCap48 = len(buf) >= 48
 			sp = len(s.args)
 			if ended || err != nil {
 				return ended, err
 			}
 		case 11:
-			*stepsPtr = steps
 			if depth == 0 {
 				return false, fmt.Errorf("Type2 return outside subroutine")
 			}
@@ -569,31 +544,25 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 		case 1, 3, 18, 23, 19, 20:
 			rawStart = -1
 			if err := s.takeWidth(len(s.args)%2 == 1); err != nil {
-				*stepsPtr = steps
 				return false, err
 			}
 			if s.widthOnly {
-				*stepsPtr = steps
 				return true, nil
 			}
-			if len(s.args)%2 != 0 || s.hints+len(s.args)/2 > 96 {
-				*stepsPtr = steps
+			if len(s.args)%2 != 0 {
 				return false, fmt.Errorf("invalid Type2 stem hints")
 			}
 			s.hints += len(s.args) / 2
 			if op == 19 || op == 20 {
 				if s.hints == 0 {
-					*stepsPtr = steps
 					return false, fmt.Errorf("Type2 mask has no stem hints")
 				}
 				length := (s.hints + 7) / 8
 				if length > n-index {
-					*stepsPtr = steps
 					return false, fmt.Errorf("truncated Type2 hint mask")
 				}
 				if !s.component && !s.stripHints && len(s.args) > 0 {
 					if err := s.emit(23, s.args); err != nil {
-						*stepsPtr = steps
 						return false, err
 					}
 					if op == 20 {
@@ -602,7 +571,6 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 				}
 				if !s.component && !s.stripHints {
 					if err := s.emit(op, nil); err != nil {
-						*stepsPtr = steps
 						return false, err
 					}
 					if s.out != nil {
@@ -614,7 +582,6 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 				index += length
 			} else if !s.component && !s.stripHints {
 				if err := s.emit(op, s.args); err != nil {
-					*stepsPtr = steps
 					return false, err
 				}
 			}
@@ -627,15 +594,12 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 				count = 2
 			}
 			if err := s.takeWidth(len(s.args) == count+1); err != nil {
-				*stepsPtr = steps
 				return false, err
 			}
 			if len(s.args) != count {
-				*stepsPtr = steps
 				return false, fmt.Errorf("invalid Type2 moveto operands")
 			}
 			if s.widthOnly {
-				*stepsPtr = steps
 				return true, nil
 			}
 			if op != 4 {
@@ -645,7 +609,6 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 				s.y += s.args[count-1]
 			}
 			if !finite(s.x) || !finite(s.y) {
-				*stepsPtr = steps
 				return false, fmt.Errorf("invalid Type2 current point")
 			}
 			if s.matrix != nil {
@@ -653,7 +616,6 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 				var pair [2]float64
 				pair[0], pair[1] = x-s.outX, y-s.outY
 				if err := s.emit(21, pair[:]); err != nil {
-					*stepsPtr = steps
 					return false, err
 				}
 				s.outX, s.outY = x, y
@@ -661,13 +623,11 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 				var pair [2]float64
 				pair[0], pair[1] = s.x+s.originX-s.outX, s.y+s.originY-s.outY
 				if err := s.emit(21, pair[:]); err != nil {
-					*stepsPtr = steps
 					return false, err
 				}
 				s.outX, s.outY = s.x+s.originX, s.y+s.originY
 			} else {
 				if err := s.emit(op, s.args); err != nil {
-					*stepsPtr = steps
 					return false, err
 				}
 				s.outX, s.outY = s.x, s.y
@@ -676,7 +636,6 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 			sp = 0
 			s.args = buf[:0]
 		case 14:
-			*stepsPtr = steps
 			if err := s.takeWidth(len(s.args) == 1 || len(s.args) == 5); err != nil {
 				return false, err
 			}
@@ -708,7 +667,6 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 			s.changed = true
 		case 5, 6, 7, 8, 24, 25, 26, 27, 30, 31, 1234, 1235, 1236, 1237:
 			if !s.pathStarted {
-				*stepsPtr = steps
 				return false, fmt.Errorf("Type2 path has no moveto")
 			}
 			var raw []byte
@@ -717,23 +675,19 @@ func (s *type2State) run(data []byte, depth int) (bool, error) {
 			}
 			rawStart = -1
 			if err := s.draw(op, raw); err != nil {
-				*stepsPtr = steps
 				return false, err
 			}
 			sp = 0
 		default:
 			rawStart = -1
 			if err := s.calculate(op); err != nil {
-				*stepsPtr = steps
 				return false, err
 			}
 			buf = s.args[:cap(s.args)]
-			hasCap48 = len(buf) >= 48
 			sp = len(s.args)
 			s.changed = true
 		}
 	}
-	*stepsPtr = steps
 	s.args = buf[:sp]
 	return false, fmt.Errorf("Type2 program has no terminator")
 }
@@ -767,7 +721,7 @@ func (s *type2State) appendComponent(code, x, y float64) error {
 		s.dependencies[uint16(gid)] = true
 	}
 	var childStack [48]float64
-	child := type2State{font: s.font, matrix: s.matrix, args: childStack[:0], width: s.font.def, component: true, output: s.output, out: s.out, outBase: s.outBase, originX: x, originY: y, outX: s.outX, outY: s.outY, seed: s.font.seed + uint64(gid), steps: s.steps, stripHints: s.stripHints, dependencies: s.dependencies, localUsage: s.localUsage, globalUsage: s.globalUsage}
+	child := type2State{font: s.font, matrix: s.matrix, args: childStack[:0], width: s.font.def, component: true, output: s.output, out: s.out, outBase: s.outBase, originX: x, originY: y, outX: s.outX, outY: s.outY, seed: s.font.seed + uint64(gid), activeLocal: s.activeLocal, activeGlobal: s.activeGlobal, stripHints: s.stripHints, dependencies: s.dependencies, localUsage: s.localUsage, globalUsage: s.globalUsage}
 	_, err := child.run(normalizeCFFCharstring(s.font.chars[gid]), 0)
 	if err != nil {
 		return fmt.Errorf("invalid Type2 component %s: %w", name, err)

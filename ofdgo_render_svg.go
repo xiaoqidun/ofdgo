@@ -3919,7 +3919,11 @@ func (r *Renderer) renderSVGPage(ctx context.Context, page *PageContent, writer 
 	hdr = appendOFDNumber(hdr, box.W)
 	hdr = append(hdr, ' ')
 	hdr = appendOFDNumber(hdr, box.H)
-	hdr = append(hdr, `">`...)
+	if r.transparentBackground && r.compatibility.multiplyStampBlend() {
+		hdr = append(hdr, `" style="isolation:isolate">`...)
+	} else {
+		hdr = append(hdr, `">`...)
+	}
 	if !cfg.omitMetadata {
 		hdr = append(hdr, svgCreatorMetadata...)
 	}

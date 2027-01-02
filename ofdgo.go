@@ -97,7 +97,7 @@ type StampBlendMode string
 // PathCase控制包内资源路径匹配方式，PathCaseIgnore在精确路径未命中且忽略大小写匹配唯一时回退至实际包内路径
 // ImageMask控制图像蒙版校验方式，ImageMaskRelaxed放宽尺寸一致性与格式限制
 // StampBackground控制印章白色背景处理方式，StampBackgroundTransparent将印章白色背景转换为透明
-// StampBlend控制印章与底层页面内容的混合方式，StampBlendMultiply采用正片叠底混合
+// StampBlend控制印章与底层页面内容的混合方式，StampBlendMultiply在光栅、PDF与SVG中采用正片叠底混合，不支持混合模式的格式保持正常覆盖
 // StampOpacity设置印章整体不透明度百分比(1至100)，0或100保持原始不透明度
 type CompatibilityOptions struct {
 	PathCase        PathCaseMode

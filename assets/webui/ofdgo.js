@@ -333,6 +333,8 @@ function buildCanvasEditorOptions() {
 			if (cur?.mode) {
 				cur.mode = "";
 				cur.pendingLocked = false;
+				cur.capturing = false;
+				if (!tool && documentTab().state.doc) setPageStatus();
 			}
 		}
 		updateDrawingControls();
@@ -1268,13 +1270,22 @@ async function activateStyleBrush(locked = false) {
 	const tab = documentTab(), targetState = tab.state;
 	if (!targetState.editing || !targetState.ready || targetState.exporting || headerFooterController.isActive()) return;
 	const brush = ensureStyleBrush(targetState);
+	if (brush.capturing) {
+		if (locked) brush.pendingLocked = true;
+		return;
+	}
 	if (canvasEditor.input || canvasEditor.selected && !canvasEditor.selected.items && canCopyStyle(canvasEditor.selected)) {
+		const seq = (brush.captureSeq = (brush.captureSeq || 0) + 1);
+		brush.capturing = true;
+		brush.pendingLocked = Boolean(locked);
 		try {
 			const clip = await captureStyleBrushFromCurrent(tab);
-			if (!clip || !isForegroundDocument(tab) || !tab.state.editing) return;
-			enterStyleBrushMode(locked ? "locked" : "once", clip);
+			if (brush.captureSeq !== seq || !clip || !isForegroundDocument(tab) || !tab.state.editing) return;
+			enterStyleBrushMode(brush.pendingLocked ? "locked" : "once", clip);
 		} catch (err) {
-			if (isForegroundDocument(tab)) showError(err, false);
+			if (brush.captureSeq === seq && isForegroundDocument(tab)) showError(err, false);
+		} finally {
+			if (brush.captureSeq === seq) brush.capturing = false;
 		}
 		return;
 	}
@@ -1336,7 +1347,7 @@ async function applyStyleBrushInline(editing) {
 		if (canvasEditor.input !== editing || !editing.rich) return false;
 		const face = editing.rich.faces.get(clip.text.font) || await loadBrushFontFace(tab, clip);
 		if (canvasEditor.input !== editing || !editing.rich) return false;
-		const ok = editing.rich.applyBrush(clip.text, face, clip.fontData);
+		const ok = editing.rich.applyBrush({ ...clip.text, charOnly: Boolean(clip.charOnly) }, face, clip.fontData);
 		if (ok && brush?.mode === "once") {
 			stopStyleBrush(true);
 			setStatus("已应用文字样式");
@@ -1458,6 +1469,8 @@ el.styleBrushButton.addEventListener("dblclick", () => {
 		brush.mode = "locked";
 		syncStyleBrushButton();
 		setStatus(styleBrushStatusText(brush.clip, "locked"));
+	} else if (brush.capturing) {
+		brush.pendingLocked = true;
 	} else if (brush.mode === "pick") {
 		brush.pendingLocked = true;
 		setStatus("请点击对象吸取样式（连续刷样），Esc退出");
@@ -11505,7 +11518,7 @@ function syncActiveCompatibility() {
 			});
 		} else {
 			await openDocument({
-				doc: tabState.doc,
+				doc: tabState.doc?.changes ? { ...tabState.doc, changes: null } : tabState.doc,
 				pageIndex: tabState.pageIndex,
 				fitMode: tabState.fitMode,
 				scale: tabState.scale,

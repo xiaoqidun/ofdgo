@@ -1171,8 +1171,8 @@ func (o CompressionOptions) Validate() error {
 	if o.Quality < 0 || o.Quality > 100 {
 		return fmt.Errorf("compression quality must be between 0 and 100")
 	}
-	if o.MaxDPI < 0 || o.MaxDPI > 9600 {
-		return fmt.Errorf("compression max DPI must be between 0 and 9600")
+	if o.MaxDPI < 0 {
+		return fmt.Errorf("compression max DPI must not be negative")
 	}
 	return nil
 }

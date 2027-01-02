@@ -63,25 +63,25 @@ type type1Scanner struct {
 
 // type1Outline 保存字形指令的操作数栈及轮廓位置
 type type1Outline struct {
-	program    *Type1Program
-	steps      *int
-	active     map[string]bool
-	args       []float64
-	postscript []float64
-	flexPoints [][2]float64
-	width      float64
-	sideX      float64
-	sideY      float64
-	originX    float64
-	originY    float64
-	x          float64
-	y          float64
-	pointX     float64
-	pointY     float64
-	open       bool
-	defined    bool
-	flex       bool
-	path       bytes.Buffer
+	program     *Type1Program
+	active      map[string]bool
+	activeSubrs map[int]bool
+	args        []float64
+	postscript  []float64
+	flexPoints  [][2]float64
+	width       float64
+	sideX       float64
+	sideY       float64
+	originX     float64
+	originY     float64
+	x           float64
+	y           float64
+	pointX      float64
+	pointY      float64
+	open        bool
+	defined     bool
+	flex        bool
+	path        bytes.Buffer
 }
 
 // ParseType1Program 读取Type1字体的字形程序及子程序
@@ -662,17 +662,7 @@ func (s *type1Scanner) binary(length int) ([]byte, error) {
 // 入参: data 指令数据, depth 子程序深度
 // 返回: bool 是否遇到endchar, error 错误信息
 func (s *type1Outline) run(data []byte, depth int) (bool, error) {
-	if depth > 32 {
-		return false, fmt.Errorf("Type1 subroutine recursion")
-	}
-	if s.steps == nil {
-		s.steps = new(int)
-	}
 	for index := 0; index < len(data); index++ {
-		(*s.steps)++
-		if *s.steps > 1<<20 {
-			return false, fmt.Errorf("Type1 execution limit exceeded")
-		}
 		op := int(data[index])
 		if op >= 32 {
 			var value float64
@@ -698,9 +688,6 @@ func (s *type1Outline) run(data []byte, depth int) (bool, error) {
 				value = float64(int32(binary.BigEndian.Uint32(data[index+1 : index+5])))
 				index += 4
 			}
-			if len(s.args) >= 24 {
-				return false, fmt.Errorf("Type1 operand limit exceeded")
-			}
 			s.args = append(s.args, value)
 			continue
 		}
@@ -721,7 +708,15 @@ func (s *type1Outline) run(data []byte, depth int) (bool, error) {
 			if value != float64(index) || index < 0 || index >= len(s.program.subrs) || s.program.subrs[index] == nil {
 				return false, fmt.Errorf("invalid Type1 subroutine index %d", index)
 			}
+			if s.activeSubrs == nil {
+				s.activeSubrs = make(map[int]bool)
+			}
+			if s.activeSubrs[index] {
+				return false, fmt.Errorf("cyclic Type1 subroutine %d", index)
+			}
+			s.activeSubrs[index] = true
 			ended, err := s.run(s.program.subrs[index], depth+1)
+			delete(s.activeSubrs, index)
 			if err != nil || ended {
 				return ended, err
 			}
@@ -901,7 +896,7 @@ func (s *type1Outline) operator(op int) error {
 			return fmt.Errorf("unsupported Type1 OtherSubr %d", number)
 		}
 	case 1217:
-		if len(s.postscript) == 0 || len(a) >= 24 {
+		if len(s.postscript) == 0 {
 			return fmt.Errorf("invalid Type1 pop")
 		}
 		s.args = append(a, s.postscript[0])
@@ -929,9 +924,6 @@ func (s *type1Outline) operator(op int) error {
 // 入参: code 标准编码, x 横向原点, y 纵向原点
 // 返回: error 字形缺失、循环或指令错误
 func (s *type1Outline) component(code, x, y float64) error {
-	if len(s.active) >= 32 {
-		return fmt.Errorf("Type1 component recursion")
-	}
 	if code < 0 || code > 255 || code != math.Trunc(code) {
 		return fmt.Errorf("invalid Type1 component code")
 	}
@@ -946,7 +938,7 @@ func (s *type1Outline) component(code, x, y float64) error {
 		if glyph.name != name {
 			continue
 		}
-		child := type1Outline{program: s.program, steps: s.steps, active: s.active, originX: x, originY: y, pointX: s.pointX, pointY: s.pointY}
+		child := type1Outline{program: s.program, active: s.active, activeSubrs: s.activeSubrs, originX: x, originY: y, pointX: s.pointX, pointY: s.pointY}
 		s.active[name] = true
 		ended, err := child.run(glyph.data, 0)
 		delete(s.active, name)

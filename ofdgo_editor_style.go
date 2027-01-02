@@ -2262,12 +2262,21 @@ func (e *Editor) applyExpandedStyleTargets(page int, targets []styleApplyTarget,
 		} else if snapshot.TableCell != nil {
 			textSnap = snapshot.TableCell.Text
 		}
-		promotedFont, err := e.promoteSnapshotFont(textSnap.Format.Font, snapshot.scope, true)
-		if err != nil {
-			return 0, err
+		hasText := textSnap.Format.Font != "" || textSnap.Format.Size > 0 || textSnap.Format.Color != ""
+		fontPromoted := false
+		ensureFont := func() error {
+			if fontPromoted {
+				return nil
+			}
+			promotedFont, err := e.promoteSnapshotFont(textSnap.Format.Font, snapshot.scope, true)
+			if err != nil {
+				return err
+			}
+			textSnap.Format.Font = promotedFont
+			fontPromoted = true
+			return nil
 		}
-		textSnap.Format.Font = promotedFont
-		needsRich := textSnap.Format.Underline || textSnap.Format.Strikeout || textSnap.Format.Shadow || textSnap.Format.Background != "" || (textSnap.HasLayout && !textSnap.CharOnly)
+		needsRich := hasText && (textSnap.Format.Underline || textSnap.Format.Strikeout || textSnap.Format.Shadow || textSnap.Format.Background != "" || (textSnap.HasLayout && !textSnap.CharOnly))
 		for _, target := range targets {
 			switch target.kind {
 			case "table":
@@ -2284,6 +2293,12 @@ func (e *Editor) applyExpandedStyleTargets(page int, targets []styleApplyTarget,
 					applied++
 				}
 			case "richText":
+				if !hasText {
+					continue
+				}
+				if err := ensureFont(); err != nil {
+					return 0, err
+				}
 				if !target.scoped {
 					rt, err := e.RichText(page, target.path.ID)
 					if err != nil {
@@ -2305,7 +2320,23 @@ func (e *Editor) applyExpandedStyleTargets(page int, targets []styleApplyTarget,
 				}
 				applied++
 			case "text":
-				if needsRich {
+				var cap ObjectCapabilities
+				if !target.scoped {
+					var err error
+					cap, err = e.ObjectCapabilities(page, target.path.ID)
+					if err != nil || !cap.Paint {
+						continue
+					}
+				} else {
+					cap = target.member.Capabilities
+					if !cap.Paint {
+						continue
+					}
+				}
+				if needsRich && cap.Reflow && cap.ReplaceFont {
+					if err := ensureFont(); err != nil {
+						return 0, err
+					}
 					if rt, _, _, err := e.PrepareRichText(page, target.path, false); err == nil {
 						applyTextSnapshotToRichText(&rt, textSnap, false)
 						if !target.scoped {
@@ -2327,11 +2358,7 @@ func (e *Editor) applyExpandedStyleTargets(page int, targets []styleApplyTarget,
 					return 0, err
 				}
 				if !target.scoped {
-					cap, err := e.ObjectCapabilities(page, target.path.ID)
-					if err != nil || !cap.Paint {
-						continue
-					}
-					if !cap.Reflow {
+					if !cap.Reflow || !cap.LayoutKnown {
 						src.TextObject.Size = 0
 					}
 					if !cap.ReplaceFont {
@@ -2341,13 +2368,10 @@ func (e *Editor) applyExpandedStyleTargets(page int, targets []styleApplyTarget,
 						return 0, err
 					}
 				} else {
-					if !target.member.Capabilities.Paint {
-						continue
-					}
-					if !target.member.Capabilities.Reflow {
+					if !cap.Reflow {
 						src.TextObject.Size = 0
 					}
-					if !target.member.Capabilities.ReplaceFont {
+					if !cap.ReplaceFont {
 						src.TextObject.Font = ""
 					}
 					if err := e.CopyCompositeStyle(page, target.parent, []int{target.childIndex}, src); err != nil {

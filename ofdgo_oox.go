@@ -803,6 +803,7 @@ type ooxExportStampKey struct {
 	compQuality int
 	compDPI     int
 	direct      bool
+	compat      CompatibilityOptions
 }
 
 // ooxExportImageCall 跨工作Goroutine单飞共享单张导出图像的编码结果
@@ -26044,7 +26045,8 @@ func (c *ooxPageCollector) DrawStamp(stamp Stamp) error {
 	}
 	var data []byte
 	var format string
-	isDirectBitmap := stamp.Clip == nil && (baseimage.IsPNG(stamp.Data) || baseimage.IsJPEG(stamp.Data))
+	compat := c.renderer.compatibility.Normalize()
+	isDirectBitmap := stamp.Clip == nil && !compat.transparentStampBackground() && compat.stampAlphaByte() == 255 && (baseimage.IsPNG(stamp.Data) || baseimage.IsJPEG(stamp.Data))
 	comp := c.renderer.Compression()
 	var stampKey ooxExportStampKey
 	var stampCall *ooxExportStampCall
@@ -26061,6 +26063,7 @@ func (c *ooxPageCollector) DrawStamp(stamp Stamp) error {
 			compQuality: comp.ImageQuality(),
 			compDPI:     comp.ImageDPI(),
 			direct:      isDirectBitmap,
+			compat:      compat,
 		}
 		if stamp.Clip != nil {
 			stampKey.hasClip = true

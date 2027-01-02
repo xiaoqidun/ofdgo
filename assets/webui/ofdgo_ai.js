@@ -6585,7 +6585,7 @@ const AI_TOOLS = [
 			if (!["none", "dashed", "border"].includes(cutLine)) throw new Error(`无效的裁线样式：${cutLine}`);
 			const cols = args.columns !== undefined ? Number(args.columns) : 2;
 			const rows = args.rows !== undefined ? Number(args.rows) : 2;
-			if (!Number.isFinite(cols) || !Number.isInteger(cols) || cols <= 0 || cols > 24 || !Number.isFinite(rows) || !Number.isInteger(rows) || rows <= 0 || rows > 24) throw new Error("行列数须为1至24的整数");
+			if (!Number.isFinite(cols) || !Number.isInteger(cols) || cols <= 0 || !Number.isFinite(rows) || !Number.isInteger(rows) || rows <= 0) throw new Error("行列数须为正整数");
 			let inputTempDir = null;
 			let outTempDir = null;
 			try {

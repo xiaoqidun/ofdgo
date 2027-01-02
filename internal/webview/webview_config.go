@@ -398,7 +398,7 @@ func (h *host) loadConfig() error {
 				}
 			}
 			if len(raw.Compatibility) > 0 {
-				var c applicationCompatibility
+				c := defaults.Compatibility
 				if json.Unmarshal(raw.Compatibility, &c) == nil && c.validate() == nil {
 					cfg.Compatibility = c
 				}

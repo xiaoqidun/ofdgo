@@ -1072,7 +1072,6 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 	arena := scratch.arena
 	ends := scratch.ends
 	var stack [48]float64
-	var steps int
 	widths := make([]float64, len(charStrings))
 	widthsValid := true
 	for gid, cs := range charStrings {
@@ -1083,9 +1082,8 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 				return nil, err
 			}
 		}
-		steps = 0
 		baseOff := len(arena)
-		state := type2State{font: font, args: stack[:0], widthTarget: target, width: font.def, seed: font.seed + uint64(gid), steps: &steps, out: &arena, outBase: baseOff, stripHints: true}
+		state := type2State{font: font, args: stack[:0], widthTarget: target, width: font.def, seed: font.seed + uint64(gid), out: &arena, outBase: baseOff, stripHints: true}
 		if !isIdentityCFFMatrix(matrices[fdSelect[gid]]) {
 			state.matrix = &matrices[fdSelect[gid]]
 		}
@@ -1606,9 +1604,6 @@ func readCFFDictionary(data []byte, cff2 bool) (cffDict, error) {
 		} else {
 			return nil, fmt.Errorf("invalid CFF dictionary byte")
 		}
-		if len(operands) > 48 {
-			return nil, fmt.Errorf("CFF dictionary operand limit exceeded")
-		}
 	}
 	if len(operands) != 0 {
 		return nil, fmt.Errorf("unused CFF dictionary operands")
@@ -2018,17 +2013,14 @@ func parseCFFWidths(data []byte, numGlyphs int) ([]uint16, error) {
 	widths := make([]uint16, numGlyphs)
 	rawWidths := make([]float64, numGlyphs)
 	var stack [48]float64
-	var steps int
 	for gid, program := range font.chars {
 		program = normalizeCFFCharstring(program)
-		steps = 0
-		state := type2State{font: font, args: stack[:0], width: font.def, widthOnly: true, seed: font.seed + uint64(gid), steps: &steps}
+		state := type2State{font: font, args: stack[:0], width: font.def, widthOnly: true, seed: font.seed + uint64(gid)}
 		if _, err := state.run(program, 0); err != nil && !state.widthSet {
 			state.width = font.def
 		}
 		if gid == 0 && state.width < 0 {
-			steps = 0
-			empty := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed, steps: &steps}
+			empty := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed}
 			_, err := empty.run(program, 0)
 			if err == nil && !empty.pathStarted && !empty.changed {
 				state.width = 0

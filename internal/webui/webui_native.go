@@ -2323,7 +2323,7 @@ func (e *NativeEngine) Close() error {
 	if e.pendingImport != nil {
 		err = errors.Join(err, e.pendingImport.Close())
 	}
-	e.currentSession, e.pendingImport, e.copiedObjects, e.copiedStyle = nil, nil, nil, nil
+	e.currentSession, e.pendingImport, e.copiedObjects, e.copiedStyle, e.copiedStyleFont = nil, nil, nil, nil, nil
 	return err
 }
 
@@ -5164,6 +5164,7 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 		copiedObjects:       e.copiedObjects,
 		portableObjects:     e.portableObjects,
 		copiedStyle:         e.copiedStyle,
+		copiedStyleFont:     e.copiedStyleFont,
 		ctx:                 workerCtx,
 		resolveInput:        e.resolveInput,
 		loadFont:            e.loadFont,

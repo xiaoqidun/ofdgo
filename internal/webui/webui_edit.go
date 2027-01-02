@@ -5999,10 +5999,7 @@ func (e *businessEngine) changeSelection(args []platformValue) (any, error) {
 			selected, err = e.currentEditor.CopyTargets(page, paths, args[3].Float(), args[4].Float())
 			return err
 		case "pasteStyle":
-			if e.copiedStyle == nil {
-				return fmt.Errorf("style clipboard is empty")
-			}
-			_, err := e.currentEditor.ApplyStyle(page, paths, *e.copiedStyle, nil)
+			_, err := e.applyCopiedStyle(page, paths, nil)
 			return err
 		case "paint", "textColor":
 			return e.applySelectionPaint(page, e.stringsFromJS(args[1]), paths, operation, args[3:])
@@ -6477,14 +6474,11 @@ func (e *businessEngine) changeCompositeObjects(args []platformValue) (any, erro
 			}
 			return err
 		case "pasteStyle":
-			if e.copiedStyle == nil {
-				return fmt.Errorf("style clipboard is empty")
-			}
 			targets := make([]ofdgo.ObjectPath, len(indexes))
 			for i, idx := range indexes {
 				targets[i] = ofdgo.ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: append(slices.Clone(path.Children), idx)}
 			}
-			_, err := e.currentEditor.ApplyStyle(page, targets, *e.copiedStyle, nil)
+			_, err := e.applyCopiedStyle(page, targets, nil)
 			return err
 		case "reshape", "line":
 			if len(indexes) != 1 {
@@ -9658,11 +9652,11 @@ func (e *businessEngine) captureStyle(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	e.copiedStyle = &snap
+	e.copiedStyle, e.copiedStyleFont = &snap, nil
 	return e.capturedStyleSummary(snap), nil
 }
 
-// captureTextStyle 从内联文字编辑态的字符与段落格式捕获样式快照
+// captureTextStyle 从内联文字编辑态的字符与段落格式捕获样式快照，临时字体延迟至实际应用事务中注册以保持只读无副作用
 // 入参: args 页面索引、格式JSON、可选段落布局JSON、可选仅字符标记及可选临时字体字节
 // 返回: any 前端可用的样式摘要, error 错误信息
 func (e *businessEngine) captureTextStyle(args []platformValue) (any, error) {
@@ -9687,17 +9681,14 @@ func (e *businessEngine) captureTextStyle(args []platformValue) (any, error) {
 		return nil, err
 	}
 	format.Background = bgVal
+	var pendingFont []byte
 	if len(args) > 4 && !isNilValue(args[4]) {
 		fontData, err := e.bytesFromJS(args[4])
 		if err != nil {
 			return nil, err
 		}
 		if len(fontData) > 0 {
-			fontID, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: fontData}, 0)
-			if err != nil {
-				return nil, err
-			}
-			format.Font = fontID
+			pendingFont = bytes.Clone(fontData)
 		}
 	}
 	var layout *ofdgo.TextLayout
@@ -9711,12 +9702,55 @@ func (e *businessEngine) captureTextStyle(args []platformValue) (any, error) {
 		}
 	}
 	charOnly := len(args) > 3 && args[3].Type() == platformTypeBoolean && args[3].Bool()
+	deferredFont := len(pendingFont) > 0 && format.Font == ""
+	if deferredFont {
+		format.Font = "pending"
+	}
 	snap, err := e.currentEditor.CaptureTextStyle(page, format, layout, nil, charOnly)
 	if err != nil {
 		return nil, err
 	}
-	e.copiedStyle = &snap
+	if deferredFont {
+		if snap.Text != nil {
+			snap.Text.Format.Font = ""
+			if snap.Text.Graphic != nil && snap.Text.Graphic.TextObject != nil {
+				snap.Text.Graphic.TextObject.Font = ""
+			}
+		}
+		if snap.Graphic != nil && snap.Graphic.TextObject != nil {
+			snap.Graphic.TextObject.Font = ""
+		}
+	}
+	e.copiedStyle, e.copiedStyleFont = &snap, pendingFont
 	return e.capturedStyleSummary(snap), nil
+}
+
+// applyCopiedStyle 在编辑事务内按需注册延迟字体并将已捕获样式快照应用到目标路径集合
+// 入参: page 页面索引, paths 目标对象路径列表, cellRange 可选表格单元格选区
+// 返回: int 实际应用对象数, error 样式应用或字体注册错误
+func (e *businessEngine) applyCopiedStyle(page int, paths []ofdgo.ObjectPath, cellRange *ofdgo.TableCellRange) (int, error) {
+	if e.copiedStyle == nil {
+		return 0, fmt.Errorf("style clipboard is empty")
+	}
+	snap := *e.copiedStyle
+	if len(e.copiedStyleFont) > 0 && snap.Text != nil {
+		fontID, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: e.copiedStyleFont}, 0)
+		if err != nil {
+			return 0, err
+		}
+		textCopy := *snap.Text
+		textCopy.Format.Font = fontID
+		if textCopy.Graphic != nil && textCopy.Graphic.TextObject != nil {
+			graphicCopy := *textCopy.Graphic
+			textObjCopy := *textCopy.Graphic.TextObject
+			textObjCopy.Font = fontID
+			graphicCopy.TextObject = &textObjCopy
+			textCopy.Graphic = &graphicCopy
+			snap.Graphic = &graphicCopy
+		}
+		snap.Text = &textCopy
+	}
+	return e.currentEditor.ApplyStyle(page, paths, snap, cellRange)
 }
 
 // pasteStyle 将保存的样式快照应用到目标对象选区或表格单元格范围
@@ -9745,14 +9779,11 @@ func (e *businessEngine) pasteStyle(args []platformValue) (any, error) {
 	}
 	applied := 0
 	result, err := e.changeObjects(func() error {
-		if e.copiedStyle == nil {
-			return fmt.Errorf("style clipboard is empty")
-		}
 		paths, err := e.editorTargetPaths(ids)
 		if err != nil {
 			return err
 		}
-		applied, err = e.currentEditor.ApplyStyle(page, paths, *e.copiedStyle, cellRange)
+		applied, err = e.applyCopiedStyle(page, paths, cellRange)
 		return err
 	})
 	if err != nil {
@@ -11189,7 +11220,7 @@ func (e *businessEngine) changePackageDocument(args []platformValue) (any, error
 			return fmt.Errorf("invalid document operation")
 		}
 		if err == nil {
-			e.copiedObjects, e.copiedStyle = nil, nil
+			e.copiedObjects, e.copiedStyle, e.copiedStyleFont = nil, nil, nil
 			e.clearImport()
 		}
 		return err
@@ -11568,7 +11599,7 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 		e.currentSession.editing = true
 		e.currentSession.bumpEditRevision()
 		e.copiedObjects = nil
-		e.copiedStyle = nil
+		e.copiedStyle, e.copiedStyleFont = nil, nil
 		return e.editorSummaryWithFocus(filteredReady), nil
 	}
 	if e.currentEditor != nil {
@@ -11578,7 +11609,7 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 		}
 		if switched {
 			e.currentSession.editing = true
-			e.copiedObjects, e.copiedStyle = nil, nil
+			e.copiedObjects, e.copiedStyle, e.copiedStyleFont = nil, nil, nil
 			return e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
 		}
 		for _, p := range readyPages {
@@ -11953,7 +11984,7 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 		newVersion, _ := reader.DocumentVersionID()
 		sameDocument := oldBody.DocRoot == newBody.DocRoot && oldBody.DocInfo.DocID == newBody.DocInfo.DocID && oldVersion == newVersion
 		if !sameDocument {
-			e.copiedObjects, e.copiedStyle = nil, nil
+			e.copiedObjects, e.copiedStyle, e.copiedStyleFont = nil, nil, nil
 			e.clearImport()
 		}
 		if sameDocument && len(e.currentSession.importedSignatures) > 0 {
@@ -12090,7 +12121,7 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 	if e.currentEditor != editor {
 		_ = e.closeCurrentEditor()
 		e.copiedObjects = nil
-		e.copiedStyle = nil
+		e.copiedStyle, e.copiedStyleFont = nil, nil
 	}
 	e.syncEditorFontFS(editor, targetFontFS, targetSourceFS)
 	e.syncEditorBackends(editor, nextSession.Renderer.Backends())

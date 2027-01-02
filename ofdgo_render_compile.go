@@ -3295,6 +3295,9 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 	if c.textOnly || c.measure || len(stamp.Data) == 0 {
 		return nil
 	}
+	if !rasterPositive(stamp.Box.W) || !rasterPositive(stamp.Box.H) || stamp.Clip != nil && (!rasterPositive(stamp.Clip.W) || !rasterPositive(stamp.Clip.H)) {
+		return nil
+	}
 	ctx := c.renderer.pageContext
 	if ctx == nil {
 		ctx = context.Background()
@@ -3318,9 +3321,6 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 		document, err := reader.docContext(ctx)
 		if err != nil {
 			return err
-		}
-		if !rasterPositive(stamp.Box.W) || !rasterPositive(stamp.Box.H) || stamp.Clip != nil && (!rasterPositive(stamp.Clip.W) || !rasterPositive(stamp.Clip.H)) {
-			return nil
 		}
 		clipBox := stamp.Box
 		if stamp.Clip != nil {
@@ -3474,6 +3474,9 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 	if err != nil {
 		return err
 	}
+	if img.Bounds().Empty() {
+		return nil
+	}
 	transparentWhite := c.renderer.compatibility.transparentStampBackground()
 	multiply := c.renderer.compatibility.multiplyStampBlend()
 	alpha := c.renderer.compatibility.stampAlphaByte()
@@ -3499,18 +3502,28 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 // 入参: img 印章图像, stamp 印章
 // 返回: error 编译错误
 func (c *semanticCompiler) stampImage(img image.Image, stamp Stamp) error {
+	bounds := img.Bounds()
+	if bounds.Empty() {
+		return nil
+	}
+	box := stamp.Box
+	var clip *GeometryPath
+	if stamp.Clip != nil {
+		x0 := max(box.X, box.X+stamp.Clip.X)
+		y0 := max(box.Y, box.Y+stamp.Clip.Y)
+		x1 := min(box.X+box.W, box.X+stamp.Clip.X+stamp.Clip.W)
+		y1 := min(box.Y+box.H, box.Y+stamp.Clip.Y+stamp.Clip.H)
+		if !rasterPositive(x1-x0) || !rasterPositive(y1-y0) {
+			return nil
+		}
+		path := geometryRectangle(Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0})
+		clip = &path
+	}
 	if c.gfxRec == nil {
 		if _, err := baseimage.PixelDataTransientContext(c.renderer.pageContext, unwrapEncodedImage(img)); err != nil {
 			return err
 		}
 	}
-	box := stamp.Box
-	var clip *GeometryPath
-	if stamp.Clip != nil {
-		path := geometryRectangle(Box{X: box.X + stamp.Clip.X, Y: box.Y + stamp.Clip.Y, W: stamp.Clip.W, H: stamp.Clip.H})
-		clip = &path
-	}
-	bounds := img.Bounds()
 	matrix := TranslationMatrix(box.X, box.Y).Multiply(Matrix{a: box.W / float64(bounds.Dx()), d: box.H / float64(bounds.Dy())}).Multiply(TranslationMatrix(-float64(bounds.Min.X), -float64(bounds.Min.Y)))
 	return c.addImageWithLocality(img, "", matrix, clip, nil, true, false)
 }

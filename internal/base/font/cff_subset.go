@@ -160,7 +160,6 @@ func collectType2Dependencies(fonts []*type2Font, selects []int, keep map[uint16
 	}
 	slices.Sort(queue)
 	var stack [48]float64
-	var steps int
 	for len(queue) > 0 {
 		gid := queue[0]
 		queue = queue[1:]
@@ -176,9 +175,8 @@ func collectType2Dependencies(fonts []*type2Font, selects []int, keep map[uint16
 			fd = selects[gid]
 		}
 		font := fonts[fd]
-		steps = 0
 		prevLen := len(keep)
-		state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps, dependencies: keep, localUsage: locals[fd], globalUsage: globals}
+		state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), dependencies: keep, localUsage: locals[fd], globalUsage: globals}
 		if _, err := state.run(normalizeCFFCharstring(font.chars[gid]), 0); err != nil {
 			return nil, nil, err
 		}
@@ -217,7 +215,6 @@ func subsetType2ProgramsWithWidths(fonts []*type2Font, selects []int, keep map[u
 		empty[index] = make(map[float64][]byte)
 	}
 	var stack [48]float64
-	var steps int
 	var encoded bytes.Buffer
 	chars := make([][]byte, len(programs))
 	useCachedWidths := selects == nil && len(fonts) == 1 && len(cachedWidths) == len(programs)
@@ -236,8 +233,7 @@ func subsetType2ProgramsWithWidths(fonts []*type2Font, selects []int, keep map[u
 		if useCachedWidths {
 			width = cachedWidths[gid]
 		} else {
-			steps = 0
-			state := type2State{font: font, args: stack[:0], width: font.def, widthOnly: true, seed: font.seed + uint64(gid), steps: &steps}
+			state := type2State{font: font, args: stack[:0], width: font.def, widthOnly: true, seed: font.seed + uint64(gid)}
 			if _, err := state.run(normalized, 0); err != nil {
 				return nil, err
 			}

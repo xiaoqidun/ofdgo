@@ -265,9 +265,6 @@ func (s *type2State) draw(op int, raw []byte) error {
 	if len(raw) > 0 {
 		dst := append(*s.out, raw...)
 		*s.out = dst
-		if len(dst)-s.outBase > 65535 {
-			return fmt.Errorf("expanded Type2 charstring exceeds 65535 bytes")
-		}
 	} else {
 		var err error
 		if s.matrix != nil {

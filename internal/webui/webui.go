@@ -1109,6 +1109,7 @@ type businessEngine struct {
 	copiedObjects          *editorClipboard
 	portableObjects        *editorClipboard
 	copiedStyle            *ofdgo.StyleSnapshot
+	copiedStyleFont        []byte
 	ctx                    context.Context
 	resolveInput           func(context.Context, any) (io.ReaderAt, int64, error)
 	loadFont               func(string) ([]byte, error)
@@ -1743,7 +1744,6 @@ func signatureReportError(report ofdgo.SignatureVerifyReport) string {
 // 入参: refs 保护文件验证结果
 // 返回: []signatureReferenceFailure 异常明细列表
 func signatureFailedReferences(refs []ofdgo.SignatureReferenceVerify) []signatureReferenceFailure {
-	const limit = 50
 	var failed []signatureReferenceFailure
 	for _, ref := range refs {
 		if ref.OK && ref.Checked && ref.Error == "" {
@@ -1753,9 +1753,6 @@ func signatureFailedReferences(refs []ofdgo.SignatureReferenceVerify) []signatur
 			Path:  cmp.Or(ref.Path, ref.FileRef),
 			Error: ref.Error,
 		})
-		if len(failed) >= limit {
-			break
-		}
 	}
 	return failed
 }
@@ -12655,7 +12652,7 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 	nextSession.knownResource = e.knownResource
 	nextSession.readOnlyResources = e.readOnlyResources
 	e.currentSession = nextSession
-	e.copiedObjects, e.copiedStyle = nil, nil
+	e.copiedObjects, e.copiedStyle, e.copiedStyleFont = nil, nil, nil
 	e.source, e.sourceFont = pending, fontArg
 	keep = true
 	return nextSession.summary(nil), nil
@@ -13684,7 +13681,7 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 	_, _ = e.discardPrint(nil)
 	_ = e.closeCurrentEditor()
 	e.copiedObjects = nil
-	e.copiedStyle = nil
+	e.copiedStyle, e.copiedStyleFont = nil, nil
 	if e.currentSession != nil {
 		_ = e.currentSession.close()
 		e.currentSession = nil
@@ -17369,7 +17366,7 @@ func (e *businessEngine) selectDocumentVersion(args []platformValue) (any, error
 	e.clearImport()
 	e.closeSaveSnapshot()
 	_, _ = e.discardPrint(nil)
-	e.copiedObjects, e.copiedStyle = nil, nil
+	e.copiedObjects, e.copiedStyle, e.copiedStyleFont = nil, nil, nil
 	return nextSession.summary(nil), nil
 }
 
@@ -17396,7 +17393,7 @@ func (e *businessEngine) selectDocument(args []platformValue) (any, error) {
 	e.clearImport()
 	e.closeSaveSnapshot()
 	_, _ = e.discardPrint(nil)
-	e.copiedObjects, e.copiedStyle = nil, nil
+	e.copiedObjects, e.copiedStyle, e.copiedStyleFont = nil, nil, nil
 	if !e.currentSession.editing {
 		return e.currentSession.summary(nil), nil
 	}

@@ -1010,8 +1010,8 @@ func arcCurves(start Point, arc GeometrySegment, tolerance float64) (GeometryPat
 	radius := math.Max(math.Hypot(a.u.X, a.u.Y), math.Hypot(a.v.X, a.v.Y))
 	step := math.Min(math.Pi/2, math.Pow(tolerance/radius*40000, 1.0/6))
 	n := math.Ceil(math.Abs(a.delta) / step)
-	if !finite(n) || n < 1 || n > 1<<18 {
-		return nil, fmt.Errorf("arc subdivision limit exceeded")
+	if !finite(n) || n < 1 || n > float64(math.MaxInt) {
+		return nil, fmt.Errorf("invalid arc subdivision count")
 	}
 	count := int(n)
 	step = a.delta / float64(count)

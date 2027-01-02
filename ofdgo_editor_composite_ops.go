@@ -756,8 +756,10 @@ func (e *Editor) CopyCompositeStyle(page int, path ObjectPath, indexes []int, so
 				object := cloneEditorData(member.Object)
 				switch prepared.Type {
 				case "TextObject":
-					if err := e.updateCompositeText(node, member, nil, TextStyle{Font: prepared.TextObject.Font, Size: prepared.TextObject.Size}, nil, nil); err != nil {
-						return err
+					if prepared.TextObject.Font != "" || prepared.TextObject.Size != 0 {
+						if err := e.updateCompositeText(node, member, nil, TextStyle{Font: prepared.TextObject.Font, Size: prepared.TextObject.Size}, nil, nil); err != nil {
+							return err
+						}
 					}
 					object, err = e.compositeMemberStyle(node)
 					if err != nil && editReason(err) != EditUnsupportedColor {

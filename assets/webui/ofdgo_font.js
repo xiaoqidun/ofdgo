@@ -23,7 +23,6 @@ const SFNT_MAX_TABLE_BYTES = 4 * 1024 * 1024;
 const FACE_BATCH_INVALIDATE = 24;
 const FONT_STORE_BATCH = 16;
 const USER_FONT_EAGER_LIMIT = 24;
-const CONVERT_FONT_FALLBACK_LIMIT = 16;
 const FONT_PICKER_VIRTUAL_THRESHOLD = 36;
 const FONT_PICKER_OVERSCAN = 6;
 const FONT_PICKER_DEFAULT_HEIGHT = 30;
@@ -1427,7 +1426,7 @@ export class FontManager {
 				if (keys.some(k => prefKeys.includes(k))) primary.push(f);
 				else rest.push(f);
 			}
-			users = [...primary, ...rest].slice(0, CONVERT_FONT_FALLBACK_LIMIT);
+			users = [...primary, ...rest];
 		}
 		return this.files(includeLocal ? [...this.localFonts, ...users] : users);
 	}

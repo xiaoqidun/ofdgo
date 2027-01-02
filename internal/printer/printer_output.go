@@ -18,12 +18,14 @@ package printer
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/xiaoqidun/ofdgo"
 	basefile "github.com/xiaoqidun/ofdgo/internal/base/file"
@@ -143,16 +145,16 @@ func isReservedWindowsName(name string) bool {
 	return false
 }
 
-// SaveToDirectory 将临时OFD安全落盘到已存在的目标目录，同名文件按上限递增编号防覆盖
+// SaveToDirectory 将临时OFD安全落盘到已存在的目标目录，同名文件自动避重防覆盖
 // 入参: srcPath 源临时OFD路径, dir 已存在的目标目录, jobName 原始作业名
 // 返回: string 最终写入的文件路径, error 校验或写入错误
 func SaveToDirectory(srcPath, dir, jobName string) (string, error) {
 	return saveToDirectoryLimit(srcPath, dir, jobName, maxSaveNameAttempts)
 }
 
-// saveToDirectoryLimit 按指定重名尝试上限将临时OFD安全落盘并同步刷新到目标目录
-// 入参: srcPath 源临时OFD路径, dir 已存在的目标目录, jobName 原始作业名, maxAttempts 重名编号上限
-// 返回: string 最终写入的文件路径, error 校验、超限或写入错误
+// saveToDirectoryLimit 按指定顺序编号阈值将临时OFD安全落盘并同步刷新到目标目录，超过阈值后改用时间戳与随机后缀避重
+// 入参: srcPath 源临时OFD路径, dir 已存在的目标目录, jobName 原始作业名, maxAttempts 顺序重名编号阈值
+// 返回: string 最终写入的文件路径, error 校验或写入错误
 func saveToDirectoryLimit(srcPath, dir, jobName string, maxAttempts int) (string, error) {
 	targetDir := strings.TrimSpace(dir)
 	if targetDir == "" {
@@ -206,10 +208,14 @@ func saveToDirectoryLimit(srcPath, dir, jobName string, maxAttempts int) (string
 		return "", closeErr
 	}
 	base := SanitizeFileName(jobName)
-	for index := range maxAttempts {
-		name := base + ".ofd"
-		if index > 0 {
+	for index := 0; ; index++ {
+		var name string
+		if index == 0 {
+			name = base + ".ofd"
+		} else if index < maxAttempts {
 			name = fmt.Sprintf("%s (%d).ofd", base, index)
+		} else {
+			name = fmt.Sprintf("%s (%d-%s).ofd", base, time.Now().UnixMilli(), rand.Text()[:8])
 		}
 		candidate := filepath.Join(targetDir, name)
 		placeholder, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
@@ -230,7 +236,6 @@ func saveToDirectoryLimit(srcPath, dir, jobName string, maxAttempts int) (string
 		committed = true
 		return candidate, nil
 	}
-	return "", errors.New("同名文件数量超过上限")
 }
 
 // SaveToFile 通过同目录临时文件与跨平台安全替换将临时OFD原子写入目标路径
