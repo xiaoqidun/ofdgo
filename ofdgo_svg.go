@@ -1538,7 +1538,21 @@ func (c *svgConverter) emitPath(rawPath GeometryPath, mat Matrix, st svgStyle) e
 	lineWidth := st.strokeWidth * scaleFactor
 	pad := 0.0
 	if doStroke {
-		pad = max(lineWidth, 0.2) * 0.6
+		effWidth := max(0.05, lineWidth)
+		pad = effWidth * 0.5
+		if strings.EqualFold(st.lineCap, "Square") {
+			pad = max(pad, effWidth*0.5*math.Sqrt2)
+		}
+		if st.lineJoin == "" || strings.EqualFold(st.lineJoin, "Miter") {
+			ml := st.miterLimit
+			if ml <= 0 {
+				ml = defaultMiterLimit
+			}
+			if finite(ml) && ml > 1 {
+				pad = max(pad, effWidth*0.5*ml)
+			}
+		}
+		pad += max(1e-4, effWidth*1e-3)
 	}
 	objBox := Box{
 		X: bounds.X - pad,

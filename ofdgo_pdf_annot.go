@@ -637,11 +637,10 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 		converted.Parameters.Parameter = append(converted.Parameters.Parameter, AnnotationParameter{Name: "PDF.Printable", Value: strconv.FormatBool(flags&4 != 0 && flags&2 == 0 && !invisible)})
 	}
 	if len(actions) != 0 {
-		region, err := NewShape(ShapeRectangle, Box{X: playback.X - box.X, Y: playback.Y - box.Y, W: playback.W, H: playback.H})
+		region, err := newClipRectPath(Box{X: playback.X - box.X, Y: playback.Y - box.Y, W: playback.W, H: playback.H}, false)
 		if err != nil {
 			return err
 		}
-		no := false
 		if playback != source {
 			region.CTM = pdfNumbers(1, 0, 0, 1, source.X-playback.X, source.Y-playback.Y)
 			for i := range actions {
@@ -654,7 +653,7 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 				}
 			}
 		}
-		region.Fill, region.Stroke, region.Actions = &no, &no, actions
+		region.Actions = actions
 		converted.Appearance.Objects = append(converted.Appearance.Objects, GraphicObject{Type: "PathObject", PathObject: &region})
 	}
 	if flags&(2|32) != 0 || invisible {

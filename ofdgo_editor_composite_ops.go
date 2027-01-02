@@ -789,6 +789,7 @@ func (e *Editor) CopyCompositeStyle(page int, path ObjectPath, indexes []int, so
 					if err := validateEditorStroke(pathStyle); err != nil {
 						return err
 					}
+					fitShapeBoundary(&pathStyle)
 					object.PathObject = &pathStyle
 					object.PathObject.DrawParam, err = e.neutralDrawParam()
 					if err != nil {
@@ -1508,12 +1509,10 @@ func (e *Editor) CropCompositeImage(page int, path ObjectPath, index int, box Bo
 		}
 		clips := node.object.ImageObject.Clips
 		inverse, _ := node.matrix(clips.usesObjectMatrix()).Invert()
-		shape, err := NewShape(ShapeRectangle, box)
+		shape, err := newClipRectPath(box, true)
 		if err != nil {
 			return err
 		}
-		fill, stroke := true, false
-		shape.Fill, shape.Stroke = &fill, &stroke
 		return appendCompositeClip(node, shape, inverse, true)
 	})
 }
@@ -1621,12 +1620,10 @@ func (e *Editor) applyCompositeImageFit(node *editorCompositeNode, mode string) 
 		return nil
 	}
 	box, _ := ParseBox(object.ImageObject.Boundary)
-	shape, err := NewShape(ShapeRectangle, Box{W: box.W, H: box.H})
+	shape, err := newClipRectPath(Box{W: box.W, H: box.H}, true)
 	if err != nil {
 		return err
 	}
-	fill, stroke := true, false
-	shape.Fill, shape.Stroke = &fill, &stroke
 	frame := node.parent.Multiply(TranslationMatrix(box.X, box.Y))
 	if !node.boundaryInCTM {
 		frame = TranslationMatrix(box.X, box.Y).Multiply(node.parent)

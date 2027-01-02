@@ -165,12 +165,10 @@ func clipObjectToBox(object *GraphicObject, box Box) error {
 		}
 	}
 	area := Box{X: box.X - frame.X, Y: box.Y - frame.Y, W: box.W, H: box.H}
-	shape, err := NewShape(ShapeRectangle, area)
+	shape, err := newClipRectPath(area, true)
 	if err != nil {
 		return err
 	}
-	fill, stroke := true, false
-	shape.Fill, shape.Stroke = &fill, &stroke
 	clip := Clip{Area: []ClipArea{{CTM: matrix.String(), Path: []PathObject{shape}}}}
 	if slices.ContainsFunc((*clips).Clip, func(previous Clip) bool { return clipEqual(previous, clip) }) {
 		return nil

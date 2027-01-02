@@ -115,8 +115,8 @@ func clipRectCorners(clip Clip, usesObj bool, objectCTM Matrix) ([4]Point, bool)
 	if err != nil || bounds.W <= 0 || bounds.H <= 0 {
 		return [4]Point{}, false
 	}
-	expected := "M 0 0 L " + ofdNumber(bounds.W) + " 0 L " + ofdNumber(bounds.W) + " " + ofdNumber(bounds.H) + " L 0 " + ofdNumber(bounds.H) + " C"
-	if strings.TrimSpace(path.AbbreviatedData) != expected {
+	kind, localBox, _ := path.ShapeFrame()
+	if kind != ShapeRectangle || localBox.W <= 0 || localBox.H <= 0 {
 		return [4]Point{}, false
 	}
 	m := NewMatrix(area.CTM)
@@ -124,8 +124,13 @@ func clipRectCorners(clip Clip, usesObj bool, objectCTM Matrix) ([4]Point, bool)
 		m = objectCTM.Multiply(m)
 	}
 	pathCTM := NewMatrix(path.CTM)
-	localRaw := [4]Point{{0, 0}, {bounds.W, 0}, {bounds.W, bounds.H}, {0, bounds.H}}
-	if path.CTM != "" {
+	localRaw := [4]Point{
+		{localBox.X, localBox.Y},
+		{localBox.X + localBox.W, localBox.Y},
+		{localBox.X + localBox.W, localBox.Y + localBox.H},
+		{localBox.X, localBox.Y + localBox.H},
+	}
+	if path.CTM != "" || localBox.X != 0 || localBox.Y != 0 || localBox.W != bounds.W || localBox.H != bounds.H {
 		eps := math.Max(1e-4, 1e-5*math.Max(bounds.W, bounds.H))
 		var transformed [4]Point
 		for i, pt := range localRaw {
@@ -947,12 +952,10 @@ func cropImageObject(image *ImageObject, box Box) error {
 	}
 	next.Boundary, next.Clips = editorBoxString(box), nil
 	if box != full {
-		path, err := NewShape(ShapeRectangle, Box{W: box.W, H: box.H})
+		path, err := newClipRectPath(Box{W: box.W, H: box.H}, true)
 		if err != nil {
 			return err
 		}
-		fill, stroke := true, false
-		path.Fill, path.Stroke = &fill, &stroke
 		next.Clips = &Clips{Clip: []Clip{{Area: []ClipArea{{Path: []PathObject{path}}}}}}
 	}
 	*image = next

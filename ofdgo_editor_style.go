@@ -535,6 +535,7 @@ func StylePath(object PathObject, style PathStyle) (PathObject, error) {
 			return PathObject{}, err
 		}
 	}
+	fitShapeBoundary(&object)
 	return object, nil
 }
 
@@ -821,6 +822,7 @@ func (e *Editor) CopyStyle(page int, ids []string, source GraphicObject) (err er
 			if err != nil {
 				return err
 			}
+			fitShapeBoundary(&path)
 			object.PathObject = &path
 		case "ImageObject":
 			object.ImageObject.Alpha = cloneEditorData(source.ImageObject.Alpha)
@@ -1553,6 +1555,7 @@ func (e *Editor) styleObject(object GraphicObject, style ObjectStyle) (GraphicOb
 				v := *style.Visible
 				path.Visible = &v
 			}
+			fitShapeBoundary(&path)
 			object.PathObject = &path
 		}
 	default:

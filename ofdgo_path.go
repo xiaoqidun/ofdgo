@@ -111,12 +111,10 @@ func starPath(w, h float64) string {
 	return data.String()
 }
 
-// NewShape 创建使用标准紧缩路径的图形，默认黑色描边、不填充
-// 可调整返回对象的颜色、线宽等属性后通过Editor.AddObject写入
-// 水平、垂直直线使用正尺寸边界，路径端点不变
+// newShapeGeometry 构造基本图形的原始紧缩路径与紧贴几何范围，不扩展描边边界
 // 入参: kind 图形类型, box 图形范围；直线从(X,Y)到(X+W,Y+H)，W、H可为负或零
 // 返回: PathObject 路径对象, error 错误信息
-func NewShape(kind ShapeKind, box Box) (PathObject, error) {
+func newShapeGeometry(kind ShapeKind, box Box) (PathObject, error) {
 	if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || !finite(box.X+box.W) || !finite(box.Y+box.H) {
 		return PathObject{}, fmt.Errorf("shape coordinates must be finite")
 	}
@@ -202,6 +200,33 @@ func NewShape(kind ShapeKind, box Box) (PathObject, error) {
 	return object, nil
 }
 
+// newClipRectPath 创建无描边且Boundary紧贴几何的矩形路径，用于裁剪区域和交互热区
+// 入参: box 矩形范围, fill 是否填充
+// 返回: PathObject 矩形路径, error 错误信息
+func newClipRectPath(box Box, fill bool) (PathObject, error) {
+	object, err := newShapeGeometry(ShapeRectangle, box)
+	if err != nil {
+		return PathObject{}, err
+	}
+	stroke := false
+	object.Fill, object.Stroke = &fill, &stroke
+	return object, nil
+}
+
+// NewShape 创建使用标准紧缩路径的图形，默认黑色描边、不填充
+// Boundary自动包含完整描边轮廓并通过CTM保持几何定位，可配合StylePath调整样式后写入
+// 水平、垂直直线使用正尺寸边界，路径端点不变
+// 入参: kind 图形类型, box 图形范围；直线从(X,Y)到(X+W,Y+H)，W、H可为负或零
+// 返回: PathObject 路径对象, error 错误信息
+func NewShape(kind ShapeKind, box Box) (PathObject, error) {
+	object, err := newShapeGeometry(kind, box)
+	if err != nil {
+		return PathObject{}, err
+	}
+	fitShapeBoundary(&object)
+	return object, nil
+}
+
 // sameShapePath 比较基本路径的命令与数值，忽略数值格式差异
 // 入参: a 第一个路径词元, b 第二个路径词元
 // 返回: bool 是否相同
@@ -236,6 +261,120 @@ func compensateReshapeOrigin(p *PathObject, before, after Box) {
 	}
 	if p.Clips != nil && !p.Clips.usesObjectMatrix() {
 		p.Clips = transformObjectClips(p.Clips, shift)
+	}
+}
+
+// fitShapeBoundaryGeometry 根据当前描边属性重算未被原Boundary裁切的基本图形的Boundary与CTM，不补偿裁剪和着色原点
+// 入参: p 路径对象指针, before 当前Boundary
+// 返回: Box 新Boundary, bool 是否发生变化
+func fitShapeBoundaryGeometry(p *PathObject, before Box) (Box, bool) {
+	if p == nil || before.W <= 0 || before.H <= 0 {
+		return before, false
+	}
+	kind, _ := p.Shape()
+	var frameBox Box
+	if kind == "" {
+		kind, frameBox, _ = p.ShapeFrame()
+	} else if kind.IsFramed() {
+		_, frameBox, _ = p.ShapeFrame()
+	}
+	if kind == "" {
+		return before, false
+	}
+	beforeCTM := NewMatrix(p.CTM)
+	raw, err := ParseGeometryPath(p.AbbreviatedData)
+	if err != nil || len(raw) == 0 {
+		return before, false
+	}
+	rawBox, err := raw.Bounds()
+	if err != nil {
+		return before, false
+	}
+	mappedPath, err := raw.Transform(beforeCTM)
+	if err != nil {
+		return before, false
+	}
+	mappedBox, err := mappedPath.Bounds()
+	if err != nil {
+		return before, false
+	}
+	eps := math.Max(1e-3, 1e-4*math.Max(before.W, before.H))
+	if mappedBox.X < -eps || mappedBox.Y < -eps || mappedBox.X+mappedBox.W > before.W+eps || mappedBox.Y+mappedBox.H > before.H+eps {
+		return before, false
+	}
+	fullMatrix := TranslationMatrix(before.X, before.Y).Multiply(beforeCTM)
+	targetPath, err := raw.Transform(fullMatrix)
+	if err != nil {
+		return before, false
+	}
+	targetBox, err := targetPath.Bounds()
+	if err != nil {
+		return before, false
+	}
+	if kind.IsFramed() && frameBox.W > 0 && frameBox.H > 0 {
+		targetBox = unionTextBox(targetBox, fullMatrix.TransformBox(frameBox))
+	}
+	if opts, hasStroke := pathStrokeOptions(p, beforeCTM, nil, ""); hasStroke {
+		strokeOpts := opts
+		strokeOpts.Tolerance = math.Max(0.005, strokeOpts.Width*1e-3)
+		var strokeBounds Box
+		hasExact := false
+		if outline, sErr := raw.Stroke(strokeOpts); sErr == nil && len(outline) > 0 {
+			if mappedOutline, tErr := outline.Transform(fullMatrix); tErr == nil {
+				if exact, bErr := mappedOutline.Bounds(); bErr == nil && exact.W > 0 && exact.H > 0 {
+					strokeBounds = exact
+					hasExact = true
+				}
+			}
+		}
+		if !hasExact {
+			pad := opts.Width * 0.5
+			if strings.EqualFold(opts.Cap, "Square") {
+				pad = math.Max(pad, opts.Width*0.5*math.Sqrt2)
+			}
+			if (opts.Join == "" || strings.EqualFold(opts.Join, "Miter")) && pathHasJoin(raw) {
+				ml := opts.MiterLimit
+				if !opts.MiterLimitSet && ml <= 0 {
+					ml = defaultMiterLimit
+				}
+				if finite(ml) && ml > 1 {
+					pad = math.Max(pad, opts.Width*0.5*ml)
+				}
+			}
+			strokeBounds = fullMatrix.TransformBox(Box{X: rawBox.X - pad, Y: rawBox.Y - pad, W: rawBox.W + 2*pad, H: rawBox.H + 2*pad})
+		}
+		margin := math.Max(1e-4, opts.Width*editorStrokeScale(p.CTM)*1e-3)
+		strokeBounds = Box{X: strokeBounds.X - margin, Y: strokeBounds.Y - margin, W: strokeBounds.W + 2*margin, H: strokeBounds.H + 2*margin}
+		targetBox = unionTextBox(targetBox, strokeBounds)
+	}
+	if !finite(targetBox.X) || !finite(targetBox.Y) || !finite(targetBox.W) || !finite(targetBox.H) || targetBox.W <= 0 || targetBox.H <= 0 {
+		return before, false
+	}
+	if math.Abs(targetBox.X-before.X) <= 1e-9 && math.Abs(targetBox.Y-before.Y) <= 1e-9 && math.Abs(targetBox.W-before.W) <= 1e-9 && math.Abs(targetBox.H-before.H) <= 1e-9 {
+		return before, false
+	}
+	nextCTM := TranslationMatrix(-targetBox.X, -targetBox.Y).Multiply(fullMatrix)
+	p.Boundary = editorBoxString(targetBox)
+	if nextCTM == IdentityMatrix() {
+		p.CTM = ""
+	} else {
+		p.CTM = nextCTM.String()
+	}
+	return targetBox, true
+}
+
+// fitShapeBoundary 调整未被原Boundary裁切的基本图形的Boundary与CTM以完整包裹描边，并同步补偿裁剪和着色原点
+// 入参: p 路径对象指针
+func fitShapeBoundary(p *PathObject) {
+	if p == nil {
+		return
+	}
+	before, err := ParseBox(p.Boundary)
+	if err != nil {
+		return
+	}
+	if after, changed := fitShapeBoundaryGeometry(p, before); changed {
+		compensateReshapeOrigin(p, before, after)
 	}
 }
 
@@ -393,7 +532,7 @@ func (p PathObject) Shape() (ShapeKind, Box) {
 			kind = ShapeDoubleArrow
 		}
 		box = Box{X: values[0], Y: values[1], W: values[2] - values[0], H: values[3] - values[1]}
-		shape, err := NewShape(kind, Box{W: box.W, H: box.H})
+		shape, err := newShapeGeometry(kind, Box{W: box.W, H: box.H})
 		if err != nil || !sameShapePath(tokens, strings.Fields(shape.AbbreviatedData)) {
 			return "", Box{}
 		}
@@ -431,7 +570,7 @@ func (p PathObject) Shape() (ShapeKind, Box) {
 	}
 	line := kind.IsLine()
 	if !line {
-		shape, err := NewShape(kind, box)
+		shape, err := newShapeGeometry(kind, box)
 		if err != nil || !sameShapePath(tokens, strings.Fields(shape.AbbreviatedData)) {
 			return "", Box{}
 		}
@@ -497,7 +636,7 @@ func (p PathObject) ReshapeFrame(box Box) (PathObject, error) {
 	if err := validateCreationBox(box); err != nil {
 		return PathObject{}, err
 	}
-	shape, err := NewShape(kind, Box{W: box.W, H: box.H})
+	shape, err := newShapeGeometry(kind, Box{W: box.W, H: box.H})
 	if err != nil {
 		return PathObject{}, err
 	}
@@ -510,7 +649,11 @@ func (p PathObject) ReshapeFrame(box Box) (PathObject, error) {
 	p.Boundary = editorBoxString(bounds)
 	p.CTM = TranslationMatrix(-bounds.X, -bounds.Y).Multiply(matrix).String()
 	p.AbbreviatedData = shape.AbbreviatedData
-	compensateReshapeOrigin(&p, origBox, bounds)
+	finalBox := bounds
+	if fitted, changed := fitShapeBoundaryGeometry(&p, bounds); changed {
+		finalBox = fitted
+	}
+	compensateReshapeOrigin(&p, origBox, finalBox)
 	return p, nil
 }
 
@@ -565,7 +708,7 @@ func (p PathObject) reshape(kind ShapeKind, box Box) (PathObject, error) {
 	if !line {
 		w, h = math.Abs(w), math.Abs(h)
 	}
-	shape, err := NewShape(kind, Box{W: w, H: h})
+	shape, err := newShapeGeometry(kind, Box{W: w, H: h})
 	if err != nil {
 		return PathObject{}, err
 	}
@@ -589,6 +732,9 @@ func (p PathObject) reshape(kind ShapeKind, box Box) (PathObject, error) {
 	}
 	p.AbbreviatedData = shape.AbbreviatedData
 	if nextBox, parseErr := ParseBox(p.Boundary); parseErr == nil {
+		if fitted, changed := fitShapeBoundaryGeometry(&p, nextBox); changed {
+			nextBox = fitted
+		}
 		compensateReshapeOrigin(&p, origBox, nextBox)
 	}
 	return p, nil

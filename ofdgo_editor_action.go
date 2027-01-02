@@ -263,12 +263,10 @@ func buildLinkAnnotation(item LinkAnnotation) (Annotation, error) {
 	if _, err := annotationLinkXML(item.Target); err != nil {
 		return Annotation{}, err
 	}
-	object, err := NewShape(ShapeRectangle, Box{W: item.Box.W, H: item.Box.H})
+	object, err := newClipRectPath(Box{W: item.Box.W, H: item.Box.H}, false)
 	if err != nil {
 		return Annotation{}, err
 	}
-	no := false
-	object.Fill, object.Stroke = &no, &no
 	action := Action{Event: "CLICK", URI: cloneEditorData(item.Target.URI)}
 	if item.Target.Dest != nil {
 		action.Goto = &Goto{Dest: cloneEditorData(item.Target.Dest)}

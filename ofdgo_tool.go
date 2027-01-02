@@ -8430,16 +8430,18 @@ func stitchToDocument(ctx context.Context, loader *stitchFrameLoader, frames []s
 				t, f := true, false
 				lw := 0.2
 				pad := lw / 2
+				bx, by := max(0, cx-pad), max(0, cy-pad)
+				ox, oy := cx-bx, cy-by
 				if _, err := ed.AddObject(pageIdx, GraphicObject{
 					Type: "PathObject",
 					PathObject: &PathObject{
-						Boundary:        fmt.Sprintf("%s %s %s %s", ofdNumber(max(0, cx-pad)), ofdNumber(max(0, cy-pad)), ofdNumber(cellW+lw), ofdNumber(cellH+lw)),
+						Boundary:        fmt.Sprintf("%s %s %s %s", ofdNumber(bx), ofdNumber(by), ofdNumber(ox+cellW+pad), ofdNumber(oy+cellH+pad)),
 						Stroke:          &t,
 						Fill:            &f,
 						LineWidth:       lw,
 						LineWidthSet:    true,
 						StrokeColor:     &StrokeColor{Value: "150 160 168"},
-						AbbreviatedData: fmt.Sprintf("M %s %s L %s %s L %s %s L %s %s C", ofdNumber(pad), ofdNumber(pad), ofdNumber(pad+cellW), ofdNumber(pad), ofdNumber(pad+cellW), ofdNumber(pad+cellH), ofdNumber(pad), ofdNumber(pad+cellH)),
+						AbbreviatedData: fmt.Sprintf("M %s %s L %s %s L %s %s L %s %s C", ofdNumber(ox), ofdNumber(oy), ofdNumber(ox+cellW), ofdNumber(oy), ofdNumber(ox+cellW), ofdNumber(oy+cellH), ofdNumber(ox), ofdNumber(oy+cellH)),
 					},
 				}); err != nil {
 					return StitchReport{}, err
@@ -8453,10 +8455,12 @@ func stitchToDocument(ctx context.Context, loader *stitchFrameLoader, frames []s
 			for c := 1; c < cols; c++ {
 				lx := marginMM + float64(c)*cellW + float64(c-1)*gapMM + gapMM/2
 				lineH := max(1, phMM-marginMM)
+				bx := max(0, lx-pad)
+				ox := lx - bx
 				if _, err := ed.AddObject(pageIdx, GraphicObject{
 					Type: "PathObject",
 					PathObject: &PathObject{
-						Boundary:        fmt.Sprintf("%s %s %s %s", ofdNumber(max(0, lx-pad)), ofdNumber(marginMM/2), ofdNumber(max(1, lw)), ofdNumber(lineH)),
+						Boundary:        fmt.Sprintf("%s %s %s %s", ofdNumber(bx), ofdNumber(marginMM/2), ofdNumber(max(1, ox+pad)), ofdNumber(lineH)),
 						Stroke:          &t,
 						Fill:            &f,
 						LineWidth:       lw,
@@ -8464,7 +8468,7 @@ func stitchToDocument(ctx context.Context, loader *stitchFrameLoader, frames []s
 						DashPattern:     "2 1.5",
 						DashPatternSet:  true,
 						StrokeColor:     &StrokeColor{Value: "146 156 164"},
-						AbbreviatedData: fmt.Sprintf("M %s 0 L %s %s", ofdNumber(pad), ofdNumber(pad), ofdNumber(lineH)),
+						AbbreviatedData: fmt.Sprintf("M %s 0 L %s %s", ofdNumber(ox), ofdNumber(ox), ofdNumber(lineH)),
 					},
 				}); err != nil {
 					return StitchReport{}, err
@@ -8473,10 +8477,12 @@ func stitchToDocument(ctx context.Context, loader *stitchFrameLoader, frames []s
 			for r := 1; r < rows; r++ {
 				ly := marginMM + float64(r)*cellH + float64(r-1)*gapMM + gapMM/2
 				lineW := max(1, pwMM-marginMM)
+				by := max(0, ly-pad)
+				oy := ly - by
 				if _, err := ed.AddObject(pageIdx, GraphicObject{
 					Type: "PathObject",
 					PathObject: &PathObject{
-						Boundary:        fmt.Sprintf("%s %s %s %s", ofdNumber(marginMM/2), ofdNumber(max(0, ly-pad)), ofdNumber(lineW), ofdNumber(max(1, lw))),
+						Boundary:        fmt.Sprintf("%s %s %s %s", ofdNumber(marginMM/2), ofdNumber(by), ofdNumber(lineW), ofdNumber(max(1, oy+pad))),
 						Stroke:          &t,
 						Fill:            &f,
 						LineWidth:       lw,
@@ -8484,7 +8490,7 @@ func stitchToDocument(ctx context.Context, loader *stitchFrameLoader, frames []s
 						DashPattern:     "2 1.5",
 						DashPatternSet:  true,
 						StrokeColor:     &StrokeColor{Value: "146 156 164"},
-						AbbreviatedData: fmt.Sprintf("M 0 %s L %s %s", ofdNumber(pad), ofdNumber(lineW), ofdNumber(pad)),
+						AbbreviatedData: fmt.Sprintf("M 0 %s L %s %s", ofdNumber(oy), ofdNumber(lineW), ofdNumber(oy)),
 					},
 				}); err != nil {
 					return StitchReport{}, err

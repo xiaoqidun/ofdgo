@@ -547,12 +547,10 @@ func (e *Editor) eraseObjects(page int, ids []string, box Box, points []Point, r
 				continue
 			}
 			area.X, area.Y = area.X-frame.X, area.Y-frame.Y
-			path, err := NewShape(ShapeRectangle, area)
+			path, err := newClipRectPath(area, true)
 			if err != nil {
 				return err
 			}
-			fill, stroke := true, false
-			path.Fill, path.Stroke = &fill, &stroke
 			if region != nil {
 				var data strings.Builder
 				data.WriteString(path.AbbreviatedData)

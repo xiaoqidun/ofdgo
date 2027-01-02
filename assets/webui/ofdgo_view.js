@@ -61,7 +61,8 @@ const HAIRLINE_SKIP_TAGS = new Set([
 	"textpath", "image", "use", "title", "desc", "metadata", "style", "svg",
 ]);
 const HAIRLINE_CURVE_RE = /[CcSsQqTtAa]/;
-const HAIRLINE_STYLE_CONFLICT_RE = /(?:^|;)\s*(?:stroke(?:-[a-z]+)?|fill(?:-[a-z]+)?|opacity|vector-effect|transform|marker(?:-[a-z]+)?)\s*:/i;
+const HAIRLINE_STYLE_CONFLICT_RE = /(?:^|;)\s*(?:stroke(?:-[a-z]+)?|fill(?:-[a-z]+)?|opacity|vector-effect|transform|marker(?:-[a-z]+)?|clip-path)\s*:/i;
+const HAIRLINE_CLIP_URL_RE = /^\s*url\(\s*['"]?#([^'"\s)]+)['"]?\s*\)\s*$/i;
 const HAIRLINE_SW_NUM_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 const SVG_TRANSFORM_FN_RE = /([a-zA-Z]+)\s*\(([^)]*)\)/g;
 const SVG_PATH_NUM_RE = /[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/y;
@@ -2021,6 +2022,7 @@ function patchSVGDirtyObjects(oldSvg, newSvg, dirtyIds, preserveHidden = null) {
 	}
 	if (preserveHidden?.size) applyPreserveHidden(oldSvg, preserveHidden);
 	oldSvg._hairlineCandidates = null;
+	oldSvg._clipRectMap = null;
 	oldSvg._hairlineSnapKey = "";
 	oldSvg._hairlineQuickKey = "";
 	return true;
@@ -2489,10 +2491,89 @@ function appendOrthoSubpathD(parts, physPts, closed, mapper) {
 	return true;
 }
 
-function collectHairlineCandidates(root, baseState, ctmNode, localMatrix, out) {
+function getSVGClipRectMap(svg) {
+	if (svg._clipRectMap) return svg._clipRectMap;
+	const map = new Map();
+	const clipPaths = svg.getElementsByTagNameNS("http://www.w3.org/2000/svg", "clipPath");
+	for (let i = 0; i < clipPaths.length; i++) {
+		const cp = clipPaths[i];
+		const id = cp.getAttribute("id");
+		if (!id) continue;
+		const units = (cp.getAttribute("clipPathUnits") || "").trim();
+		if ((units && units !== "userSpaceOnUse") || cp.hasAttribute("clip-path") || cp.hasAttribute("transform")) {
+			map.set(id, null);
+			continue;
+		}
+		const child = cp.firstElementChild;
+		if (!child || child.nextElementSibling || child.hasAttribute("transform") || child.hasAttribute("clip-path")) {
+			map.set(id, null);
+			continue;
+		}
+		const tag = (child.localName || child.tagName || "").toLowerCase();
+		let rect = null;
+		if (tag === "rect") {
+			const rx = Number(child.getAttribute("rx") || 0);
+			const ry = Number(child.getAttribute("ry") || 0);
+			if (!(rx > 0) && !(ry > 0)) {
+				const x = Number(child.getAttribute("x") || 0);
+				const y = Number(child.getAttribute("y") || 0);
+				const w = Number(child.getAttribute("width"));
+				const h = Number(child.getAttribute("height"));
+				if (Number.isFinite(x) && Number.isFinite(y) && w > 0 && h > 0 && Number.isFinite(w) && Number.isFinite(h)) {
+					rect = { minX: x, minY: y, maxX: x + w, maxY: y + h };
+				}
+			}
+		} else if (tag === "path") {
+			const subpaths = parseOrthoSubpaths(child.getAttribute("d") || "");
+			if (subpaths && subpaths.length === 1 && subpaths[0].closed && subpaths[0].points.length === 4) {
+				const pts = subpaths[0].points;
+				let minX = pts[0][0], maxX = pts[0][0], minY = pts[0][1], maxY = pts[0][1];
+				for (let k = 1; k < 4; k++) {
+					if (pts[k][0] < minX) minX = pts[k][0];
+					if (pts[k][0] > maxX) maxX = pts[k][0];
+					if (pts[k][1] < minY) minY = pts[k][1];
+					if (pts[k][1] > maxY) maxY = pts[k][1];
+				}
+				if (maxX > minX && maxY > minY) {
+					rect = { minX, minY, maxX, maxY };
+				}
+			}
+		}
+		map.set(id, rect);
+	}
+	svg._clipRectMap = map;
+	return map;
+}
+
+function parseHairlineClipAttr(node, clipMap) {
+	const raw = node.getAttribute("clip-path");
+	if (!raw) return undefined;
+	const trimmed = raw.trim();
+	if (!trimmed || trimmed.toLowerCase() === "none") return undefined;
+	const match = HAIRLINE_CLIP_URL_RE.exec(trimmed);
+	if (!match) return null;
+	return clipMap.get(match[1]) || null;
+}
+
+function collectHairlineCandidates(root, baseState, ctmNode, localMatrix, clips, clipMap, out) {
 	for (let node = root.firstElementChild; node; node = node.nextElementSibling) {
 		const tag = (node.localName || node.tagName || "").toLowerCase();
 		if (HAIRLINE_SKIP_TAGS.has(tag)) continue;
+		let nodeCtm = ctmNode;
+		let nodeMat = localMatrix;
+		const trAttr = node.getAttribute("transform");
+		if (trAttr && trAttr.trim()) {
+			const parsed = parseSVGTransformMatrix(trAttr);
+			if (parsed) {
+				nodeMat = nodeMat ? mulSVGMatrix(nodeMat, parsed) : parsed;
+			} else {
+				nodeCtm = node;
+				nodeMat = null;
+			}
+		}
+		const clipRect = parseHairlineClipAttr(node, clipMap);
+		if (clipRect === null) continue;
+		const nodeClips = clipRect ? (clips ? clips.concat({ rect: clipRect, ctmNode: nodeCtm, localMatrix: nodeMat }) : [{ rect: clipRect, ctmNode: nodeCtm, localMatrix: nodeMat }]) : clips;
 		const strokeAttr = node.getAttribute("stroke");
 		if (tag === "path") {
 			const effectiveStroke = strokeAttr !== null ? strokeAttr : baseState.stroke;
@@ -2527,19 +2608,7 @@ function collectHairlineCandidates(root, baseState, ctmNode, localMatrix, out) {
 			const hasFill = !isNonePaint(fill) && fillOpacity > 0;
 			const rec = getPathOriginalRecord(node);
 			if (!rec.subpaths || (hasFill && !rec.subpaths.every(sp => sp.closed && sp.points.length === 4))) continue;
-			let nodeCtm = ctmNode;
-			let nodeMat = localMatrix;
-			const trAttr = node.getAttribute("transform");
-			if (trAttr && trAttr.trim()) {
-				const parsed = parseSVGTransformMatrix(trAttr);
-				if (parsed) {
-					nodeMat = nodeMat ? mulSVGMatrix(nodeMat, parsed) : parsed;
-				} else {
-					nodeCtm = node;
-					nodeMat = null;
-				}
-			}
-			out.push({ el: node, rec, origSW: swVal, cap: capLower, ctmNode: nodeCtm, localMatrix: nodeMat });
+			out.push({ el: node, rec, origSW: swVal, cap: capLower, ctmNode: nodeCtm, localMatrix: nodeMat, clips: nodeClips });
 			continue;
 		}
 		if (!node.firstElementChild) continue;
@@ -2564,25 +2633,20 @@ function collectHairlineCandidates(root, baseState, ctmNode, localMatrix, out) {
 			styleConflict: baseState.styleConflict || (styleAttr !== null && HAIRLINE_STYLE_CONFLICT_RE.test(styleAttr)),
 			hasMarker: baseState.hasMarker || hasActiveMarker(node),
 		};
-		let nextCtmNode = ctmNode;
-		let nextLocalMatrix = localMatrix;
-		const trAttr = node.getAttribute("transform");
-		if (trAttr && trAttr.trim()) {
-			const parsed = parseSVGTransformMatrix(trAttr);
-			if (parsed) {
-				nextLocalMatrix = nextLocalMatrix ? mulSVGMatrix(nextLocalMatrix, parsed) : parsed;
-			} else {
-				nextCtmNode = node;
-				nextLocalMatrix = null;
-			}
-		}
-		collectHairlineCandidates(node, state, nextCtmNode, nextLocalMatrix, out);
+		collectHairlineCandidates(node, state, nodeCtm, nodeMat, nodeClips, clipMap, out);
 	}
 }
 
 function getSVGHairlineCandidates(svg) {
 	if (Array.isArray(svg._hairlineCandidates)) return svg._hairlineCandidates;
 	const candidates = [];
+	const clipMap = getSVGClipRectMap(svg);
+	const rootClip = parseHairlineClipAttr(svg, clipMap);
+	if (rootClip === null) {
+		svg._hairlineCandidates = candidates;
+		return candidates;
+	}
+	const initClips = rootClip ? [{ rect: rootClip, ctmNode: null, localMatrix: null }] : null;
 	const rootStyle = svg.getAttribute("style");
 	collectHairlineCandidates(svg, {
 		fill: svg.getAttribute("fill") ?? "#000",
@@ -2596,7 +2660,7 @@ function getSVGHairlineCandidates(svg) {
 		fillOpacity: parseOpacityAttr(svg.getAttribute("fill-opacity"), 1),
 		styleConflict: rootStyle !== null && HAIRLINE_STYLE_CONFLICT_RE.test(rootStyle),
 		hasMarker: hasActiveMarker(svg),
-	}, null, null, candidates);
+	}, null, null, initClips, clipMap, candidates);
 	svg._hairlineCandidates = candidates;
 	return candidates;
 }
@@ -2702,48 +2766,81 @@ function computeSVGHairlineWrites(svg, dpr, hint = null) {
 	let nodeCTMCache = null;
 	let rootInv = null;
 	let skippedDisconnectedCTM = false;
+	const resolveMapper = (ctmNode, localMatrix, holder) => {
+		if (!ctmNode && !localMatrix) return rootMapper;
+		let baseCTM = rootCTM;
+		if (ctmNode) {
+			if (holder._ctmRelMatrix) {
+				baseCTM = mulSVGMatrix(rootCTM, holder._ctmRelMatrix);
+			} else {
+				if (!svg.isConnected) {
+					skippedDisconnectedCTM = true;
+					return null;
+				}
+				if (!nodeCTMCache) nodeCTMCache = new Map();
+				if (nodeCTMCache.has(ctmNode)) {
+					baseCTM = nodeCTMCache.get(ctmNode);
+				} else {
+					try { baseCTM = ctmNode.getScreenCTM?.() || null; }
+					catch { baseCTM = null; }
+					nodeCTMCache.set(ctmNode, baseCTM);
+				}
+				if (!baseCTM) return null;
+				if (rootInv === null) {
+					const det = rootCTM.a * rootCTM.d - rootCTM.b * rootCTM.c;
+					rootInv = Number.isFinite(det) && Math.abs(det) > 1e-12
+						? { a: rootCTM.d / det, b: -rootCTM.b / det, c: -rootCTM.c / det, d: rootCTM.a / det, e: (rootCTM.c * rootCTM.f - rootCTM.d * rootCTM.e) / det, f: (rootCTM.b * rootCTM.e - rootCTM.a * rootCTM.f) / det }
+						: false;
+				}
+				if (rootInv) holder._ctmRelMatrix = mulSVGMatrix(rootInv, baseCTM);
+			}
+		}
+		const combined = localMatrix ? mulSVGMatrix(baseCTM, localMatrix) : baseCTM;
+		return makePhysMapper(combined, dpr);
+	};
+	const clipEps = 0.05;
 	for (let i = 0; i < candidates.length; i++) {
 		const item = candidates[i];
-		let mapper = rootMapper;
-		if (item.ctmNode || item.localMatrix) {
-			let baseCTM = rootCTM;
-			if (item.ctmNode) {
-				if (item._ctmRelMatrix) {
-					baseCTM = mulSVGMatrix(rootCTM, item._ctmRelMatrix);
-				} else {
-					if (!svg.isConnected) {
-						skippedDisconnectedCTM = true;
-						continue;
-					}
-					if (!nodeCTMCache) nodeCTMCache = new Map();
-					if (nodeCTMCache.has(item.ctmNode)) {
-						baseCTM = nodeCTMCache.get(item.ctmNode);
-					} else {
-						try { baseCTM = item.ctmNode.getScreenCTM?.() || null; }
-						catch { baseCTM = null; }
-						nodeCTMCache.set(item.ctmNode, baseCTM);
-					}
-					if (!baseCTM) continue;
-					if (rootInv === null) {
-						const det = rootCTM.a * rootCTM.d - rootCTM.b * rootCTM.c;
-						rootInv = Number.isFinite(det) && Math.abs(det) > 1e-12
-							? { a: rootCTM.d / det, b: -rootCTM.b / det, c: -rootCTM.c / det, d: rootCTM.a / det, e: (rootCTM.c * rootCTM.f - rootCTM.d * rootCTM.e) / det, f: (rootCTM.b * rootCTM.e - rootCTM.a * rootCTM.f) / det }
-							: false;
-					}
-					if (rootInv) item._ctmRelMatrix = mulSVGMatrix(rootInv, baseCTM);
+		const mapper = resolveMapper(item.ctmNode, item.localMatrix, item);
+		if (!mapper) continue;
+		let clipBox = null;
+		if (item.clips?.length) {
+			let cMinX = -Infinity, cMinY = -Infinity, cMaxX = Infinity, cMaxY = Infinity;
+			let clipOK = true;
+			for (let c = 0; c < item.clips.length; c++) {
+				const cl = item.clips[c];
+				const cMapper = (cl.ctmNode === item.ctmNode && cl.localMatrix === item.localMatrix)
+					? mapper
+					: resolveMapper(cl.ctmNode, cl.localMatrix, cl);
+				if (!cMapper) {
+					clipOK = false;
+					break;
 				}
+				const x0 = cMapper.toPhysX(cl.rect.minX, cl.rect.minY);
+				const y0 = cMapper.toPhysY(cl.rect.minX, cl.rect.minY);
+				const x1 = cMapper.toPhysX(cl.rect.maxX, cl.rect.maxY);
+				const y1 = cMapper.toPhysY(cl.rect.maxX, cl.rect.maxY);
+				const lx0 = Math.min(x0, x1), lx1 = Math.max(x0, x1);
+				const ly0 = Math.min(y0, y1), ly1 = Math.max(y0, y1);
+				if (lx0 > cMinX) cMinX = lx0;
+				if (ly0 > cMinY) cMinY = ly0;
+				if (lx1 < cMaxX) cMaxX = lx1;
+				if (ly1 < cMaxY) cMaxY = ly1;
 			}
-			const combined = item.localMatrix ? mulSVGMatrix(baseCTM, item.localMatrix) : baseCTM;
-			mapper = makePhysMapper(combined, dpr);
-			if (!mapper) continue;
+			if (!clipOK || !(cMaxX > cMinX && cMaxY > cMinY)) continue;
+			clipBox = { minX: cMinX, minY: cMinY, maxX: cMaxX, maxY: cMaxY };
 		}
 		const rawPx = item.origSW * mapper.scale;
 		if (!(rawPx > 0)) continue;
 		const wPx = Math.max(1, Math.round(rawPx));
 		const halfW = wPx * 0.5;
 		const rawHalf = rawPx * 0.5;
+		const capRawPad = item.cap === "square" ? rawHalf : 0;
 		const spWork = [];
 		const subpaths = item.rec.subpaths;
+		const prevHLen = hRefs.length;
+		const prevVLen = vRefs.length;
+		let clipBlocked = false;
 		for (let s = 0; s < subpaths.length; s++) {
 			const sp = subpaths[s];
 			const physPts = new Array(sp.points.length);
@@ -2762,21 +2859,43 @@ function computeSVGHairlineWrites(svg, dpr, hint = null) {
 					const rawPos = (a[1] + b[1]) * 0.5;
 					const pos = snapStrokeCenter(rawPos, wPx);
 					const minX = Math.min(a[0], b[0]), maxX = Math.max(a[0], b[0]);
+					if (clipBox && (
+						rawPos - rawHalf < clipBox.minY - clipEps || rawPos + rawHalf > clipBox.maxY + clipEps
+						|| pos - halfW < clipBox.minY - clipEps || pos + halfW > clipBox.maxY + clipEps
+						|| minX - capRawPad < clipBox.minX - clipEps || maxX + capRawPad > clipBox.maxX + clipEps
+					)) {
+						clipBlocked = true;
+						break;
+					}
 					edges[e] = { horiz: true, rawPos, pos };
 					hRefs.push({ rawPos, pos, min: minX, max: maxX, halfW, rawHalf });
-					if (rawHalf > maxHHalf) maxHHalf = rawHalf;
 				} else {
 					const rawPos = (a[0] + b[0]) * 0.5;
 					const pos = snapStrokeCenter(rawPos, wPx);
 					const minY = Math.min(a[1], b[1]), maxY = Math.max(a[1], b[1]);
+					if (clipBox && (
+						rawPos - rawHalf < clipBox.minX - clipEps || rawPos + rawHalf > clipBox.maxX + clipEps
+						|| pos - halfW < clipBox.minX - clipEps || pos + halfW > clipBox.maxX + clipEps
+						|| minY - capRawPad < clipBox.minY - clipEps || maxY + capRawPad > clipBox.maxY + clipEps
+					)) {
+						clipBlocked = true;
+						break;
+					}
 					edges[e] = { horiz: false, rawPos, pos };
 					vRefs.push({ rawPos, pos, min: minY, max: maxY, halfW, rawHalf });
-					if (rawHalf > maxVHalf) maxVHalf = rawHalf;
 				}
 			}
+			if (clipBlocked) break;
 			spWork.push({ physPts, closed: sp.closed, edges });
 		}
-		work.push({ el: item.el, mapper, wPx, halfW, rawHalf, cap: item.cap, spWork });
+		if (clipBlocked) {
+			hRefs.length = prevHLen;
+			vRefs.length = prevVLen;
+			continue;
+		}
+		if (hRefs.length > prevHLen && rawHalf > maxHHalf) maxHHalf = rawHalf;
+		if (vRefs.length > prevVLen && rawHalf > maxVHalf) maxVHalf = rawHalf;
+		work.push({ el: item.el, mapper, wPx, halfW, rawHalf, cap: item.cap, clipBox, spWork });
 	}
 	if (hRefs.length > 1) hRefs.sort((a, b) => a.rawPos - b.rawPos);
 	if (vRefs.length > 1) vRefs.sort((a, b) => a.rawPos - b.rawPos);
@@ -2858,6 +2977,28 @@ function computeSVGHairlineWrites(svg, dpr, hint = null) {
 					}
 				}
 			}
+			if (valid && job.clipBox) {
+				const cb = job.clipBox;
+				const endPad = job.cap === "square" ? job.halfW : 0;
+				for (let e = 0; e < m; e++) {
+					const a1 = outPts[e], b1 = outPts[(e + 1) % outPts.length];
+					if (edges[e].horiz) {
+						const ex0 = Math.min(a1[0], b1[0]) - endPad, ex1 = Math.max(a1[0], b1[0]) + endPad;
+						const ey = edges[e].pos;
+						if (ex0 < cb.minX - clipEps || ex1 > cb.maxX + clipEps || ey - job.halfW < cb.minY - clipEps || ey + job.halfW > cb.maxY + clipEps) {
+							valid = false;
+							break;
+						}
+					} else {
+						const ey0 = Math.min(a1[1], b1[1]) - endPad, ey1 = Math.max(a1[1], b1[1]) + endPad;
+						const ex = edges[e].pos;
+						if (ey0 < cb.minY - clipEps || ey1 > cb.maxY + clipEps || ex - job.halfW < cb.minX - clipEps || ex + job.halfW > cb.maxX + clipEps) {
+							valid = false;
+							break;
+						}
+					}
+				}
+			}
 			if (!valid || !appendOrthoSubpathD(parts, outPts, sp.closed, job.mapper)) {
 				valid = false;
 				break;
@@ -2904,6 +3045,7 @@ function patchSVGInPlace(oldSvg, newSvg, preserveHidden = null, dirtyIds = null)
 	}
 	restoreSVGHairlineSnap(oldSvg);
 	oldSvg._hairlineCandidates = null;
+	oldSvg._clipRectMap = null;
 	if (oldSvg.tagName !== newSvg.tagName
 		|| oldSvg.getAttribute("viewBox") !== newSvg.getAttribute("viewBox")
 		|| oldSvg.getAttribute("width") !== newSvg.getAttribute("width")
@@ -7219,6 +7361,7 @@ export function createPageView(context) {
 				svg._artworkMap = null;
 			}
 			svg._hairlineCandidates = null;
+			svg._clipRectMap = null;
 			svg._hairlineSnapKey = "";
 			svg._hairlineQuickKey = "";
 			if (cachedPage) {
