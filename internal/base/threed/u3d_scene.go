@@ -310,9 +310,14 @@ func (r *Renderer) instances(order []int, index map[string]int) error {
 			if !local.valid() {
 				return fmt.Errorf("unsupported U3D non-affine node transform")
 			}
-			for _, p := range parents {
-				if err := r.Reserve(1, 384); err != nil {
-					return err
+			if err := r.Reserve(uint64(len(parents)), 384); err != nil {
+				return err
+			}
+			for parentSlot, p := range parents {
+				if parentSlot%256 == 0 {
+					if err := r.ctx.Err(); err != nil {
+						return err
+					}
 				}
 				world := local
 				opacity, visibility := -1.0, int8(-1)

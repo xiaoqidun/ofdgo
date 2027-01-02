@@ -1167,7 +1167,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 			missing = append(missing, pos)
 		}
 	}
-	digestWorkers := min(conversionWorkers(ctx), 8)
+	digestWorkers := conversionWorkers(ctx)
 	if runtime != nil && runtime.options.Parallelism > 0 && runtime.options.Parallelism < digestWorkers {
 		digestWorkers = runtime.options.Parallelism
 	}

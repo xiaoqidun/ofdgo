@@ -621,6 +621,7 @@ func semanticPaintToGfx(paint Paint, shadingMatrix Matrix) (gfxgo.Paint, error) 
 	}
 }
 
+// init 预计算JPEG缩比4x4与2x2的IDCT定点数基表
 func init() {
 	const invSqrt2 = math.Sqrt2 / 2
 	for m := range 4 {
@@ -2605,7 +2606,7 @@ func (c *semanticCompiler) shadingClip(path GeometryPath, paint Paint, matrix Ma
 
 // resolveGfxClipStack 为gfxgo直录后端将父裁剪、对象边界与多层显式Clips拆解为原生裁剪栈，免去跨层平面布尔求交
 // 入参: clips 对象显式裁剪, boundary 对象边界, local 对象局部矩阵, state 继承状态
-// 返回: []gfxClipLayer 待压栈裁剪层, Box 已知裁剪包围盒交集, bool 是否存在有效包围盒, bool 是否已完全裁空, error 路径或嵌套深度错误
+// 返回: []gfxClipLayer 待压栈裁剪层, Box 已知裁剪包围盒交集, bool 是否存在有效包围盒, bool 是否已完全裁空, error 路径或裁剪构建错误
 func (c *semanticCompiler) resolveGfxClipStack(clips *Clips, boundary string, local Matrix, state RenderState) ([]gfxClipLayer, Box, bool, bool, error) {
 	var hasRect bool
 	var rectBox Box

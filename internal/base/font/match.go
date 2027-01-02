@@ -42,7 +42,7 @@ var (
 			Keys:            []string{"小标宋", "方正小标宋", "xiaobiaosong", "fzxiaobiaosong", "fzxbs"},
 			Names:           []string{"小标宋体", "方正小标宋简体", "FZXiaoBiaoSong-B05", "FZXiaoBiaoSong-B05S"},
 			Files:           []string{"FZXBSJW.TTF", "fzxbs*.ttf", "fzxbs*.otf", "fzxiaobiaosong*.ttf", "fzxiaobiaosong*.otf", "xiaobiaosong*.ttf", "xiaobiaosong*.otf"},
-			FallbackFiles:   []string{"NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "SourceHanSerif*.otf", "SourceHanSerif*.ttc", "simsun*.ttc", "simsun*.ttf"},
+			FallbackFiles:   []string{"Noto Serif CJK SC", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "SourceHanSerif*.otf", "SourceHanSerif*.ttc", "simsun*.ttc", "simsun*.ttf"},
 			System:          "FZXiaoBiaoSong-B05S",
 			NoSyntheticBold: true,
 		},
@@ -50,119 +50,119 @@ var (
 			Keys:          []string{"宋体", "新宋体", "simsun", "nsimsun", "simsunextb", "song", "songti", "stsong", "书宋", "方正书宋", "fzss", "fzshusong"},
 			Names:         []string{"宋体", "新宋体", "SimSun", "NSimSun", "SongTi", "STSong", "方正书宋简体", "FZShuSong-Z01", "FZShuSong-Z01S"},
 			Files:         []string{"simsun.ttc", "simsun.ttf", "simsun*.ttc", "simsun*.ttf", "nsimsun.ttf", "nsimsun*.ttf", "nsimsun*.ttc", "STSONG.TTF", "FZSSJW.TTF", "fzss*.ttf", "fzss*.otf", "songti*.ttc", "songti*.ttf"},
-			FallbackFiles: []string{"NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "SourceHanSerif*.otf", "SourceHanSerif*.ttc", "ARPLUMing*.ttc", "uming*.ttc", "wqy-zenhei*.ttc", "NotoSansCJK*.ttc"},
+			FallbackFiles: []string{"Noto Serif CJK SC", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "SourceHanSerif*.otf", "SourceHanSerif*.ttc", "ARPLUMing*.ttc", "uming*.ttc", "wqy-zenhei*.ttc", "Noto Sans CJK SC", "NotoSansCJK*.ttc"},
 			System:        "SimSun",
 		},
 		{
 			Keys:          []string{"黑体", "hei", "simhei", "heiti", "sthei", "方正黑体", "fzht", "fzhei"},
 			Names:         []string{"黑体", "SimHei", "HeiTi", "STHeiti", "方正黑体简体", "FZHei-B01", "FZHei-B01S"},
 			Files:         []string{"simhei.ttf", "simhei*.ttf", "simhei*.ttc", "STXIHEI.TTF", "stheiti*.ttc", "FZHT_GB18030.TTF", "FZHTJW.TTF", "fzht*.ttf", "fzht*.otf"},
-			FallbackFiles: []string{"NotoSansCJK*.ttc", "NotoSansCJK*.otf", "SourceHanSans*.otf", "SourceHanSans*.ttc", "wqy-zenhei*.ttc", "wqy-zenhei*.ttf", "wqy-microhei*.ttc"},
+			FallbackFiles: []string{"Noto Sans CJK SC", "NotoSansCJK*.ttc", "NotoSansCJK*.otf", "SourceHanSans*.otf", "SourceHanSans*.ttc", "wqy-zenhei*.ttc", "wqy-zenhei*.ttf", "wqy-microhei*.ttc"},
 			System:        "SimHei",
 		},
 		{
 			Keys:          []string{"楷体_GB2312", "KaiTi_GB2312", "kaitigb2312", "楷体gb2312"},
 			Names:         []string{"楷体_GB2312", "KaiTi_GB2312"},
 			Files:         []string{"simkai_gb2312*.ttf", "kaiti_gb2312*.ttf", "kaitigb2312*.ttf", "楷体_GB2312*.ttf", "楷体_GB2312*.otf"},
-			FallbackFiles: []string{"simkai.ttf", "simkai*.ttf", "kaiti*.ttf", "STKAITI.TTF", "ARPLUKai*.ttc", "NotoSerifCJK*.ttc"},
+			FallbackFiles: []string{"simkai.ttf", "simkai*.ttf", "kaiti*.ttf", "STKAITI.TTF", "ARPLUKai*.ttc", "Noto Serif CJK SC", "NotoSerifCJK*.ttc"},
 			System:        "KaiTi_GB2312",
 		},
 		{
 			Keys:          []string{"楷体", "kai", "kaiti", "simkai", "stkaiti", "华文楷体", "方正楷体", "fzkt", "fzkai"},
 			Names:         []string{"楷体", "KaiTi", "SimKai", "STKaiti", "华文楷体", "方正楷体简体", "FZKai-Z03", "FZKai-Z03S"},
 			Files:         []string{"simkai.ttf", "simkai*.ttf", "kaiti.ttf", "kaiti*.ttf", "STKAITI.TTF", "FZKTJ.TTF", "FZKTJW.TTF", "fzkai*.ttf", "fzkai*.otf", "fzkt*.ttf", "fzkt*.otf"},
-			FallbackFiles: []string{"ARPLUKai*.ttc", "ukai*.ttc", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "wqy-zenhei*.ttc"},
+			FallbackFiles: []string{"ARPLUKai*.ttc", "ukai*.ttc", "Noto Serif CJK SC", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "wqy-zenhei*.ttc"},
 			System:        "KaiTi",
 		},
 		{
 			Keys:          []string{"仿宋_GB2312", "FangSong_GB2312", "fangsonggb2312", "仿宋gb2312"},
 			Names:         []string{"仿宋_GB2312", "FangSong_GB2312"},
 			Files:         []string{"simfang_gb2312*.ttf", "fangsong_gb2312*.ttf", "fangsonggb2312*.ttf", "仿宋_GB2312*.ttf", "仿宋_GB2312*.otf"},
-			FallbackFiles: []string{"simfang.ttf", "simfang*.ttf", "fangsong*.ttf", "STFANGSO.TTF", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf"},
+			FallbackFiles: []string{"simfang.ttf", "simfang*.ttf", "fangsong*.ttf", "STFANGSO.TTF", "Noto Serif CJK SC", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf"},
 			System:        "FangSong_GB2312",
 		},
 		{
 			Keys:          []string{"仿宋", "fang", "fangsong", "simfang", "stfangsong", "华文仿宋", "方正仿宋", "fzfs", "fzfangsong"},
 			Names:         []string{"仿宋", "FangSong", "SimFang", "STFangsong", "华文仿宋", "方正仿宋简体", "FZFangSong-Z02", "FZFangSong-Z02S"},
 			Files:         []string{"simfang.ttf", "simfang*.ttf", "fangsong.ttf", "fangsong*.ttf", "STFANGSO.TTF", "FZFSJ.TTF", "FZFSJW.TTF", "fzfs*.ttf", "fzfs*.otf"},
-			FallbackFiles: []string{"NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "SourceHanSerif*.otf", "wqy-zenhei*.ttc"},
+			FallbackFiles: []string{"Noto Serif CJK SC", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "SourceHanSerif*.otf", "wqy-zenhei*.ttc"},
 			System:        "FangSong",
 		},
 		{
 			Keys:          []string{"华文中宋", "stzhongsong", "zhongsong"},
 			Names:         []string{"华文中宋", "STZhongsong"},
 			Files:         []string{"STZHONGS.TTF", "stzhongsong*.ttf", "stzhongsong*.otf"},
-			FallbackFiles: []string{"simsun.ttc", "simsun*.ttc", "STSONG.TTF", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf"},
+			FallbackFiles: []string{"simsun.ttc", "simsun*.ttc", "STSONG.TTF", "Noto Serif CJK SC", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf"},
 			System:        "STZhongsong",
 		},
 		{
 			Keys:          []string{"华文宋体", "stsong"},
 			Names:         []string{"华文宋体", "STSong"},
 			Files:         []string{"STSONG.TTF", "stsong*.ttf", "stsong*.otf"},
-			FallbackFiles: []string{"simsun.ttc", "simsun*.ttc", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf"},
+			FallbackFiles: []string{"simsun.ttc", "simsun*.ttc", "Noto Serif CJK SC", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf"},
 			System:        "STSong",
 		},
 		{
 			Keys:          []string{"华文细黑", "stxihei"},
 			Names:         []string{"华文细黑", "STXihei"},
 			Files:         []string{"STXIHEI.TTF", "stxihei*.ttf", "stxihei*.otf"},
-			FallbackFiles: []string{"simhei.ttf", "msyh.ttc", "NotoSansCJK*.ttc", "NotoSansCJK*.otf"},
+			FallbackFiles: []string{"simhei.ttf", "msyh.ttc", "Noto Sans CJK SC", "NotoSansCJK*.ttc", "NotoSansCJK*.otf"},
 			System:        "STXihei",
 		},
 		{
 			Keys:          []string{"华文行楷", "stxingkai"},
 			Names:         []string{"华文行楷", "STXingkai"},
 			Files:         []string{"STXINGKA.TTF", "stxingkai*.ttf", "stxingkai*.otf"},
-			FallbackFiles: []string{"simkai.ttf", "STKAITI.TTF", "NotoSerifCJK*.ttc"},
+			FallbackFiles: []string{"simkai.ttf", "STKAITI.TTF", "Noto Serif CJK SC", "NotoSerifCJK*.ttc"},
 			System:        "STXingkai",
 		},
 		{
 			Keys:          []string{"华文新魏", "stxinwei"},
 			Names:         []string{"华文新魏", "STXinwei"},
 			Files:         []string{"STXINWEI.TTF", "stxinwei*.ttf", "stxinwei*.otf"},
-			FallbackFiles: []string{"STZHONGS.TTF", "simsun.ttc", "NotoSerifCJK*.ttc"},
+			FallbackFiles: []string{"STZHONGS.TTF", "simsun.ttc", "Noto Serif CJK SC", "NotoSerifCJK*.ttc"},
 			System:        "STXinwei",
 		},
 		{
 			Keys:          []string{"华文隶书", "stliti", "隶书", "lisu", "simli"},
 			Names:         []string{"华文隶书", "STLiti", "隶书", "LiSu", "SimLi"},
 			Files:         []string{"STLITI.TTF", "SIMLI.TTF", "stliti*.ttf", "simli*.ttf", "lisu*.ttf"},
-			FallbackFiles: []string{"simkai.ttf", "NotoSerifCJK*.ttc"},
+			FallbackFiles: []string{"simkai.ttf", "Noto Serif CJK SC", "NotoSerifCJK*.ttc"},
 			System:        "LiSu",
 		},
 		{
 			Keys:          []string{"华文彩云", "stcaiyun"},
 			Names:         []string{"华文彩云", "STCaiyun"},
 			Files:         []string{"STCAIYUN.TTF", "stcaiyun*.ttf", "stcaiyun*.otf"},
-			FallbackFiles: []string{"simhei.ttf", "NotoSansCJK*.ttc"},
+			FallbackFiles: []string{"simhei.ttf", "Noto Sans CJK SC", "NotoSansCJK*.ttc"},
 			System:        "STCaiyun",
 		},
 		{
 			Keys:          []string{"华文琥珀", "sthupo"},
 			Names:         []string{"华文琥珀", "STHupo"},
 			Files:         []string{"STHUPO.TTF", "sthupo*.ttf", "sthupo*.otf"},
-			FallbackFiles: []string{"simhei.ttf", "NotoSansCJK*.ttc"},
+			FallbackFiles: []string{"simhei.ttf", "Noto Sans CJK SC", "NotoSansCJK*.ttc"},
 			System:        "STHupo",
 		},
 		{
 			Keys:          []string{"幼圆", "youyuan", "simyou"},
 			Names:         []string{"幼圆", "YouYuan", "SimYou"},
 			Files:         []string{"SIMYOU.TTF", "simyou*.ttf", "youyuan*.ttf"},
-			FallbackFiles: []string{"msyh.ttc", "simhei.ttf", "NotoSansCJK*.ttc"},
+			FallbackFiles: []string{"msyh.ttc", "simhei.ttf", "Noto Sans CJK SC", "NotoSansCJK*.ttc"},
 			System:        "YouYuan",
 		},
 		{
 			Keys:          []string{"等线", "dengxian", "deng"},
 			Names:         []string{"等线", "DengXian", "等线 Light", "DengXian Light"},
 			Files:         []string{"Deng.ttf", "Dengb.ttf", "Dengl.ttf", "deng*.ttf", "dengxian*.ttf"},
-			FallbackFiles: []string{"msyh.ttc", "msyh*.ttc", "NotoSansCJK*.ttc", "NotoSansCJK*.otf", "simhei.ttf"},
+			FallbackFiles: []string{"msyh.ttc", "msyh*.ttc", "Noto Sans CJK SC", "NotoSansCJK*.ttc", "NotoSansCJK*.otf", "simhei.ttf"},
 			System:        "DengXian",
 		},
 		{
 			Keys:          []string{"微软雅黑", "microsoftyahei", "yahei", "msyh"},
 			Names:         []string{"微软雅黑", "Microsoft YaHei", "YaHei", "MSYH"},
 			Files:         []string{"msyh.ttc", "msyh.ttf", "msyh*.ttc", "msyh*.ttf"},
-			FallbackFiles: []string{"NotoSansCJK*.ttc", "NotoSansCJK*.otf", "SourceHanSans*.otf", "wqy-zenhei*.ttc", "wqy-microhei*.ttc"},
+			FallbackFiles: []string{"Noto Sans CJK SC", "NotoSansCJK*.ttc", "NotoSansCJK*.otf", "SourceHanSans*.otf", "wqy-zenhei*.ttc", "wqy-microhei*.ttc"},
 			System:        "Microsoft YaHei",
 		},
 		{
@@ -1491,12 +1491,7 @@ func appendFileMatch(matches *[]FileMatch, seen map[fileKey]int, matcher *patter
 	if rank == MatchNone {
 		return
 	}
-	suffix := matcher.styleSuffixNormalized(candName)
-	if rank == MatchFuzzy || suffix == "" {
-		if fileSuffix := matcher.styleSuffixNormalized(file.filename); fileSuffix != "" {
-			suffix = fileSuffix
-		}
-	}
+	suffix := resolveCandidateStyleSuffix(matcher, file, candName, rank)
 	next := FileMatch{
 		Name:      file.Name,
 		Face:      file.Face,
@@ -1514,6 +1509,95 @@ func appendFileMatch(matches *[]FileMatch, seen map[fileKey]int, matcher *patter
 	}
 	seen[key] = len(*matches)
 	*matches = append(*matches, next)
+}
+
+// resolveCandidateStyleSuffix 结合匹配名后缀与文件名尾段提取字体真实字重与斜体样式后缀
+// 入参: matcher 匹配器, file 字体文件候选, candName 匹配所用规范名, rank 匹配等级
+// 返回: string 样式后缀
+func resolveCandidateStyleSuffix(matcher *patternMatcher, file *FileCandidate, candName string, rank int) string {
+	suffix := matcher.styleSuffixNormalized(candName)
+	if _, _, known := fileWeightStyle(suffix); known {
+		return suffix
+	}
+	if fileSuffix := matcher.styleSuffixNormalized(file.filename); fileSuffix != "" {
+		if _, _, fileKnown := fileWeightStyle(fileSuffix); fileKnown || rank == MatchFuzzy || suffix == "" {
+			suffix = fileSuffix
+		}
+	}
+	if _, _, knownNow := fileWeightStyle(suffix); !knownNow {
+		if baseSuffix := fileBaseStyleSuffix(file.lowerBase); baseSuffix != "" {
+			suffix = baseSuffix
+		}
+	}
+	return suffix
+}
+
+// fileBaseStyleSuffix 从小写文件名分隔尾段提取OpenType字重或斜体词，避免集合字面同名时误选Black/Thin等极端字重
+// 入参: lowerBase 小写基础文件名
+// 返回: string 识别到的样式词，未命中返回空串
+func fileBaseStyleSuffix(lowerBase string) string {
+	if lowerBase == "" {
+		return ""
+	}
+	stem := lowerBase
+	if dot := strings.LastIndexByte(stem, '.'); dot > 0 {
+		stem = stem[:dot]
+	}
+	sep := strings.LastIndexAny(stem, "-_ ")
+	if sep < 0 || sep+1 >= len(stem) {
+		return ""
+	}
+	tail := stem[sep+1:]
+	if _, _, known := fileWeightStyle(tail); known {
+		return tail
+	}
+	return ""
+}
+
+// fileWeightStyle 解析样式后缀对应的标准字重与斜体标志
+// 入参: suffix 样式后缀
+// 返回: int 标准字重(100至900), bool 是否斜体, bool 是否明确识别为样式词
+func fileWeightStyle(suffix string) (int, bool, bool) {
+	switch suffix {
+	case "r", "regular", "normal", "roman", "常规":
+		return 400, false, true
+	case "thin":
+		return 100, false, true
+	case "thinitalic", "thinoblique":
+		return 100, true, true
+	case "extralight", "ultralight":
+		return 200, false, true
+	case "extralightitalic", "ultralightitalic", "extralightoblique", "ultralightoblique":
+		return 200, true, true
+	case "light", "demilight":
+		return 300, false, true
+	case "lightitalic", "demilightitalic", "lightoblique", "demilightoblique":
+		return 300, true, true
+	case "medium":
+		return 500, false, true
+	case "mediumitalic", "mediumoblique":
+		return 500, true, true
+	case "semibold", "demibold":
+		return 600, false, true
+	case "semibolditalic", "demibolditalic", "semiboldoblique", "demiboldoblique":
+		return 600, true, true
+	case "b", "bd", "bold":
+		return 700, false, true
+	case "bi", "bolditalic", "boldoblique", "boldslanted", "italicbold", "obliquebold", "slantedbold":
+		return 700, true, true
+	case "extrabold", "ultrabold":
+		return 800, false, true
+	case "extrabolditalic", "ultrabolditalic", "extraboldoblique", "ultraboldoblique":
+		return 800, true, true
+	case "black", "heavy":
+		return 900, false, true
+	case "blackitalic", "heavyitalic", "blackoblique", "heavyoblique":
+		return 900, true, true
+	case "i", "it", "italic", "oblique", "slanted":
+		return 400, true, true
+	default:
+		return 400, false, false
+	}
 }
 
 // sortFileMatches 排序字体文件匹配结果
@@ -1540,63 +1624,44 @@ func fileMatchLess(left, right FileMatch) bool {
 	return left.sortName < right.sortName
 }
 
-// fileStyleRank 获取字体文件样式匹配等级
+// fileStyleRank 按目标粗斜体与标准字重距离计算字体文件样式匹配等级
 // 入参: suffix 样式后缀, bold 是否粗体, italic 是否斜体
-// 返回: int 样式匹配等级
+// 返回: int 样式匹配等级，越小越优先
 func fileStyleRank(suffix string, bold, italic bool) int {
-	fileBold, fileItalic := fileStyleFromSuffix(suffix)
+	weight, fileItalic, known := fileWeightStyle(suffix)
 	rank := 0
-	if fileBold != bold {
-		rank += 2
+	if bold {
+		switch weight {
+		case 700:
+		case 600, 800:
+			rank += 1
+		case 500, 900:
+			rank += 2
+		case 400:
+			rank += 3
+		default:
+			rank += 4
+		}
+	} else {
+		switch weight {
+		case 400:
+		case 300, 500:
+			rank += 1
+		case 200, 600:
+			rank += 2
+		case 100, 700:
+			rank += 3
+		default:
+			rank += 4
+		}
+		if !known && suffix != "" {
+			rank++
+		}
 	}
 	if fileItalic != italic {
-		rank += 2
-	}
-	if !bold && !italic && !fileBold && !fileItalic && suffix != "" && !fileRegularSuffix(suffix) {
-		rank++
+		rank += 5
 	}
 	return rank
-}
-
-// fileStyleFromSuffix 获取样式后缀对应的字体样式
-// 入参: suffix 样式后缀
-// 返回: bool 是否粗体, bool 是否斜体
-func fileStyleFromSuffix(suffix string) (bool, bool) {
-	bold := suffix == "b" ||
-		suffix == "bd" ||
-		suffix == "bold" ||
-		suffix == "bi" ||
-		suffix == "bolditalic" ||
-		suffix == "boldoblique" ||
-		suffix == "boldslanted" ||
-		suffix == "italicbold" ||
-		suffix == "obliquebold" ||
-		suffix == "slantedbold"
-	italic := suffix == "i" ||
-		suffix == "it" ||
-		suffix == "italic" ||
-		suffix == "oblique" ||
-		suffix == "slanted" ||
-		suffix == "bi" ||
-		suffix == "bolditalic" ||
-		suffix == "boldoblique" ||
-		suffix == "boldslanted" ||
-		suffix == "italicbold" ||
-		suffix == "obliquebold" ||
-		suffix == "slantedbold"
-	return bold, italic
-}
-
-// fileRegularSuffix 判断是否为常规样式后缀
-// 入参: suffix 样式后缀
-// 返回: bool 是否为常规样式后缀
-func fileRegularSuffix(suffix string) bool {
-	switch suffix {
-	case "r", "regular", "normal", "roman", "常规":
-		return true
-	default:
-		return false
-	}
 }
 
 // fileKnownStyleSuffix 判断是否为已知样式后缀
@@ -1804,7 +1869,7 @@ func (idx *FileIndex) ProbePaths(names []string, bold, italic bool, limit int) [
 	addCandidate := func(pos int, matcher *patternMatcher, tier, priority int) {
 		file := &idx.candidates[pos]
 		key := file.fold
-		sr := fileStyleRank(matcher.styleSuffixNormalized(matcher.candidateName(file)), wantBold, wantItalic)
+		sr := fileStyleRank(resolveCandidateStyleSuffix(matcher, file, matcher.candidateName(file), MatchPartial), wantBold, wantItalic)
 		if existing, ok := seen[key]; ok {
 			cur := &scored[existing]
 			if tier < cur.tier || (tier == cur.tier && (sr < cur.styleRank || (sr == cur.styleRank && priority < cur.priority))) {

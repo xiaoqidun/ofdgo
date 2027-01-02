@@ -56,7 +56,7 @@ func DecodeWOFF2(data []byte) ([]byte, bool, error) {
 	tags := make([]string, 0, count)
 	sizes := make([]uint32, 0, count)
 	table := make(map[string][]byte, count)
-	pos, total, transformed := 48, uint64(0), false
+	pos, total, sfntTotal, transformed := 48, uint64(0), 12+uint64(count)*16, false
 	for range count {
 		if pos >= len(data) {
 			return nil, true, fmt.Errorf("truncated WOFF2 directory")
@@ -104,6 +104,11 @@ func DecodeWOFF2(data []byte) ([]byte, bool, error) {
 		if uint64(size) > uint64(math.MaxInt)-total {
 			return nil, true, fmt.Errorf("WOFF2 font size overflow")
 		}
+		padded := (uint64(size) + 3) &^ 3
+		if sfntTotal+padded > math.MaxUint32 {
+			return nil, true, fmt.Errorf("WOFF2 font size exceeds SFNT format limit")
+		}
+		sfntTotal += padded
 		total += uint64(size)
 		tags = append(tags, tag)
 		sizes = append(sizes, size)

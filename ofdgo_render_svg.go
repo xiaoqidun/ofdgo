@@ -555,6 +555,7 @@ type svgPageVisitor struct {
 	precision             int
 	pathCount             int
 	scratch               []byte
+	scopeScratch          []byte
 	defBuf                []byte
 	pathData              []byte
 	qOps                  []svgQuantOp
@@ -961,6 +962,7 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 		return b[:0]
 	}
 	v.scratch = resetBytes(v.scratch)
+	v.scopeScratch = resetBytes(v.scopeScratch)
 	v.defBuf = resetBytes(v.defBuf)
 	v.pathData = resetBytes(v.pathData)
 	v.pendingPath = resetBytes(v.pendingPath)
@@ -2384,9 +2386,9 @@ func appendSVGStrokeAttr(buf []byte, c color.RGBA) []byte {
 }
 
 // writeRemappedSVGFragment 在SVG标签属性内将模板长哈希clip与字形ID归约为本页短序号，并按需附加前缀作用域
-// 入参: w 输出流, scratch 复用字节缓冲, raw 原始模板片段字节, idMap 长哈希到短序号映射表, idPrefix 原始ID前缀, escapedIDPrefix 转义ID前缀, defPrefixes 局部定义前缀列表
+// 入参: w 输出流, scratch 复用字节缓冲, scopeScratch 作用域二次改写复用字节缓冲, raw 原始模板片段字节, idMap 长哈希到短序号映射表, idPrefix 原始ID前缀, escapedIDPrefix 转义ID前缀, defPrefixes 局部定义前缀列表
 // 返回: error 写入错误
-func writeRemappedSVGFragment(w io.Writer, scratch *[]byte, raw []byte, idMap map[string]string, idPrefix, escapedIDPrefix string, defPrefixes []string) error {
+func writeRemappedSVGFragment(w io.Writer, scratch, scopeScratch *[]byte, raw []byte, idMap map[string]string, idPrefix, escapedIDPrefix string, defPrefixes []string) error {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -2471,8 +2473,11 @@ func writeRemappedSVGFragment(w io.Writer, scratch *[]byte, raw []byte, idMap ma
 	}
 	*scratch = buf
 	if escapedIDPrefix != "" && len(defPrefixes) > 0 {
-		var tmp []byte
-		return writeScopedSVGFragment(w, &tmp, buf, idPrefix, escapedIDPrefix, false, false, defPrefixes)
+		if scopeScratch == nil || scopeScratch == scratch {
+			var tmp []byte
+			scopeScratch = &tmp
+		}
+		return writeScopedSVGFragment(w, scopeScratch, buf, idPrefix, escapedIDPrefix, false, false, defPrefixes)
 	}
 	_, err := w.Write(buf)
 	return err
@@ -4689,7 +4694,7 @@ func (v *svgPageVisitor) appendTemplateFragment(frag *svgTemplateFragment) error
 			if needRemap {
 				var remapped bytes.Buffer
 				remapped.Grow(len(frag.rawDefs) + 32)
-				if err := writeRemappedSVGFragment(&remapped, &v.scratch, frag.rawDefs, v.tplIDMap, v.idPrefix, v.escapedIDPrefix, frag.defPrefixes); err != nil {
+				if err := writeRemappedSVGFragment(&remapped, &v.scratch, &v.scopeScratch, frag.rawDefs, v.tplIDMap, v.idPrefix, v.escapedIDPrefix, frag.defPrefixes); err != nil {
 					v.err = err
 					return err
 				}
@@ -4738,7 +4743,7 @@ func (v *svgPageVisitor) appendTemplateFragment(frag *svgTemplateFragment) error
 	}
 	if len(frag.markup) != 0 {
 		if needRemap {
-			if err := writeRemappedSVGFragment(v.writer, &v.scratch, frag.markup, v.tplIDMap, v.idPrefix, v.escapedIDPrefix, frag.defPrefixes); err != nil {
+			if err := writeRemappedSVGFragment(v.writer, &v.scratch, &v.scopeScratch, frag.markup, v.tplIDMap, v.idPrefix, v.escapedIDPrefix, frag.defPrefixes); err != nil {
 				v.err = err
 				return err
 			}

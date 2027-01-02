@@ -132,7 +132,7 @@ export function createTableController(deps) {
 		ensureObjectDetails, pageCan, visiblePageBounds, updateObjectControls,
 		syncColorIndicator, displayPoints, pointsMillimeters, inputMillimeters,
 		requestLocalFontsBeforeOpen, resolveTableInsertFont, loadCellRichFonts,
-		setBusy, showError, getDocumentDialogs, formDialogOpen, closePopovers, setDisabled,
+		showError, getDocumentDialogs, formDialogOpen, closePopovers, setDisabled,
 	} = deps;
 
 	const applyDisabled = (node, value) => {

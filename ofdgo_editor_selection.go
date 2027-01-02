@@ -924,7 +924,7 @@ func (e *Editor) StyleTargetsFonts(page int, paths []ObjectPath, changes []TextF
 			}
 			if object.Type == "TextObject" && !reflow {
 				text := object.TextObject
-				from := TextFontStyle{Font: text.Font, Bold: text.Weight >= 700, Italic: text.Italic}
+				from := TextFontStyle{Font: text.Font, Bold: text.Weight >= 600, Italic: text.Italic}
 				to, ok := mapping[from]
 				if !ok || to == from {
 					continue

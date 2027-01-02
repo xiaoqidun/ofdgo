@@ -144,6 +144,12 @@ type readOnlyCompositeTag struct {
 	size    float64
 }
 
+// liteRichTextMeta 保存轻量对象列表中富文本复合对象的纯文本摘要与首个有效字号
+type liteRichTextMeta struct {
+	text string
+	size float64
+}
+
 // readOnlyParentMember 保存只读态按父容器路径展开的直接成员及其累积变换矩阵
 type readOnlyParentMember struct {
 	object       ofdgo.GraphicObject
@@ -1873,6 +1879,47 @@ func applyReadOnlyCompositeTag(item map[string]any, tag readOnlyCompositeTag) {
 	}
 }
 
+// resolveTableDimensions 根据单元格矩阵与行列定义计算表格有效行数与列数
+// 入参: cellRows 单元格矩阵行数, cellCols 首行单元格列数, rowCount 行定义数量, colCount 列定义数量
+// 返回: int 有效行数, int 有效列数
+func resolveTableDimensions(cellRows, cellCols, rowCount, colCount int) (int, int) {
+	rows := cellRows
+	if rows == 0 {
+		rows = rowCount
+	}
+	cols := cellCols
+	if cols == 0 {
+		cols = colCount
+	}
+	return rows, cols
+}
+
+// tableDimensions 从编辑器表格对象提取有效行数与列数
+// 入参: tbl 表格对象
+// 返回: int 有效行数, int 有效列数
+func tableDimensions(tbl ofdgo.Table) (int, int) {
+	cellCols := 0
+	if len(tbl.Cells) > 0 {
+		cellCols = len(tbl.Cells[0])
+	}
+	return resolveTableDimensions(len(tbl.Cells), cellCols, len(tbl.Rows), len(tbl.Columns))
+}
+
+// richTextSummary 拼接富文本片段纯文本并提取首个正数字号
+// 入参: runs 富文本片段切片
+// 返回: liteRichTextMeta 富文本纯文本摘要与首个有效字号
+func richTextSummary(runs []ofdgo.RichTextRun) liteRichTextMeta {
+	var sb strings.Builder
+	var size float64
+	for _, run := range runs {
+		sb.WriteString(run.Text)
+		if size == 0 && run.Format.Size > 0 {
+			size = run.Format.Size
+		}
+	}
+	return liteRichTextMeta{text: sb.String(), size: size}
+}
+
 // collectTemplateFlatObjectsForSession 在指定阅读会话中扁平展开模板页及嵌套子模板的绘制对象列表
 // 入参: ctx 取消Context, session 阅读会话, tplDefs 模板定义映射, tplID 模板ID, seen 已访问模板集合
 // 返回: []liteTemplateObject 展开后的模板对象切片, error 读取错误
@@ -3126,12 +3173,8 @@ func (e *businessEngine) editorObjectsLiteFiltered(index int, filter pageObjects
 	var stamps []ofdgo.SignatureStampCapability
 	var rawStampDetails []ofdgo.SignatureStampDetail
 	var barcodes []ofdgo.BarcodeInfo
-	type liteRichMeta struct {
-		text string
-		size float64
-	}
 	var tablesByID map[string][2]int
-	var richTextsByID map[string]liteRichMeta
+	var richTextsByID map[string]liteRichTextMeta
 	var revision uint64
 	var err error
 	var detailErr error
@@ -3162,17 +3205,7 @@ func (e *businessEngine) editorObjectsLiteFiltered(index int, filter pageObjects
 							continue
 						}
 						if tbl, tblErr := e.currentEditor.Table(index, hits[i].ID); tblErr == nil {
-							rows := len(tbl.Cells)
-							if rows == 0 {
-								rows = len(tbl.Rows)
-							}
-							cols := 0
-							if len(tbl.Cells) > 0 {
-								cols = len(tbl.Cells[0])
-							}
-							if cols == 0 {
-								cols = len(tbl.Columns)
-							}
+							rows, cols := tableDimensions(tbl)
 							if tablesByID == nil {
 								tablesByID = make(map[string][2]int)
 							}
@@ -3180,18 +3213,10 @@ func (e *businessEngine) editorObjectsLiteFiltered(index int, filter pageObjects
 							continue
 						}
 						if rt, rtErr := e.currentEditor.RichText(index, hits[i].ID); rtErr == nil {
-							var sb strings.Builder
-							var size float64
-							for _, run := range rt.Runs {
-								sb.WriteString(run.Text)
-								if size == 0 && run.Format.Size > 0 {
-									size = run.Format.Size
-								}
-							}
 							if richTextsByID == nil {
-								richTextsByID = make(map[string]liteRichMeta)
+								richTextsByID = make(map[string]liteRichTextMeta)
 							}
-							richTextsByID[hits[i].ID] = liteRichMeta{text: sb.String(), size: size}
+							richTextsByID[hits[i].ID] = richTextSummary(rt.Runs)
 						}
 					}
 				}
@@ -3360,7 +3385,7 @@ func (e *businessEngine) editorObjectsLiteFiltered(index int, filter pageObjects
 				key := "template:" + url.QueryEscape(ref.TemplateID)
 				if cached, hitCache := e.currentSession.editorObjCache.getTemplateMembers(revision, normID); hitCache {
 					var tplTables map[int][2]int
-					var tplRichTexts map[int]liteRichMeta
+					var tplRichTexts map[int]liteRichTextMeta
 					var tplTags map[string]readOnlyCompositeTag
 					tplTagsLoaded := false
 					lookupTplTag := func(objID string) (readOnlyCompositeTag, bool) {
@@ -3390,17 +3415,7 @@ func (e *businessEngine) editorObjectsLiteFiltered(index int, filter pageObjects
 										continue
 									}
 									if tbl, _, _, _, tblErr := e.currentEditor.CompositeTableSnapshot(index, member); tblErr == nil {
-										rows := len(tbl.Cells)
-										if rows == 0 {
-											rows = len(tbl.Rows)
-										}
-										cols := 0
-										if len(tbl.Cells) > 0 {
-											cols = len(tbl.Cells[0])
-										}
-										if cols == 0 {
-											cols = len(tbl.Columns)
-										}
+										rows, cols := tableDimensions(tbl)
 										if tplTables == nil {
 											tplTables = make(map[int][2]int)
 										}
@@ -3408,18 +3423,10 @@ func (e *businessEngine) editorObjectsLiteFiltered(index int, filter pageObjects
 										continue
 									}
 									if rt, _, _, rtErr := e.currentEditor.CompositeRichText(index, member); rtErr == nil {
-										var sb strings.Builder
-										var size float64
-										for _, run := range rt.Runs {
-											sb.WriteString(run.Text)
-											if size == 0 && run.Format.Size > 0 {
-												size = run.Format.Size
-											}
-										}
 										if tplRichTexts == nil {
-											tplRichTexts = make(map[int]liteRichMeta)
+											tplRichTexts = make(map[int]liteRichTextMeta)
 										}
-										tplRichTexts[mIdx] = liteRichMeta{text: sb.String(), size: size}
+										tplRichTexts[mIdx] = richTextSummary(rt.Runs)
 									}
 								}
 							})
@@ -3767,17 +3774,11 @@ func (e *businessEngine) readOnlyCompositeTags(ctx context.Context, pageID strin
 					} `json:"value"`
 				}
 				if json.Unmarshal([]byte(trimmed), &parsed) == nil {
-					rows := len(parsed.Value.Cells)
-					if rows == 0 {
-						rows = len(parsed.Value.Rows)
-					}
-					cols := 0
+					cellCols := 0
 					if len(parsed.Value.Cells) > 0 {
-						cols = len(parsed.Value.Cells[0])
+						cellCols = len(parsed.Value.Cells[0])
 					}
-					if cols == 0 {
-						cols = len(parsed.Value.Columns)
-					}
+					rows, cols := resolveTableDimensions(len(parsed.Value.Cells), cellCols, len(parsed.Value.Rows), len(parsed.Value.Columns))
 					if rows > 0 || cols > 0 {
 						meta.rows = rows
 						meta.cols = cols
@@ -3807,23 +3808,15 @@ func (e *businessEngine) readOnlyCompositeTags(ctx context.Context, pageID strin
 			} else if kind == "richText" {
 				var parsed struct {
 					Value struct {
-						Runs []struct {
-							Text   string `json:"text"`
-							Format struct {
-								Size float64 `json:"size"`
-							} `json:"format"`
-						} `json:"runs"`
+						Runs []ofdgo.RichTextRun `json:"runs"`
 					} `json:"value"`
 				}
 				if json.Unmarshal([]byte(trimmed), &parsed) == nil {
-					var sb strings.Builder
-					for _, run := range parsed.Value.Runs {
-						sb.WriteString(run.Text)
-						if meta.size == 0 && run.Format.Size > 0 {
-							meta.size = run.Format.Size
-						}
+					summary := richTextSummary(parsed.Value.Runs)
+					meta.text = summary.text
+					if meta.size == 0 && summary.size > 0 {
+						meta.size = summary.size
 					}
-					meta.text = sb.String()
 				}
 			}
 		}
@@ -4354,18 +4347,7 @@ func (e *businessEngine) readOnlyPageObjects(ctx context.Context, index int, fil
 				compositeTags = tags
 			}
 		}
-		if len(compositeTags) == 0 {
-			return readOnlyCompositeTag{}, false
-		}
-		if tag, hit := compositeTags[objID]; hit {
-			return tag, true
-		}
-		for tid, tag := range compositeTags {
-			if sameWebUIObjectID(tid, objID) {
-				return tag, true
-			}
-		}
-		return readOnlyCompositeTag{}, false
+		return matchCompositeTagByID(compositeTags, objID)
 	}
 	if needContent && page != nil {
 		for _, layer := range page.Content.Layer {
@@ -8077,9 +8059,6 @@ func (e *businessEngine) templateFontLookup(ctx context.Context, revision uint64
 	}
 }
 
-// collectTemplateFlatObjects 按背景、正文、前景顺序递归展开模板及其嵌套子模板的全部图元，并防循环引用
-// 入参: ctx 取消Context, tplDefs 文档模板定义映射, tplID 模板标识, seen 已访问规范化模板标识集合
-// 返回: []liteTemplateObject 平铺图元列表, error 读取或取消错误
 // collectTemplateFlatObjects 扁平展开指定模板页及嵌套子模板的绘制对象列表，附带容器分组信息
 // 入参: ctx 取消Context, tplDefs 模板定义映射, tplID 模板ID, seen 已访问模板集合
 // 返回: []liteTemplateObject 展开后的模板对象切片, error 读取错误
@@ -11095,13 +11074,77 @@ func (e *businessEngine) withReadOnlyEditorEngine(ctx context.Context, fn func(*
 	defer func() {
 		_ = editor.Close()
 	}()
+	src := e.currentSession
+	roSession := &session{
+		Reader:                 src.Reader,
+		Renderer:               src.Renderer,
+		backendRenderers:       src.backendRenderers,
+		ctx:                    ctx,
+		source:                 src.source,
+		input:                  src.input,
+		sourceInput:            src.sourceInput,
+		sourceFormat:           src.sourceFormat,
+		sourceFontNames:        src.sourceFontNames,
+		sourceSkipHiddenSlides: src.sourceSkipHiddenSlides,
+		sourceOOXImport:        src.sourceOOXImport,
+		sourceEncryptedCert:    src.sourceEncryptedCert,
+		sourceCertReencrypt:    src.sourceCertReencrypt,
+		editorEncryptionSet:    src.editorEncryptionSet,
+		importedSignatures:     src.importedSignatures,
+		xlsxSheets:             src.xlsxSheets,
+		ooxInspectCache:        src.ooxInspectCache,
+		xlsxPagedPrint:         src.xlsxPagedPrint,
+		fontFS:                 src.fontFS,
+		sourceFontFS:           src.sourceFontFS,
+		fontGen:                src.fontGen,
+		backend:                src.backend,
+		doc:                    src.doc,
+		pageCache:              src.pageCache,
+		pageMetaMu:             src.pageMetaMu,
+		boxCache:               src.boxCache,
+		pageCapCache:           src.pageCapCache,
+		openActionCache:        src.openActionCache,
+		openTemplatesLoaded:    src.openTemplatesLoaded,
+		openTemplates:          src.openTemplates,
+		textCache:              src.textCache,
+		fontAnnotations:        src.fontAnnotations,
+		signatures:             src.signatures,
+		signatureError:         src.signatureError,
+		signaturesRead:         src.signaturesRead,
+		ofdProtected:           src.ofdProtected,
+		ofdProtectedRead:       src.ofdProtectedRead,
+		editing:                false,
+		editor:                 editor,
+		revision:               src.revision,
+		baseRevision:           src.baseRevision,
+		editSeq:                src.editSeq,
+		renderEpoch:            src.renderEpoch,
+		imageURLPrefix:         src.imageURLPrefix,
+		knownResource:          src.knownResource,
+		readOnlyResources:      src.readOnlyResources,
+		editorObjCache:         newEditorObjectCache(),
+	}
+	roSession.editRevision.Store(src.editRevision.Load())
+	roSession.sourceSyncGen.Store(src.sourceSyncGen.Load())
+	fontDirs := e.fontDirs
+	if len(fontDirs) == 0 && src.Renderer != nil {
+		if dirs, _ := src.Renderer.FontSources(); len(dirs) > 0 {
+			fontDirs = dirs
+		}
+	}
 	temp := &businessEngine{
 		runtime:        e.runtime,
-		currentSession: e.currentSession,
+		currentSession: roSession,
 		currentEditor:  editor,
 		ctx:            ctx,
 		resolveInput:   e.resolveInput,
 		conversionPool: e.conversionPool,
+		compatibility:  e.compatibility,
+		fontDirs:       fontDirs,
+	}
+	temp.syncEditorFontFS(editor, src.fontFS, src.sourceFontFS)
+	if src.Renderer != nil {
+		temp.syncEditorBackends(editor, src.Renderer.Backends())
 	}
 	return fn(temp)
 }

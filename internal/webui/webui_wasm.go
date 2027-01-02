@@ -1204,7 +1204,6 @@ func wasmJSONSegmentValue(value any, fallback string, ownedBufs *[4]*bytes.Buffe
 		}
 	}
 	buf := acquireWASMJSONBuf()
-	buf.Reset()
 	if err := AppendNoEscapeJSON(buf, value); err != nil {
 		releaseWASMJSONBuf(buf)
 		return wasmFrameSegment{}, err
@@ -1393,7 +1392,6 @@ func encodeWASMPageFrameCore(data map[string]any, pooled bool) (*[]byte, error) 
 	}
 	metaBuf := acquireWASMJSONBuf()
 	defer releaseWASMJSONBuf(metaBuf)
-	metaBuf.Reset()
 	if err := AppendNoEscapeJSON(metaBuf, meta); err != nil {
 		return nil, err
 	}

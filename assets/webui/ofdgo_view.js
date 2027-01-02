@@ -2022,6 +2022,7 @@ function patchSVGDirtyObjects(oldSvg, newSvg, dirtyIds, preserveHidden = null) {
 	if (preserveHidden?.size) applyPreserveHidden(oldSvg, preserveHidden);
 	oldSvg._hairlineCandidates = null;
 	oldSvg._hairlineSnapKey = "";
+	oldSvg._hairlineQuickKey = "";
 	return true;
 }
 

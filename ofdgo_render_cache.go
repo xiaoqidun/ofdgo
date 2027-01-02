@@ -285,7 +285,7 @@ type ooxFontDigestCache struct {
 	inflight map[ooxFontDigestKey]*ooxFontDigestCall
 }
 
-// newOOXFontDigestCache 创建独立的有界OOX字体SHA-256并发去重缓存
+// newOOXFontDigestCache 创建独立的有界OOX字体128位指纹并发去重缓存
 // 返回: *ooxFontDigestCache 字体摘要缓存实例
 func newOOXFontDigestCache() *ooxFontDigestCache {
 	return &ooxFontDigestCache{

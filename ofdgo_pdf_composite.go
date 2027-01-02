@@ -812,6 +812,16 @@ func pdfGlyphAdvance(glyph pdfgo.Glyph, size, hscale float64) float64 {
 	return 0.5 * size * hscale
 }
 
+// pdfSameDirectGlyph 判断两个直通文本字形是否表示同一字符或字形编号
+// 入参: a 首个字形, b 目标字形
+// 返回: bool 是否为同一字形
+func pdfSameDirectGlyph(a, b pdfgo.Glyph) bool {
+	if a.Text != "" && b.Text != "" {
+		return a.Text == b.Text
+	}
+	return a.HasID && b.HasID && a.ID == b.ID
+}
+
 // canMergeDirectTextMark 检查单个直通文本图元是否具备同行合并前提
 // 入参: mark 文本图元
 // 返回: bool 是否允许参与同行合并
@@ -916,22 +926,16 @@ func mergeDirectTextNodesWithMatrixArena(nodes []pdfCompositeNode, start int, fi
 			break
 		}
 		curFirst := m.Glyphs[0]
-		sameGlyph := func(a, b pdfgo.Glyph) bool {
-			if a.Text != "" && b.Text != "" {
-				return a.Text == b.Text
-			}
-			return a.HasID && b.HasID && a.ID == b.ID
-		}
-		if math.Abs(stepX) < 0.08*em && sameGlyph(curFirst, prevGlyph) {
+		if math.Abs(stepX) < 0.08*em && pdfSameDirectGlyph(curFirst, prevGlyph) {
 			break
 		}
-		if stepX < 0.25*refAdv && sameGlyph(curFirst, prevGlyph) {
+		if stepX < 0.25*refAdv && pdfSameDirectGlyph(curFirst, prevGlyph) {
 			break
 		}
-		if math.Hypot(firstPt.X-prevStartX, firstPt.Y-prevStartY) < 0.08*em && sameGlyph(curFirst, prevFirstGlyph) {
+		if math.Hypot(firstPt.X-prevStartX, firstPt.Y-prevStartY) < 0.08*em && pdfSameDirectGlyph(curFirst, prevFirstGlyph) {
 			break
 		}
-		if math.Hypot(firstPt.X-firstStartX, firstPt.Y-firstStartY) < 0.08*em && sameGlyph(curFirst, firstGlyph) {
+		if math.Hypot(firstPt.X-firstStartX, firstPt.Y-firstStartY) < 0.08*em && pdfSameDirectGlyph(curFirst, firstGlyph) {
 			break
 		}
 		valid := true

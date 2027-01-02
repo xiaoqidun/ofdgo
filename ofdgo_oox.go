@@ -2832,7 +2832,7 @@ func ooxClampRasterSize(wPt, hPt, dpi float64) (int, int, float64, bool) {
 	}
 	pxW := max(1, int(math.Ceil(sw)))
 	pxH := max(1, int(math.Ceil(sh)))
-	if int64(pxW) > math.MaxInt64/4/int64(pxH) {
+	if int64(pxW) > int64(math.MaxInt)/4/int64(pxH) {
 		return 0, 0, 0, false
 	}
 	effScale := min(float64(pxW)/wPt, float64(pxH)/hPt)

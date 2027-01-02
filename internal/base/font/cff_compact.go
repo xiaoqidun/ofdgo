@@ -201,6 +201,16 @@ func compactCFFOrdered(data []byte, expectedGlyphs int, glyphs []uint16) ([]byte
 	if err != nil {
 		return nil, nil, err
 	}
+	return compactParsedCIDCFFOrdered(cid, expectedGlyphs, ids, keep, seen)
+}
+
+// compactParsedCIDCFFOrdered 基于已解析的CIDFont结构按目标CID顺序裁剪CFF表，避免重复解析CFF主体
+// 入参: cid 已解析CID子集字体, expectedGlyphs 期望字形总数，小于等于0时跳过校验, ids 初始目标字形序列, keep 保留字形集合, seen 已入队字形集合
+// 返回: []byte 紧凑CFF数据, []uint16 新编号对应的原编号, error 结构或编码错误
+func compactParsedCIDCFFOrdered(cid *cidSubsetFont, expectedGlyphs int, ids []uint16, keep, seen map[uint16]bool) ([]byte, []uint16, error) {
+	if cid == nil {
+		return nil, nil, fmt.Errorf("nil CID CFF font")
+	}
 	if expectedGlyphs > 0 && len(cid.selects) != expectedGlyphs {
 		return nil, nil, fmt.Errorf("CFF glyph count does not match maxp")
 	}
@@ -213,7 +223,14 @@ func compactCFFOrdered(data []byte, expectedGlyphs int, glyphs []uint16) ([]byte
 	if err != nil {
 		return nil, nil, err
 	}
-	appendDeps()
+	var extra []uint16
+	for gid, used := range keep {
+		if used && !seen[gid] {
+			extra = append(extra, gid)
+		}
+	}
+	slices.Sort(extra)
+	ids = append(ids, extra...)
 	globalPrograms := subsetCFFSubroutines(cid.fonts[0].globals, globals)
 	chars := make([][]byte, len(ids))
 	selected := make([]int, len(ids))

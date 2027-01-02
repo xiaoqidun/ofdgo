@@ -954,6 +954,7 @@ func (e *businessEngine) toolStitch(args []platformValue) (any, error) {
 				defaultExt: defaultExt,
 				sniffZIP:   sniffZIP,
 			}
+			defer sw.abort()
 			rep, sErr := ofdgo.Stitch(ctx, items, sw, opts)
 			if sErr != nil {
 				sw.abort()

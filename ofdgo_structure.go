@@ -104,9 +104,9 @@ type structureObjectVisitor struct {
 	listTargets bool
 }
 
-// parseStructure 解析有界XML结构，按GB/T33476.3的ObjectRef规则识别公文引用
+// parseStructure 解析XML结构，按GB/T33476.3的ObjectRef规则识别公文引用
 // 入参: ctx 取消上下文, data 标引XML, tag 标引入口
-// 返回: *StructureNode 根节点, error 解析、限额或取消错误
+// 返回: *StructureNode 根节点, error 解析或取消错误
 func parseStructure(ctx context.Context, data []byte, tag CustomTag) (*StructureNode, error) {
 	if root, ok, err := parseStructureFast(ctx, data, tag); ok || err != nil {
 		return root, err

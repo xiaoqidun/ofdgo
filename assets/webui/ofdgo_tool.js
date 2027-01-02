@@ -1342,7 +1342,7 @@ export function mountSpliceFeature(deps) {
 			}
 			return true;
 		} catch (err) {
-			if (seq === splitPlanSeq && state.mode === "split") setStatus(formatSpliceError(err, "预算失败"));
+			if (seq === splitPlanSeq && state.mode === "split") setStatus(formatSpliceError(err, "预估失败"));
 			return false;
 		}
 	}
@@ -3034,7 +3034,7 @@ export function mountSpliceFeature(deps) {
 	});
 	runBtn.addEventListener("click", () => void runActiveMode());
 
-	window.addEventListener("unload", () => {
+	window.addEventListener("pagehide", () => {
 		clearWorkerIdleTimer();
 		destroyVirtualGrid();
 		if (thumbObserver) {

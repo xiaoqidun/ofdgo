@@ -4644,8 +4644,8 @@ const AI_TOOLS = [
 				page: { type: "integer", description: "页码（1基；list时省略为全部页，add/update/delete默认当前页）" },
 				pages: { type: "string", description: "delete按类型批量删除时的页码范围如1-3，留空为全部页" },
 				kind: { type: "string", enum: ["all", "note", "highlight", "watermark", "stamp", "link"], description: "add支持highlight/note；list与delete可按类型筛选" },
-				id: { type: "string", description: "update或单条delete时的注解ID" },
-				ids: { type: "array", items: { type: "string" }, description: "delete同页多条注解ID列表" },
+				id: { type: "string", description: "update或单条delete时的批注ID" },
+				ids: { type: "array", items: { type: "string" }, description: "delete同页多条批注ID列表" },
 				x: { type: "number", description: "add时左上角X坐标mm" },
 				y: { type: "number", description: "add时左上角Y坐标mm" },
 				w: { type: "number", description: "add时宽度mm" },
@@ -4723,7 +4723,7 @@ const AI_TOOLS = [
 			}
 			if (act === "update") {
 				const id = String(args.id || "").trim().replace(/^annotation:/, "");
-				if (!id) throw new Error("缺少注解ID");
+				if (!id) throw new Error("缺少批注ID");
 				const pageIdx = clampPage(args.page, now.doc?.pageCount, now.pageIndex + 1) - 1;
 				const cur = await ctx.callWASM("ofdgoReadAnnotation", pageIdx, id).catch(() => ({}));
 				const remark = args.remark !== undefined ? String(args.remark) : String(cur?.remark || "");
@@ -4750,7 +4750,7 @@ const AI_TOOLS = [
 					return { detail: `共${directIDs.length}项`, result: { ok: true, page: pageIdx + 1, deleted: directIDs.length } };
 				}
 				const kindFilter = String(args.kind || "").toLowerCase();
-				if (!kindFilter) throw new Error("请提供注解ID或要清除的kind类型");
+				if (!kindFilter) throw new Error("请提供批注ID或要清除的kind类型");
 				const raw = await fetchAllAnnotations(ctx);
 				const total = now.doc?.pageCount || 1;
 				const pageSet = Number(args.page) > 0 ? new Set([clampPage(args.page, total, 1)]) : parsePageScopeSet(args.pages, total);
@@ -5145,8 +5145,8 @@ const AI_TOOLS = [
 				lineWidth: { type: "number", description: "线宽mm" },
 				dashPattern: { type: "string", description: "虚线（空/solid实线，dash/dot/dashdot或\"3 2\"）" },
 				dashOffset: { type: "number", description: "虚线偏移mm" },
-				cap: { type: "string", enum: ["Butt", "Round", "Square"], description: "线帽" },
-				join: { type: "string", enum: ["Miter", "Round", "Bevel"], description: "拐角" },
+				cap: { type: "string", enum: ["Butt", "Round", "Square"], description: "端点" },
+				join: { type: "string", enum: ["Miter", "Round", "Bevel"], description: "转角" },
 				shapeKind: { type: "string", enum: ["line", "arrow", "double-arrow"], description: "直线/箭头类型" },
 				barcodeKind: { type: "string", enum: ["qr", "code128", "ean13", "pdf417"], description: "条码类型" },
 				barcodeContent: { type: "string", description: "条码内容" },
@@ -5516,12 +5516,12 @@ const AI_TOOLS = [
 			}
 			if (args.cap !== undefined) {
 				const mappedCap = CAP_MAP[String(args.cap || "").trim().toLowerCase()];
-				if (!mappedCap) throw new Error("线帽参数无效，须为Butt、Round或Square");
+				if (!mappedCap) throw new Error("端点参数无效，须为Butt、Round或Square");
 				styleObj.cap = mappedCap;
 			}
 			if (args.join !== undefined) {
 				const mappedJoin = JOIN_MAP[String(args.join || "").trim().toLowerCase()];
-				if (!mappedJoin) throw new Error("拐角参数无效，须为Miter、Round或Bevel");
+				if (!mappedJoin) throw new Error("转角参数无效，须为Miter、Round或Bevel");
 				styleObj.join = mappedJoin;
 			}
 			if (args.borderStyle !== undefined) {
@@ -11958,6 +11958,81 @@ export function createAssistantFeature(api) {
 			if (!st || st.sourceComplete || (!st.sourceFormat && !st.doc?.pendingSource) || typeof api.finishSource !== "function") return;
 			await raceAbort(Promise.resolve(api.finishSource(tab, true)), opSignal);
 		};
+		const createSharedToolContext = ({ getTargetTab, opSignal, assertAlive, allowCustomTab = false }) => ({
+			exportDocument: (format, indices = null, options = null) => {
+				assertAlive();
+				if (typeof api.exportDocument !== "function") throw new Error("当前环境暂不支持自动导出");
+				return raceAbort(api.exportDocument(getTargetTab(), format, indices, { ...options, signal: opSignal }), opSignal);
+			},
+			callTool: (toolName, callArgs) => {
+				assertAlive();
+				if (typeof api.callTool !== "function") throw new Error("当前环境暂不支持文档拼拆");
+				return raceAbort(api.callTool(toolName, callArgs, { signal: opSignal }), opSignal);
+			},
+			getTabDocumentFile: async (options = null, customTab = null) => {
+				assertAlive();
+				if (typeof api.getTabDocumentFile !== "function") throw new Error("当前环境暂不支持读取文档文件");
+				try {
+					return await raceAbort(api.getTabDocumentFile(allowCustomTab && customTab ? customTab : getTargetTab(), { ...options, signal: opSignal }), opSignal);
+				} catch (err) {
+					if (err?.name === "AbortError" && !opSignal?.aborted) throw new Error("用户已取消操作");
+					throw err;
+				}
+			},
+			getAllOpenDocumentFiles: async (options = null) => {
+				assertOwnerAlive();
+				if (typeof api.getAllOpenDocumentFiles !== "function") throw new Error("当前环境暂不支持读取多标签文档");
+				try {
+					return await raceAbort(api.getAllOpenDocumentFiles({ ...options, signal }), signal);
+				} catch (err) {
+					if (err?.name === "AbortError" && !signal?.aborted) throw new Error("用户已取消操作");
+					throw err;
+				}
+			},
+			createTempDirectory: typeof api.createTempDirectory === "function" ? () => {
+				assertOwnerAlive();
+				return raceAbort(api.createTempDirectory(), opSignal);
+			} : null,
+			removeTempDirectory: typeof api.removeTempDirectory === "function" ? dir => api.removeTempDirectory(dir) : null,
+			downloadBytes: async (bytes, mime, fileName) => {
+				assertOwnerAlive();
+				if (typeof api.downloadBytes !== "function") throw new Error("当前环境暂不支持下载文件");
+				if (!bytes?.byteLength) throw new Error("导出内容为空");
+				try {
+					await raceAbort(Promise.resolve(api.downloadBytes(bytes, mime, fileName, signal)), signal);
+				} catch (err) {
+					if (err?.name === "AbortError" && !signal?.aborted) throw new Error("用户已取消保存");
+					throw err;
+				}
+			},
+			downloadFile: async (file, mime, fileName) => {
+				assertOwnerAlive();
+				if (typeof api.downloadFile !== "function") throw new Error("当前环境暂不支持下载文件");
+				if (!file) throw new Error("导出内容为空");
+				try {
+					await raceAbort(Promise.resolve(api.downloadFile(file, mime, fileName, signal)), signal);
+				} catch (err) {
+					if (err?.name === "AbortError" && !signal?.aborted) throw new Error("用户已取消保存");
+					throw err;
+				}
+			},
+			openBytesInTab: (bytes, mime, fileName, opts = null) => {
+				assertOwnerAlive();
+				if (typeof api.openBytesInTab !== "function") throw new Error("当前环境暂不支持打开文档");
+				if (!bytes?.byteLength) throw new Error("导出内容为空");
+				return raceAbort(api.openBytesInTab(bytes, mime, fileName, { background: !opts?.foreground && Boolean(controller.running) }), signal);
+			},
+			openFileInTab: (file, fileName, opts = null) => {
+				assertOwnerAlive();
+				if (typeof api.openFileInTab !== "function") throw new Error("当前环境暂不支持打开文档");
+				if (!file) throw new Error("导出内容为空");
+				const { onHandOff, ...rest } = opts || {};
+				const task = api.openFileInTab(file, fileName, { ...rest, background: !rest.foreground && Boolean(controller.running) });
+				onHandOff?.();
+				return raceAbort(task, signal);
+			},
+			getAttachment: ref => controller.getAttachment(ref, ownerTab?.id),
+		});
 		const withSourceTab = async (rawTabId, fn) => {
 			assertOwnerAlive();
 			const targetId = Number(rawTabId);
@@ -12028,79 +12103,7 @@ export function createAssistantFeature(api) {
 						return listAvailableFonts(limit, combined.signal, targetTab, ensureCatalog);
 					},
 					resolveFont: rejectWrite,
-					exportDocument: (format, indices = null, options = null) => {
-						assertTargetAlive();
-						if (typeof api.exportDocument !== "function") throw new Error("当前环境暂不支持自动导出");
-						return raceAbort(api.exportDocument(targetTab, format, indices, { ...options, signal: combined.signal }), combined.signal);
-					},
-					callTool: (toolName, callArgs) => {
-						assertTargetAlive();
-						if (typeof api.callTool !== "function") throw new Error("当前环境暂不支持文档拼拆");
-						return raceAbort(api.callTool(toolName, callArgs, { signal: combined.signal }), combined.signal);
-					},
-					getTabDocumentFile: async (options = null) => {
-						assertTargetAlive();
-						if (typeof api.getTabDocumentFile !== "function") throw new Error("当前环境暂不支持读取文档文件");
-						try {
-							return await raceAbort(api.getTabDocumentFile(targetTab, { ...options, signal: combined.signal }), combined.signal);
-						} catch (err) {
-							if (err?.name === "AbortError" && !combined.signal?.aborted) throw new Error("用户已取消操作");
-							throw err;
-						}
-					},
-					getAllOpenDocumentFiles: async (options = null) => {
-						assertOwnerAlive();
-						if (typeof api.getAllOpenDocumentFiles !== "function") throw new Error("当前环境暂不支持读取多标签文档");
-						try {
-							return await raceAbort(api.getAllOpenDocumentFiles({ ...options, signal }), signal);
-						} catch (err) {
-							if (err?.name === "AbortError" && !signal?.aborted) throw new Error("用户已取消操作");
-							throw err;
-						}
-					},
-					createTempDirectory: typeof api.createTempDirectory === "function" ? () => {
-						assertOwnerAlive();
-						return raceAbort(api.createTempDirectory(), combined.signal);
-					} : null,
-					removeTempDirectory: typeof api.removeTempDirectory === "function" ? dir => api.removeTempDirectory(dir) : null,
-					downloadBytes: async (bytes, mime, fileName) => {
-						assertOwnerAlive();
-						if (typeof api.downloadBytes !== "function") throw new Error("当前环境暂不支持下载文件");
-						if (!bytes?.byteLength) throw new Error("导出内容为空");
-						try {
-							await raceAbort(Promise.resolve(api.downloadBytes(bytes, mime, fileName, signal)), signal);
-						} catch (err) {
-							if (err?.name === "AbortError" && !signal?.aborted) throw new Error("用户已取消保存");
-							throw err;
-						}
-					},
-					downloadFile: async (file, mime, fileName) => {
-						assertOwnerAlive();
-						if (typeof api.downloadFile !== "function") throw new Error("当前环境暂不支持下载文件");
-						if (!file) throw new Error("导出内容为空");
-						try {
-							await raceAbort(Promise.resolve(api.downloadFile(file, mime, fileName, signal)), signal);
-						} catch (err) {
-							if (err?.name === "AbortError" && !signal?.aborted) throw new Error("用户已取消保存");
-							throw err;
-						}
-					},
-					openBytesInTab: (bytes, mime, fileName, opts = null) => {
-						assertOwnerAlive();
-						if (typeof api.openBytesInTab !== "function") throw new Error("当前环境暂不支持打开文档");
-						if (!bytes?.byteLength) throw new Error("导出内容为空");
-						return raceAbort(api.openBytesInTab(bytes, mime, fileName, { background: !opts?.foreground && Boolean(controller.running) }), signal);
-					},
-					openFileInTab: (file, fileName, opts = null) => {
-						assertOwnerAlive();
-						if (typeof api.openFileInTab !== "function") throw new Error("当前环境暂不支持打开文档");
-						if (!file) throw new Error("导出内容为空");
-						const { onHandOff, ...rest } = opts || {};
-						const task = api.openFileInTab(file, fileName, { ...rest, background: !rest.foreground && Boolean(controller.running) });
-						onHandOff?.();
-						return raceAbort(task, signal);
-					},
-					getAttachment: ref => controller.getAttachment(ref, ownerTab?.id),
+					...createSharedToolContext({ getTargetTab: () => targetTab, opSignal: combined.signal, assertAlive: assertTargetAlive }),
 					withSourceTab,
 				};
 				const res = await fn(sourceCtx);
@@ -12222,79 +12225,7 @@ export function createAssistantFeature(api) {
 				}), signal);
 				return info;
 			},
-			exportDocument: (format, indices = null, options = null) => {
-				assertOwnerAlive();
-				if (typeof api.exportDocument !== "function") throw new Error("当前环境暂不支持自动导出");
-				return raceAbort(api.exportDocument(ownerTab, format, indices, { ...options, signal }), signal);
-			},
-			callTool: (name, callArgs) => {
-				assertOwnerAlive();
-				if (typeof api.callTool !== "function") throw new Error("当前环境暂不支持文档拼拆");
-				return raceAbort(api.callTool(name, callArgs, { signal }), signal);
-			},
-			getTabDocumentFile: async (options = null, tab = ownerTab) => {
-				assertOwnerAlive();
-				if (typeof api.getTabDocumentFile !== "function") throw new Error("当前环境暂不支持读取文档文件");
-				try {
-					return await raceAbort(api.getTabDocumentFile(tab, { ...options, signal }), signal);
-				} catch (err) {
-					if (err?.name === "AbortError" && !signal?.aborted) throw new Error("用户已取消操作");
-					throw err;
-				}
-			},
-			getAllOpenDocumentFiles: async (options = null) => {
-				assertOwnerAlive();
-				if (typeof api.getAllOpenDocumentFiles !== "function") throw new Error("当前环境暂不支持读取多标签文档");
-				try {
-					return await raceAbort(api.getAllOpenDocumentFiles({ ...options, signal }), signal);
-				} catch (err) {
-					if (err?.name === "AbortError" && !signal?.aborted) throw new Error("用户已取消操作");
-					throw err;
-				}
-			},
-			createTempDirectory: typeof api.createTempDirectory === "function" ? () => {
-				assertOwnerAlive();
-				return raceAbort(api.createTempDirectory(), signal);
-			} : null,
-			removeTempDirectory: typeof api.removeTempDirectory === "function" ? dir => api.removeTempDirectory(dir) : null,
-			downloadBytes: async (bytes, mime, name) => {
-				assertOwnerAlive();
-				if (typeof api.downloadBytes !== "function") throw new Error("当前环境暂不支持下载文件");
-				if (!bytes?.byteLength) throw new Error("导出内容为空");
-				try {
-					await raceAbort(Promise.resolve(api.downloadBytes(bytes, mime, name, signal)), signal);
-				} catch (err) {
-					if (err?.name === "AbortError" && !signal?.aborted) throw new Error("用户已取消保存");
-					throw err;
-				}
-			},
-			downloadFile: async (file, mime, name) => {
-				assertOwnerAlive();
-				if (typeof api.downloadFile !== "function") throw new Error("当前环境暂不支持下载文件");
-				if (!file) throw new Error("导出内容为空");
-				try {
-					await raceAbort(Promise.resolve(api.downloadFile(file, mime, name, signal)), signal);
-				} catch (err) {
-					if (err?.name === "AbortError" && !signal?.aborted) throw new Error("用户已取消保存");
-					throw err;
-				}
-			},
-			openBytesInTab: (bytes, mime, name, opts = null) => {
-				assertOwnerAlive();
-				if (typeof api.openBytesInTab !== "function") throw new Error("当前环境暂不支持打开文档");
-				if (!bytes?.byteLength) throw new Error("导出内容为空");
-				return raceAbort(api.openBytesInTab(bytes, mime, name, { background: !opts?.foreground && Boolean(controller.running) }), signal);
-			},
-			openFileInTab: (file, name, opts = null) => {
-				assertOwnerAlive();
-				if (typeof api.openFileInTab !== "function") throw new Error("当前环境暂不支持打开文档");
-				if (!file) throw new Error("导出内容为空");
-				const { onHandOff, ...rest } = opts || {};
-				const task = api.openFileInTab(file, name, { ...rest, background: !rest.foreground && Boolean(controller.running) });
-				onHandOff?.();
-				return raceAbort(task, signal);
-			},
-			getAttachment: ref => controller.getAttachment(ref, ownerTab?.id),
+			...createSharedToolContext({ getTargetTab: () => ownerTab, opSignal: signal, assertAlive: assertOwnerAlive, allowCustomTab: true }),
 		};
 		return tool.run(scopedCtx, args || {});
 	};

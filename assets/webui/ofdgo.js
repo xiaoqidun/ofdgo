@@ -502,7 +502,6 @@ function buildTableControllerOptions() {
 		requestLocalFontsBeforeOpen,
 		resolveTableInsertFont,
 		loadCellRichFonts,
-		setBusy,
 		showError,
 		getDocumentDialogs: () => documentDialogs,
 		formDialogOpen,
@@ -2953,8 +2952,24 @@ function watchTitleBarDPR() {
 	}, { once: true });
 }
 watchTitleBarDPR();
+let resizeRevealTabsFrame = 0;
+function scheduleResizeRevealTabs() {
+	if (resizeRevealTabsFrame) return;
+	resizeRevealTabsFrame = requestAnimationFrame(() => {
+		resizeRevealTabsFrame = 0;
+		const adjustments = [];
+		for (const tabs of document.querySelectorAll(".panel-tabs, .document-tabs, .xlsx-sheet-bar")) {
+			const selected = tabs.querySelector('[data-selected="true"]');
+			if (!selected || !tabs.clientWidth) continue;
+			const box = selected.getBoundingClientRect(), viewport = tabs.getBoundingClientRect();
+			if (box.left < viewport.left) adjustments.push([tabs, -Math.ceil(viewport.left - box.left)]);
+			else if (box.right > viewport.right) adjustments.push([tabs, Math.ceil(box.right - viewport.right)]);
+		}
+		for (const [tabs, delta] of adjustments) tabs.scrollLeft += delta;
+	});
+}
 window.addEventListener("resize", () => {
-	for (const tabs of document.querySelectorAll(".panel-tabs, .document-tabs, .xlsx-sheet-bar")) revealPanelTab(tabs);
+	scheduleResizeRevealTabs();
 	if (window.devicePixelRatio !== lastTitleBarDPR) syncTitleBarDPI();
 	else scheduleTitleBarLayout(true);
 });
@@ -12833,14 +12848,15 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 		tab.worker.configurePages?.(needsPageSource ? {
 			file: state.ofdBytes, fonts: pageFonts, external: Boolean(state.sourceFormat), fontNames: state.sourceFormat ? [...fontManager.localEntries().keys()] : [], annotations: state.renderAnnotations, document: state.doc.documentIndex, version: state.doc.documentVersion, compatibility: compatibilityPayload()
 		} : null);
-		pageView.resetPageLoading();
-		for (const idx of visibleSet) pageView.cancelPageTasks(idx);
-		pageView.invalidatePagesForFontChange(visibleSet, changedFontKeys);
-		deferredRelease = true;
-		let firstError = null;
 		const refreshVisible = changedFontKeys?.size
 			? visibleIndices.filter(index => pageView.isPageAffectedByFonts(index, changedFontKeys))
 			: visibleIndices;
+		const refreshVisibleSet = new Set(refreshVisible);
+		pageView.resetPageLoading();
+		for (const idx of refreshVisible) pageView.cancelPageTasks(idx);
+		pageView.invalidatePagesForFontChange(refreshVisibleSet, changedFontKeys);
+		deferredRelease = true;
+		let firstError = null;
 		const loaded = await Promise.all(refreshVisible.map(index => pageView.loadPageData(index, { openSeq, priority: 0, refresh: true }).then(
 			page => ({ index, page, err: null }),
 			err => ({ index, page: null, err })
@@ -12858,7 +12874,9 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 		}
 		if (pageView.thumbnailsVisible()) {
 			for (const index of state.visibleThumbnails) {
-				if (!visibleSet.has(index)) pageView.renderThumbnail(index, openSeq);
+				if (!visibleSet.has(index) && (!changedFontKeys?.size || pageView.isPageAffectedByFonts(index, changedFontKeys))) {
+					pageView.renderThumbnail(index, openSeq);
+				}
 			}
 		}
 		if (firstError) showError(firstError, false);
@@ -24255,7 +24273,7 @@ function applyBusyVisual(tab, busy, text = "", percent = 0, status = "") {
 	if (!isForegroundDocument(tab)) return;
 	const operation = operationRequest(tab);
 	if (busy && operation?.preparing && operation.progress) ({ text, percent } = operation.progress);
-	setDisabled(el.newButton, false);
+	setDisabled(el.newButton, workspace.closing);
 	setDisabled(el.documentNewTab, workspace.closing);
 	setDisabled(el.pageLayoutButton, busy || !(state.doc?.pageCount > 1));
 	setDisabled(el.closeButton, !(state.doc || tab.opening || tab.error) || workspace.closing);

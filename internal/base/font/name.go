@@ -17,6 +17,7 @@ package font
 import (
 	"encoding/binary"
 	"io"
+	"math"
 	"unicode/utf16"
 
 	"golang.org/x/text/encoding/charmap"
@@ -60,7 +61,7 @@ func FileNames(file io.ReaderAt) [][]string {
 		return nil
 	}
 	count := uint64(binary.BigEndian.Uint32(header[8:]))
-	if count == 0 || count > uint64(int(^uint(0)>>1))/4 {
+	if count == 0 || count > uint64(math.MaxInt)/4 {
 		return nil
 	}
 	var tail [1]byte
@@ -112,7 +113,7 @@ func fontFaceNames(file io.ReaderAt, offset int64, tableCache map[[2]uint64][]st
 		return nil
 	}
 	tableCount := uint64(binary.BigEndian.Uint16(header[4:]))
-	if tableCount == 0 || uint64(offset)+12+tableCount*16 > uint64(int64(^uint64(0)>>1)) {
+	if tableCount == 0 || uint64(offset)+12+tableCount*16 > uint64(math.MaxInt64) {
 		return nil
 	}
 	var dirTail [1]byte
@@ -129,7 +130,7 @@ func fontFaceNames(file io.ReaderAt, offset int64, tableCache map[[2]uint64][]st
 		}
 		tableOffset := uint64(binary.BigEndian.Uint32(entries[i+8:]))
 		length := uint64(binary.BigEndian.Uint32(entries[i+12:]))
-		if length == 0 || length > uint64(int(^uint(0)>>1)) || tableOffset > uint64(int64(^uint64(0)>>1))-length {
+		if length == 0 || length > uint64(math.MaxInt) || tableOffset > uint64(math.MaxInt64)-length {
 			return nil
 		}
 		key := [2]uint64{tableOffset, length}

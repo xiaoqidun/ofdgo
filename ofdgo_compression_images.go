@@ -402,7 +402,7 @@ func optimizePNGResource(ctx context.Context, data []byte, options CompressionOp
 	return optimizeRasterResource(ctx, data, pixels, options, size, density)
 }
 
-// optimizeImageResource 优化可完整保留的静态GIF、BMP、TIFF、JPEG XR及有损JP2，复用图像压缩和降采样策略
+// optimizeImageResource 优化可完整保留的PNG、静态GIF、BMP、TIFF、JPEG XR、JPEG XL及有损JP2，复用图像压缩和降采样策略
 // 原始模式及无法保留的色彩配置不转换，仅采用小于原始编码的结果
 // 入参: ctx 取消Context, data 图片编码, options 压缩选项, size 像素需求
 // 返回: []byte 图片编码，可能引用输入, error 解码、编码或取消错误
@@ -747,7 +747,7 @@ func optimizeJP2Resource(ctx context.Context, data []byte, options CompressionOp
 	return optimizeRasterResource(ctx, data, pixels, options, size, baseimage.Density{})
 }
 
-// tiffLayoutWithinBudget 校检TIFF主目录、透明蒙版子目录及合并显示尺寸是否均处于内存上限内
+// tiffLayoutWithinBudget 校验TIFF主目录、透明蒙版子目录及合并显示尺寸是否均处于内存上限内
 // 入参: layout TIFF目录布局, limit 字节预算上限
 // 返回: bool 是否允许安全解码
 func tiffLayoutWithinBudget(layout baseimage.TIFFLayout, limit int64) bool {

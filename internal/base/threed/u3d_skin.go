@@ -79,13 +79,7 @@ func (r *Renderer) poseNodes() error {
 			return fmt.Errorf("missing U3D bone state geometry for %q", node.Name)
 		}
 		if r.posed == nil {
-			if err := r.Reserve(1, 1024); err != nil {
-				return err
-			}
 			r.posed = make(map[string]*U3DMesh)
-		}
-		if err := r.Reserve(1, 128); err != nil {
-			return err
 		}
 		if len(animation.bones) != 0 {
 			if len(states) == 0 {
@@ -140,15 +134,7 @@ func (r *Renderer) poseNodes() error {
 		r.posed[node.Name] = posed
 		if len(r.model.Nodes) > 1 {
 			if cache == nil {
-				if err := r.Reserve(1, 1024); err != nil {
-					return err
-				}
 				cache = make(map[*U3DMesh]u3dSkinPose)
-			}
-			if !exists {
-				if err := r.Reserve(1, 128); err != nil {
-					return err
-				}
 			}
 			if err := r.Reserve(uint64(len(states)), 64); err != nil {
 				return err

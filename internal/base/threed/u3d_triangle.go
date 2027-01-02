@@ -150,15 +150,9 @@ func (r *Renderer) drawMesh(instance u3dInstance, node *U3DNode, mesh *U3DMesh, 
 	shaded := r.mode.shaded() && !r.depthOnly
 	var outline *u3dOutline
 	if r.mode.silhouette() {
-		if err := r.Reserve(1, 1024); err != nil {
-			return err
-		}
 		outline = &u3dOutline{index: make(map[[2]u3dVector]int)}
 	}
 	if r.mode == U3DRenderShadedWireframe || r.mode == U3DRenderShadedVertices {
-		if err := r.Reserve(1, 1024); err != nil {
-			return err
-		}
 		r.primitives = make(map[u3dPrimitiveKey]struct{})
 		defer func() {
 			r.primitives = nil

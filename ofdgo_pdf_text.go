@@ -94,13 +94,12 @@ type pdfRecentTextRecord struct {
 
 // pdfPendingText 保存尚未格式化OFD字符串的候选同行文本结构化状态，用于页尾零反序列化单遍合并
 type pdfPendingText struct {
-	objIdx       int
-	obj          *TextObject
-	box          Box
-	m            pdfgo.Matrix
-	items        []pdfTextGlyphItem
-	clips        *pdfgo.ClipNode
-	materialized bool
+	objIdx int
+	obj    *TextObject
+	box    Box
+	m      pdfgo.Matrix
+	items  []pdfTextGlyphItem
+	clips  *pdfgo.ClipNode
 }
 
 // pdfBoundedTableCache 按字体摘要有界缓存只读OpenType映射表，避免长期运行进程内存无界增长
@@ -416,12 +415,22 @@ func pdfStripIntraMarkMicroOffset(mark pdfgo.TextMark, m, pageMatrix pdfgo.Matri
 		pts = make([]pdfgo.Point, n)
 	}
 	needCheck := false
+	hasDir := false
+	var ux, uy float64
 	for i := range n {
 		pts[i] = tm.Apply(mark.Positions[i])
 		if i > 0 && !needCheck {
 			dx := pts[i].X - pts[i-1].X
 			dy := pts[i].Y - pts[i-1].Y
-			if dx < maxOffset || math.Hypot(dx, dy) < maxOffset {
+			if !hasDir {
+				d := math.Hypot(dx, dy)
+				if d < maxOffset {
+					needCheck = true
+				} else if d > 0 && finite(d) {
+					ux, uy = dx/d, dy/d
+					hasDir = true
+				}
+			} else if dx*ux+dy*uy < maxOffset {
 				needCheck = true
 			}
 		}
@@ -3833,7 +3842,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			prev.fauxBold = true
 			return nil
 		}
-		if microRec.offset <= 1e-4*microRec.effSize && prev.fill == microRec.fill && prev.stroke == microRec.stroke && prev.solidFill == microRec.solidFill && math.Abs(prev.fillAlpha-microRec.fillAlpha) <= 1e-3 && math.Abs(prev.fillRGB[0]-microRec.fillRGB[0]) <= 1e-3 && math.Abs(prev.fillRGB[1]-microRec.fillRGB[1]) <= 1e-3 && math.Abs(prev.fillRGB[2]-microRec.fillRGB[2]) <= 1e-3 {
+		if microRec.offset <= 1e-4*microRec.effSize && prev.fill && !prev.stroke && prev.solidFill && prev.fill == microRec.fill && prev.stroke == microRec.stroke && prev.solidFill == microRec.solidFill && math.Abs(prev.fillAlpha-microRec.fillAlpha) <= 1e-3 && math.Abs(prev.fillRGB[0]-microRec.fillRGB[0]) <= 1e-3 && math.Abs(prev.fillRGB[1]-microRec.fillRGB[1]) <= 1e-3 && math.Abs(prev.fillRGB[2]-microRec.fillRGB[2]) <= 1e-3 {
 			return nil
 		}
 	}
@@ -5511,7 +5520,6 @@ func (p *pdfImporter) materializePendingText(pt *pdfPendingText, box Box, items 
 		}
 		obj.Clips = clips
 	}
-	pt.materialized = true
 	return nil
 }
 

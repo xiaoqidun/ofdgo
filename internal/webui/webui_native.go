@@ -4165,6 +4165,9 @@ func (e *NativeEngine) tryDispatchConcurrentEditorQuery(ctx context.Context, nam
 		worker.detailsUnchanged = current.detailsUnchanged
 		worker.baseRevision = current.baseRevision
 	}
+	e.configMu.RLock()
+	fontDirs := slices.Clone(e.detachedFontDirs)
+	e.configMu.RUnlock()
 	fineLock := nativeEditorQueryUsesFineLock(name)
 	operation := &businessEngine{
 		runtime:        e.runtime,
@@ -4173,6 +4176,7 @@ func (e *NativeEngine) tryDispatchConcurrentEditorQuery(ctx context.Context, nam
 		ctx:            workerCtx,
 		resolveInput:   e.resolveInput,
 		conversionPool: e.conversionPool,
+		fontDirs:       fontDirs,
 	}
 	if fineLock {
 		operation.editorLock = &e.editorReadMu

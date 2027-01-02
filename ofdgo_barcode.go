@@ -1097,6 +1097,7 @@ func qrEncodeDataCodewords(content string, mode, version, ecLevel int) []byte {
 	return buf.bits
 }
 
+// init 预计算QR码GF(256)指数对数表及各纠错等级Reed-Solomon生成多项式表
 func init() {
 	x := 1
 	for i := 0; i < 255; i++ {

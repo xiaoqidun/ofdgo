@@ -67,13 +67,7 @@ func (c *u3dPlaybackCache) limits(track *U3DMotionTrack) ([2]float64, error) {
 		bounds[0], bounds[1] = min(bounds[0], float64(frame.Time)), max(bounds[1], float64(frame.Time))
 	}
 	if c.bounds == nil {
-		if err := c.render.Reserve(1, 1024); err != nil {
-			return bounds, err
-		}
 		c.bounds = make(map[*U3DMotionTrack][2]float64)
-	}
-	if err := c.render.Reserve(1, 96); err != nil {
-		return bounds, err
 	}
 	c.bounds[track] = bounds
 	return bounds, nil
@@ -95,13 +89,7 @@ func (c *u3dPlaybackCache) sample(track *U3DMotionTrack, time float64) (U3DKeyFr
 		return frame, err
 	}
 	if c.samples == nil {
-		if err := c.render.Reserve(1, 1024); err != nil {
-			return frame, err
-		}
 		c.samples = make(map[u3dPlaybackKey]U3DKeyFrame)
-	}
-	if err := c.render.Reserve(1, 128); err != nil {
-		return frame, err
 	}
 	c.samples[key] = frame
 	return frame, nil

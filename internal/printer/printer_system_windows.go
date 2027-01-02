@@ -647,6 +647,32 @@ func readDevNodeStringProperty(devInst uint32, key devPropKey) string {
 	if uint32(r) != crSuccess || (propType != devPropTypeString && propType != devPropTypeStringList) {
 		return ""
 	}
+	if propType == devPropTypeStringList {
+		first := ""
+		for len(buf) > 0 {
+			end := 0
+			for end < len(buf) && buf[end] != 0 {
+				end++
+			}
+			if end == 0 {
+				break
+			}
+			item := strings.TrimSpace(windows.UTF16ToString(buf[:end]))
+			if item != "" {
+				if isSystemIPPURLPrefix(item) {
+					return item
+				}
+				if first == "" {
+					first = item
+				}
+			}
+			if end+1 >= len(buf) {
+				break
+			}
+			buf = buf[end+1:]
+		}
+		return first
+	}
 	return strings.TrimSpace(windows.UTF16ToString(buf))
 }
 

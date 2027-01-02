@@ -4269,8 +4269,8 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 			}
 		}
 	}()
-	if strings.HasPrefix(r.URL.Path, "/__native/resource/") {
-		rest := strings.TrimPrefix(r.URL.Path, "/__native/resource/")
+	if escapedPath := r.URL.EscapedPath(); strings.HasPrefix(escapedPath, "/__native/resource/") {
+		rest := strings.TrimPrefix(escapedPath, "/__native/resource/")
 		token, rawName, ok := strings.Cut(rest, "/")
 		if !ok || token == "" || rawName == "" || h.docResources == nil {
 			return nil, nil
@@ -4428,12 +4428,12 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 // 入参: w 响应写入器, r HTTP请求
 // 返回: bool 是否已由内存资源通道处理
 func (h *host) serveMemoryResource(w http.ResponseWriter, r *http.Request) bool {
-	if strings.HasPrefix(r.URL.Path, "/__native/resource/") {
+	if escapedPath := r.URL.EscapedPath(); strings.HasPrefix(escapedPath, "/__native/resource/") {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return true
 		}
-		rest := strings.TrimPrefix(r.URL.Path, "/__native/resource/")
+		rest := strings.TrimPrefix(escapedPath, "/__native/resource/")
 		token, rawName, ok := strings.Cut(rest, "/")
 		if !ok || token == "" || rawName == "" || h.docResources == nil {
 			http.NotFound(w, r)

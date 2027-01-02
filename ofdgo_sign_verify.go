@@ -34,7 +34,6 @@ import (
 	"io"
 	"math/big"
 	"path"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1631,7 +1630,7 @@ func (r *Reader) verifyDocumentSignaturesWithOverrides(ctx context.Context, inde
 		cloned.digestCache, cloned.digestFlight, cloned.sigFileCache, cloned.coverageCache, cloned.pageNumbers, cloned.cacheMu = base.digestCache, base.digestFlight, base.sigFileCache, base.coverageCache, base.pageNumbers, base.cacheMu
 		return &cloned
 	}
-	workers := min(runtime.GOMAXPROCS(0), 8)
+	workers := conversionWorkers(ctx)
 	if r.runtime != nil && r.runtime.options.Parallelism > 0 && r.runtime.options.Parallelism < workers {
 		workers = r.runtime.options.Parallelism
 	}
@@ -2040,7 +2039,7 @@ func (r *Reader) verifySignatureReferencesWithLock(ctx context.Context, sigPath 
 		}
 		pending = append(pending, i)
 	}
-	workers := min(runtime.GOMAXPROCS(0), 4)
+	workers := conversionWorkers(ctx)
 	if r.runtime != nil && r.runtime.options.Parallelism > 0 && r.runtime.options.Parallelism < workers {
 		workers = r.runtime.options.Parallelism
 	}

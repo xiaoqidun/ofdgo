@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/pdfgo"
@@ -29,7 +30,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-// SimplePathVerb 标识零中间分配PDF路径快路的操作段类型
+// SimplePathMove等常量标识零中间分配PDF路径快路的操作段类型
 const (
 	SimplePathMove uint8 = iota
 	SimplePathLine
@@ -1833,6 +1834,11 @@ func (b *ContentBuilder) appendGlyphString(entry *FontEntry, glyphs []TextGlyph)
 		if !ok {
 			gid = entry.MapGlyph(glyph.ID)
 			local[glyph.ID] = gid
+		}
+		if glyph.Text != "" {
+			if r, sz := utf8.DecodeRuneInString(glyph.Text); sz == len(glyph.Text) && r != utf8.RuneError && r != '\uFFFD' {
+				entry.BindUnicode(glyph.ID, r)
+			}
 		}
 		b.appendEscapedByte(byte(gid >> 8))
 		b.appendEscapedByte(byte(gid))

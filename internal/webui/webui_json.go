@@ -32,6 +32,7 @@ import (
 	"unicode/utf8"
 )
 
+// WebUI边界JSON编码配置常量
 const (
 	ofdgoJSONPkgPath        = "github.com/xiaoqidun/ofdgo"
 	maxPooledWebUIJSONBytes = 4 << 20
@@ -39,6 +40,7 @@ const (
 	webuiJSONHexDigits      = "0123456789abcdef"
 )
 
+// WebUI边界JSON字段缓存、标准接口反射类型、缓冲池与ofdgo字段映射规则表
 var (
 	webuiJSONFieldCache sync.Map
 	webuiRawMessageType = reflect.TypeFor[json.RawMessage]()
@@ -560,6 +562,46 @@ func webuiIsEmptyValue(v reflect.Value) bool {
 	return false
 }
 
+// webuiFormatMapKey 将映射键反射值转换为JSON对象字符串键
+// 入参: k 映射键反射值
+// 返回: string 键文本, error 不支持的键类型错误
+func webuiFormatMapKey(k reflect.Value) (string, error) {
+	if k.Kind() == reflect.String {
+		return k.String(), nil
+	}
+	if k.Type().Implements(webuiTextMarshaler) {
+		if k.Kind() == reflect.Pointer && k.IsNil() {
+			return "", nil
+		}
+		raw, err := k.Interface().(encoding.TextMarshaler).MarshalText()
+		if err != nil {
+			return "", err
+		}
+		return string(raw), nil
+	}
+	switch k.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(k.Int(), 10), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return strconv.FormatUint(k.Uint(), 10), nil
+	default:
+		return "", &json.UnsupportedTypeError{Type: k.Type()}
+	}
+}
+
+// webuiSafeASCII 判断单字节ASCII字符在JSON字符串中是否可直接原样写出
+// 入参: b 字节值, escapeHTML 是否转义HTML字符
+// 返回: bool 是否安全直写
+func webuiSafeASCII(b byte, escapeHTML bool) bool {
+	if b < 0x20 || b == '"' || b == '\\' {
+		return false
+	}
+	if escapeHTML && (b == '<' || b == '>' || b == '&') {
+		return false
+	}
+	return true
+}
+
 // encodeInterface 快速分发常见动态类型并回退到反射编码器
 // 入参: value 任意Go值
 // 返回: error 编码错误
@@ -615,6 +657,18 @@ func (e *webuiJSONEncoder) encodeStringAnyMap(m map[string]any) error {
 	}
 	if len(m) == 0 {
 		e.dst.WriteString("{}")
+		return nil
+	}
+	if len(m) == 1 {
+		e.dst.WriteByte('{')
+		for k, val := range m {
+			e.writeString(k)
+			e.dst.WriteByte(':')
+			if err := e.encodeInterface(val); err != nil {
+				return err
+			}
+		}
+		e.dst.WriteByte('}')
 		return nil
 	}
 	keys := make([]string, 0, len(m))
@@ -682,7 +736,7 @@ func (e *webuiJSONEncoder) encodeValue(v reflect.Value, quoted bool) error {
 			return e.encodeInterface(p.rawJSONTarget())
 		}
 	}
-	if handled, err := e.tryMarshaler(v, quoted); handled {
+	if handled, err := e.tryMarshaler(v); handled {
 		return err
 	}
 	switch v.Kind() {
@@ -785,9 +839,9 @@ func (e *webuiJSONEncoder) encodeValue(v reflect.Value, quoted bool) error {
 }
 
 // tryMarshaler 检查并调用json.Marshaler或encoding.TextMarshaler自定义编码接口
-// 入参: v 反射值, quoted 是否启用string选项
+// 入参: v 反射值
 // 返回: bool 是否已由自定义编码器处理, error 编码错误
-func (e *webuiJSONEncoder) tryMarshaler(v reflect.Value, quoted bool) (bool, error) {
+func (e *webuiJSONEncoder) tryMarshaler(v reflect.Value) (bool, error) {
 	t := v.Type()
 	if t.Implements(webuiJSONMarshaler) {
 		if v.Kind() == reflect.Pointer && v.IsNil() {
@@ -847,7 +901,6 @@ func (e *webuiJSONEncoder) tryMarshaler(v reflect.Value, quoted bool) (bool, err
 			return true, nil
 		}
 	}
-	_ = quoted
 	return false, nil
 }
 
@@ -940,33 +993,6 @@ func (e *webuiJSONEncoder) encodeMap(v reflect.Value) error {
 	return nil
 }
 
-// webuiFormatMapKey 将映射键反射值转换为JSON对象字符串键
-// 入参: k 映射键反射值
-// 返回: string 键文本, error 不支持的键类型错误
-func webuiFormatMapKey(k reflect.Value) (string, error) {
-	if k.Kind() == reflect.String {
-		return k.String(), nil
-	}
-	if k.Type().Implements(webuiTextMarshaler) {
-		if k.Kind() == reflect.Pointer && k.IsNil() {
-			return "", nil
-		}
-		raw, err := k.Interface().(encoding.TextMarshaler).MarshalText()
-		if err != nil {
-			return "", err
-		}
-		return string(raw), nil
-	}
-	switch k.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.FormatInt(k.Int(), 10), nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return strconv.FormatUint(k.Uint(), 10), nil
-	default:
-		return "", &json.UnsupportedTypeError{Type: k.Type()}
-	}
-}
-
 // encodeStruct 按缓存字段布局将结构体编码为JSON对象
 // 入参: v 结构体反射值
 // 返回: error 编码错误
@@ -1015,10 +1041,7 @@ func (e *webuiJSONEncoder) writeRawMessage(raw []byte) error {
 // 入参: raw JSON原始字节
 // 返回: error 语法错误
 func (e *webuiJSONEncoder) writeCompactRaw(raw []byte) error {
-	if err := json.Compact(e.dst, raw); err != nil {
-		return err
-	}
-	return nil
+	return json.Compact(e.dst, raw)
 }
 
 // writeBytes 将字节切片以标准Base64编码写入JSON字符串
@@ -1031,14 +1054,10 @@ func (e *webuiJSONEncoder) writeBytes(data []byte) {
 	e.dst.WriteByte('"')
 	if len(data) > 0 {
 		encodedLen := base64.StdEncoding.EncodedLen(len(data))
-		if encodedLen <= len(e.scratch) {
-			base64.StdEncoding.Encode(e.scratch[:encodedLen], data)
-			e.dst.Write(e.scratch[:encodedLen])
-		} else {
-			buf := make([]byte, encodedLen)
-			base64.StdEncoding.Encode(buf, data)
-			e.dst.Write(buf)
-		}
+		e.dst.Grow(encodedLen + 1)
+		dst := e.dst.AvailableBuffer()[:encodedLen]
+		base64.StdEncoding.Encode(dst, data)
+		e.dst.Write(dst)
 	}
 	e.dst.WriteByte('"')
 }
@@ -1111,19 +1130,6 @@ func (e *webuiJSONEncoder) writeString(s string) {
 		e.dst.WriteString(s[start:])
 	}
 	e.dst.WriteByte('"')
-}
-
-// webuiSafeASCII 判断单字节ASCII字符在JSON字符串中是否可直接原样写出
-// 入参: b 字节值, escapeHTML 是否转义HTML字符
-// 返回: bool 是否安全直写
-func webuiSafeASCII(b byte, escapeHTML bool) bool {
-	if b < 0x20 || b == '"' || b == '\\' {
-		return false
-	}
-	if escapeHTML && (b == '<' || b == '>' || b == '&') {
-		return false
-	}
-	return true
 }
 
 // writeEscapedByte 将需转义的单字节ASCII字符编码写入输出缓冲

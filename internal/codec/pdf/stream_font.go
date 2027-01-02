@@ -286,9 +286,8 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	var fontProgram []byte
 	subsetOK := false
 	isBareCFF := false
-	allowBareCFF := parsed.IsCFF && basefont.CanUseBareCIDCFFForPDF(parsed)
 	if doSubset {
-		if allowBareCFF {
+		if parsed.IsCFF {
 			if subsetData, err := basefont.SubsetCFFForPDFParsed(parsed, glyphIDs); err == nil && len(subsetData) > 0 {
 				fontProgram = subsetData
 				subsetOK = true
@@ -303,7 +302,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 		}
 	}
 	if !subsetOK {
-		if allowBareCFF {
+		if parsed.IsCFF && basefont.CanUseBareCIDCFFForPDF(parsed) {
 			fontProgram = parsed.Tables["CFF "]
 			isBareCFF = true
 		} else {

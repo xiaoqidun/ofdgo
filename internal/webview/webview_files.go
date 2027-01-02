@@ -113,6 +113,7 @@ type dirStreamFileWriter struct {
 	tmpPath    string
 	file       *os.File
 	bw         *bufio.Writer
+	perm       os.FileMode
 	size       int64
 	closed     bool
 }
@@ -2822,6 +2823,7 @@ func (w *dirStreamWriter) OpenWriter(relName string) (string, io.WriteCloser, er
 	defer root.Close()
 	w.mu.Lock()
 	var finalName string
+	perm := os.FileMode(0644)
 	for n := 1; n <= maxReserveAttempts; n++ {
 		candidate := base + ext
 		if n > 1 {
@@ -2838,6 +2840,11 @@ func (w *dirStreamWriter) OpenWriter(relName string) (string, io.WriteCloser, er
 		if openErr != nil {
 			w.mu.Unlock()
 			return "", nil, openErr
+		}
+		if info, statErr := placeholder.Stat(); statErr == nil {
+			if modePerm := info.Mode().Perm(); modePerm != 0 {
+				perm = modePerm
+			}
 		}
 		if closeErr := placeholder.Close(); closeErr != nil {
 			_ = root.Remove(candidate)
@@ -2864,6 +2871,7 @@ func (w *dirStreamWriter) OpenWriter(relName string) (string, io.WriteCloser, er
 		tmpPath:    tmpFile.Name(),
 		file:       tmpFile,
 		bw:         bufio.NewWriterSize(tmpFile, dirStreamWriteBufBytes),
+		perm:       perm,
 	}, nil
 }
 
@@ -2887,10 +2895,20 @@ func (w *dirStreamFileWriter) Close() error {
 	}
 	w.closed = true
 	flushErr := w.bw.Flush()
+	var chmodErr error
+	var syncErr error
+	if flushErr == nil {
+		perm := w.perm
+		if perm == 0 {
+			perm = 0644
+		}
+		chmodErr = w.file.Chmod(perm)
+		syncErr = w.file.Sync()
+	}
 	closeErr := w.file.Close()
 	w.bw = nil
 	w.file = nil
-	if err := errors.Join(flushErr, closeErr); err != nil {
+	if err := errors.Join(flushErr, chmodErr, syncErr, closeErr); err != nil {
 		_ = os.Remove(w.tmpPath)
 		_ = os.Remove(w.targetPath)
 		return err

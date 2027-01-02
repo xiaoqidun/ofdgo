@@ -32,7 +32,7 @@ import (
 	"time"
 )
 
-// 作业取消与中止原因错误
+// 作业取消与中止原因错误及IPP读取与落盘拷贝对象池
 var (
 	errJobCanceled = errors.New("打印作业已取消")
 	errJobAborted  = errors.New("打印作业已中止")
@@ -610,7 +610,7 @@ func (s *Server) handleFormatFailure(id int32, jobCtx context.Context, declaredF
 	return statusClientDocumentFormatError
 }
 
-// spoolPayload 将文档载荷流式写入临时文件并在接收期间响应取消与防整型溢出
+// spoolPayload 将文档载荷流式写入临时文件并在接收期间响应取消
 // 入参: ctx 取消上下文, path 临时文件路径, r 文档载荷流, appendMode 是否追加
 // 返回: int64 本次写入字节数, error 写入或取消错误
 func (s *Server) spoolPayload(ctx context.Context, path string, r io.Reader, appendMode bool) (int64, error) {
@@ -644,11 +644,6 @@ func (s *Server) spoolPayload(ctx context.Context, path string, r io.Reader, app
 				_ = f.Close()
 				_ = os.Remove(path)
 				return total, err
-			}
-			if int64(nr) > math.MaxInt64-total {
-				_ = f.Close()
-				_ = os.Remove(path)
-				return total, fmt.Errorf("打印作业载荷字节数溢出")
 			}
 			nw, writeErr := f.Write(buf[:nr])
 			total += int64(nw)

@@ -123,15 +123,20 @@ func decodeTIFFPackedPlane(ctx context.Context, data []byte, order binary.ByteOr
 			if err != nil {
 				return nil, err
 			}
-			if spec.compression == 1 && len(raw) < tileBytes {
-				return nil, fmt.Errorf("truncated TIFF packed block")
-			}
-			if blockBuf == nil {
-				blockBuf = make([]byte, tileBytes)
-			}
-			decoded, err := decompressTIFFBlock(ctx, raw, spec.compression, blockBuf[:tileBytes])
-			if err != nil {
-				return nil, err
+			var decoded []byte
+			if spec.compression == 1 {
+				if len(raw) < tileBytes {
+					return nil, fmt.Errorf("truncated TIFF packed block")
+				}
+				decoded = raw[:tileBytes]
+			} else {
+				if blockBuf == nil {
+					blockBuf = make([]byte, tileBytes)
+				}
+				decoded, err = decompressTIFFBlock(ctx, raw, spec.compression, blockBuf[:tileBytes])
+				if err != nil {
+					return nil, err
+				}
 			}
 			tx := uint64(i) % uTilesAcross
 			ty := uint64(i) / uTilesAcross

@@ -2589,7 +2589,7 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 		e.output.references = cache
 	}
 	sourceCache := e.source.scanCache
-	workers := min(conversionWorkers(ctx), 4)
+	workers := conversionWorkers(ctx)
 	queue := []string{reader.resolvePackagePath("OFD.xml")}
 	if reader.documentIndex >= 0 && reader.documentIndex < len(reader.ofd.DocBody) && reader.ofd.DocBody[reader.documentIndex].versioned {
 		if entry, err := reader.DocumentRootContext(ctx); err == nil {

@@ -317,7 +317,7 @@ func decryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader) er
 	buffered, bw := acquireBufferedOutput(writer)
 	defer releaseBufferedOutput(bw)
 	archive := zip.NewWriter(buffered)
-	workers := min(conversionWorkers(ctx), 8)
+	workers := conversionWorkers(ctx)
 	if encSource != nil && len(names) >= 2 && workers > 1 {
 		if workers > len(names) {
 			workers = len(names)
@@ -1384,7 +1384,7 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 	if err := writeStoreEntry("Encrypt/Entries.dat", mapData); err != nil {
 		return count, err
 	}
-	workers := min(conversionWorkers(ctx), 8)
+	workers := conversionWorkers(ctx)
 	if isDefaultProvider && len(names) >= 2 && workers > 1 {
 		if workers > len(names) {
 			workers = len(names)
@@ -2462,7 +2462,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		credIndex  int
 		samePolicy bool
 	}
-	workers := min(conversionWorkers(ctx), 8)
+	workers := conversionWorkers(ctx)
 	for i := len(list.Records) - 1; i >= 0; i-- {
 		if err := ctx.Err(); err != nil {
 			return err

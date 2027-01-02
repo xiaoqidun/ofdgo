@@ -273,34 +273,33 @@ func SubsetSFNTCompactWithRemap(sfnt *SFNT, glyphs []uint16) ([]byte, map[uint16
 	return subsetCompactSFNTFontWithRemap(sfnt, glyphs, nil, nil)
 }
 
-// CanUseBareCIDCFFForPDF 判断CFF字体是否满足以裸CIDFontType0C流嵌入PDF的全部规范前置条件
-// 要求为标准CID-keyed CFF（含有效ROS、FDArray与FDSelect）、无变体表与彩色表，且有效FontMatrix缩放与head.unitsPerEm一致
+// parseBareCIDCFFForPDF 解析并校验CFF字体是否满足以裸CIDFontType0C流嵌入PDF的全部规范前置条件
 // 入参: sfnt 已解析字体
-// 返回: bool 是否允许输出裸CIDFontType0C流
-func CanUseBareCIDCFFForPDF(sfnt *SFNT) bool {
+// 返回: *cidSubsetFont 已解析的CID子集字体, bool 是否满足裸CIDFontType0C准入条件
+func parseBareCIDCFFForPDF(sfnt *SFNT) (*cidSubsetFont, bool) {
 	if sfnt == nil || !sfnt.IsCFF || len(sfnt.Tables["CFF "]) == 0 {
-		return false
+		return nil, false
 	}
 	if sfnt.hasTable("fvar") || sfnt.hasColorTables() {
-		return false
+		return nil, false
 	}
 	upem := sfnt.UnitsPerEm()
 	if upem == 0 {
-		return false
+		return nil, false
 	}
 	cid, err := readCIDSubsetFont(sfnt.Tables["CFF "])
 	if err != nil {
-		return false
+		return nil, false
 	}
 	topMat, err := readCFFMatrix(cid.top, [6]float64{0.001, 0, 0, 0.001, 0, 0})
 	if err != nil {
-		return false
+		return nil, false
 	}
 	upemF := float64(upem)
 	for _, fdDict := range cid.dicts {
 		fdMat, err := readCFFMatrix(fdDict, [6]float64{1, 0, 0, 1, 0, 0})
 		if err != nil {
-			return false
+			return nil, false
 		}
 		a := topMat[0]*fdMat[0] + topMat[2]*fdMat[1]
 		b := topMat[1]*fdMat[0] + topMat[3]*fdMat[1]
@@ -309,23 +308,44 @@ func CanUseBareCIDCFFForPDF(sfnt *SFNT) bool {
 		e := topMat[0]*fdMat[4] + topMat[2]*fdMat[5] + topMat[4]
 		f := topMat[1]*fdMat[4] + topMat[3]*fdMat[5] + topMat[5]
 		if math.Abs(b) > 1e-9 || math.Abs(c) > 1e-9 || math.Abs(e) > 1e-9 || math.Abs(f) > 1e-9 {
-			return false
+			return nil, false
 		}
 		if a <= 0 || d <= 0 || math.Abs(a*upemF-1) > 1e-5 || math.Abs(d*upemF-1) > 1e-5 {
-			return false
+			return nil, false
 		}
 	}
-	return true
+	return cid, true
+}
+
+// CanUseBareCIDCFFForPDF 判断CFF字体是否满足以裸CIDFontType0C流嵌入PDF的全部规范前置条件
+// 要求为标准CID-keyed CFF（含有效ROS、FDArray与FDSelect）、无变体表与彩色表，且有效FontMatrix缩放与head.unitsPerEm一致
+// 入参: sfnt 已解析字体
+// 返回: bool 是否允许输出裸CIDFontType0C流
+func CanUseBareCIDCFFForPDF(sfnt *SFNT) bool {
+	_, ok := parseBareCIDCFFForPDF(sfnt)
+	return ok
 }
 
 // SubsetCFFForPDFParsed 为PDF CIDFontType0C导出生成按目标字形顺序重排的标准裸CID-keyed CFF子集流
 // 入参: sfnt 已解析的CFF OpenType字体, glyphs 按子集CID排列的源字形编号，首项为0
 // 返回: []byte 裸CFF字体流, error 格式或裁剪错误
 func SubsetCFFForPDFParsed(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
-	if !CanUseBareCIDCFFForPDF(sfnt) {
+	cid, ok := parseBareCIDCFFForPDF(sfnt)
+	if !ok {
 		return nil, fmt.Errorf("font does not support bare CIDFontType0C subsetting")
 	}
-	compact, _, err := compactCFFOrdered(sfnt.Tables["CFF "], int(sfnt.NumGlyphs()), glyphs)
+	ids := make([]uint16, 1, len(glyphs)+1)
+	keep := make(map[uint16]bool, len(glyphs)+1)
+	seen := make(map[uint16]bool, len(glyphs)+1)
+	keep[0], seen[0] = true, true
+	for _, gid := range glyphs {
+		if !keep[gid] {
+			keep[gid] = true
+			seen[gid] = true
+			ids = append(ids, gid)
+		}
+	}
+	compact, _, err := compactParsedCIDCFFOrdered(cid, int(sfnt.NumGlyphs()), ids, keep, seen)
 	if err != nil || len(compact) == 0 {
 		if err == nil {
 			err = fmt.Errorf("empty CFF subset")

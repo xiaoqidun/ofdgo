@@ -5078,7 +5078,7 @@ func (r *Reader) preloadDocResContext(ctx context.Context, resPaths []string) er
 	if len(resPaths) < 2 || r.encryptedSource() != nil {
 		return nil
 	}
-	workers := min(conversionWorkers(ctx), 8)
+	workers := conversionWorkers(ctx)
 	if workers <= 1 {
 		return nil
 	}
