@@ -6885,7 +6885,10 @@ func (v *svgPageVisitor) registerReusableGlyphDefForKey(emKey svgEMGlyphKey, has
 		v.hasSVGDefs = true
 		var defID string
 		if hasKey && len(v.prescanGlyphDefID) > 0 {
-			defID = v.prescanGlyphDefID[emKey]
+			if preID, ok := v.prescanGlyphDefID[emKey]; ok {
+				defID = preID
+				delete(v.prescanGlyphDefID, emKey)
+			}
 		}
 		if defID == "" {
 			defID = v.nextGlyphDefID()
@@ -8827,6 +8830,9 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 		sub.glyphFontPtrIDs = v.glyphFontPtrIDs
 		sub.glyphFontSeq = v.glyphFontSeq
 		sub.glyphPrescan = v.glyphPrescan
+		if cellPrec == vPrec {
+			sub.prescanGlyphDefID = v.prescanGlyphDefID
+		}
 		sub.directGlyphDefs = subDirectDefs
 		sub.glyphSeen = v.glyphSeen
 		sub.glyphDefs = subGlyphDefs
@@ -8835,6 +8841,7 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 		sub.suppressObjects = 1
 		sub.buildingPatternDef = true
 		sub.defSeq = v.defSeq
+		sub.glyphDefSeq = v.glyphDefSeq
 		sub.pathMerge = v.pathMerge
 		sub.knownResource = v.knownResource
 		sub.readOnlyResources = v.readOnlyResources
@@ -8885,6 +8892,8 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 			sub.glyphFontIDs = nil
 			sub.glyphFontPtrIDs = nil
 			sub.glyphPrescan = nil
+			sub.prescanGlyphDefID = nil
+			sub.glyphDefSeq = nil
 			if cellPrec == vPrec {
 				sub.directGlyphDefs = nil
 				sub.glyphDefs = nil
