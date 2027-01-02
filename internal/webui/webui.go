@@ -3714,7 +3714,7 @@ func hasCompatibilityOption(value platformValue) bool {
 	if isNilValue(value) || value.Type() != platformTypeObject {
 		return false
 	}
-	for _, key := range []string{"ignorePathCase", "relaxImageMask", "transparentStampBackground", "stampOpacity"} {
+	for _, key := range []string{"pathCase", "imageMask", "stampBackground", "stampBlend", "stampOpacity"} {
 		if !isNilValue(value.Get(key)) {
 			return true
 		}
@@ -6202,19 +6202,6 @@ func nextPendingPages(pending *pendingSource, limit int) []int {
 		pending.next = (batch[len(batch)-1] + 1) % total
 	}
 	return batch
-}
-
-// sameCompatibility 比较两组非标准兼容选项在语义上是否等价
-// 入参: a 第一组非标准兼容选项, b 第二组非标准兼容选项
-// 返回: bool 语义是否相同
-func sameCompatibility(a, b ofdgo.CompatibilityOptions) bool {
-	if a.StampOpacity == 100 {
-		a.StampOpacity = 0
-	}
-	if b.StampOpacity == 100 {
-		b.StampOpacity = 0
-	}
-	return a == b
 }
 
 // parseKnownResourceArg 延迟分配并解析数组或换行分隔字符串形式的已知资源名称集合
@@ -9507,14 +9494,17 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 			flags |= 1 << 2
 		}
 		compat := renderer.Compatibility()
-		if compat.IgnorePathCase {
+		if compat.PathCase == ofdgo.PathCaseIgnore {
 			flags |= 1 << 3
 		}
-		if compat.RelaxImageMask {
+		if compat.ImageMask == ofdgo.ImageMaskRelaxed {
 			flags |= 1 << 4
 		}
-		if compat.TransparentStampBackground {
+		if compat.StampBackground == ofdgo.StampBackgroundTransparent {
 			flags |= 1 << 5
+		}
+		if compat.StampBlend == ofdgo.StampBlendMultiply {
+			flags |= 1 << 6
 		}
 		opacity := compat.StampOpacity
 		if opacity == 100 {
@@ -13814,14 +13804,17 @@ func (e *businessEngine) compatibilityFromJS(value platformValue) (ofdgo.Compati
 	if isNilValue(value) {
 		return opts, nil
 	}
-	if v := value.Get("ignorePathCase"); v.Type() == platformTypeBoolean {
-		opts.IgnorePathCase = v.Bool()
+	if v := value.Get("pathCase"); v.Type() == platformTypeString {
+		opts.PathCase = ofdgo.PathCaseMode(v.String())
 	}
-	if v := value.Get("relaxImageMask"); v.Type() == platformTypeBoolean {
-		opts.RelaxImageMask = v.Bool()
+	if v := value.Get("imageMask"); v.Type() == platformTypeString {
+		opts.ImageMask = ofdgo.ImageMaskMode(v.String())
 	}
-	if v := value.Get("transparentStampBackground"); v.Type() == platformTypeBoolean {
-		opts.TransparentStampBackground = v.Bool()
+	if v := value.Get("stampBackground"); v.Type() == platformTypeString {
+		opts.StampBackground = ofdgo.StampBackgroundMode(v.String())
+	}
+	if v := value.Get("stampBlend"); v.Type() == platformTypeString {
+		opts.StampBlend = ofdgo.StampBlendMode(v.String())
 	}
 	if v := value.Get("stampOpacity"); v.Type() == platformTypeNumber {
 		opts.StampOpacity = v.Int()
@@ -13846,12 +13839,12 @@ func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
 	}
 	prev := e.compatibility
 	e.compatibility = opts
-	if sameCompatibility(prev, opts) {
+	if prev.Normalize() == opts.Normalize() {
 		return map[string]any{"reloaded": false}, nil
 	}
 	e.closeSaveSnapshot()
 	_, _ = e.discardPrint(nil)
-	pathCaseChanged := prev.IgnorePathCase != opts.IgnorePathCase
+	pathCaseChanged := (prev.PathCase == ofdgo.PathCaseIgnore) != (opts.PathCase == ofdgo.PathCaseIgnore)
 	if pathCaseChanged && e.pendingImport != nil {
 		e.clearImport()
 	}

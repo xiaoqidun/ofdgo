@@ -1099,7 +1099,7 @@ func (r *xpsPageRenderer) renderTemplatePage(template *PageContent, offsetX, off
 		offsetY:       offsetY,
 		printing:      r.renderer.printing,
 		printContents: r.renderer.printContents,
-		compat:        r.renderer.compatibility.normalized(),
+		compat:        r.renderer.compatibility.Normalize(),
 	}
 	entry, err := r.session.getOrBuildTemplateDictionary(r.ctx, key, func() (*xpsCachedTemplate, error) {
 		sink := newXPSCanvasSink(r.ctx, nil, 4096)
@@ -1290,7 +1290,7 @@ func (r *xpsPageRenderer) DrawStamp(stamp Stamp) error {
 	if stamp.Type == "ofd" {
 		return r.drawOFDStamp(stamp)
 	}
-	transparentWhite := r.renderer.compatibility.TransparentStampBackground
+	transparentWhite := r.renderer.compatibility.transparentStampBackground()
 	alpha := r.renderer.compatibility.stampAlphaByte()
 	cached, err := r.session.getOrEncodeBitmapStamp(r.ctx, stamp.Data, transparentWhite, alpha)
 	if err != nil {

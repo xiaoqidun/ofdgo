@@ -52,6 +52,12 @@ const (
 	RasterGroupEnd
 )
 
+// 光栅透明组混合模式：正常覆盖与正片叠底
+const (
+	RasterBlendNormal RasterBlendMode = iota
+	RasterBlendMultiply
+)
+
 // 光栅渐变类型：轴向、径向和网格
 const (
 	RasterLinear RasterGradientKind = iota
@@ -121,9 +127,12 @@ type RasterSegment struct {
 // RasterGroupKind 光栅透明组指令类型
 type RasterGroupKind uint8
 
+// RasterBlendMode 光栅透明组混合模式
+type RasterBlendMode uint8
+
 // RasterCommand 填充路径、绘制图像或管理透明组，Image非空时为图像指令
 // Interpolate为可选内存态图像插值开关，非空时优先于默认缩放插值策略
-// Group非零时为透明组边界指令，GroupAlpha为开启透明组时的整体透明度
+// Group非零时为透明组边界指令，GroupAlpha为开启透明组时的整体透明度，GroupBlend为透明组混合模式
 // EvenOdd仅控制填充规则，不影响描边
 // Transform将局部坐标映射到页面，图像局部坐标与image.Image的像素坐标一致
 // Clip为页面坐标裁剪，适用于路径、图像和透明组，nil表示不裁剪，空切片表示全部裁去
@@ -139,6 +148,7 @@ type RasterCommand struct {
 	Stroke           *StrokeOptions
 	Group            RasterGroupKind
 	GroupAlpha       uint8
+	GroupBlend       RasterBlendMode
 	imageShared      bool
 	imagePagePrivate bool
 	imageResPath     string
@@ -259,6 +269,16 @@ func init() {
 	if err := RegisterRenderBackend("default", defaultRenderBackends); err != nil {
 		panic(err)
 	}
+}
+
+// rasterBlendToGfx 将光栅透明组混合模式转换为gfxgo混合模式
+// 入参: mode 光栅透明组混合模式
+// 返回: gfxgo.BlendMode gfxgo混合模式
+func rasterBlendToGfx(mode RasterBlendMode) gfxgo.BlendMode {
+	if mode == RasterBlendMultiply {
+		return gfxgo.BlendMultiply
+	}
+	return gfxgo.BlendNormal
 }
 
 // defaultRasterBackend 判断光栅后端是否为内置DefaultBackend并返回其值副本
@@ -1734,7 +1754,7 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 					return err
 				}
 			}
-			if cmd.GroupAlpha == 255 {
+			if cmd.GroupAlpha == 255 && cmd.GroupBlend == RasterBlendNormal {
 				if !clipPath.Empty() {
 					rec.SetMatrix(pxScale)
 					rec.PushClip(clipPath, gfxgo.FillNonZero)
@@ -1752,6 +1772,7 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 			}
 			spec := gfxgo.LayerSpec{
 				Opacity:  new(float32(cmd.GroupAlpha) / 255.0),
+				Blend:    rasterBlendToGfx(cmd.GroupBlend),
 				Isolated: true,
 				Clip:     clipPath,
 				ClipRule: gfxgo.FillNonZero,

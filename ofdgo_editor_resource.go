@@ -85,7 +85,7 @@ func findUniqueCatalogResource(catalog *resourceCatalog, kind, id string) (Resou
 // 入参: ctx 取消上下文, catalog 当前文档资源, targetIdx 待替换资源在catalog.items中的索引, replacement 新图片
 // 返回: error 资源、尺寸、像素或取消错误
 func validateResourceImageMask(ctx context.Context, catalog *resourceCatalog, targetIdx int, replacement image.Image) error {
-	relax := catalog.scan.reader != nil && catalog.scan.reader.compatibility.RelaxImageMask
+	relax := catalog.scan.reader != nil && catalog.scan.reader.compatibility.relaxImageMask()
 	updated := resourceImageMaskKey{replacement: true}
 	sizes := map[resourceImageMaskKey]image.Point{updated: replacement.Bounds().Size()}
 	validated := make(map[resourceImageMaskKey]image.Point)

@@ -4962,9 +4962,10 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			opacity = v
 		}
 		return h.setCompatibility(applicationCompatibility{
-			PathCase:        text("pathCase"),
-			ImageMask:       text("imageMask"),
-			StampBackground: text("stampBackground"),
+			PathCase:        ofdgo.PathCaseMode(text("pathCase")),
+			ImageMask:       ofdgo.ImageMaskMode(text("imageMask")),
+			StampBackground: ofdgo.StampBackgroundMode(text("stampBackground")),
+			StampBlend:      ofdgo.StampBlendMode(text("stampBlend")),
 			StampOpacity:    opacity,
 		})
 	case "intelligence":

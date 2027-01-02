@@ -903,7 +903,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 	if err != nil {
 		return err
 	}
-	ignoreCase := r.compatibility.IgnorePathCase
+	ignoreCase := r.compatibility.ignorePathCase()
 	listDir := cleanPackagePath(path.Dir(listPath))
 	usedSignDirs := make(map[int]struct{})
 	collectSignDir := func(name string) {
@@ -1175,7 +1175,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 		if digestWorkers > len(missing) {
 			digestWorkers = len(missing)
 		}
-		if scoped.compatibility.IgnorePathCase {
+		if scoped.compatibility.ignorePathCase() {
 			scoped.ensureArchiveLower()
 		}
 		workCtx, workCancel := context.WithCancel(ctx)
@@ -1307,7 +1307,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 		len(removedSigFiles) == 0 && len(optAdded) == 0 && len(optRemovedFiles) == 0 &&
 		parsedExisting.Timestamp == nil && parsedExisting.Revocation == nil &&
 		(parsedExisting.Policy == nil || !parsedExisting.Policy.RequireDocumentCoverage) &&
-		(!parsedExisting.hasCompatibility || parsedExisting.compatibility.IgnorePathCase == check.compatibility.IgnorePathCase) {
+		(!parsedExisting.hasCompatibility || parsedExisting.compatibility.ignorePathCase() == check.compatibility.ignorePathCase()) {
 		reuseOld = make(map[[2]string]SignatureVerifyReport, len(preVerifiedOld))
 		for key, prev := range preVerifiedOld {
 			if key[0] == id || mergedSet[key[0]] || keptSharedSet[key[0]] {
@@ -1576,7 +1576,7 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 		docDir := path.Dir(docRoot)
 		for name := range scopedNames {
 			inDocDir := docDir == "." || strings.HasPrefix(name, docDir+"/")
-			if !inDocDir && scoped.compatibility.IgnorePathCase && len(name) > len(docDir) && strings.EqualFold(name[:len(docDir)], docDir) && name[len(docDir)] == '/' {
+			if !inDocDir && scoped.compatibility.ignorePathCase() && len(name) > len(docDir) && strings.EqualFold(name[:len(docDir)], docDir) && name[len(docDir)] == '/' {
 				inDocDir = true
 			}
 			if inDocDir && !otherDeps[name] {
@@ -2193,7 +2193,7 @@ func signatureWriteXML(name string, value any) ([]byte, error) {
 // 返回: string 可用路径
 func signatureWriteAvailableInView(view *Reader, overlay map[string][]byte, name string) string {
 	original := name
-	ignoreCase := view != nil && view.compatibility.IgnorePathCase
+	ignoreCase := view != nil && view.compatibility.ignorePathCase()
 	for i := 1; ; i++ {
 		clean := cleanPackagePath(name)
 		_, inOverlay := overlay[clean]

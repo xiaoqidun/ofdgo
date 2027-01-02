@@ -4515,7 +4515,7 @@ func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offs
 		externalImages:  v.externalImages,
 		compression:     v.renderer.compression,
 		pngLevel:        pngCompressionLevel(v.ctx),
-		compat:          v.renderer.compatibility.normalized(),
+		compat:          v.renderer.compatibility.Normalize(),
 		renderingStamp:  v.renderer.renderingStamp,
 	}
 	frag, err := v.renderer.svgTemplateFragments().load(v.ctx, key, func() (*svgTemplateFragment, int, error) {
@@ -4808,6 +4808,11 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 	if err := v.ctx.Err(); err != nil {
 		return err
 	}
+	multiply := v.renderer != nil && v.renderer.compatibility.multiplyStampBlend()
+	alpha := uint8(255)
+	if v.renderer != nil {
+		alpha = v.renderer.compatibility.stampAlphaByte()
+	}
 	grouped := false
 	if v.hasObjects && v.suppressObjects == 0 && stamp.ID != "" && stamp.SignatureID != "" {
 		v.flushPendingPath()
@@ -4817,7 +4822,16 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 		id := stamp.ObjectID()
 		sbuf := append(v.scratch[:0], `<g data-ofd-object="`...)
 		sbuf = append(sbuf, html.EscapeString(id)...)
-		sbuf = append(sbuf, `">`...)
+		sbuf = append(sbuf, '"')
+		if multiply {
+			sbuf = append(sbuf, ` style="mix-blend-mode:multiply"`...)
+			if alpha < 255 {
+				sbuf = append(sbuf, ` opacity="`...)
+				sbuf = appendOFDNumber(sbuf, float64(alpha)/255.0)
+				sbuf = append(sbuf, '"')
+			}
+		}
+		sbuf = append(sbuf, '>')
 		v.scratch = sbuf
 		if _, v.err = v.writer.Write(sbuf); v.err != nil {
 			return v.err
@@ -4832,6 +4846,29 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 	}
 	if !rasterPositive(stamp.Box.W) || !rasterPositive(stamp.Box.H) || (stamp.Clip != nil && (!rasterPositive(stamp.Clip.W) || !rasterPositive(stamp.Clip.H))) {
 		return nil
+	}
+	if !grouped && multiply {
+		v.flushPendingPath()
+		if v.err != nil {
+			return v.err
+		}
+		sbuf := append(v.scratch[:0], `<g style="mix-blend-mode:multiply"`...)
+		if alpha < 255 {
+			sbuf = append(sbuf, ` opacity="`...)
+			sbuf = appendOFDNumber(sbuf, float64(alpha)/255.0)
+			sbuf = append(sbuf, '"')
+		}
+		sbuf = append(sbuf, '>')
+		v.scratch = sbuf
+		if _, v.err = v.writer.Write(sbuf); v.err != nil {
+			return v.err
+		}
+		defer func() {
+			v.flushPendingPath()
+			if v.err == nil {
+				_, v.err = io.WriteString(v.writer, `</g>`)
+			}
+		}()
 	}
 	if v.renderer != nil && isDefaultStampBackends(v.renderer.backends) {
 		dh1, dh2 := svgHash128Bytes(stamp.Data)
@@ -4853,7 +4890,7 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 			externalImages:  v.externalImages,
 			compression:     v.renderer.compression,
 			pngLevel:        pngCompressionLevel(v.ctx),
-			compat:          v.renderer.compatibility.normalized(),
+			compat:          v.renderer.compatibility.Normalize(),
 		}
 		if stamp.Clip != nil {
 			key.clip = *stamp.Clip
@@ -5092,8 +5129,8 @@ func (v *svgPageVisitor) renderStampDirect(stamp Stamp, grouped bool) error {
 		if runtime := v.renderer.runtime(); runtime != nil {
 			opts = append(opts, WithRuntime(runtime))
 		}
-		if v.renderer.compatibility.IgnorePathCase {
-			opts = append(opts, WithCompatibility(CompatibilityOptions{IgnorePathCase: true}))
+		if v.renderer.compatibility.ignorePathCase() {
+			opts = append(opts, WithCompatibility(CompatibilityOptions{PathCase: PathCaseIgnore}))
 		}
 		reader, err := NewReader(&Input{reader: bytes.NewReader(stamp.Data), size: int64(len(stamp.Data))}, opts...)
 		if err != nil {
@@ -5119,14 +5156,16 @@ func (v *svgPageVisitor) renderStampDirect(stamp Stamp, grouped bool) error {
 		child := v.renderer.syncChildRenderer(reader)
 		child.transparentBackground = true
 		child.compatibility = CompatibilityOptions{
-			IgnorePathCase:             v.renderer.compatibility.IgnorePathCase,
-			RelaxImageMask:             v.renderer.compatibility.RelaxImageMask,
-			TransparentStampBackground: v.renderer.compatibility.TransparentStampBackground,
+			PathCase:        v.renderer.compatibility.PathCase,
+			ImageMask:       v.renderer.compatibility.ImageMask,
+			StampBackground: v.renderer.compatibility.StampBackground,
 		}
 		child.renderingStamp = true
-		if alpha := v.renderer.compatibility.stampAlphaByte(); alpha < 255 {
-			if v.BeginTransparencyGroup(alpha) {
-				defer v.EndTransparencyGroup()
+		if !v.renderer.compatibility.multiplyStampBlend() {
+			if alpha := v.renderer.compatibility.stampAlphaByte(); alpha < 255 {
+				if v.BeginTransparencyGroup(alpha) {
+					defer v.EndTransparencyGroup()
+				}
 			}
 		}
 		if !grouped {
@@ -5183,8 +5222,11 @@ func (v *svgPageVisitor) renderStampDirect(stamp Stamp, grouped bool) error {
 		}
 		return nil
 	}
-	transparentWhite := v.renderer.compatibility.TransparentStampBackground
+	transparentWhite := v.renderer.compatibility.transparentStampBackground()
 	alpha := v.renderer.compatibility.stampAlphaByte()
+	if v.renderer.compatibility.multiplyStampBlend() {
+		alpha = 255
+	}
 	var img image.Image
 	var err error
 	if !transparentWhite && alpha == 255 {
@@ -9220,9 +9262,9 @@ func (v *svgPageVisitor) buildImageIndexKey(object ImageObject, alpha *int, matr
 		resPath:          actualRes,
 		maskPath:         actualMask,
 		alpha:            effAlpha,
-		ignorePathCase:   v.renderer.compatibility.IgnorePathCase,
-		relaxMask:        v.renderer.compatibility.RelaxImageMask && object.ImageMask != "",
-		transparentStamp: v.renderer.renderingStamp && v.renderer.compatibility.TransparentStampBackground,
+		ignorePathCase:   v.renderer.compatibility.ignorePathCase(),
+		relaxMask:        v.renderer.compatibility.relaxImageMask() && object.ImageMask != "",
+		transparentStamp: v.renderer.renderingStamp && v.renderer.compatibility.transparentStampBackground(),
 		compression:      v.renderer.compression,
 		pngLevel:         pngCompressionLevel(v.ctx),
 		axisAligned:      isAxisAlignedMatrix(matrix),

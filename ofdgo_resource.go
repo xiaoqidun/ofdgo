@@ -1452,7 +1452,7 @@ func (r *Reader) DeclaredResourceSummaries(ctx context.Context) ([]ResourceSumma
 	}
 	if r.sharedResourceList != nil && r.liveState == nil && len(r.currentFiles()) == 0 && len(r.currentMemPages()) == 0 {
 		r.sharedResourceList.mu.Lock()
-		ready := r.sharedResourceList.ready && r.sharedResourceList.ignoreCase == r.compatibility.IgnorePathCase
+		ready := r.sharedResourceList.ready && r.sharedResourceList.ignoreCase == r.compatibility.ignorePathCase()
 		cached := r.sharedResourceList.items
 		r.sharedResourceList.mu.Unlock()
 		if ready {
@@ -2075,7 +2075,7 @@ func (r *Reader) resourceList(ctx context.Context) ([]ResourceInfo, error) {
 				return nil, err
 			}
 			store.mu.Lock()
-			if store.ready && store.ignoreCase == r.compatibility.IgnorePathCase {
+			if store.ready && store.ignoreCase == r.compatibility.ignorePathCase() {
 				cached := store.items
 				store.mu.Unlock()
 				r.resourceInfoCache = cached
@@ -2115,7 +2115,7 @@ func (r *Reader) resourceList(ctx context.Context) ([]ResourceInfo, error) {
 	if canShare && ctx.Err() == nil {
 		store.mu.Lock()
 		store.items = catalog.items
-		store.ignoreCase = r.compatibility.IgnorePathCase
+		store.ignoreCase = r.compatibility.ignorePathCase()
 		store.ready = true
 		store.mu.Unlock()
 	}

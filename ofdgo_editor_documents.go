@@ -390,7 +390,7 @@ func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, he
 	var addedDir string
 	err := e.editDocumentsWithIdentity(ctx, false, false, func(reader *Reader, data []byte, root *editorXML) (int, error) {
 		occupied := make(map[string]bool)
-		ignoreCase := reader.compatibility.IgnorePathCase
+		ignoreCase := reader.compatibility.ignorePathCase()
 		for name := range reader.ensureFileNames() {
 			if err := ctx.Err(); err != nil {
 				return 0, err

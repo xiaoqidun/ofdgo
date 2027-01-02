@@ -2402,7 +2402,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ignoreCase := settings.compatibility.IgnorePathCase
+	ignoreCase := settings.compatibility.ignorePathCase()
 	encListPath := r.resolvePackagePath("Encryptions.xml")
 	data, err := r.readFileViewContext(ctx, encListPath)
 	if err != nil {

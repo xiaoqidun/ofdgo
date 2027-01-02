@@ -920,7 +920,7 @@ func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map
 	if err != nil || scoped == nil {
 		return err
 	}
-	actual, lower, ok := buildOutputPathIndex(names, view.compatibility.IgnorePathCase)
+	actual, lower, ok := buildOutputPathIndex(names, view.compatibility.ignorePathCase())
 	if !ok {
 		return nil
 	}

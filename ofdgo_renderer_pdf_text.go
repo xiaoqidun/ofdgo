@@ -1816,6 +1816,13 @@ func (s *pdfStreamSession) OpacityPairGS(fillAlpha, strokeAlpha uint8) (pdfgo.Na
 	return s.graphics.OpacityPairGS(fillAlpha, strokeAlpha)
 }
 
+// OpacityBlendGS 实现ContentResourceSink，登记或复用带混合模式的透明度ExtGState资源
+// 入参: alpha 八位透明度, blend 混合模式
+// 返回: pdfgo.Name 状态名, pdfgo.Reference 对象引用
+func (s *pdfStreamSession) OpacityBlendGS(alpha uint8, blend gfxgo.BlendMode) (pdfgo.Name, pdfgo.Reference) {
+	return s.graphics.OpacityBlendGS(alpha, blend)
+}
+
 // StandardType1Font 实现ContentResourceSink，登记或复用标准Type1字体资源
 // 入参: baseFont 标准字体名
 // 返回: pdfgo.Name 字体资源名, pdfgo.Reference 对象引用
@@ -2471,7 +2478,7 @@ func (p *pdfRenderer) EndTransparencyGroup() {
 	}
 	p.session.enqueueForm(entry)
 	inv := 1.0 / codecpdf.PtPerMM
-	p.content.DrawForm(entry.name, entry.ref, gfxgo.Scale(inv, inv), gfxgo.Path{}, alpha)
+	p.content.DrawForm(entry.name, entry.ref, gfxgo.Scale(inv, inv), gfxgo.Path{}, alpha, gfxgo.BlendNormal)
 }
 
 // renderTemplatePage 将OFD模板页编译为全局复用的PDF Form XObject并在当前页调用
@@ -2517,7 +2524,7 @@ func (p *pdfRenderer) renderTemplatePage(template *PageContent, offsetX, offsetY
 				return true, nil
 			}
 			inv := 1.0 / codecpdf.PtPerMM
-			p.content.DrawForm(existing.name, existing.ref, gfxgo.Scale(inv, inv), gfxgo.Path{}, 255)
+			p.content.DrawForm(existing.name, existing.ref, gfxgo.Scale(inv, inv), gfxgo.Path{}, 255, gfxgo.BlendNormal)
 			return true, nil
 		}
 		name, ref := p.session.allocFormNameRefUnlocked()
@@ -2597,7 +2604,7 @@ func (p *pdfRenderer) renderTemplatePage(template *PageContent, offsetX, offsetY
 		return true, walkErr
 	}
 	inv := 1.0 / codecpdf.PtPerMM
-	p.content.DrawForm(entry.name, entry.ref, gfxgo.Scale(inv, inv), gfxgo.Path{}, 255)
+	p.content.DrawForm(entry.name, entry.ref, gfxgo.Scale(inv, inv), gfxgo.Path{}, 255, gfxgo.BlendNormal)
 	return true, nil
 }
 
@@ -2694,7 +2701,7 @@ func (p *pdfRenderer) renderCompositeForm(ref *CompositeGraphicUnit, object Comp
 			}
 			inv := 1.0 / codecpdf.PtPerMM
 			m := gfxgo.Affine(matrix.a*inv, -matrix.b*inv, -matrix.c*inv, matrix.d*inv, matrix.e+matrix.c*ref.Height, p.height-matrix.f-matrix.d*ref.Height)
-			p.content.DrawForm(existing.name, existing.ref, m, pdfClip, alpha)
+			p.content.DrawForm(existing.name, existing.ref, m, pdfClip, alpha, gfxgo.BlendNormal)
 			return true, nil
 		}
 		name, formRef := p.session.allocFormNameRefUnlocked()
@@ -2786,7 +2793,7 @@ func (p *pdfRenderer) renderCompositeForm(ref *CompositeGraphicUnit, object Comp
 	}
 	inv := 1.0 / codecpdf.PtPerMM
 	m := gfxgo.Affine(matrix.a*inv, -matrix.b*inv, -matrix.c*inv, matrix.d*inv, matrix.e+matrix.c*ref.Height, p.height-matrix.f-matrix.d*ref.Height)
-	p.content.DrawForm(entry.name, entry.ref, m, pdfClip, alpha)
+	p.content.DrawForm(entry.name, entry.ref, m, pdfClip, alpha, gfxgo.BlendNormal)
 	return true, nil
 }
 
@@ -2913,13 +2920,18 @@ func (p *pdfRenderer) DrawStamp(stamp Stamp) error {
 	if stamp.Type == "ofd" {
 		return p.drawOFDStamp(stamp)
 	}
-	transparentWhite := p.renderer.compatibility.TransparentStampBackground
+	transparentWhite := p.renderer.compatibility.transparentStampBackground()
+	multiply := p.renderer.compatibility.multiplyStampBlend()
 	alpha := p.renderer.compatibility.stampAlphaByte()
+	imgAlpha := alpha
+	if multiply {
+		imgAlpha = 255
+	}
 	var src *Reader
 	if p.renderer != nil {
 		src = p.renderer.reader
 	}
-	name, ref, w, h, err := p.session.registerBitmapStamp(p.ctx, src, stamp.Data, transparentWhite, alpha)
+	name, ref, w, h, err := p.session.registerBitmapStamp(p.ctx, src, stamp.Data, transparentWhite, imgAlpha)
 	if err != nil {
 		return err
 	}
@@ -2959,7 +2971,13 @@ func (p *pdfRenderer) DrawStamp(stamp Stamp) error {
 			}
 		}
 	}
-	p.content.DrawImageAlpha(name, ref, w, h, pdfMat, pdfClip, 255)
+	blend := gfxgo.BlendNormal
+	drawAlpha := uint8(255)
+	if multiply {
+		blend = gfxgo.BlendMultiply
+		drawAlpha = alpha
+	}
+	p.content.DrawImageAlpha(name, ref, w, h, pdfMat, pdfClip, drawAlpha, blend)
 	return nil
 }
 
@@ -2975,11 +2993,12 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 	if rt := p.renderer.runtime(); rt != nil {
 		readerOpts = append(readerOpts, WithRuntime(rt))
 	}
-	if p.renderer.compatibility.IgnorePathCase {
-		readerOpts = append(readerOpts, WithCompatibility(CompatibilityOptions{IgnorePathCase: true}))
+	if p.renderer.compatibility.ignorePathCase() {
+		readerOpts = append(readerOpts, WithCompatibility(CompatibilityOptions{PathCase: PathCaseIgnore}))
 	}
 	alpha := p.renderer.compatibility.stampAlphaByte()
-	needGroup := alpha < 255
+	multiply := p.renderer.compatibility.multiplyStampBlend()
+	needGroup := alpha < 255 || multiply
 	digest := pdfFastHash128(s.Data)
 	type loadedStampPage struct {
 		content *PageContent
@@ -3006,9 +3025,9 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 		child.transparentBackground = true
 		child.compactStrokes = true
 		child.compatibility = CompatibilityOptions{
-			IgnorePathCase:             p.renderer.compatibility.IgnorePathCase,
-			RelaxImageMask:             p.renderer.compatibility.RelaxImageMask,
-			TransparentStampBackground: p.renderer.compatibility.TransparentStampBackground,
+			PathCase:        p.renderer.compatibility.PathCase,
+			ImageMask:       p.renderer.compatibility.ImageMask,
+			StampBackground: p.renderer.compatibility.StampBackground,
 		}
 		child.renderingStamp = true
 		prePages = make([]loadedStampPage, 0, len(doc.Pages.Page))
@@ -3061,9 +3080,9 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 		annotations:      p.renderer.renderAnnotations,
 		highRes:          p.renderer.dpi >= 300,
 		scaleStep:        scaleStep,
-		ignorePathCase:   p.renderer.compatibility.IgnorePathCase,
-		relaxMask:        p.renderer.compatibility.RelaxImageMask,
-		transparentWhite: p.renderer.compatibility.TransparentStampBackground,
+		ignorePathCase:   p.renderer.compatibility.ignorePathCase(),
+		relaxMask:        p.renderer.compatibility.relaxImageMask(),
+		transparentWhite: p.renderer.compatibility.transparentStampBackground(),
 		group:            needGroup,
 	}
 	var group *pdfStampFormGroup
@@ -3132,9 +3151,9 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 				child.transparentBackground = true
 				child.compactStrokes = true
 				child.compatibility = CompatibilityOptions{
-					IgnorePathCase:             p.renderer.compatibility.IgnorePathCase,
-					RelaxImageMask:             p.renderer.compatibility.RelaxImageMask,
-					TransparentStampBackground: p.renderer.compatibility.TransparentStampBackground,
+					PathCase:        p.renderer.compatibility.PathCase,
+					ImageMask:       p.renderer.compatibility.ImageMask,
+					StampBackground: p.renderer.compatibility.StampBackground,
 				}
 				child.renderingStamp = true
 				pages = make([]loadedStampPage, 0, len(doc.Pages.Page))
@@ -3210,9 +3229,13 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 		b.AddRect(gfxgo.RectXYWH(x0, p.height-y1, x1-x0, y1-y0))
 		clip = b.Build()
 	}
+	blend := gfxgo.BlendNormal
+	if multiply {
+		blend = gfxgo.BlendMultiply
+	}
 	for _, pf := range group.forms {
 		m := gfxgo.Translate(s.Box.X, p.height-s.Box.Y-s.Box.H).Mul(gfxgo.Scale((s.Box.W/pf.width)/codecpdf.PtPerMM, (s.Box.H/pf.height)/codecpdf.PtPerMM))
-		p.content.DrawForm(pf.name, pf.ref, m, clip, alpha)
+		p.content.DrawForm(pf.name, pf.ref, m, clip, alpha, blend)
 	}
 	return nil
 }
@@ -4012,9 +4035,9 @@ func (p *pdfRenderer) tryFillTilingPattern(path GeometryPath, evenOdd bool, clip
 		printContents:    p.renderer.printContents,
 		highRes:          p.renderer.dpi >= 300,
 		scaleStep:        scaleStep,
-		ignorePathCase:   p.renderer.compatibility.IgnorePathCase,
-		relaxMask:        p.renderer.compatibility.RelaxImageMask,
-		transparentWhite: p.renderer.compatibility.TransparentStampBackground,
+		ignorePathCase:   p.renderer.compatibility.ignorePathCase(),
+		relaxMask:        p.renderer.compatibility.relaxImageMask(),
+		transparentWhite: p.renderer.compatibility.transparentStampBackground(),
 	}
 	var entry *pdfTilingPatternEntry
 	pageScopeSet := false
@@ -4219,7 +4242,7 @@ func (p *pdfRenderer) drawImageObject(object ImageObject, state RenderState) err
 		var img image.Image
 		var effectKey any
 		drawAlpha := uint8(255)
-		transparentStamp := p.renderer.renderingStamp && p.renderer.compatibility.TransparentStampBackground
+		transparentStamp := p.renderer.renderingStamp && p.renderer.compatibility.transparentStampBackground()
 		if !transparentStamp {
 			if raw := p.rawImageResource(p.renderer, object); raw != nil {
 				img = raw
@@ -4287,7 +4310,7 @@ func (p *pdfRenderer) emitImageAlpha(img image.Image, placed Matrix, clip *Geome
 					rawPass = rawImg.raw
 				}
 			case "image/png":
-				transparentStamp := p.renderer != nil && p.renderer.renderingStamp && p.renderer.compatibility.TransparentStampBackground
+				transparentStamp := p.renderer != nil && p.renderer.renderingStamp && p.renderer.compatibility.transparentStampBackground()
 				if !transparentStamp && p.session.compression.Mode != CompressionLossy {
 					if rawImg := p.rawPNGFromEncoded(encoded); rawImg != nil {
 						rawPass = rawImg.raw
@@ -4355,7 +4378,7 @@ func (p *pdfRenderer) emitImageAlpha(img image.Image, placed Matrix, clip *Geome
 		p.imageError = err
 		return err
 	}
-	p.content.DrawImageAlpha(name, ref, w, h, pdfMat, pdfClip, alpha)
+	p.content.DrawImageAlpha(name, ref, w, h, pdfMat, pdfClip, alpha, gfxgo.BlendNormal)
 	return nil
 }
 

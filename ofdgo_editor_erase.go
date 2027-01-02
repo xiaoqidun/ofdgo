@@ -1666,7 +1666,7 @@ func (e *Editor) redactImagePixels(renderer *Renderer, img ImageObject, parentMa
 		if maskErr != nil {
 			return nil, maskErr
 		}
-		srcImg, err = imageWithEffectsCompat(context.Background(), srcImg, mask, nil, renderer.compatibility.RelaxImageMask, false)
+		srcImg, err = imageWithEffectsCompat(context.Background(), srcImg, mask, nil, renderer.compatibility.relaxImageMask(), false)
 		if err != nil {
 			return nil, err
 		}

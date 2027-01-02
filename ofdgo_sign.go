@@ -579,7 +579,7 @@ func (r *Reader) ensureSignatureIndexContext(ctx context.Context) error {
 				return err
 			}
 			store.mu.Lock()
-			if store.loaded && store.ignoreCase == r.compatibility.IgnorePathCase {
+			if store.loaded && store.ignoreCase == r.compatibility.ignorePathCase() {
 				cached := store.pending
 				store.mu.Unlock()
 				if len(cached) > 0 {
@@ -625,7 +625,7 @@ func (r *Reader) ensureSignatureIndexContext(ctx context.Context) error {
 		}
 		store.mu.Lock()
 		store.pending = pending
-		store.ignoreCase = r.compatibility.IgnorePathCase
+		store.ignoreCase = r.compatibility.ignorePathCase()
 		store.loaded = true
 		store.mu.Unlock()
 		if len(pending) > 0 {
@@ -974,7 +974,7 @@ func (r *Reader) parseSignaturesPending(ctx context.Context, doc *Document) (map
 		}
 		return pending, nil
 	}
-	if r.compatibility.IgnorePathCase {
+	if r.compatibility.ignorePathCase() {
 		r.ensureArchiveLower()
 	}
 	parseCtx, cancel := context.WithCancel(ctx)

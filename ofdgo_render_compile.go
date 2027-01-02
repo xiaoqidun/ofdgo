@@ -1503,21 +1503,28 @@ func (c *semanticCompiler) DrawObject(object *GraphicObject, state RenderState) 
 // 入参: alpha 对象级透明度
 // 返回: bool 是否开启了透明组
 func (c *semanticCompiler) BeginTransparencyGroup(alpha uint8) bool {
+	return c.beginGroup(alpha, RasterBlendNormal)
+}
+
+// beginGroup 开启带指定不透明度与混合模式的离屏透明组，正常覆盖且满不透明时跳过
+// 入参: alpha 整体不透明度, blend 混合模式
+// 返回: bool 是否实际压入透明组
+func (c *semanticCompiler) beginGroup(alpha uint8, blend RasterBlendMode) bool {
 	if c.measure || c.textOnly {
 		return false
 	}
+	if alpha == 255 && blend == RasterBlendNormal {
+		return false
+	}
 	if c.gfxRec != nil {
-		if alpha == 255 {
-			return false
-		}
 		c.gfxRec.SetMatrix(c.gfxPxScale)
-		c.gfxRec.PushLayer(gfxgo.LayerSpec{Opacity: new(float32(alpha) / 255.0), Isolated: true})
+		c.gfxRec.PushLayer(gfxgo.LayerSpec{Opacity: new(float32(alpha) / 255.0), Blend: rasterBlendToGfx(blend), Isolated: true})
 		return true
 	}
 	if c.page == nil {
 		return false
 	}
-	c.page.Commands = append(c.page.Commands, RasterCommand{Group: RasterGroupBegin, GroupAlpha: alpha})
+	c.page.Commands = append(c.page.Commands, RasterCommand{Group: RasterGroupBegin, GroupAlpha: alpha, GroupBlend: blend})
 	return true
 }
 
@@ -2997,8 +3004,8 @@ func (c *semanticCompiler) imageObject(object ImageObject, state RenderState) er
 					if imgAlpha != nil {
 						effAlpha = uint8(clampColor(*imgAlpha))
 					}
-					transparentStamp := c.renderer.renderingStamp && c.renderer.compatibility.TransparentStampBackground
-					relaxMask := c.renderer.compatibility.RelaxImageMask && object.ImageMask != ""
+					transparentStamp := c.renderer.renderingStamp && c.renderer.compatibility.transparentStampBackground()
+					relaxMask := c.renderer.compatibility.relaxImageMask() && object.ImageMask != ""
 					maskPath := ""
 					maskOK := true
 					if object.ImageMask != "" {
@@ -3124,7 +3131,7 @@ func (c *semanticCompiler) fillPatternGfxShared(path GeometryPath, evenOdd bool,
 	}
 	sharedKey := gfxSharedPatternKey{
 		scene:          sceneKey,
-		compat:         c.renderer.compatibility.normalized(),
+		compat:         c.renderer.compatibility.Normalize(),
 		renderingStamp: c.renderer.renderingStamp,
 	}
 	sharedCache := c.renderer.gfxSharedPatterns()
@@ -3300,8 +3307,8 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 		if runtime := c.renderer.runtime(); runtime != nil {
 			opts = append(opts, WithRuntime(runtime))
 		}
-		if c.renderer.compatibility.IgnorePathCase {
-			opts = append(opts, WithCompatibility(CompatibilityOptions{IgnorePathCase: true}))
+		if c.renderer.compatibility.ignorePathCase() {
+			opts = append(opts, WithCompatibility(CompatibilityOptions{PathCase: PathCaseIgnore}))
 		}
 		reader, err := NewReader(&Input{reader: bytes.NewReader(stamp.Data), size: int64(len(stamp.Data))}, opts...)
 		if err != nil {
@@ -3337,16 +3344,19 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 		renderer := c.renderer.syncChildRenderer(reader)
 		renderer.transparentBackground = true
 		renderer.compatibility = CompatibilityOptions{
-			IgnorePathCase:             c.renderer.compatibility.IgnorePathCase,
-			RelaxImageMask:             c.renderer.compatibility.RelaxImageMask,
-			TransparentStampBackground: c.renderer.compatibility.TransparentStampBackground,
+			PathCase:        c.renderer.compatibility.PathCase,
+			ImageMask:       c.renderer.compatibility.ImageMask,
+			StampBackground: c.renderer.compatibility.StampBackground,
 		}
 		renderer.renderingStamp = true
 		if len(clip) > 0 {
-			if alpha := c.renderer.compatibility.stampAlphaByte(); alpha < 255 {
-				if c.BeginTransparencyGroup(alpha) {
-					defer c.EndTransparencyGroup()
-				}
+			alpha := c.renderer.compatibility.stampAlphaByte()
+			blend := RasterBlendNormal
+			if c.renderer.compatibility.multiplyStampBlend() {
+				blend = RasterBlendMultiply
+			}
+			if c.beginGroup(alpha, blend) {
+				defer c.EndTransparencyGroup()
 			}
 		}
 		var gfxClipPath gfxgo.Path
@@ -3464,12 +3474,22 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 	if err != nil {
 		return err
 	}
-	transparentWhite := c.renderer.compatibility.TransparentStampBackground
+	transparentWhite := c.renderer.compatibility.transparentStampBackground()
+	multiply := c.renderer.compatibility.multiplyStampBlend()
 	alpha := c.renderer.compatibility.stampAlphaByte()
-	if transparentWhite || alpha < 255 {
-		img, err = baseimage.ApplyStampCompatibility(ctx, img, transparentWhite, alpha)
+	imgAlpha := alpha
+	if multiply {
+		imgAlpha = 255
+	}
+	if transparentWhite || imgAlpha < 255 {
+		img, err = baseimage.ApplyStampCompatibility(ctx, img, transparentWhite, imgAlpha)
 		if err != nil {
 			return err
+		}
+	}
+	if multiply {
+		if c.beginGroup(alpha, RasterBlendMultiply) {
+			defer c.EndTransparencyGroup()
 		}
 	}
 	return c.stampImage(wrapEncodedImage(img), stamp)

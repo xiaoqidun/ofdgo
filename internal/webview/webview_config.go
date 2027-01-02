@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"github.com/xiaoqidun/guigo"
+	"github.com/xiaoqidun/ofdgo"
 	"github.com/xiaoqidun/ofdgo/internal/printer"
 )
 
@@ -37,18 +38,11 @@ type applicationAppearance struct {
 
 // applicationCompatibility 保存持久化非标准OFD文档兼容配置
 type applicationCompatibility struct {
-	PathCase        string `json:"pathCase"`
-	ImageMask       string `json:"imageMask"`
-	StampBackground string `json:"stampBackground"`
-	StampOpacity    int    `json:"stampOpacity"`
-}
-
-// applicationVirtualPrinter 保存持久化本地与局域网IPP虚拟打印配置
-type applicationVirtualPrinter struct {
-	Enabled       bool   `json:"enabled"`
-	SaveMode      string `json:"saveMode"`
-	SaveDirectory string `json:"saveDirectory"`
-	ListenAddress string `json:"listenAddress"`
+	PathCase        ofdgo.PathCaseMode        `json:"pathCase"`
+	ImageMask       ofdgo.ImageMaskMode       `json:"imageMask"`
+	StampBackground ofdgo.StampBackgroundMode `json:"stampBackground"`
+	StampBlend      ofdgo.StampBlendMode      `json:"stampBlend"`
+	StampOpacity    int                       `json:"stampOpacity"`
 }
 
 // applicationIntelligenceProfile 保存单条智能引擎接口配置的协议、地址、密钥与模型
@@ -68,12 +62,20 @@ type applicationIntelligence struct {
 	Profiles []applicationIntelligenceProfile `json:"profiles"`
 }
 
+// applicationVirtualPrinter 保存持久化本地与局域网IPP虚拟打印配置
+type applicationVirtualPrinter struct {
+	Enabled       bool   `json:"enabled"`
+	SaveMode      string `json:"saveMode"`
+	SaveDirectory string `json:"saveDirectory"`
+	ListenAddress string `json:"listenAddress"`
+}
+
 // applicationConfig 汇总桌面端统一持久化配置，对应UserDataDir下的config.json
 type applicationConfig struct {
 	Appearance     applicationAppearance     `json:"appearance"`
 	Compatibility  applicationCompatibility  `json:"compatibility"`
-	VirtualPrinter applicationVirtualPrinter `json:"virtualPrinter"`
 	Intelligence   applicationIntelligence   `json:"intelligence"`
+	VirtualPrinter applicationVirtualPrinter `json:"virtualPrinter"`
 }
 
 // applicationConfigSnapshot 在持久化配置基础上附带当前平台的静态宿主能力
@@ -91,15 +93,11 @@ func defaultApplicationConfig() applicationConfig {
 			Material: string(guigo.WindowSolid),
 		},
 		Compatibility: applicationCompatibility{
-			PathCase:        "strict",
-			ImageMask:       "strict",
-			StampBackground: "keep",
+			PathCase:        ofdgo.PathCaseStrict,
+			ImageMask:       ofdgo.ImageMaskStrict,
+			StampBackground: ofdgo.StampBackgroundKeep,
+			StampBlend:      ofdgo.StampBlendNormal,
 			StampOpacity:    100,
-		},
-		VirtualPrinter: applicationVirtualPrinter{
-			Enabled:       false,
-			SaveMode:      "prompt",
-			ListenAddress: printer.DefaultListenAddr,
 		},
 		Intelligence: applicationIntelligence{
 			Enabled: false,
@@ -111,6 +109,11 @@ func defaultApplicationConfig() applicationConfig {
 					Endpoint: "https://generativelanguage.googleapis.com/v1",
 				},
 			},
+		},
+		VirtualPrinter: applicationVirtualPrinter{
+			Enabled:       false,
+			SaveMode:      "prompt",
+			ListenAddress: printer.DefaultListenAddr,
 		},
 	}
 }
@@ -188,14 +191,17 @@ func (a applicationAppearance) validate() error {
 // validate 校验非标兼容配置枚举值与取值范围
 // 返回: error 校验错误
 func (c applicationCompatibility) validate() error {
-	if c.PathCase != "strict" && c.PathCase != "ignore" {
+	if c.PathCase != ofdgo.PathCaseStrict && c.PathCase != ofdgo.PathCaseIgnore {
 		return fmt.Errorf("包路径大小写配置无效")
 	}
-	if c.ImageMask != "strict" && c.ImageMask != "relaxed" {
+	if c.ImageMask != ofdgo.ImageMaskStrict && c.ImageMask != ofdgo.ImageMaskRelaxed {
 		return fmt.Errorf("图像蒙版校验配置无效")
 	}
-	if c.StampBackground != "keep" && c.StampBackground != "transparent" {
+	if c.StampBackground != ofdgo.StampBackgroundKeep && c.StampBackground != ofdgo.StampBackgroundTransparent {
 		return fmt.Errorf("印章白色背景配置无效")
+	}
+	if c.StampBlend != ofdgo.StampBlendNormal && c.StampBlend != ofdgo.StampBlendMultiply {
+		return fmt.Errorf("印章混合模式配置无效")
 	}
 	if c.StampOpacity < 1 || c.StampOpacity > 100 {
 		return fmt.Errorf("印章不透明度需在1至100之间")
@@ -381,8 +387,8 @@ func (h *host) loadConfig() error {
 		var raw struct {
 			Appearance     json.RawMessage `json:"appearance"`
 			Compatibility  json.RawMessage `json:"compatibility"`
-			VirtualPrinter json.RawMessage `json:"virtualPrinter"`
 			Intelligence   json.RawMessage `json:"intelligence"`
+			VirtualPrinter json.RawMessage `json:"virtualPrinter"`
 		}
 		if json.Unmarshal(data, &raw) == nil {
 			if len(raw.Appearance) > 0 {
@@ -392,9 +398,17 @@ func (h *host) loadConfig() error {
 				}
 			}
 			if len(raw.Compatibility) > 0 {
-				c := defaults.Compatibility
+				var c applicationCompatibility
 				if json.Unmarshal(raw.Compatibility, &c) == nil && c.validate() == nil {
 					cfg.Compatibility = c
+				}
+			}
+			if len(raw.Intelligence) > 0 {
+				intel := defaults.Intelligence.clone()
+				if json.Unmarshal(raw.Intelligence, &intel) == nil {
+					if normalized, normErr := intel.normalize(); normErr == nil {
+						cfg.Intelligence = normalized
+					}
 				}
 			}
 			if len(raw.VirtualPrinter) > 0 {
@@ -407,14 +421,6 @@ func (h *host) loadConfig() error {
 						if fallback, fbErr := vp.normalize(); fbErr == nil {
 							cfg.VirtualPrinter = fallback
 						}
-					}
-				}
-			}
-			if len(raw.Intelligence) > 0 {
-				intel := defaults.Intelligence.clone()
-				if json.Unmarshal(raw.Intelligence, &intel) == nil {
-					if normalized, normErr := intel.normalize(); normErr == nil {
-						cfg.Intelligence = normalized
 					}
 				}
 			}

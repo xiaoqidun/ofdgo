@@ -422,7 +422,7 @@ func (e *Editor) ReplaceCompositeImage(page int, path ObjectPath, index int, dat
 			if err != nil {
 				return err
 			}
-			if err := validateImageMaskCompat(context.Background(), mask, decoded.Bounds().Size(), e.compatibility.RelaxImageMask); err != nil {
+			if err := validateImageMaskCompat(context.Background(), mask, decoded.Bounds().Size(), e.compatibility.relaxImageMask()); err != nil {
 				return err
 			}
 		}

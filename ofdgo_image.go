@@ -990,8 +990,8 @@ func (r *Renderer) imageObjectWithEffects(object ImageObject, alpha *int) (image
 	if alpha != nil {
 		effAlpha = uint8(clampColor(*alpha))
 	}
-	relaxMask := r.compatibility.RelaxImageMask
-	transparentStamp := r.renderingStamp && r.compatibility.TransparentStampBackground
+	relaxMask := r.compatibility.relaxImageMask()
+	transparentStamp := r.renderingStamp && r.compatibility.transparentStampBackground()
 	if object.ImageMask == "" && effAlpha == 255 && !transparentStamp {
 		return img, imageEffectKey{}, false, nil
 	}
@@ -1053,7 +1053,7 @@ func (r *Renderer) buildImageEffectKey(img image.Image, resPath, maskPath string
 		resPath:          actualRes,
 		maskPath:         actualMask,
 		alpha:            alpha,
-		ignorePathCase:   r.compatibility.IgnorePathCase,
+		ignorePathCase:   r.compatibility.ignorePathCase(),
 		relaxMask:        relaxMask,
 		transparentStamp: transparentStamp,
 	}
@@ -1119,7 +1119,7 @@ func (r *Renderer) imageObjectMask(object ImageObject, target image.Image) (imag
 	if mask.Bounds().Size() == size {
 		return mask, nil
 	}
-	if r.compatibility.RelaxImageMask {
+	if r.compatibility.relaxImageMask() {
 		ctx := r.pageContext
 		if ctx == nil {
 			ctx = context.Background()

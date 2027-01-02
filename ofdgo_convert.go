@@ -1767,7 +1767,7 @@ func detectFormatWithHintContext(ctx context.Context, input *Input, compatibilit
 	if bytes.HasPrefix(data, []byte("%PDF-")) {
 		return FormatPDF, nil, nil
 	}
-	probe, hint, err := probeZipFormatWithHintContext(ctx, input, size, compatibility.IgnorePathCase)
+	probe, hint, err := probeZipFormatWithHintContext(ctx, input, size, compatibility.ignorePathCase())
 	if err == nil {
 		if probe.hasOFD {
 			return FormatOFD, hint, nil

@@ -27326,7 +27326,7 @@ func (c *ooxPageCollector) extractImageBytes(obj ImageObject, boundsPt gfxgo.Rec
 	if obj.Alpha != nil {
 		effAlpha = uint8(clampColor(*obj.Alpha))
 	}
-	transparentStamp := c.renderer != nil && c.renderer.renderingStamp && c.renderer.compatibility.TransparentStampBackground
+	transparentStamp := c.renderer != nil && c.renderer.renderingStamp && c.renderer.compatibility.transparentStampBackground()
 	var comp CompressionOptions
 	if c.renderer != nil {
 		comp = c.renderer.Compression()

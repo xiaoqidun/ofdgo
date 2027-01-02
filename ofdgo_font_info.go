@@ -718,7 +718,7 @@ func (r *Reader) deleteCachedFontFaces(name string) {
 		return
 	}
 	if r.fontFaces != nil {
-		if r.compatibility.IgnorePathCase {
+		if r.compatibility.ignorePathCase() {
 			lower := strings.ToLower(name)
 			lowerPrefix := lower + "\x00"
 			for key := range r.fontFaces {
@@ -749,7 +749,7 @@ func (r *Reader) localizedFontFaceAt(font Font, fontPath string, platform, langu
 	shareable := r.canShareFontFace(name)
 	faces, ok := r.fontFaces[key]
 	if !ok && shareable {
-		faces, ok = r.sharedFontFaces.get(key, r.compatibility.IgnorePathCase)
+		faces, ok = r.sharedFontFaces.get(key, r.compatibility.ignorePathCase())
 		if ok {
 			if r.fontFaces == nil {
 				r.fontFaces = make(map[string][]*FontFace)
@@ -776,7 +776,7 @@ func (r *Reader) localizedFontFaceAt(font Font, fontPath string, platform, langu
 		}
 		r.fontFaces[key] = faces
 		if shareable {
-			r.sharedFontFaces.put(key, faces, r.compatibility.IgnorePathCase)
+			r.sharedFontFaces.put(key, faces, r.compatibility.ignorePathCase())
 		}
 	}
 	if len(faces) == 0 {
@@ -815,7 +815,7 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 				return nil, err
 			}
 			store.mu.Lock()
-			if store.ready && store.ignoreCase == r.compatibility.IgnorePathCase {
+			if store.ready && store.ignoreCase == r.compatibility.ignorePathCase() {
 				cached := store.entries
 				store.mu.Unlock()
 				r.fontResourcesRead = true
@@ -1015,7 +1015,7 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 		store.entries = slices.Clone(entries)
 		store.exactFonts = exactFonts
 		store.canonFonts = canonFonts
-		store.ignoreCase = r.compatibility.IgnorePathCase
+		store.ignoreCase = r.compatibility.ignorePathCase()
 		store.ready = true
 		store.mu.Unlock()
 	}
@@ -1184,7 +1184,7 @@ func (r *Reader) fontDefinition(id string) *Font {
 		}
 	}
 	if r.declaredFonts != nil && len(r.files) == 0 && len(r.memPages) == 0 {
-		if font := r.declaredFonts.findFont(id, r.compatibility.IgnorePathCase); font != nil {
+		if font := r.declaredFonts.findFont(id, r.compatibility.ignorePathCase()); font != nil {
 			return font
 		}
 	}
@@ -1206,7 +1206,7 @@ func (r *Reader) embeddedFontFaceAt(of Font, fontPath string) (*FontFace, error)
 	shareable := r.canShareFontFace(name)
 	faces, ok := r.fontFaces[name]
 	if !ok && shareable {
-		faces, ok = r.sharedFontFaces.get(name, r.compatibility.IgnorePathCase)
+		faces, ok = r.sharedFontFaces.get(name, r.compatibility.ignorePathCase())
 		if ok {
 			if r.fontFaces == nil {
 				r.fontFaces = make(map[string][]*FontFace)
@@ -1271,13 +1271,13 @@ func (r *Reader) embeddedFontFaceAt(of Font, fontPath string) (*FontFace, error)
 		}
 		r.fontFaces[name] = faces
 		if shareable {
-			r.sharedFontFaces.put(name, faces, r.compatibility.IgnorePathCase)
+			r.sharedFontFaces.put(name, faces, r.compatibility.ignorePathCase())
 		}
 		if zhComplete {
 			zhKey := name + "\x003:2052"
 			r.fontFaces[zhKey] = zhFaces
 			if shareable {
-				r.sharedFontFaces.put(zhKey, zhFaces, r.compatibility.IgnorePathCase)
+				r.sharedFontFaces.put(zhKey, zhFaces, r.compatibility.ignorePathCase())
 			}
 		}
 	}
@@ -1303,7 +1303,7 @@ func (r *Reader) embeddedFontFaceAt(of Font, fontPath string) (*FontFace, error)
 // 入参: doc 当前文档结构
 // 返回: bool 是否需要扫描页面头部查找PageRes
 func (r *Reader) hasCandidatePageResFiles(doc *Document) bool {
-	if r == nil || doc == nil || len(r.currentMemPages()) != 0 || len(r.memPages) != 0 || r.compatibility.IgnorePathCase {
+	if r == nil || doc == nil || len(r.currentMemPages()) != 0 || len(r.memPages) != 0 || r.compatibility.ignorePathCase() {
 		return true
 	}
 	files := r.currentFiles()

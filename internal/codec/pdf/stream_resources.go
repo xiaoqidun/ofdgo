@@ -29,7 +29,7 @@ import (
 type GraphicResourceRegistry struct {
 	mu           sync.Mutex
 	allocRef     func() pdfgo.Reference
-	extGStates   map[uint16]pdfgo.Reference
+	extGStates   map[uint32]pdfgo.Reference
 	stdFonts     map[string]patternItem
 	patterns     map[string]patternItem
 	patternSeq   int
@@ -55,13 +55,23 @@ type gradSeg struct {
 	c0, c1 gfxgo.Color
 }
 
+// pdfBlendModeName 将gfxgo混合模式映射为PDF标准ExtGState混合模式名，正常覆盖返回空名
+// 入参: blend gfxgo混合模式
+// 返回: pdfgo.Name PDF混合模式名
+func pdfBlendModeName(blend gfxgo.BlendMode) pdfgo.Name {
+	if blend == gfxgo.BlendMultiply {
+		return pdfgo.Name("Multiply")
+	}
+	return ""
+}
+
 // NewGraphicResourceRegistry 创建文档级图形资源去重注册表
 // 入参: allocRef 对象引用分配器
 // 返回: *GraphicResourceRegistry 图形资源注册表
 func NewGraphicResourceRegistry(allocRef func() pdfgo.Reference) *GraphicResourceRegistry {
 	return &GraphicResourceRegistry{
 		allocRef:     allocRef,
-		extGStates:   make(map[uint16]pdfgo.Reference),
+		extGStates:   make(map[uint32]pdfgo.Reference),
 		stdFonts:     make(map[string]patternItem),
 		patterns:     make(map[string]patternItem),
 		resourceRefs: make(map[string]pdfgo.Reference),
@@ -372,7 +382,7 @@ func (r *GraphicResourceRegistry) OpacityPairGS(fillAlpha, strokeAlpha uint8) (p
 	if fillAlpha != strokeAlpha {
 		name = pdfgo.Name("GS" + strconv.Itoa(int(fillAlpha)) + "_" + strconv.Itoa(int(strokeAlpha)))
 	}
-	key := uint16(fillAlpha)<<8 | uint16(strokeAlpha)
+	key := uint32(fillAlpha)<<8 | uint32(strokeAlpha)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if ref, ok := r.extGStates[key]; ok {
@@ -383,6 +393,33 @@ func (r *GraphicResourceRegistry) OpacityPairGS(fillAlpha, strokeAlpha uint8) (p
 		"Type": pdfgo.Name("ExtGState"),
 		"ca":   pdfgo.Real(float64(fillAlpha) / 255.0),
 		"CA":   pdfgo.Real(float64(strokeAlpha) / 255.0),
+	}
+	r.extGStates[key] = ref
+	r.pendingObjs = append(r.pendingObjs, pendingDictObj{ref: ref, dict: dict})
+	return name, ref
+}
+
+// OpacityBlendGS 获取或创建带不透明度与混合模式的共享ExtGState对象
+// 入参: alpha 八位不透明度, blend 混合模式
+// 返回: pdfgo.Name 状态名, pdfgo.Reference 对象引用
+func (r *GraphicResourceRegistry) OpacityBlendGS(alpha uint8, blend gfxgo.BlendMode) (pdfgo.Name, pdfgo.Reference) {
+	bm := pdfBlendModeName(blend)
+	if bm == "" {
+		return r.OpacityPairGS(alpha, alpha)
+	}
+	name := pdfgo.Name("GSM" + strconv.Itoa(int(alpha)))
+	key := uint32(blend)<<16 | uint32(alpha)<<8 | uint32(alpha)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ref, ok := r.extGStates[key]; ok {
+		return name, ref
+	}
+	ref := r.allocRef()
+	dict := pdfgo.Dictionary{
+		"Type": pdfgo.Name("ExtGState"),
+		"ca":   pdfgo.Real(float64(alpha) / 255.0),
+		"CA":   pdfgo.Real(float64(alpha) / 255.0),
+		"BM":   bm,
 	}
 	r.extGStates[key] = ref
 	r.pendingObjs = append(r.pendingObjs, pendingDictObj{ref: ref, dict: dict})

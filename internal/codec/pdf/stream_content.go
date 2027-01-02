@@ -55,6 +55,7 @@ type ContentResourceSink interface {
 	FontResource(font *FontSource, vertical bool) (pdfgo.Name, pdfgo.Reference, *FontEntry)
 	OpacityGS(alpha uint8) (pdfgo.Name, pdfgo.Reference)
 	OpacityPairGS(fillAlpha, strokeAlpha uint8) (pdfgo.Name, pdfgo.Reference)
+	OpacityBlendGS(alpha uint8, blend gfxgo.BlendMode) (pdfgo.Name, pdfgo.Reference)
 	StandardType1Font(baseFont string) (pdfgo.Name, pdfgo.Reference)
 	ShadingPattern(paint gfxgo.Paint, m gfxgo.Matrix) (pdfgo.Name, pdfgo.Reference)
 }
@@ -1317,21 +1318,15 @@ func (b *ContentBuilder) WriteInvisibleActualText(m gfxgo.Matrix, fontSize float
 	b.buf = append(b.buf, "Tj 0 Tr ET EMC Q"...)
 }
 
-// DrawImage 绘制PDF图像XObject并按需施加原生矢量裁剪，隔离图形状态
-// 入参: name XObject资源名, ref XObject引用, imgW 图像像素宽, imgH 图像像素高, m 像素到毫米变换矩阵, clip 页面裁剪路径
-func (b *ContentBuilder) DrawImage(name pdfgo.Name, ref pdfgo.Reference, imgW, imgH int, m gfxgo.Matrix, clip gfxgo.Path) {
-	b.DrawImageAlpha(name, ref, imgW, imgH, m, clip, 255)
+// DrawImageAlpha 绘制带常量透明度、混合模式与可选矢量裁剪的PDF图像XObject
+// 入参: name XObject资源名, ref XObject引用, imgW 图像像素宽, imgH 图像像素高, m 像素到毫米变换矩阵, clip 页面裁剪路径, alpha 常量不透明度, blend 混合模式
+func (b *ContentBuilder) DrawImageAlpha(name pdfgo.Name, ref pdfgo.Reference, imgW, imgH int, m gfxgo.Matrix, clip gfxgo.Path, alpha uint8, blend gfxgo.BlendMode) {
+	b.DrawImageAlphaWithClipRule(name, ref, imgW, imgH, m, clip, false, alpha, blend)
 }
 
-// DrawImageAlpha 绘制带常量透明度ExtGState与可选矢量裁剪的PDF图像XObject，支持半透明原始JPEG或PNG零解码直通
-// 入参: name XObject资源名, ref XObject引用, imgW 图像像素宽, imgH 图像像素高, m 像素到毫米变换矩阵, clip 页面裁剪路径, alpha 常量不透明度
-func (b *ContentBuilder) DrawImageAlpha(name pdfgo.Name, ref pdfgo.Reference, imgW, imgH int, m gfxgo.Matrix, clip gfxgo.Path, alpha uint8) {
-	b.DrawImageAlphaWithClipRule(name, ref, imgW, imgH, m, clip, false, alpha)
-}
-
-// DrawImageAlphaWithClipRule 绘制带常量透明度ExtGState与可选绕数规则矢量裁剪的PDF图像XObject
-// 入参: name XObject资源名, ref XObject引用, imgW 图像像素宽, imgH 图像像素高, m 像素到毫米变换矩阵, clip 页面裁剪路径, clipEvenOdd 是否采用奇偶规则裁剪, alpha 常量不透明度
-func (b *ContentBuilder) DrawImageAlphaWithClipRule(name pdfgo.Name, ref pdfgo.Reference, imgW, imgH int, m gfxgo.Matrix, clip gfxgo.Path, clipEvenOdd bool, alpha uint8) {
+// DrawImageAlphaWithClipRule 绘制带常量透明度、混合模式与绕数规则矢量裁剪的PDF图像XObject
+// 入参: name XObject资源名, ref XObject引用, imgW 图像像素宽, imgH 图像像素高, m 像素到毫米变换矩阵, clip 页面裁剪路径, clipEvenOdd 是否采用奇偶规则裁剪, alpha 常量不透明度, blend 混合模式
+func (b *ContentBuilder) DrawImageAlphaWithClipRule(name pdfgo.Name, ref pdfgo.Reference, imgW, imgH int, m gfxgo.Matrix, clip gfxgo.Path, clipEvenOdd bool, alpha uint8, blend gfxgo.BlendMode) {
 	b.EndText()
 	b.addXObject(name, ref)
 	b.buf = append(b.buf, " q"...)
@@ -1364,8 +1359,8 @@ func (b *ContentBuilder) DrawImageAlphaWithClipRule(name pdfgo.Name, ref pdfgo.R
 			b.buf = append(b.buf, " l h W n"...)
 		}
 	}
-	if !b.state.alphaValid || b.state.alpha != alpha {
-		gsName, gsRef := b.sink.OpacityGS(alpha)
+	if blend != gfxgo.BlendNormal || !b.state.alphaValid || b.state.alpha != alpha {
+		gsName, gsRef := b.sink.OpacityBlendGS(alpha, blend)
 		b.addExtGState(gsName, gsRef)
 		b.buf = append(b.buf, " /"...)
 		b.buf = append(b.buf, gsName...)
@@ -1378,17 +1373,17 @@ func (b *ContentBuilder) DrawImageAlphaWithClipRule(name pdfgo.Name, ref pdfgo.R
 	b.buf = append(b.buf, " Do Q"...)
 }
 
-// DrawForm 在当前内容流中调用PDF Form XObject，支持裁剪、仿射变换与透明度隔离
-// 入参: name Form资源名, ref Form引用, m 变换矩阵, clip 页面裁剪路径, alpha 整体透明度
-func (b *ContentBuilder) DrawForm(name pdfgo.Name, ref pdfgo.Reference, m gfxgo.Matrix, clip gfxgo.Path, alpha uint8) {
+// DrawForm 在当前内容流中调用PDF Form XObject，支持裁剪、仿射变换、透明度隔离与混合模式
+// 入参: name Form资源名, ref Form引用, m 变换矩阵, clip 页面裁剪路径, alpha 整体透明度, blend 混合模式
+func (b *ContentBuilder) DrawForm(name pdfgo.Name, ref pdfgo.Reference, m gfxgo.Matrix, clip gfxgo.Path, alpha uint8, blend gfxgo.BlendMode) {
 	b.EndText()
 	b.addXObject(name, ref)
 	b.buf = append(b.buf, " q"...)
 	if !clip.Empty() {
 		b.buf = appendClipPathOps(b.buf, clip)
 	}
-	if !b.state.alphaValid || alpha != b.state.alpha {
-		gsName, gsRef := b.sink.OpacityGS(alpha)
+	if blend != gfxgo.BlendNormal || !b.state.alphaValid || alpha != b.state.alpha {
+		gsName, gsRef := b.sink.OpacityBlendGS(alpha, blend)
 		b.addExtGState(gsName, gsRef)
 		b.buf = append(b.buf, " /"...)
 		b.buf = append(b.buf, gsName...)

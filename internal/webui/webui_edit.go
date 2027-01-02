@@ -470,15 +470,19 @@ func isSpecialWebUIObjectID(id string) bool {
 }
 
 // injectSVGOverlayImage 在页面SVG末尾叠加未裁剪预览图片元素，保留完整页面上下文
-// 入参: svg 原始页面SVG文本, pageBox 页面物理边界, matrix 视口坐标系下的单位正方形变换矩阵, href 图片资源引用名, alpha 可选不透明度0至255
+// 入参: svg 原始页面SVG文本, pageBox 页面物理边界, matrix 视口坐标系下的单位正方形变换矩阵, href 图片资源引用名, alpha 可选不透明度0至255, multiply 是否启用正片叠底混合
 // 返回: string 合成后的SVG文本
-func injectSVGOverlayImage(svg string, pageBox ofdgo.Box, matrix ofdgo.Matrix, href string, alpha *int) string {
+func injectSVGOverlayImage(svg string, pageBox ofdgo.Box, matrix ofdgo.Matrix, href string, alpha *int, multiply bool) string {
 	v := matrix.Values()
 	opacityAttr := ""
 	if alpha != nil && *alpha >= 0 && *alpha < 255 {
 		opacityAttr = fmt.Sprintf(` opacity="%g"`, float64(*alpha)/255)
 	}
-	node := fmt.Sprintf(`<image transform="matrix(%g %g %g %g %g %g)" width="1" height="1" preserveAspectRatio="none" href="%s"%s/>`, v[0], v[1], v[2], v[3], v[4], v[5], href, opacityAttr)
+	styleAttr := ""
+	if multiply {
+		styleAttr = ` style="mix-blend-mode:multiply"`
+	}
+	node := fmt.Sprintf(`<image transform="matrix(%g %g %g %g %g %g)" width="1" height="1" preserveAspectRatio="none" href="%s"%s%s/>`, v[0], v[1], v[2], v[3], v[4], v[5], href, opacityAttr, styleAttr)
 	if pos := strings.LastIndex(svg, "</svg>"); pos >= 0 {
 		return svg[:pos] + node + svg[pos:]
 	}
@@ -12579,7 +12583,7 @@ func (e *businessEngine) previewImage(args []platformValue) (any, error) {
 			stampAlpha = &a
 		}
 		baseSVG := stripSVGObjectGroup(out.String(), formatSignatureStampID(stampPath))
-		return successResult(map[string]any{"svg": injectSVGOverlayImage(baseSVG, pageBox, mat, overlayName, stampAlpha), "images": e.svgImagesToJS(resources.Images)}), nil
+		return successResult(map[string]any{"svg": injectSVGOverlayImage(baseSVG, pageBox, mat, overlayName, stampAlpha, e.compatibility.StampBlend == ofdgo.StampBlendMultiply), "images": e.svgImagesToJS(resources.Images)}), nil
 	}
 	if strings.HasPrefix(id, "template:") || strings.Contains(id, "/") {
 		targetPath, err := e.compositePath(id)
@@ -12619,7 +12623,7 @@ func (e *businessEngine) previewImage(args []platformValue) (any, error) {
 		const overlayName = "ofdgo-image-rpreview-uncropped"
 		resources.Images = append(resources.Images, ofdgo.SVGImage{Name: overlayName, MIME: mime, Data: imgBytes})
 		baseSVG := stripSVGObjectGroup(out.String(), formatCompositeGroupID(targetPath))
-		return successResult(map[string]any{"svg": injectSVGOverlayImage(baseSVG, pageBox, mat, overlayName, member.Object.ImageObject.Alpha), "images": e.svgImagesToJS(resources.Images)}), nil
+		return successResult(map[string]any{"svg": injectSVGOverlayImage(baseSVG, pageBox, mat, overlayName, member.Object.ImageObject.Alpha, false), "images": e.svgImagesToJS(resources.Images)}), nil
 	}
 	found := false
 	for i := range page.Content.Layer {

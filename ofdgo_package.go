@@ -91,7 +91,7 @@ func appendRawXMLBeforeClosing(data []byte, openPrefix, closeTag string, additio
 // 返回: string 未占用路径
 func packageAvailableName(reader *Reader, files map[string][]byte, name string) string {
 	base, extension := strings.TrimSuffix(name, path.Ext(name)), path.Ext(name)
-	ignoreCase := reader != nil && reader.compatibility.IgnorePathCase
+	ignoreCase := reader != nil && reader.compatibility.ignorePathCase()
 	for i := 0; ; i++ {
 		candidate := name
 		if i != 0 {

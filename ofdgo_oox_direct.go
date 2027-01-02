@@ -2603,6 +2603,13 @@ func (s *ooxDirectPDFSession) OpacityPairGS(fillAlpha, strokeAlpha uint8) (pdfgo
 	return s.graphics.OpacityPairGS(fillAlpha, strokeAlpha)
 }
 
+// OpacityBlendGS 实现codecpdf.ContentResourceSink接口，返回带混合模式的透明度图形状态
+// 入参: alpha 八位透明度, blend 混合模式
+// 返回: pdfgo.Name 状态名, pdfgo.Reference 引用
+func (s *ooxDirectPDFSession) OpacityBlendGS(alpha uint8, blend gfxgo.BlendMode) (pdfgo.Name, pdfgo.Reference) {
+	return s.graphics.OpacityBlendGS(alpha, blend)
+}
+
 // StandardType1Font 实现codecpdf.ContentResourceSink接口，返回内置Type1字体引用
 // 入参: baseFont 标准字体名
 // 返回: pdfgo.Name 字体名, pdfgo.Reference 引用
@@ -3207,12 +3214,12 @@ func (b *ooxDirectPDFPageBuilder) drawImageRef(ref ooxDirectPDFImageRef, fullRec
 		}
 	}
 	if len(nonEmpty) == 0 {
-		b.cb.DrawImageAlpha(ref.name, ref.ref, ref.w, ref.h, imgMat, gfxgo.Path{}, alphaByte)
+		b.cb.DrawImageAlpha(ref.name, ref.ref, ref.w, ref.h, imgMat, gfxgo.Path{}, alphaByte, gfxgo.BlendNormal)
 		return nil
 	}
 	last := nonEmpty[len(nonEmpty)-1]
 	outerMarks := b.pushClips(nonEmpty[:len(nonEmpty)-1])
-	b.cb.DrawImageAlphaWithClipRule(ref.name, ref.ref, ref.w, ref.h, imgMat, last.path, last.rule == gfxgo.FillEvenOdd, alphaByte)
+	b.cb.DrawImageAlphaWithClipRule(ref.name, ref.ref, ref.w, ref.h, imgMat, last.path, last.rule == gfxgo.FillEvenOdd, alphaByte, gfxgo.BlendNormal)
 	b.popClips(outerMarks)
 	return nil
 }
@@ -3309,7 +3316,7 @@ func (b *ooxDirectPDFPageBuilder) drawFormWithClips(name pdfgo.Name, ref pdfgo.R
 	inv := 1.0 / codecpdf.PtPerMM
 	formMat := gfxgo.Scale(inv, inv)
 	marks := b.pushClips(clips)
-	b.cb.DrawForm(name, ref, formMat, gfxgo.Path{}, alphaByte)
+	b.cb.DrawForm(name, ref, formMat, gfxgo.Path{}, alphaByte, gfxgo.BlendNormal)
 	b.popClips(marks)
 }
 

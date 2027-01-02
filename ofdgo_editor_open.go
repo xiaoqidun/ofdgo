@@ -2699,7 +2699,7 @@ func (e *Editor) validateImageMask(id string, size image.Point) error {
 	if err != nil {
 		return err
 	}
-	return validateImageMaskCompat(context.Background(), mask, size, e.compatibility.RelaxImageMask)
+	return validateImageMaskCompat(context.Background(), mask, size, e.compatibility.relaxImageMask())
 }
 
 // pageAreaBox 解析目标页面的有效区域框并按标准顺序回退

@@ -11404,6 +11404,7 @@ function normalizeCompatibilitySettings(raw) {
 		pathCase: value.pathCase === "ignore" ? "ignore" : "strict",
 		imageMask: value.imageMask === "relaxed" ? "relaxed" : "strict",
 		stampBackground: value.stampBackground === "transparent" ? "transparent" : "keep",
+		stampBlend: value.stampBlend === "multiply" ? "multiply" : "normal",
 		stampOpacity,
 	};
 }
@@ -11417,15 +11418,17 @@ function sameCompatibilitySettings(a, b) {
 	return a.pathCase === b.pathCase
 		&& a.imageMask === b.imageMask
 		&& a.stampBackground === b.stampBackground
+		&& a.stampBlend === b.stampBlend
 		&& a.stampOpacity === b.stampOpacity;
 }
 
 function compatibilityPayload(value = compatibilitySettings) {
 	return {
-		ignorePathCase: value.pathCase === "ignore",
-		relaxImageMask: value.imageMask === "relaxed",
-		transparentStampBackground: value.stampBackground === "transparent",
-		stampOpacity: value.stampOpacity >= 100 ? 0 : value.stampOpacity,
+		pathCase: value.pathCase,
+		imageMask: value.imageMask,
+		stampBackground: value.stampBackground,
+		stampBlend: value.stampBlend,
+		stampOpacity: value.stampOpacity,
 	};
 }
 
@@ -11438,6 +11441,7 @@ function readCompatibilityControls() {
 		pathCase: root.querySelector('input[name="compatibilityPathCase"]:checked')?.value,
 		imageMask: root.querySelector('input[name="compatibilityImageMask"]:checked')?.value,
 		stampBackground: root.querySelector('input[name="compatibilityStampBackground"]:checked')?.value,
+		stampBlend: root.querySelector('input[name="compatibilityStampBlend"]:checked')?.value,
 		stampOpacity,
 	});
 }
@@ -11451,6 +11455,7 @@ function syncCompatibilityControls() {
 	check("compatibilityPathCase", compatibilitySettings.pathCase);
 	check("compatibilityImageMask", compatibilitySettings.imageMask);
 	check("compatibilityStampBackground", compatibilitySettings.stampBackground);
+	check("compatibilityStampBlend", compatibilitySettings.stampBlend);
 	el.compatibilityStampOpacity.value = String(compatibilitySettings.stampOpacity);
 }
 

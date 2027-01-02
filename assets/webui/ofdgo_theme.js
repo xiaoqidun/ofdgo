@@ -48,7 +48,7 @@
 	function defaultConfig() {
 		return {
 			appearance: { theme: "system" },
-			compatibility: { pathCase: "strict", imageMask: "strict", stampBackground: "keep", stampOpacity: 100 },
+			compatibility: { pathCase: "strict", imageMask: "strict", stampBackground: "keep", stampBlend: "normal", stampOpacity: 100 },
 			intelligence: defaultIntelligence(),
 		};
 	}
@@ -65,6 +65,7 @@
 				pathCase: raw.compatibility.pathCase === "ignore" ? "ignore" : "strict",
 				imageMask: raw.compatibility.imageMask === "relaxed" ? "relaxed" : "strict",
 				stampBackground: raw.compatibility.stampBackground === "transparent" ? "transparent" : "keep",
+				stampBlend: raw.compatibility.stampBlend === "multiply" ? "multiply" : "normal",
 				stampOpacity,
 			};
 		}

@@ -1525,7 +1525,7 @@ func (r *Reader) verifyDocumentSignaturesWithOverrides(ctx context.Context, inde
 	var docRoot string
 	var err error
 	sameVersion := r.selectedVersion == nil && selectedVersion == nil || r.selectedVersion != nil && selectedVersion != nil && *r.selectedVersion == *selectedVersion
-	sameCompat := effectiveCompat.IgnorePathCase == r.compatibility.IgnorePathCase
+	sameCompat := effectiveCompat.ignorePathCase() == r.compatibility.ignorePathCase()
 	if sameCompat && index == r.documentIndex && sameVersion && r.doc != nil && (r.fileIndex != nil || r.fastZip != nil) {
 		if r.doc.Signatures == "" {
 			return nil, nil
@@ -1550,7 +1550,7 @@ func (r *Reader) verifyDocumentSignaturesWithOverrides(ctx context.Context, inde
 		view.SetCompatibility(effectiveCompat)
 		if (r.fileIndex != nil || r.fastZip != nil) && r.ofd != nil {
 			view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
-			if effectiveCompat.IgnorePathCase {
+			if effectiveCompat.ignorePathCase() {
 				view.ensureArchiveLower()
 			}
 		} else if err := view.initRootContext(ctx); err != nil {
@@ -1594,7 +1594,7 @@ func (r *Reader) verifyDocumentSignaturesWithOverrides(ctx context.Context, inde
 	if err != nil {
 		return nil, err
 	}
-	if effectiveCompat.IgnorePathCase {
+	if effectiveCompat.ignorePathCase() {
 		view.ensureArchiveLower()
 	}
 	reports := make([]SignatureVerifyReport, len(entries))

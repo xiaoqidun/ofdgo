@@ -350,7 +350,7 @@ func (c *semanticCompiler) sharedStamp(stamp Stamp, compile func(*semanticCompil
 	if c.page != nil && c.page.DPI > 0 {
 		dpi = c.page.DPI
 	}
-	key := stampContentKey{data: pdfFastHash128(stamp.Data), dataLen: len(stamp.Data), kind: stamp.Type, width: stamp.Box.W, height: stamp.Box.H, dpi: dpi, clipped: stamp.Clip != nil, annotations: r.renderAnnotations, printing: r.printing, printContents: r.printContents, nonSRGB: c.gfxNonSRGB, compat: r.compatibility.normalized()}
+	key := stampContentKey{data: pdfFastHash128(stamp.Data), dataLen: len(stamp.Data), kind: stamp.Type, width: stamp.Box.W, height: stamp.Box.H, dpi: dpi, clipped: stamp.Clip != nil, annotations: r.renderAnnotations, printing: r.printing, printContents: r.printContents, nonSRGB: c.gfxNonSRGB, compat: r.compatibility.Normalize()}
 	if stamp.Clip != nil {
 		key.clip = *stamp.Clip
 	}

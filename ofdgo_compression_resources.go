@@ -1967,7 +1967,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 		}
 	}
 	var lower map[string]string
-	if reader != nil && reader.compatibility.IgnorePathCase {
+	if reader != nil && reader.compatibility.ignorePathCase() {
 		lower = buildOutputLowerIndex(actual)
 	}
 	resolve := func(target string) string { return resolveOutputPath(actual, lower, target) }

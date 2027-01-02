@@ -1253,9 +1253,9 @@ func (s *xpsStreamSession) getOrLoadOFDStamp(ctx context.Context, parentRenderer
 	key := xpsOFDStampKey{
 		digest:           sha256.Sum256(data),
 		size:             len(data),
-		ignorePathCase:   parentRenderer.compatibility.IgnorePathCase,
-		relaxImageMask:   parentRenderer.compatibility.RelaxImageMask,
-		transparentStamp: parentRenderer.compatibility.TransparentStampBackground,
+		ignorePathCase:   parentRenderer.compatibility.ignorePathCase(),
+		relaxImageMask:   parentRenderer.compatibility.relaxImageMask(),
+		transparentStamp: parentRenderer.compatibility.transparentStampBackground(),
 	}
 	for {
 		s.ofdStampMu.Lock()
@@ -1292,8 +1292,8 @@ func (s *xpsStreamSession) getOrLoadOFDStamp(ctx context.Context, parentRenderer
 			if rt := parentRenderer.runtime(); rt != nil {
 				readerOpts = append(readerOpts, WithRuntime(rt))
 			}
-			if parentRenderer.compatibility.IgnorePathCase {
-				readerOpts = append(readerOpts, WithCompatibility(CompatibilityOptions{IgnorePathCase: true}))
+			if parentRenderer.compatibility.ignorePathCase() {
+				readerOpts = append(readerOpts, WithCompatibility(CompatibilityOptions{PathCase: PathCaseIgnore}))
 			}
 			reader, rErr := NewReader(&Input{reader: bytes.NewReader(data), size: int64(len(data))}, readerOpts...)
 			if rErr != nil {
@@ -1307,9 +1307,9 @@ func (s *xpsStreamSession) getOrLoadOFDStamp(ctx context.Context, parentRenderer
 			child := parentRenderer.syncChildRenderer(reader)
 			child.transparentBackground = true
 			child.compatibility = CompatibilityOptions{
-				IgnorePathCase:             parentRenderer.compatibility.IgnorePathCase,
-				RelaxImageMask:             parentRenderer.compatibility.RelaxImageMask,
-				TransparentStampBackground: parentRenderer.compatibility.TransparentStampBackground,
+				PathCase:        parentRenderer.compatibility.PathCase,
+				ImageMask:       parentRenderer.compatibility.ImageMask,
+				StampBackground: parentRenderer.compatibility.StampBackground,
 			}
 			child.renderingStamp = true
 			loadedPages := make([]xpsCachedOFDStampPage, 0, len(doc.Pages.Page))

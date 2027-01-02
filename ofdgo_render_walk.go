@@ -479,7 +479,7 @@ func (r *Renderer) WalkPageContext(ctx context.Context, page *PageContent, visit
 				defer func() { r.patternPage = nil }()
 			}
 		}
-		if r.renderingStamp && r.compatibility.TransparentStampBackground && rasterPositive(box.W) && rasterPositive(box.H) {
+		if r.renderingStamp && r.compatibility.transparentStampBackground() && rasterPositive(box.W) && rasterPositive(box.H) {
 			prevStampBox := r.stampBox
 			prevStampBgPending := r.stampBgPending
 			r.stampBox = Box{W: box.W, H: box.H}

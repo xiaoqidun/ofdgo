@@ -2462,7 +2462,7 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 		r.declaredFonts = &declaredFontsStore{}
 	}
 	if r.sharedFontFaces == nil {
-		r.sharedFontFaces = &fontFaceStore{ignoreCase: r.compatibility.IgnorePathCase}
+		r.sharedFontFaces = &fontFaceStore{ignoreCase: r.compatibility.ignorePathCase()}
 	}
 	if r.sharedResourceList == nil {
 		r.sharedResourceList = &resourceListStore{}
@@ -3385,7 +3385,7 @@ func (r *Reader) forkMutableState(next *Reader) {
 	} else {
 		next.resFileCache = nil
 	}
-	if len(files) > 0 || len(memPages) > 0 || r.declaredFonts == nil || !r.declaredFonts.isReady(r.compatibility.IgnorePathCase) {
+	if len(files) > 0 || len(memPages) > 0 || r.declaredFonts == nil || !r.declaredFonts.isReady(r.compatibility.ignorePathCase()) {
 		next.fontResourcesRead = false
 	}
 	if len(r.colorProfiles) > 0 {
@@ -3427,7 +3427,7 @@ func (r *Reader) forkMutableState(next *Reader) {
 			next.annots = nil
 		}
 	}
-	if r.sigIndexLoaded && r.doc != nil && r.doc.Signatures != "" && len(files) == 0 && len(memPages) == 0 && len(r.stamps) == 0 && r.sigIndex != nil && r.sigIndex.isReady(r.compatibility.IgnorePathCase) {
+	if r.sigIndexLoaded && r.doc != nil && r.doc.Signatures != "" && len(files) == 0 && len(memPages) == 0 && len(r.stamps) == 0 && r.sigIndex != nil && r.sigIndex.isReady(r.compatibility.ignorePathCase()) {
 		next.sigIndexLoaded = false
 		next.stamps = nil
 		next.pendingStamps = nil
@@ -3908,7 +3908,7 @@ func (r *Reader) reloadDocumentResourcesContext(ctx context.Context, doc *Docume
 	r.imageCatalog = nil
 	r.resourceInfoCache = nil
 	r.sharedResourceList = &resourceListStore{}
-	r.sharedFontFaces = &fontFaceStore{ignoreCase: r.compatibility.IgnorePathCase}
+	r.sharedFontFaces = &fontFaceStore{ignoreCase: r.compatibility.ignorePathCase()}
 	r.fontResourcesRead = false
 	r.declaredFonts = &declaredFontsStore{}
 	loadState := &resLoadState{}
@@ -3996,7 +3996,7 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 	view := *r
 	view.detachZipScratch()
 	defer view.releaseZipScratch()
-	reuseIndex := (r.fastZip != nil && r.zip == nil || r.fileIndex != nil && (!r.compatibility.IgnorePathCase || r.archiveLower != nil)) && r.ofd == nil && r.encryptedSource() == nil && len(r.files) == 0 && len(r.memPages) == 0
+	reuseIndex := (r.fastZip != nil && r.zip == nil || r.fileIndex != nil && (!r.compatibility.ignorePathCase() || r.archiveLower != nil)) && r.ofd == nil && r.encryptedSource() == nil && len(r.files) == 0 && len(r.memPages) == 0
 	if !reuseIndex {
 		if err := view.indexPackageContext(ctx); err != nil {
 			return err
@@ -4040,9 +4040,9 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 	r.resFileCache = nil
 	r.resFiles = newRenderCache[string, *parsedRes](r.runtime, defaultResFileCacheBytes)
 	r.declaredFonts = &declaredFontsStore{}
-	r.sharedFontFaces = &fontFaceStore{ignoreCase: r.compatibility.IgnorePathCase}
+	r.sharedFontFaces = &fontFaceStore{ignoreCase: r.compatibility.ignorePathCase()}
 	r.sigIndex = &signatureIndexStore{}
-	r.versionScopeCache = &versionScopeStore{ignoreCase: r.compatibility.IgnorePathCase}
+	r.versionScopeCache = &versionScopeStore{ignoreCase: r.compatibility.ignorePathCase()}
 	r.resMap = nil
 	r.resourcesRead = nil
 	r.mediaCache = nil
@@ -4123,7 +4123,7 @@ func (r *Reader) indexPackageContext(ctx context.Context) error {
 		names = make(map[string]bool, mapCap+len(r.files))
 	}
 	var lower map[string]string
-	if r.compatibility.IgnorePathCase {
+	if r.compatibility.ignorePathCase() {
 		lower = make(map[string]string, mapCap)
 	}
 	if r.zip != nil {
@@ -4564,7 +4564,7 @@ func (r *Reader) resolvePackagePath(name string) string {
 			return clean
 		}
 	}
-	if !r.compatibility.IgnorePathCase {
+	if !r.compatibility.ignorePathCase() {
 		return clean
 	}
 	src := r.encryptedSource()
@@ -5412,7 +5412,7 @@ func (r *Reader) resourceLocation(name, base, file string) string {
 	if location == "" {
 		return ""
 	}
-	if r.compatibility.IgnorePathCase {
+	if r.compatibility.ignorePathCase() {
 		location = r.resolvePackagePath(location)
 	}
 	root := cleanPackagePath(r.rootDir)

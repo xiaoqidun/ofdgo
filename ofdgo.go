@@ -35,6 +35,21 @@ import (
 	basefile "github.com/xiaoqidun/ofdgo/internal/base/file"
 )
 
+// 非标准OFD兼容模式枚举取值
+const (
+	PathCaseStrict PathCaseMode = "strict"
+	PathCaseIgnore PathCaseMode = "ignore"
+
+	ImageMaskStrict  ImageMaskMode = "strict"
+	ImageMaskRelaxed ImageMaskMode = "relaxed"
+
+	StampBackgroundKeep        StampBackgroundMode = "keep"
+	StampBackgroundTransparent StampBackgroundMode = "transparent"
+
+	StampBlendNormal   StampBlendMode = "normal"
+	StampBlendMultiply StampBlendMode = "multiply"
+)
+
 // ErrSameFile 表示输出流指向当前正在读取的输入文件
 var ErrSameFile = errors.New("output refers to the active input file")
 
@@ -66,16 +81,30 @@ type InputOptions struct {
 	TempDir     string
 }
 
+// PathCaseMode 配置OFD包内资源路径的大小写匹配方式，零值严格区分大小写
+type PathCaseMode string
+
+// ImageMaskMode 配置图像蒙版的尺寸与格式校验方式，零值严格遵循标准
+type ImageMaskMode string
+
+// StampBackgroundMode 配置印章白色背景的处理方式，零值保留原始白色背景
+type StampBackgroundMode string
+
+// StampBlendMode 配置印章与底层页面内容的混合方式，零值采用正常覆盖绘制
+type StampBlendMode string
+
 // CompatibilityOptions 配置非标准OFD文件的兼容选项，零值严格遵循GB/T 33190标准
-// IgnorePathCase在精确路径未命中且忽略大小写匹配唯一时回退至实际包内路径
-// RelaxImageMask放宽图像蒙版的尺寸一致性与格式限制
-// TransparentStampBackground将印章的白色背景转换为透明
+// PathCase控制包内资源路径匹配方式，PathCaseIgnore在精确路径未命中且忽略大小写匹配唯一时回退至实际包内路径
+// ImageMask控制图像蒙版校验方式，ImageMaskRelaxed放宽尺寸一致性与格式限制
+// StampBackground控制印章白色背景处理方式，StampBackgroundTransparent将印章白色背景转换为透明
+// StampBlend控制印章与底层页面内容的混合方式，StampBlendMultiply采用正片叠底混合
 // StampOpacity设置印章整体不透明度百分比(1至100)，0或100保持原始不透明度
 type CompatibilityOptions struct {
-	IgnorePathCase             bool
-	RelaxImageMask             bool
-	TransparentStampBackground bool
-	StampOpacity               int
+	PathCase        PathCaseMode
+	ImageMask       ImageMaskMode
+	StampBackground StampBackgroundMode
+	StampBlend      StampBlendMode
+	StampOpacity    int
 }
 
 // multiCloser 顺序关闭多个关联资源并聚合全部关闭错误
@@ -540,15 +569,22 @@ func sameOutputFile(source os.FileInfo, writer io.Writer) error {
 	return nil
 }
 
-// mergeCompatibility 合并两组非标准兼容选项，布尔开关按逻辑或合并，非零印章不透明度以primary优先
+// mergeCompatibility 合并两组非标准兼容选项，非零字段以primary优先，零值字段回退至secondary
 // 入参: primary 主兼容选项, secondary 补充兼容选项
 // 返回: CompatibilityOptions 合并后的兼容选项
 func mergeCompatibility(primary, secondary CompatibilityOptions) CompatibilityOptions {
-	merged := CompatibilityOptions{
-		IgnorePathCase:             primary.IgnorePathCase || secondary.IgnorePathCase,
-		RelaxImageMask:             primary.RelaxImageMask || secondary.RelaxImageMask,
-		TransparentStampBackground: primary.TransparentStampBackground || secondary.TransparentStampBackground,
-		StampOpacity:               primary.StampOpacity,
+	merged := primary
+	if merged.PathCase == "" {
+		merged.PathCase = secondary.PathCase
+	}
+	if merged.ImageMask == "" {
+		merged.ImageMask = secondary.ImageMask
+	}
+	if merged.StampBackground == "" {
+		merged.StampBackground = secondary.StampBackground
+	}
+	if merged.StampBlend == "" {
+		merged.StampBlend = secondary.StampBlend
 	}
 	if merged.StampOpacity == 0 {
 		merged.StampOpacity = secondary.StampOpacity
@@ -690,22 +726,70 @@ func (s *Input) Close() error {
 	return err
 }
 
-// Validate 检查非标准兼容选项的参数范围
+// Validate 检查非标准兼容选项的参数范围与枚举合法性
 // 返回: error 参数错误
 func (o CompatibilityOptions) Validate() error {
+	if o.PathCase != "" && o.PathCase != PathCaseStrict && o.PathCase != PathCaseIgnore {
+		return fmt.Errorf("compatibility path case mode %q is invalid", o.PathCase)
+	}
+	if o.ImageMask != "" && o.ImageMask != ImageMaskStrict && o.ImageMask != ImageMaskRelaxed {
+		return fmt.Errorf("compatibility image mask mode %q is invalid", o.ImageMask)
+	}
+	if o.StampBackground != "" && o.StampBackground != StampBackgroundKeep && o.StampBackground != StampBackgroundTransparent {
+		return fmt.Errorf("compatibility stamp background mode %q is invalid", o.StampBackground)
+	}
+	if o.StampBlend != "" && o.StampBlend != StampBlendNormal && o.StampBlend != StampBlendMultiply {
+		return fmt.Errorf("compatibility stamp blend mode %q is invalid", o.StampBlend)
+	}
 	if o.StampOpacity < 0 || o.StampOpacity > 100 {
 		return fmt.Errorf("compatibility stamp opacity must be between 0 and 100")
 	}
 	return nil
 }
 
-// normalized 归一化合法默认取值，将100%与零值统一便于比较和缓存隔离
+// Normalize 归一化合法默认取值，将显式标准默认值与零值统一便于比较和缓存隔离
 // 返回: CompatibilityOptions 归一化后的非标准兼容选项
-func (o CompatibilityOptions) normalized() CompatibilityOptions {
+func (o CompatibilityOptions) Normalize() CompatibilityOptions {
+	if o.PathCase == PathCaseStrict {
+		o.PathCase = ""
+	}
+	if o.ImageMask == ImageMaskStrict {
+		o.ImageMask = ""
+	}
+	if o.StampBackground == StampBackgroundKeep {
+		o.StampBackground = ""
+	}
+	if o.StampBlend == StampBlendNormal {
+		o.StampBlend = ""
+	}
 	if o.StampOpacity == 100 {
 		o.StampOpacity = 0
 	}
 	return o
+}
+
+// ignorePathCase 返回是否启用忽略包内路径大小写兼容回退
+// 返回: bool 是否忽略包内路径大小写
+func (o CompatibilityOptions) ignorePathCase() bool {
+	return o.PathCase == PathCaseIgnore
+}
+
+// relaxImageMask 返回是否启用放宽图像蒙版尺寸与格式限制
+// 返回: bool 是否放宽图像蒙版校验
+func (o CompatibilityOptions) relaxImageMask() bool {
+	return o.ImageMask == ImageMaskRelaxed
+}
+
+// transparentStampBackground 返回是否启用印章白色背景透明化
+// 返回: bool 是否透明化印章白色背景
+func (o CompatibilityOptions) transparentStampBackground() bool {
+	return o.StampBackground == StampBackgroundTransparent
+}
+
+// multiplyStampBlend 返回是否启用印章正片叠底混合模式
+// 返回: bool 是否采用正片叠底混合
+func (o CompatibilityOptions) multiplyStampBlend() bool {
+	return o.StampBlend == StampBlendMultiply
 }
 
 // stampAlphaByte 返回印章整体不透明度对应的单字节透明度因子
@@ -745,10 +829,10 @@ func (r *Reader) SetCompatibility(options CompatibilityOptions) {
 	}
 	prev := r.compatibility
 	r.compatibility = options
-	if options.IgnorePathCase {
+	if options.ignorePathCase() {
 		r.ensureArchiveLower()
 	}
-	if prev.IgnorePathCase != options.IgnorePathCase && r.memPages == nil {
+	if prev.ignorePathCase() != options.ignorePathCase() && r.memPages == nil {
 		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, defaultPageContentCacheBytes)
 		clear(r.pageHeaderCache)
 		if r.pageHeaders != nil {
@@ -760,7 +844,7 @@ func (r *Reader) SetCompatibility(options CompatibilityOptions) {
 		r.resFileCache = make(map[string]*parsedRes)
 		r.resFiles = newRenderCache[string, *parsedRes](r.runtime, defaultResFileCacheBytes)
 		r.declaredFonts = &declaredFontsStore{}
-		r.sharedFontFaces = &fontFaceStore{ignoreCase: options.IgnorePathCase}
+		r.sharedFontFaces = &fontFaceStore{ignoreCase: options.ignorePathCase()}
 		r.sharedResourceList = &resourceListStore{}
 		r.sigIndex = &signatureIndexStore{}
 		r.resourcesRead = make(map[string]bool)
@@ -802,8 +886,8 @@ func (r *Renderer) SetCompatibility(options CompatibilityOptions) {
 	}
 	prev := r.compatibility
 	r.compatibility = options
-	if prev.normalized() != options.normalized() {
-		r.resetCompatibilityCaches(prev.IgnorePathCase != options.IgnorePathCase)
+	if prev.Normalize() != options.Normalize() {
+		r.resetCompatibilityCaches(prev.ignorePathCase() != options.ignorePathCase())
 	}
 }
 

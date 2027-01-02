@@ -524,7 +524,7 @@ func scanEditorResourceFilesWithSource(ctx context.Context, reader *Reader, part
 		names = reader.ensureFileNames()
 	}
 	ordered := slices.Sorted(maps.Keys(names))
-	actual, lower, ok := buildOutputPathIndex(names, reader != nil && reader.compatibility.IgnorePathCase)
+	actual, lower, ok := buildOutputPathIndex(names, reader != nil && reader.compatibility.ignorePathCase())
 	if !ok {
 		return nil, nil, nil, false, nil
 	}
@@ -1232,7 +1232,7 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 			}
 		}
 	}
-	actual, lower, ok := buildOutputPathIndex(names, reader != nil && reader.compatibility.IgnorePathCase)
+	actual, lower, ok := buildOutputPathIndex(names, reader != nil && reader.compatibility.ignorePathCase())
 	if !ok {
 		return nil, nil
 	}

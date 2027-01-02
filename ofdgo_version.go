@@ -1202,7 +1202,7 @@ func (r *Reader) buildVersionSignatureScope(ctx context.Context, listPath string
 	versionLoc := r.resolvePackagePath(r.versionInfo.Location)
 	versionDocRoot := r.resolvePackagePath(r.versionInfo.DocRoot)
 	files, memPages, _ := r.currentOverlayMaps()
-	canCache := len(files) == 0 && len(memPages) == 0 && r.versionScopeCache != nil && r.versionScopeCache.ignoreCase == r.compatibility.IgnorePathCase
+	canCache := len(files) == 0 && len(memPages) == 0 && r.versionScopeCache != nil && r.versionScopeCache.ignoreCase == r.compatibility.ignorePathCase()
 	var cacheKey versionScopeCacheKey
 	if canCache {
 		cacheKey = versionScopeCacheKey{
